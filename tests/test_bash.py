@@ -78,7 +78,7 @@ def _pwsh_is_available() -> bool:
 # Bash tool wherever this probe passed).
 #
 # Probe once, at import: every ``find_bash()`` call re-runs ``where.exe git`` and
-# a 15s external-program smoke test, and returns ``None`` when that smoke test
+# a 60s external-program smoke test, and returns ``None`` when that smoke test
 # times out (seen under full-suite load).  Tests that spawn bash must reuse this
 # path, otherwise a transient ``None`` turns ``[None, "-c", ...]`` into a
 # TypeError instead of taking the skipif branch.
@@ -369,12 +369,27 @@ class TestFindGitBashWindows:
 
     def test_bash_runs_timeout(self, monkeypatch: Any) -> None:
         def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            raise subprocess.TimeoutExpired(cmd=cmd, timeout=15)
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
 
         monkeypatch.setattr(
             "kimi_cli.tools.file.bash.bash_tool.subprocess.run", fake_run
         )
         assert _bash_runs("bash") is False
+
+    def test_bash_runs_uses_generous_detection_timeout(self, monkeypatch: Any) -> None:
+        """The smoke test must not false-negative on slow systems (AV scan,
+        cold start): detection probes get at least a 60 s budget."""
+        captured: dict[str, Any] = {}
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            captured.update(kwargs)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(
+            "kimi_cli.tools.file.bash.bash_tool.subprocess.run", fake_run
+        )
+        assert _bash_runs("bash") is True
+        assert captured["timeout"] >= 60
 
 
 # ============================================================================

@@ -101,7 +101,18 @@ _GIT_BASH_INSTALL_HINT = (
     "KIMI_CLI_GIT_BASH_PATH environment variable to your bash.exe, e.g.:\n"
     "    KIMI_CLI_GIT_BASH_PATH=C:\\Program Files\\Git\\bin\\bash.exe"
 )
-_GIT_EXEC_PATH_TIMEOUT_SECONDS = 5
+
+EXECUTABLE_PROBE_TIMEOUT_SECONDS = 60
+"""Timeout (seconds) for every external-executable *detection* probe.
+
+Executable discovery — ``where.exe``, ``git --exec-path``, a bash smoke
+test, a pwsh version query — spawns a real process, and on a slow system
+(cold start, antivirus scanning, network PATH entries) that can take tens
+of seconds.  A probe that times out is indistinguishable from "not
+installed": a 3 s pwsh version probe made PowerShell 7 "disappear" and
+dropped sessions to the 5.1 fallback.  60 s is generous enough for the
+slowest real systems while still bounding a genuinely hung binary.
+"""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -332,9 +343,6 @@ def _which_first(exe: str, path: str | None = None) -> str | None:
     return matches[0] if matches else None
 
 
-_WHERE_EXE_TIMEOUT_SECONDS = 5
-
-
 def where_exe(name: str) -> list[str]:
     """Return every match reported by ``where.exe <name>`` (Windows only).
 
@@ -358,7 +366,7 @@ def where_exe(name: str) -> list[str]:
             capture_output=True,
             text=True,
             check=False,
-            timeout=_WHERE_EXE_TIMEOUT_SECONDS,
+            timeout=EXECUTABLE_PROBE_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -498,7 +506,7 @@ def _git_exec_path(git_path: str) -> str | None:
             capture_output=True,
             text=True,
             check=False,
-            timeout=_GIT_EXEC_PATH_TIMEOUT_SECONDS,
+            timeout=EXECUTABLE_PROBE_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

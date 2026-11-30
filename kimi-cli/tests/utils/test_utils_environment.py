@@ -424,6 +424,25 @@ def test_where_exe_timeout_returns_empty(monkeypatch):
     assert where_exe("git") == []
 
 
+def test_where_exe_uses_generous_detection_timeout(monkeypatch):
+    """Detection probes get at least a 60 s budget so slow systems (AV scan,
+    cold start, network PATH) do not false-negative as "not installed"."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    captured: dict = {}
+
+    def fake_run(*a, **k):
+        captured.update(k)
+        return subprocess.CompletedProcess(args=["where.exe", "git"], returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    where_exe("git")
+    assert captured["timeout"] >= 60
+
+
+def test_executable_probe_timeout_is_at_least_60_seconds():
+    assert env_mod.EXECUTABLE_PROBE_TIMEOUT_SECONDS >= 60
+
+
 # ── is_windows_apps_stub ──────────────────────────────────────────────────
 
 

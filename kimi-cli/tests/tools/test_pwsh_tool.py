@@ -54,6 +54,22 @@ def test_pwsh_major_version_parses_output(monkeypatch: pytest.MonkeyPatch) -> No
     assert _pwsh_major_version("/usr/bin/pwsh") == 7
 
 
+def test_pwsh_major_version_uses_generous_detection_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The version probe must not false-negative on slow systems (AV scan,
+    cold start): the old 3 s budget made an installed pwsh "disappear"."""
+    captured: dict[str, Any] = {}
+
+    def fake_check_output(*a: Any, **k: Any) -> str:
+        captured.update(k)
+        return "7\n"
+
+    monkeypatch.setattr(subprocess, "check_output", fake_check_output)
+    assert _pwsh_major_version("/usr/bin/pwsh") == 7
+    assert captured["timeout"] >= 60
+
+
 @pytest.mark.parametrize(
     "side_effect",
     [

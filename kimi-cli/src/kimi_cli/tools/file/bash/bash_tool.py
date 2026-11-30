@@ -63,6 +63,7 @@ from kimi_cli.tools.prompt_common import (
     wait_for_pattern_field,
 )
 from kimi_cli.utils.environment import (
+    EXECUTABLE_PROBE_TIMEOUT_SECONDS,
     is_windows_apps_stub as _is_windows_apps_stub,
     where_exe,
 )
@@ -201,7 +202,9 @@ def _bash_runs(bash_path: str) -> bool:
             capture_output=True,
             text=True,
             check=False,
-            timeout=15,
+            # Generous budget: a probe that times out on a slow system is
+            # indistinguishable from "no bash" (see the constant's docs).
+            timeout=EXECUTABLE_PROBE_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -232,7 +235,7 @@ def _git_exec_path(git_path: str) -> str | None:
             capture_output=True,
             text=True,
             check=False,
-            timeout=5,
+            timeout=EXECUTABLE_PROBE_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

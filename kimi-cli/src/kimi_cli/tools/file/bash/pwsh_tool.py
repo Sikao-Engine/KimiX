@@ -65,6 +65,7 @@ from kimi_cli.tools.prompt_common import (
     wait_for_pattern_field,
 )
 from kimi_cli.utils.environment import (
+    EXECUTABLE_PROBE_TIMEOUT_SECONDS,
     is_windows_apps_stub as _is_windows_apps_stub,
     where_exe,
 )
@@ -91,13 +92,19 @@ def _print_warning(message: str) -> None:
 
 
 def _pwsh_major_version(path: str) -> int | None:
-    """Return the major version reported by a PowerShell executable, or None."""
+    """Return the major version reported by a PowerShell executable, or None.
+
+    The probe gets the full :data:`EXECUTABLE_PROBE_TIMEOUT_SECONDS` budget:
+    a short timeout false-negatives on slow systems (cold start, antivirus
+    scanning), which made an installed PowerShell 7 "disappear" and dropped
+    the tool to the 5.1 fallback.
+    """
     try:
         output = subprocess.check_output(
             [path, "-NoP", "-NonI", "-C", "$PSVersionTable.PSVersion.Major"],
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=3,
+            timeout=EXECUTABLE_PROBE_TIMEOUT_SECONDS,
         ).strip()
         return int(output)
     except (OSError, subprocess.TimeoutExpired, ValueError):
