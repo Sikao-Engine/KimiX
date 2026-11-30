@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import platform
+import subprocess
+import sys
 
 import pytest
 from kaos.path import KaosPath
@@ -13,6 +15,8 @@ from kimi_cli.utils.environment import (
     GitBashNotFoundError,
     _find_git_bash_path,
     is_windows,
+    is_windows_apps_stub,
+    where_exe,
 )
 
 
@@ -366,3 +370,65 @@ def test_is_windows_reflects_platform_system(monkeypatch):
     assert is_windows() is False
     monkeypatch.setattr(platform, "system", lambda: "Darwin")
     assert is_windows() is False
+
+
+# ── where_exe ────────────────────────────────────────────────────────────
+
+
+def test_where_exe_parses_matches_on_win32(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    completed = subprocess.CompletedProcess(
+        args=["where.exe", "git"],
+        returncode=0,
+        stdout="C:\\Git\\cmd\\git.exe\n\n   C:\\Other\\git.exe   \n",
+        stderr="",
+    )
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: completed)
+    assert where_exe("git") == [r"C:\Git\cmd\git.exe", r"C:\Other\git.exe"]
+
+
+def test_where_exe_never_spawns_off_windows(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    def _boom(*a, **k):
+        raise AssertionError("where.exe must not be spawned off Windows")
+
+    monkeypatch.setattr(subprocess, "run", _boom)
+    assert where_exe("git") == []
+
+
+def test_where_exe_nonzero_returncode_returns_empty(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    completed = subprocess.CompletedProcess(args=["where.exe"], returncode=1, stdout="", stderr="")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: completed)
+    assert where_exe("git") == []
+
+
+def test_where_exe_oserror_returns_empty(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    def _boom(*a, **k):
+        raise OSError("no where.exe")
+
+    monkeypatch.setattr(subprocess, "run", _boom)
+    assert where_exe("git") == []
+
+
+def test_where_exe_timeout_returns_empty(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    def _boom(*a, **k):
+        raise subprocess.TimeoutExpired("where.exe", 5)
+
+    monkeypatch.setattr(subprocess, "run", _boom)
+    assert where_exe("git") == []
+
+
+# ── is_windows_apps_stub ──────────────────────────────────────────────────
+
+
+def test_is_windows_apps_stub_detects_store_alias():
+    assert is_windows_apps_stub(r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe")
+    assert is_windows_apps_stub("C:/Users/me/AppData/Local/Microsoft/WindowsApps/pwsh.exe")
+    assert not is_windows_apps_stub(r"C:\Program Files\Git\bin\bash.exe")
+    assert not is_windows_apps_stub("/usr/local/bin/pwsh")

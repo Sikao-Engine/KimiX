@@ -64,6 +64,10 @@ from kimi_cli.tools.prompt_common import (
     task_id_field,
     wait_for_pattern_field,
 )
+from kimi_cli.utils.environment import (
+    is_windows_apps_stub as _is_windows_apps_stub,
+    where_exe,
+)
 
 if TYPE_CHECKING:
     pass
@@ -100,40 +104,17 @@ def _pwsh_major_version(path: str) -> int | None:
         return None
 
 
-def _is_windows_apps_stub(path: str) -> bool:
-    """Return True if *path* points into the WindowsApps directory (Store stub).
-
-    Both separators are recognized so that classifying a Windows path does not
-    depend on the host's ``os.sep``.
-    """
-    return "WindowsApps" in re.split(r"[\\/]", path)
-
-
 def _where_candidates(name: str) -> list[str]:
     """Return candidate paths reported by ``where.exe <name>``, excluding WindowsApps stubs."""
-    try:
-        result = subprocess.run(
-            ["where.exe", name],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    if result.returncode != 0:
-        return []
-    return [
-        line.strip() for line in result.stdout.splitlines()
-        if line.strip() and not _is_windows_apps_stub(line.strip())
-    ]
+    return [c for c in where_exe(name) if not _is_windows_apps_stub(c)]
 
 
 def _common_fixed_pwsh_paths() -> list[str]:
     """Return well-known PowerShell 7 installation paths for the current platform.
 
-    On Windows these are checked *before* ``where.exe`` results so that the
-    genuine MSI install is preferred over Store execution aliases.
+    On Windows these are consulted right after the ``where.exe`` results;
+    Store execution aliases can never win over the genuine MSI install
+    because ``where.exe`` candidates are WindowsApps-stub filtered.
     """
     if sys.platform == "win32":
         return [
@@ -168,27 +149,36 @@ def _is_versioned_pwsh7_install(path: str) -> bool:
 def find_pwsh() -> str | None:
     """Find PowerShell 7.x on the current platform.
 
-    Resolution order:
-      1. Common fixed installation paths (MSI install on Windows). These live
-         in a versioned ``7`` directory, so no version probe is needed — this
-         avoids spawning subprocesses in the common case (fast startup).
-      2. ``pwsh`` / ``pwsh.exe`` on PATH (via ``shutil.which``).
-      3. ``where.exe pwsh.exe`` on Windows (WindowsApps stubs filtered out).
+    Resolution order on Windows — ``where.exe`` first, then the other logics:
+      1. ``where.exe pwsh.exe`` (the canonical Windows executable lookup;
+         WindowsApps Store stubs filtered out).
+      2. Common fixed installation paths (MSI install on Windows).
+      3. ``pwsh`` / ``pwsh.exe`` on PATH (via ``shutil.which``).
+    On POSIX only the fixed paths and PATH are consulted.
+
+    Candidates living in a versioned ``7`` directory are known to be
+    PowerShell 7 without a probe; anything else is validated by asking the
+    executable its major version.
 
     Returns the absolute path to a PowerShell 7+ executable, or ``None`` if
     only Windows PowerShell 5.1 (or no PowerShell) is available.
     """
-    # 1. Fixed common install locations (checked first so MSI install is
-    #    preferred over Store execution aliases on Windows). The versioned
-    #    install directory guarantees major version 7, so return immediately
-    #    without spawning a version-probe subprocess.
-    for candidate in _common_fixed_pwsh_paths():
-        if os.path.exists(candidate) and _is_versioned_pwsh7_install(candidate):
-            return candidate
-
     candidates: list[str] = []
 
-    # 2. PATH
+    # 1. where.exe (Windows only) — the canonical lookup, tried first.
+    #    A single probe is enough: ``where.exe pwsh`` also matches pwsh.exe.
+    if sys.platform == "win32":
+        candidates.extend(_where_candidates("pwsh.exe"))
+
+    # 2. Fixed common install locations. The versioned install directory
+    #    guarantees major version 7, so these need no version probe.
+    candidates.extend(
+        candidate
+        for candidate in _common_fixed_pwsh_paths()
+        if os.path.exists(candidate) and _is_versioned_pwsh7_install(candidate)
+    )
+
+    # 3. PATH
     if sys.platform == "win32":
         names = ["pwsh.exe", "pwsh"]
     else:
@@ -197,13 +187,6 @@ def find_pwsh() -> str | None:
         resolved = shutil.which(name)
         if resolved:
             candidates.append(resolved)
-
-    # 3. where.exe (Windows only) — WindowsApps stubs already filtered.
-    #    A single probe is enough: ``where.exe pwsh`` also matches pwsh.exe.
-    #    Skip the extra subprocess entirely when PATH lookup already found
-    #    candidates; where.exe is only a fallback for pwsh not on PATH.
-    if sys.platform == "win32" and not candidates:
-        candidates.extend(_where_candidates(names[0]))
 
     seen: set[str] = set()
     for candidate in candidates:

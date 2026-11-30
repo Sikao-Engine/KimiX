@@ -62,6 +62,10 @@ from kimi_cli.tools.prompt_common import (
     timeout_field,
     wait_for_pattern_field,
 )
+from kimi_cli.utils.environment import (
+    is_windows_apps_stub as _is_windows_apps_stub,
+    where_exe,
+)
 
 if TYPE_CHECKING:
     from kimi_cli.tools.background.utils import BackgroundStream
@@ -173,17 +177,6 @@ def _bash_subprocess_env() -> dict[str, str]:
     return env
 
 
-def _is_windows_apps_stub(path: str) -> bool:
-    """Return True if *path* points into the WindowsApps directory (Store stub).
-
-    Windows ships ``bash.exe`` in ``WindowsApps`` as an App Execution Alias
-    (Microsoft Store stub) that only offers to install WSL; it is not a real
-    bash and must never be treated as one.
-    """
-    normalized = os.path.normpath(path).replace("/", "\\")
-    return "WindowsApps" in normalized.split("\\")
-
-
 # Probe used to smoke-test a candidate bash: launch *external* MSYS programs,
 # not just builtins.  A builtin-only probe (e.g. ``--version``) passes even
 # when Git for Windows cannot fork children under system-wide Mandatory ASLR
@@ -216,19 +209,13 @@ def _bash_runs(bash_path: str) -> bool:
 
 
 def _where_git_executables() -> list[str]:
-    """Return candidate git.exe paths reported by ``where.exe git``."""
-    try:
-        result = subprocess.run(
-            ["where.exe", "git"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError:
-        return []
-    if result.returncode != 0:
-        return []
-    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    """Return candidate git.exe paths reported by ``where.exe git``.
+
+    ``where.exe`` is the canonical Windows executable lookup and therefore the
+    *first* step of git-bash resolution; every derived ``bash.exe`` candidate
+    is still existence-checked and smoke-tested by the caller before use.
+    """
+    return where_exe("git")
 
 
 def _git_bash_candidate_from_git_path(git_path: str) -> Path:

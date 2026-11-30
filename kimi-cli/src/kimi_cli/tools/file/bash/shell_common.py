@@ -19,9 +19,11 @@ import-safe at any point of the app boot and can be imported from anywhere
 from __future__ import annotations
 
 import shutil
+import sys
 from typing import Any
 
 from kimi_cli.tools.file.bash import bash_fix, process_pwsh, pwsh_fix
+from kimi_cli.utils.environment import is_windows_apps_stub, where_exe
 
 # Flags shared by every one-shot PowerShell invocation (pwsh 7 and the
 # Windows PowerShell 5.1 fallback alike).
@@ -122,11 +124,19 @@ def wrap_pwsh_command(command: str) -> str:
 def find_powershell_fallback() -> str | None:
     """Return the Windows PowerShell 5.1 executable path, or ``None``.
 
+    Resolution order on Windows — ``where.exe`` first, then the other logics:
+    the canonical ``where.exe powershell`` lookup (WindowsApps Store stubs
+    excluded), then ``shutil.which``.  On POSIX only ``shutil.which`` runs.
+
     Unlike :func:`pwsh_executable` (which falls back to the bare name
     ``"powershell"`` so an argv can always be built), this returns ``None``
     when no PowerShell executable exists, so callers can decide to skip
     (e.g. the Powershell tool raising ``SkipThisTool``).
     """
+    if sys.platform == "win32":
+        for candidate in where_exe("powershell"):
+            if not is_windows_apps_stub(candidate):
+                return candidate
     return shutil.which("powershell.exe") or shutil.which("powershell")
 
 

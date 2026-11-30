@@ -332,6 +332,53 @@ def _which_first(exe: str, path: str | None = None) -> str | None:
     return matches[0] if matches else None
 
 
+_WHERE_EXE_TIMEOUT_SECONDS = 5
+
+
+def where_exe(name: str) -> list[str]:
+    """Return every match reported by ``where.exe <name>`` (Windows only).
+
+    ``where.exe`` is the canonical Windows executable lookup: it searches the
+    current directory and every ``PATH`` entry, honoring ``PATHEXT``.  The
+    tool-level ``find_*`` helpers (bash / git / pwsh / powershell) run it
+    *first* on win32 — behind an ``lru_cache``, so once per process — and fall
+    back to their own discovery logics when it yields nothing.
+
+    Returns an empty list off Windows, when the probe cannot be spawned or
+    times out, or when nothing matches, so callers can always continue with
+    their fallback logics.  ``Environment.detect()`` deliberately does NOT use
+    this helper: shell detection runs on every session creation and must stay
+    subprocess-free (see ``_which_all``).
+    """
+    if sys.platform != "win32":
+        return []
+    try:
+        result = subprocess.run(
+            ["where.exe", name],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_WHERE_EXE_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if result.returncode != 0:
+        return []
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def is_windows_apps_stub(path: str) -> bool:
+    """Return True if *path* points into the WindowsApps directory (Store stub).
+
+    Windows ships ``bash.exe``/``pwsh.exe`` in ``WindowsApps`` as App Execution
+    Aliases (Microsoft Store stubs) that only offer to install the real
+    product; they must never be treated as the real executable.  Both
+    separators are recognized so that classifying a Windows path does not
+    depend on the host's ``os.sep``.
+    """
+    return "WindowsApps" in path.replace("\\", "/").split("/")
+
+
 # ── Git bash resolution ──────────────────────────────────────────────────
 
 _GIT_BASH_ANCESTOR_DEPTH = 6

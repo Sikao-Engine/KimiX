@@ -79,6 +79,7 @@ def test_is_windows_apps_stub() -> None:
 
 
 def test_where_candidates_filters_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
     result = subprocess.CompletedProcess(
         args=["where.exe", "pwsh.exe"],
         returncode=0,
@@ -93,12 +94,15 @@ def test_where_candidates_filters_stubs(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_where_candidates_nonzero_return(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
     result = subprocess.CompletedProcess(args=["where.exe"], returncode=1, stdout="", stderr="")
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: result)
     assert _where_candidates("pwsh.exe") == []
 
 
 def test_where_candidates_oserror(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+
     def _boom(*a: Any, **k: Any) -> Any:
         raise OSError("nope")
 
@@ -130,15 +134,72 @@ def test_is_versioned_pwsh7_install_posix(monkeypatch: pytest.MonkeyPatch) -> No
     assert not _is_versioned_pwsh7_install("/usr/local/bin/pwsh")
 
 
-def test_find_pwsh_fixed_path_first(
+def test_find_pwsh_where_exe_first(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """On win32 the ``where.exe`` candidates are tried before fixed paths."""
+    where_hit = str(tmp_path / "elsewhere" / "7" / "pwsh.exe")
+    fixed = str(tmp_path / "PowerShell" / "7" / "pwsh.exe")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        "kimi_cli.tools.file.bash.pwsh_tool._where_candidates", lambda name: [where_hit]
+    )
+    monkeypatch.setattr(
+        "kimi_cli.tools.file.bash.pwsh_tool._common_fixed_pwsh_paths", lambda: [fixed]
+    )
+    monkeypatch.setattr("os.path.exists", lambda p: p in (where_hit, fixed))
+    assert find_pwsh() == where_hit
+
+
+def test_find_pwsh_where_candidate_needs_version_7(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """A where.exe hit outside a versioned ``7`` dir is version-probed; an old
+    major falls through to the next logic (the fixed install paths)."""
+    old = str(tmp_path / "old" / "pwsh.exe")
+    fixed = str(tmp_path / "PowerShell" / "7" / "pwsh.exe")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        "kimi_cli.tools.file.bash.pwsh_tool._where_candidates", lambda name: [old]
+    )
+    monkeypatch.setattr(
+        "kimi_cli.tools.file.bash.pwsh_tool._common_fixed_pwsh_paths", lambda: [fixed]
+    )
+    monkeypatch.setattr("os.path.exists", lambda p: p in (old, fixed))
+    monkeypatch.setattr(
+        "kimi_cli.tools.file.bash.pwsh_tool._pwsh_major_version", lambda p: 5
+    )
+    assert find_pwsh() == fixed
+
+
+def test_find_pwsh_fixed_path_when_where_finds_nothing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:
     fake = str(tmp_path / "PowerShell" / "7" / "pwsh.exe")
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(
+        "kimi_cli.tools.file.bash.pwsh_tool._where_candidates", lambda name: []
+    )
+    monkeypatch.setattr(
         "kimi_cli.tools.file.bash.pwsh_tool._common_fixed_pwsh_paths", lambda: [fake]
     )
     monkeypatch.setattr("os.path.exists", lambda p: p == fake)
+    assert find_pwsh() == fake
+
+
+def test_find_pwsh_falls_back_to_which_when_where_empty(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """where.exe and the fixed paths empty -> PATH (``shutil.which``) is used."""
+    fake = str(tmp_path / "bin" / "pwsh.exe")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        "kimi_cli.tools.file.bash.pwsh_tool._where_candidates", lambda name: []
+    )
+    monkeypatch.setattr("kimi_cli.tools.file.bash.pwsh_tool._common_fixed_pwsh_paths", lambda: [])
+    monkeypatch.setattr("shutil.which", lambda name: fake if name == "pwsh.exe" else None)
+    monkeypatch.setattr("os.path.exists", lambda p: p == fake)
+    monkeypatch.setattr("kimi_cli.tools.file.bash.pwsh_tool._pwsh_major_version", lambda p: 7)
     assert find_pwsh() == fake
 
 
@@ -171,6 +232,64 @@ def test_find_pwsh_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("kimi_cli.tools.file.bash.pwsh_tool._common_fixed_pwsh_paths", lambda: [])
     monkeypatch.setattr("shutil.which", lambda name: None)
     assert find_pwsh() is None
+
+
+# ── find_powershell_fallback (shell_common) ───────────────────────────────────
+
+
+def test_find_powershell_fallback_where_exe_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On win32 the ``where.exe powershell`` hit wins over ``shutil.which``."""
+    where_hit = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(shell_common, "where_exe", lambda name: [where_hit])
+    monkeypatch.setattr("shutil.which", lambda name: r"C:\other\powershell.exe")
+    assert shell_common.find_powershell_fallback() == where_hit
+
+
+def test_find_powershell_fallback_filters_windows_apps_stubs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub = r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\powershell.exe"
+    real = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(shell_common, "where_exe", lambda name: [stub, real])
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    assert shell_common.find_powershell_fallback() == real
+
+
+def test_find_powershell_fallback_which_when_where_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(shell_common, "where_exe", lambda name: [])
+    monkeypatch.setattr(
+        "shutil.which", lambda name: real if name == "powershell.exe" else None
+    )
+    assert shell_common.find_powershell_fallback() == real
+
+
+def test_find_powershell_fallback_none_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(shell_common, "where_exe", lambda name: [])
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    assert shell_common.find_powershell_fallback() is None
+
+
+def test_find_powershell_fallback_posix_skips_where(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off Windows ``where.exe`` is never consulted."""
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    def _boom(name: str) -> list[str]:
+        raise AssertionError("where.exe must not be consulted off Windows")
+
+    monkeypatch.setattr(shell_common, "where_exe", _boom)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/pwsh" if name == "powershell" else None)
+    assert shell_common.find_powershell_fallback() == "/usr/bin/pwsh"
 
 
 # ── PowershellParams ──────────────────────────────────────────────────────────
