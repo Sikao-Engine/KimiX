@@ -147,19 +147,180 @@ def _pid_alive(pid: int) -> bool:
     return _windows_pid_alive(pid) if sys.platform == "win32" else _posix_pid_alive(pid)
 
 
-def _windows_process_details(pid: int) -> tuple[str, str, Path | None] | None:
+def _windows_process_details_native(pid: int) -> tuple[str, str, Path | None] | None:
+    """Read Windows executable path and command line directly via Win32 APIs."""
+    import ctypes
+    from ctypes import wintypes
+
+    process_query_information = 0x0400
+    process_vm_read = 0x0010
+    process_basic_information_class = 0
+    ptr_size = ctypes.sizeof(ctypes.c_void_p)
+    if ptr_size not in (4, 8):
+        return None
+
+    class _UnicodeString(ctypes.Structure):
+        _fields_ = [
+            ("Length", wintypes.USHORT),
+            ("MaximumLength", wintypes.USHORT),
+            ("Buffer", ctypes.c_uint64 if ptr_size == 8 else ctypes.c_uint32),
+        ]
+
+    class _ProcessBasicInformation(ctypes.Structure):
+        _fields_ = [
+            ("Reserved1", ctypes.c_void_p),
+            ("PebBaseAddress", ctypes.c_void_p),
+            ("Reserved2", ctypes.c_void_p * 2),
+            ("UniqueProcessId", ctypes.c_void_p),
+            ("Reserved3", ctypes.c_void_p),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ntdll = ctypes.WinDLL("ntdll")
+
+    open_process = kernel32.OpenProcess
+    open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    open_process.restype = wintypes.HANDLE
+
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+
+    handle = open_process(process_query_information | process_vm_read, False, pid)
+    if not handle:
+        return None
+
+    try:
+        # PEB offsets differ under WoW64; fall back to CIM on bitness mismatch.
+        is_wow64 = getattr(kernel32, "IsWow64Process", None)
+        if is_wow64 is not None:
+            is_wow64.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+            is_wow64.restype = wintypes.BOOL
+            self_wow64 = wintypes.BOOL()
+            target_wow64 = wintypes.BOOL()
+            if (
+                not is_wow64(kernel32.GetCurrentProcess(), ctypes.byref(self_wow64))
+                or not is_wow64(handle, ctypes.byref(target_wow64))
+                or bool(self_wow64.value) != bool(target_wow64.value)
+            ):
+                return None
+
+        query_image = kernel32.QueryFullProcessImageNameW
+        query_image.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        query_image.restype = wintypes.BOOL
+
+        image_buf = ctypes.create_unicode_buffer(32768)
+        image_size = wintypes.DWORD(len(image_buf))
+        if not query_image(handle, 0, image_buf, ctypes.byref(image_size)):
+            return None
+        executable = image_buf.value
+
+        nt_query = ntdll.NtQueryInformationProcess
+        nt_query.argtypes = [
+            wintypes.HANDLE,
+            wintypes.ULONG,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+        nt_query.restype = ctypes.c_long
+
+        read_memory = kernel32.ReadProcessMemory
+        read_memory.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        read_memory.restype = wintypes.BOOL
+
+        pbi = _ProcessBasicInformation()
+        return_length = wintypes.ULONG()
+        status = nt_query(
+            handle,
+            process_basic_information_class,
+            ctypes.byref(pbi),
+            ctypes.sizeof(pbi),
+            ctypes.byref(return_length),
+        )
+        peb_base = pbi.PebBaseAddress
+        if status != 0 or not peb_base:
+            return None
+
+        proc_params_offset = 0x20 if ptr_size == 8 else 0x10
+        cmdline_offset = 0x70 if ptr_size == 8 else 0x40
+        proc_params_addr = ctypes.c_void_p()
+        bytes_read = ctypes.c_size_t()
+        if not read_memory(
+            handle,
+            ctypes.c_void_p(peb_base + proc_params_offset),
+            ctypes.byref(proc_params_addr),
+            ptr_size,
+            ctypes.byref(bytes_read),
+        ):
+            return None
+        params_base = proc_params_addr.value
+        if not params_base:
+            return None
+
+        ustr = _UnicodeString()
+        if not read_memory(
+            handle,
+            ctypes.c_void_p(params_base + cmdline_offset),
+            ctypes.byref(ustr),
+            ctypes.sizeof(ustr),
+            ctypes.byref(bytes_read),
+        ):
+            return None
+
+        if ustr.Length == 0:
+            return executable, "", None
+        if ustr.Length > 65534 or ustr.Length % 2 != 0 or not ustr.Buffer:
+            return None
+
+        raw = (ctypes.c_wchar * (ustr.Length // 2))()
+        if (
+            not read_memory(
+                handle,
+                ctypes.c_void_p(ustr.Buffer),
+                raw,
+                ustr.Length,
+                ctypes.byref(bytes_read),
+            )
+            or bytes_read.value != ustr.Length
+        ):
+            return None
+
+        return executable, "".join(raw), None
+    except Exception:
+        return None
+    finally:
+        close_handle(handle)
+
+
+def _windows_process_details_powershell(pid: int) -> tuple[str, str, Path | None] | None:
+    """Fallback Windows process inspection via PowerShell CIM with explicit UTF-8."""
     script = (
         f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}'; "
         "if ($null -eq $p) { exit 1 }; "
         "$v = @{ ExecutablePath = $p.ExecutablePath; CommandLine = $p.CommandLine }; "
-        "[Console]::Out.Write((ConvertTo-Json -Compress -InputObject $v))"
+        "$bytes = [System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -Compress -InputObject $v)); "
+        "$s = [Console]::OpenStandardOutput(); $s.Write($bytes, 0, $bytes.Length); $s.Flush()"
     )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         result = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True,
-            timeout=3,
+            timeout=5,
             check=False,
+            creationflags=creationflags,
         )
         if result.returncode != 0:
             return None
@@ -169,6 +330,13 @@ def _windows_process_details(pid: int) -> tuple[str, str, Path | None] | None:
         return executable, command, None
     except (OSError, subprocess.SubprocessError, orjson.JSONDecodeError):
         return None
+
+
+def _windows_process_details(pid: int) -> tuple[str, str, Path | None] | None:
+    details = _windows_process_details_native(pid)
+    if details is not None:
+        return details
+    return _windows_process_details_powershell(pid)
 
 
 def _posix_process_details(pid: int) -> tuple[str, str, Path | None] | None:

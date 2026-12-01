@@ -663,3 +663,92 @@ def test_only_the_input_funnel_reads_the_keyboard() -> None:
             ):
                 offenders.append(f"{relative}:{node.lineno}")
     assert offenders == [], f"bare input() outside the CLI input funnel: {offenders}"
+
+
+def test_discover_and_connect_same_dir_with_non_ascii_command_line(tmp_path: Path) -> None:
+    """Real process discovery and --connect must succeed in the same dir even with non-ASCII paths/args."""
+    project_dir = tmp_path / "项目_测试"
+    project_dir.mkdir()
+    cache_dir = project_dir / ".kimix_cache"
+    server_script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from kimix.cli_impl.ipc import CLIIPCServer\n"
+        "with CLIIPCServer(Path(sys.argv[1]), Path(sys.argv[2])) as server:\n"
+        "    print(f'READY:{server.pid}', flush=True)\n"
+        "    print(server.read_input(), flush=True)\n"
+    )
+    # Include a non-ASCII argument (like --config=<non-ascii>.json or project path)
+    # and run the client in a fresh interpreter without pre-initializing printing CP65001.
+    process = subprocess.Popen(
+        [sys.executable, "-c", server_script, str(cache_dir), str(project_dir), "kimix", "测试参数"],
+        cwd=project_dir,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        ready_line = process.stdout.readline().strip()
+        assert ready_line.startswith("READY:"), (
+            f"server failed to start: {ready_line!r}, stderr={process.stderr.read() if process.stderr else ''!r}"
+        )
+        server_pid = int(ready_line.split(":", 1)[1])
+        assert (cache_dir / f"pid_{server_pid}").is_file()
+
+        client_script = (
+            "import sys\n"
+            "sys.argv = ['kimix', '--connect']\n"
+            "from kimix.cli_impl.args import set_arg\n"
+            "from kimix.cli_impl import core\n"
+            "subcmd, parsed = set_arg()\n"
+            "assert subcmd == 'connect', subcmd\n"
+            "core._connect_cli(parsed.connect)\n"
+        )
+        client = subprocess.run(
+            [sys.executable, "-c", client_script],
+            cwd=project_dir,
+            input="hello from connect\n",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert client.returncode == 0, client.stderr
+        assert f"Forwarding stdin to CLI server PID {server_pid}." in client.stdout, (
+            f"stdout={client.stdout!r}, stderr={client.stderr!r}"
+        )
+        out, err = process.communicate(timeout=5)
+        assert process.returncode == 0, err
+        assert out.strip() == "hello from connect"
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only PowerShell fallback")
+def test_windows_process_details_powershell_fallback_handles_non_ascii(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PowerShell fallback must return UTF-8 JSON even without CP65001 console init."""
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import os, time; print(os.getpid(), flush=True); time.sleep(30)", "kimix", "测试中文"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        pid = int(process.stdout.readline().strip())
+        monkeypatch.setattr(ipc, "_windows_process_details_native", lambda _: None)
+        details = ipc._windows_process_details(pid)
+        assert details is not None
+        executable, command, _ = details
+        assert Path(executable).name.casefold().startswith("python")
+        assert "kimix" in command.casefold()
+        assert "测试中文" in command
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+
