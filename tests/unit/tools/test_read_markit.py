@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-
+from bs4 import XMLParsedAsHTMLWarning
 from kaos.path import KaosPath
+from kimi_cli.tools.file.read import Params as ReadFileParams
+from kimi_cli.tools.file.read import ReadFile
+from kimi_cli.tools.file.read_markit import html_to_text, markdown_to_text
 from kosong.tooling import ToolOk
-
-from kimi_cli.tools.file.read import Params as ReadFileParams, ReadFile
-from kimi_cli.tools.file.read_markit import markdown_to_text
 
 
 @pytest.fixture
@@ -61,6 +62,18 @@ class TestMarkitHelpers:
         assert "kimicli" not in text
         assert "compactionledger" not in text
         assert "real italic" in text
+
+    def test_html_to_text_xml_emits_no_warning(self) -> None:
+        xml_doc = '<?xml version="1.0" encoding="UTF-8"?><rss><channel><title>Feed</title><description>Item text</description></channel></rss>'
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            text = html_to_text(xml_doc)
+
+        xml_warnings = [w for w in caught if issubclass(w.category, XMLParsedAsHTMLWarning)]
+        assert xml_warnings == []
+        assert "Feed" in text
+        assert "Item text" in text
+        assert 'xml version="1.0"' not in text
 
 
 class TestMarkitReadFile:

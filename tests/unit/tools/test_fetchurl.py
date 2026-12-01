@@ -6,14 +6,16 @@ httpx fallback path deterministically.
 """
 from __future__ import annotations
 
+import warnings
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from kimi_agent_sdk import ToolError, ToolOk
-
+from bs4 import BeautifulSoup, FeatureNotFound, XMLParsedAsHTMLWarning
 from kimi_cli.tools.web.kimix_fetch import Params, fetch_url
 from kimi_cli.tools.web.web_fetcher import fetcher
+
+from kimi_agent_sdk import ToolError, ToolOk
 
 _URL = "https://example.com/page"
 
@@ -98,6 +100,79 @@ class TestFetchUrlToolStatus:
         assert isinstance(result, ToolError)
         assert "404" in result.message
         assert _URL in result.message
+
+
+class TestXmlMarkupHandling:
+    """XML documents must not emit XMLParsedAsHTMLWarning during markdown conversion."""
+
+    @pytest.mark.parametrize(
+        "xml_payload",
+        [
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<rss version='2.0'><channel><title>Example Feed</title>"
+            "<item><title>Post 1</title><description>Hello world</description></item>"
+            "</channel></rss>",
+            '\ufeff  <!-- <fake> --><?xml version="1.0" encoding="utf-8"?>\n'
+            '<feed xmlns="http://www.w3.org/2005/Atom">'
+            "<title>Example Feed</title><entry><summary>Hello world</summary></entry>"
+            "</feed>",
+        ],
+    )
+    def test_html_to_markdown_xml_emits_no_warning(self, xml_payload: str) -> None:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out = fetcher._html_to_markdown(xml_payload)
+
+        xml_warnings = [w for w in caught if issubclass(w.category, XMLParsedAsHTMLWarning)]
+        assert xml_warnings == []
+        assert "Example Feed" in out
+        assert "Hello world" in out
+        assert 'xml version="1.0"' not in out
+
+    def test_html_to_markdown_xml_fallback_when_lxml_missing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import bs4
+
+        real_bs = bs4.BeautifulSoup
+
+        def _bs_without_xml(markup: str, features: str = "html.parser", *args: object, **kwargs: object) -> BeautifulSoup:
+            if features == "xml":
+                raise FeatureNotFound("xml parser unavailable")
+            return real_bs(markup, features, *args, **kwargs)
+
+        monkeypatch.setattr(bs4, "BeautifulSoup", _bs_without_xml)
+        xml_payload = '<?xml version="1.0" encoding="UTF-8"?><rss><channel><title>Feed Title</title></channel></rss>'
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out = fetcher._html_to_markdown(xml_payload)
+
+        xml_warnings = [w for w in caught if issubclass(w.category, XMLParsedAsHTMLWarning)]
+        assert xml_warnings == []
+        assert "Feed Title" in out
+        assert 'xml version="1.0"' not in out
+
+    def test_html_to_markdown_xhtml_and_embedded_xml_snippet(self) -> None:
+        xhtml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" '
+            '"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">\n'
+            '<html xmlns="http://www.w3.org/1999/xhtml">'
+            "<body><h1>XHTML Title</h1><p>Body text</p></body></html>"
+        )
+        html_with_pi = "<html><body><pre><?xml version='1.0'?></pre><p>After pre</p></body></html>"
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out_xhtml = fetcher._html_to_markdown(xhtml)
+            out_html = fetcher._html_to_markdown(html_with_pi)
+
+        xml_warnings = [w for w in caught if issubclass(w.category, XMLParsedAsHTMLWarning)]
+        assert xml_warnings == []
+        assert "# XHTML Title" in out_xhtml
+        assert "Body text" in out_xhtml
+        assert "After pre" in out_html
+
 
     async def test_500_surfaces_error_with_status(self, no_browser: None, fast_sleep: None) -> None:
         with patch.object(

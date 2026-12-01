@@ -4,7 +4,6 @@ import ssl
 
 import httpx
 import regex as re
-from markdownify import markdownify as md
 
 _DESKTOP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -161,9 +160,9 @@ async def fetch_html_http_with_fallback(url: str, user_agent: str) -> str:
 
 
 def _html_to_markdown(html: str) -> str:
-    from bs4 import BeautifulSoup
+    from kimi_cli.utils.markup import parse_markup, soup_to_markdown
 
-    soup = BeautifulSoup(html, "html.parser")
+    soup = parse_markup(html)
 
     for tag_name in [
         "script",
@@ -198,7 +197,7 @@ def _html_to_markdown(html: str) -> str:
     else:
         target = soup
 
-    markdown = md(str(target), heading_style="ATX")
+    markdown = soup_to_markdown(target, heading_style="ATX")
     markdown = re.sub(r"\n{3,}", "\n\n", markdown)
     return markdown.strip()
 

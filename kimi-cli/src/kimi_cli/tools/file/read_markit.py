@@ -256,12 +256,12 @@ def markdown_to_text(md: str) -> str:
 
 def html_to_text(html: str) -> str:
     """Convert HTML to plain text via markdownify then markdown_to_text."""
+    from kimi_cli.utils.markup import markup_to_markdown
+
     try:
-        import markdownify
+        md = markup_to_markdown(html, heading_style="ATX")
     except ImportError as exc:
         raise ExtractionError(f"markdownify is required for HTML conversion: {exc}") from exc
-    try:
-        md = markdownify.markdownify(html, heading_style="ATX")
     except Exception as exc:
         raise ExtractionError(f"Failed to convert HTML: {exc}") from exc
     return markdown_to_text(md)
