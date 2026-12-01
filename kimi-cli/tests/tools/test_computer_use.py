@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import ctypes
+import importlib
 import io
+import sys
+import warnings
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call
@@ -19,6 +23,7 @@ from kimi_cli.tools.computer_use.windows import (
     ComputerBackendError,
     UIElement,
     WindowsComputerBackend,
+    _import_pywinauto,
 )
 from kimi_cli.wire.types import TextPart
 from kosong.tooling import ToolError, ToolOk
@@ -1008,3 +1013,46 @@ def test_element_label_uses_uia_name_before_expensive_text_patterns() -> None:
 
     assert WindowsComputerBackend._label(control) == "Run command"
     control.window_text.assert_not_called()
+
+
+def test_import_pywinauto_suppresses_only_pywinauto_syntax_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_pywinauto = tmp_path / "pywinauto"
+    fake_pywinauto.mkdir()
+    (fake_pywinauto / "__init__.py").write_text("class Desktop:\n    pass\n", encoding="utf-8")
+    (fake_pywinauto / "keyboard.py").write_text(
+        '"""keys matching [-=[]\\;\',./a-zA-Z0-9 ]."""\nSENTINEL = 42\n',
+        encoding="utf-8",
+    )
+    other_module = tmp_path / "other_bad_escape.py"
+    other_module.write_text('"""bad \\; escape"""\nVALUE = 1\n', encoding="utf-8")
+
+    saved = {
+        name: sys.modules.pop(name)
+        for name in list(sys.modules)
+        if name == "pywinauto" or name.startswith("pywinauto.") or name == "other_bad_escape"
+    }
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    try:
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("error", SyntaxWarning)
+            keyboard_mod = _import_pywinauto("keyboard")
+            desktop_cls = _import_pywinauto("Desktop")
+
+        assert keyboard_mod.SENTINEL == 42
+        assert desktop_cls.__name__ == "Desktop"
+        assert recorded == []
+
+        with warnings.catch_warnings(record=True) as recorded_other:
+            warnings.simplefilter("always", SyntaxWarning)
+            importlib.import_module("other_bad_escape")
+
+        assert len(recorded_other) == 1
+        assert issubclass(recorded_other[0].category, SyntaxWarning)
+    finally:
+        for name in list(sys.modules):
+            if name == "pywinauto" or name.startswith("pywinauto.") or name == "other_bad_escape":
+                sys.modules.pop(name, None)
+        sys.modules.update(saved)

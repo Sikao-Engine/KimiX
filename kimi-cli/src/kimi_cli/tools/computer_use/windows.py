@@ -9,10 +9,12 @@ coordinate click or synthetic key reached its intended semantic target.
 from __future__ import annotations
 
 import ctypes
+import importlib
 import io
 import os
 import time
 import uuid
+import warnings
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +22,23 @@ from typing import Any, Literal
 
 import regex as re
 from PIL import Image, ImageDraw, ImageGrab
+
+# pywinauto 0.6.9 has invalid escape sequences in docstrings (keyboard.py: "\;",
+# linux/keyboard.py: "\e"), emitting SyntaxWarning on Python 3.12+ when compiled
+# on first import (e.g. uv tool installs without precompiled .pyc files).
+_PYWINAUTO_WARNING_MODULE = r"^pywinauto(\..*)?$"
+warnings.filterwarnings("ignore", category=SyntaxWarning, module=_PYWINAUTO_WARNING_MODULE)
+
+
+def _import_pywinauto(name: str) -> Any:
+    """Import a top-level attribute or submodule from pywinauto without SyntaxWarning."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=SyntaxWarning, module=_PYWINAUTO_WARNING_MODULE)
+        pkg = importlib.import_module("pywinauto")
+        if hasattr(pkg, name):
+            return getattr(pkg, name)
+        return importlib.import_module(f"pywinauto.{name}")
+
 
 CaptureMode = Literal["som", "vision", "ax"]
 
@@ -201,9 +220,9 @@ class WindowsComputerBackend:
 
     @staticmethod
     def _desktop() -> Any:
-        from pywinauto import Desktop
+        desktop_cls = _import_pywinauto("Desktop")
 
-        return Desktop(backend="uia")
+        return desktop_cls(backend="uia")
 
     @staticmethod
     def _rectangle(control: Any) -> tuple[int, int, int, int]:
@@ -778,7 +797,8 @@ class WindowsComputerBackend:
                 meta=meta,
             )
 
-        from pywinauto import keyboard, mouse
+        keyboard = _import_pywinauto("keyboard")
+        mouse = _import_pywinauto("mouse")
 
         # A pointer click establishes its own target/focus. Requiring SetFocus
         # first breaks valid clicks on shell windows and across integrity levels.
@@ -865,7 +885,7 @@ class WindowsComputerBackend:
 
     @staticmethod
     def _send_keys(keys: str, **kwargs: Any) -> None:
-        from pywinauto import keyboard
+        keyboard = _import_pywinauto("keyboard")
 
         try:
             keyboard.send_keys(keys, **kwargs)
@@ -954,7 +974,7 @@ class WindowsComputerBackend:
         *,
         snapshot_id: str | None = None,
     ) -> ActionResult:
-        from pywinauto import mouse
+        mouse = _import_pywinauto("mouse")
 
         self._validate_snapshot_id(snapshot_id)
         coords = (
@@ -969,7 +989,7 @@ class WindowsComputerBackend:
             mouse.scroll(coords=coords, wheel_dist=distance)
         else:
             # Win32 horizontal scrolling is less consistently exposed by pywinauto.
-            from pywinauto import keyboard
+            keyboard = _import_pywinauto("keyboard")
 
             keyboard.send_keys("{SHIFT down}")
             try:
@@ -990,7 +1010,7 @@ class WindowsComputerBackend:
         *,
         snapshot_id: str | None = None,
     ) -> ActionResult:
-        from pywinauto import mouse
+        mouse = _import_pywinauto("mouse")
 
         absolute_start = self._absolute_coordinate(start, snapshot_id)
         absolute_end = self._absolute_coordinate(end, snapshot_id)
