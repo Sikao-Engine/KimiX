@@ -30,6 +30,7 @@ that transports, signal handlers and sub-process watchers rely on.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 from collections.abc import Coroutine
 from typing import Any, TypeVar
@@ -43,6 +44,12 @@ __all__ = [
 ]
 
 _T = TypeVar("_T")
+
+# How long a Ctrl+C-interrupted task may take to unwind its cancellation
+# cascade (session cancel, transport teardown, ``finally`` cleanup) before
+# the KeyboardInterrupt is allowed to propagate anyway. A second Ctrl+C
+# during the drain aborts it immediately.
+_INTERRUPT_DRAIN_TIMEOUT = 5.0
 
 # Guards creation of the (per-thread) loop when several threads race for the
 # first time; the loop itself is stored on a ``threading.local``.
@@ -124,6 +131,18 @@ def run_on_event_loop(coro: Coroutine[Any, Any, _T]) -> _T:
     Must not be called from a coroutine running on the process loop itself (that
     would deadlock); such a call falls back to a private loop in a worker thread,
     which is the legacy behaviour and is only safe for self-contained work.
+
+    Ctrl+C (KeyboardInterrupt) stops the work instead of orphaning it: the
+    interrupt is raised in the main thread wherever the interpreter happens
+    to be — usually inside the loop's ``select`` — so it escapes
+    ``run_until_complete`` *without* unwinding the task, and the
+    coroutine's own ``except KeyboardInterrupt`` / ``finally`` blocks (e.g.
+    the prompt path's ``session.cancel()``) would never run. The abandoned
+    task would stay pending on the process loop and silently resume on the
+    next call — a "cancelled" agent turn kept streaming and the session
+    reported "already running" forever. The interrupted task is therefore
+    cancelled and the loop is re-driven until the cancellation cascade has
+    run, and only then is the KeyboardInterrupt re-raised to the caller.
     """
     try:
         asyncio.get_running_loop()
@@ -131,7 +150,47 @@ def run_on_event_loop(coro: Coroutine[Any, Any, _T]) -> _T:
         pass
     else:
         return _run_in_worker_thread(coro)
-    return get_process_event_loop().run_until_complete(coro)
+    loop = get_process_event_loop()
+    task = asyncio.ensure_future(coro, loop=loop)
+    try:
+        return loop.run_until_complete(task)
+    except KeyboardInterrupt:
+        _finish_interrupted_task(loop, task)
+        raise
+
+
+def _finish_interrupted_task(loop: asyncio.AbstractEventLoop, task: asyncio.Future[_T]) -> None:
+    """Unwind the task a KeyboardInterrupt tore out of ``run_until_complete``.
+
+    Two cases:
+
+    - The interrupt landed *inside* the coroutine: ``Task.__step`` already
+      stored it as the task's exception and the task is done. Retrieve the
+      exception so asyncio does not log "Task exception was never retrieved"
+      when the task is garbage-collected.
+    - The interrupt landed in the loop machinery (the common case — the main
+      thread was parked in ``select``): the task is still pending. Cancel it
+      and drive the loop until the cancellation cascade (session cancel,
+      soul teardown, transport close, ``finally`` blocks) has run, bounded by
+      ``_INTERRUPT_DRAIN_TIMEOUT`` so a stuck tool cannot hang Ctrl+C. A
+      second Ctrl+C during the drain is a KeyboardInterrupt (BaseException),
+      escapes the ``except Exception`` guard and force-quits immediately.
+    """
+    if task.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            task.exception()
+        return
+    task.cancel()
+    try:
+        loop.run_until_complete(asyncio.wait({task}, timeout=_INTERRUPT_DRAIN_TIMEOUT))
+    except Exception:
+        # The drain must never mask the original KeyboardInterrupt.
+        pass
+    if task.done() and not task.cancelled():
+        # Completed with a real (non-cancel) exception during the drain;
+        # retrieve it to keep asyncio's "never retrieved" warning quiet.
+        with contextlib.suppress(asyncio.CancelledError):
+            task.exception()
 
 
 def _run_in_worker_thread(coro: Coroutine[Any, Any, _T]) -> _T:
