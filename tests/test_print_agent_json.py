@@ -83,9 +83,7 @@ def _capture_base_stream(monkeypatch: Any) -> list[str]:
     new_stream = base.PrintStream(print_func=print_func)
     monkeypatch.setattr(base, "_stream", new_stream)
     monkeypatch.setattr(stream_mod, "_stream", new_stream)
-    monkeypatch.setattr(base, "_text_buffer", None)
-    monkeypatch.setattr(stream_mod, "_text_buffer", None)
-    monkeypatch.setattr(base, "_quiet", False)
+    monkeypatch.setattr(stream_mod._text_buffer_tls, "buf", None)
     monkeypatch.setattr(base, "_colorful_print", True)
     return chunks
 
@@ -239,7 +237,7 @@ async def test_print_agent_json_format_output_flushes_remaining_text_at_end(monk
 
 
 async def test_print_agent_json_format_output_still_calls_output_function(monkeypatch: Any) -> None:
-    monkeypatch.setattr(base, "_text_buffer", None)
+    monkeypatch.setattr(stream_mod._text_buffer_tls, "buf", None)
     session = FakeSession()
     received: list[str] = []
 
@@ -1236,8 +1234,7 @@ def _capture_base_stream_with_flush(monkeypatch: Any) -> tuple[list[str], list[b
     new_stream = base.PrintStream(print_func=print_func)
     monkeypatch.setattr(base, "_stream", new_stream)
     monkeypatch.setattr(stream_mod, "_stream", new_stream)
-    monkeypatch.setattr(base, "_text_buffer", None)
-    monkeypatch.setattr(stream_mod, "_text_buffer", None)
+    monkeypatch.setattr(stream_mod._text_buffer_tls, "buf", None)
     monkeypatch.setattr(base, "_quiet", False)
     monkeypatch.setattr(base, "_colorful_print", True)
     return chunks, flush_flags

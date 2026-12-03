@@ -64,7 +64,20 @@ from kimix.ui.printing import (
 if TYPE_CHECKING:
     from kimi_agent_sdk import Session
 
-_text_buffer: io.StringIO | None = None
+class _TextBufferTLS(threading.local):
+    """Per-thread ``format_output`` text buffer.
+
+    Parallel agents (e.g. subagents prompted from their own threads) each
+    buffer their own assistant text here; a single module-global buffer used
+    to mix their chunks together and let whichever thread flushed first print
+    — and discard — the other agent's text.
+    """
+
+    def __init__(self) -> None:
+        self.buf: io.StringIO | None = None
+
+
+_text_buffer_tls = _TextBufferTLS()
 
 _TOOL_TYPES = (ToolCall, ToolCallPart, ToolResult)
 _PRINT_AGENT_JSON_MESSAGE_TYPE_ATTR = "_kimix_print_agent_json_message_type"
@@ -1186,10 +1199,10 @@ def _handle_text_part(wire_msg: TextPart, output_function: Callable[[str, Messag
     if output_function:
         output_function(chunk, MessageType.Text)
     if format_output:
-        global _text_buffer
-        if _text_buffer is None:
-            _text_buffer = io.StringIO()
-        _text_buffer.write(chunk)
+        buf = _text_buffer_tls.buf
+        if buf is None:
+            buf = _text_buffer_tls.buf = io.StringIO()
+        buf.write(chunk)
     else:
         _stream.print_word(
             chunk, require_new_line=_stream._state != StreamPrintState.Text)
@@ -1216,12 +1229,15 @@ _PRINT_AGENT_JSON_DISPATCH: dict[type, Callable[[Any, Callable[[str, MessageType
 
 
 def _flush_agent_json_text() -> None:
-    """Flush any buffered text parts as formatted markdown."""
-    global _text_buffer
-    if _text_buffer is not None:
-        text = _text_buffer.getvalue()
-        _text_buffer.close()
-        _text_buffer = None
+    """Flush any buffered text parts as formatted markdown.
+
+    Only the *calling thread's* buffer is flushed — see :class:`_TextBufferTLS`.
+    """
+    buf = _text_buffer_tls.buf
+    if buf is not None:
+        text = buf.getvalue()
+        buf.close()
+        _text_buffer_tls.buf = None
         if text:
             from kimix.cli_impl.utils import render_markdown
             _stream.print_word(render_markdown(text), require_new_line=True, flush=True)

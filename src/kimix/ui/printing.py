@@ -441,11 +441,55 @@ class StreamPrintState(Enum):
     Other = 2
 
 
+# ---------------------------------------------------------------------------
+# Multi-thread printing state
+# ---------------------------------------------------------------------------
+# Several agents (e.g. parallel subagents driven through
+# ``kimix.utils.prompt``) stream fragments — text, thinking, tool blocks —
+# from different threads into the same terminal.  Two kinds of state are
+# therefore kept separate:
+#
+# * *Decision* state ("did my last write end with a newline", "which block
+#   type am I printing") lives in ``threading.local`` storage on each
+#   ``PrintStream`` — one agent's fragments must never flip another agent's
+#   newline/block bookkeeping (this is what corrupted the ``thinking...``
+#   indicator when subagents printed concurrently).
+# * The *terminal itself* is shared, so the actual writes are serialized
+#   through ``_PRINT_LOCK``: the optional leading-newline insertion and the
+#   word write of one ``print_word`` call can never be torn apart by another
+#   thread, and a ``require_new_line`` write first terminates whatever line
+#   is still open — possibly left open by a *different* thread — instead of
+#   gluing itself onto it.  Each stream tracks that shared line state in
+#   ``_line_open`` / ``_last_write_ident`` (guarded by ``_PRINT_LOCK``); in
+#   single-threaded use ``_line_open`` mirrors ``not _last_char_was_newline``
+#   exactly, so behaviour there is unchanged.
+_PRINT_LOCK = threading.RLock()
+
+
+class _ThreadPrintState(threading.local):
+    """Per-thread decision state for :class:`PrintStream`.
+
+    ``threading.local.__init__`` runs once per thread on first access, so every
+    thread starts with the same defaults a freshly constructed stream used to
+    have (line start, no open block).
+    """
+
+    def __init__(self) -> None:
+        self.last_char_was_newline: bool = True
+        self.state: StreamPrintState = StreamPrintState.Other
+
+
 class PrintStream:
     """A stream wrapper that tracks whether the last printed character was a newline.
 
     Provides print_word(word) that automatically inserts a leading
     newline when the previous output didn't end with one.
+
+    The tracking state (``_last_char_was_newline`` / ``_state``) is kept
+    per thread: concurrent agents streaming from their own threads each get
+    an independent view, while writes themselves are serialized on the
+    module-level ``_PRINT_LOCK`` so single calls stay atomic on the shared
+    terminal.
     """
 
     def __init__(self, print_func: Callable | None = None) -> None:
@@ -453,8 +497,31 @@ class PrintStream:
         # (``_stream`` is built at import time) never resolves the native
         # loader. Pass an explicit ``print_func`` to override, as before.
         self._print_func = print_func
-        self._last_char_was_newline = True
-        self._state = StreamPrintState.Other
+        self._tls = _ThreadPrintState()
+        # Shared-terminal line state, guarded by ``_PRINT_LOCK``: whether the
+        # last write (by ANY thread) left the line unterminated, and which
+        # thread wrote last.  In single-threaded use ``_line_open`` mirrors
+        # ``not self._last_char_was_newline``.
+        self._line_open = False
+        self._last_write_ident: int | None = None
+
+    @property
+    def _last_char_was_newline(self) -> bool:
+        """Whether *this thread's* last write ended with a newline."""
+        return self._tls.last_char_was_newline
+
+    @_last_char_was_newline.setter
+    def _last_char_was_newline(self, value: bool) -> None:
+        self._tls.last_char_was_newline = bool(value)
+
+    @property
+    def _state(self) -> StreamPrintState:
+        """Which block type *this thread* is currently printing."""
+        return self._tls.state
+
+    @_state.setter
+    def _state(self, value: StreamPrintState) -> None:
+        self._tls.state = value
 
     def _sink(self) -> Callable:
         """Return the write sink, resolving the native binding on first use."""
@@ -465,22 +532,46 @@ class PrintStream:
             func = self._print_func = _print_func
         return func
 
+    def own_line_open(self) -> bool:
+        """True when the shared terminal's open (unterminated) line was written
+        by the calling thread.
+
+        Lets a streaming indicator (e.g. the collapsed ``thinking...`` display)
+        decide between appending to its own line and starting a fresh one
+        after another agent's output took the terminal over.
+        """
+        with _PRINT_LOCK:
+            return self._line_open and self._last_write_ident == threading.get_ident()
+
     def print_word(self, word: str, require_new_line: bool, raw_word: str | None = None, flush: bool = False) -> None:
         """Print a word, auto-inserting a leading newline when the previous
-        output didn't end with one. Pass ``flush=True`` for live streaming output."""
+        output didn't end with one. Pass ``flush=True`` for live streaming output.
+
+        Thread-safe: the newline decision + write pair is atomic under
+        ``_PRINT_LOCK``.  The decision consults the *shared* terminal state
+        (``self._line_open``) rather than only this thread's bookkeeping, so
+        a ``require_new_line`` write never glues itself onto a line left open
+        by another agent's thread (e.g. a foreign ``thinking...`` line).
+        """
         print_func = self._sink()
-        if not word:
-            if require_new_line and not self._last_char_was_newline:
+        with _PRINT_LOCK:
+            close_line = require_new_line and self._line_open
+            if not word:
+                if close_line:
+                    print_func('', end='\n', flush=flush)
+                    self._last_char_was_newline = True
+                    self._line_open = False
+                    self._last_write_ident = threading.get_ident()
+                return
+
+            if close_line:
                 print_func('', end='\n', flush=flush)
-                self._last_char_was_newline = True
-            return
 
-        if require_new_line and not self._last_char_was_newline:
-            print_func('', end='\n', flush=flush)
-
-        print_func(word, end='', flush=flush)
-        check_word = raw_word if raw_word is not None else word
-        self._last_char_was_newline = _ends_with_newline(check_word)
+            print_func(word, end='', flush=flush)
+            check_word = raw_word if raw_word is not None else word
+            self._last_char_was_newline = _ends_with_newline(check_word)
+            self._line_open = not self._last_char_was_newline
+            self._last_write_ident = threading.get_ident()
 
     def colorful_print_word(
             self, word: str,

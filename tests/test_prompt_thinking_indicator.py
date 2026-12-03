@@ -75,7 +75,7 @@ def _capture_stream(monkeypatch: Any) -> list[str]:
     new_stream = base.PrintStream(print_func=print_func)
     monkeypatch.setattr(base, "_stream", new_stream)
     monkeypatch.setattr(stream_mod, "_stream", new_stream)
-    monkeypatch.setattr(stream_mod, "_text_buffer", None)
+    monkeypatch.setattr(stream_mod._text_buffer_tls, "buf", None)
     monkeypatch.setattr(base, "_quiet", False)
     monkeypatch.setattr(base, "_colorful_print", True)
     monkeypatch.setattr(prompt_mod, "_print_usage", lambda *args, **kwargs: None)

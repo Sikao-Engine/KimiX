@@ -658,8 +658,11 @@ class _ThinkingIndicator:
     def _tick(self) -> None:
         self._dots += 1
         self._dots_in_line += 1
-        if self._dots_in_line > _THINKING_DOTS_PER_LINE:
+        if self._dots_in_line > _THINKING_DOTS_PER_LINE or not base._stream.own_line_open():
             # Start a new group instead of growing one endless, wrapping line.
+            # Also reprint the header when another agent's thread took over
+            # the shared terminal line in between — a bare "." would
+            # otherwise glue itself into the foreign agent's output.
             self._dots_in_line = 1
             self._print_header()
             return
@@ -681,7 +684,11 @@ class _ThinkingIndicator:
         base._stream.colorful_print_word(
             f" done, {tokens:,} tokens\n",
             fg=Color.BRIGHT_CYAN,
-            require_new_line=False,
+            # Append the summary to this block's own dots line; start a fresh
+            # line instead when another agent's thread owns the open terminal
+            # line (or none is open) — the summary must never glue itself
+            # onto a foreign agent's half-written output.
+            require_new_line=not base._stream.own_line_open(),
             flush=True,
         )
 
