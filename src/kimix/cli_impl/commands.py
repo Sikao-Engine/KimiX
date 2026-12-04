@@ -549,6 +549,83 @@ def _cmd_init(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
     return None, False
 
 
+def _cmd_config(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
+    """Reload the CLI with a new JSON config, like restarting with --config=<path>.
+
+    Destroys the current default session, clears the process-wide provider
+    config, loads the given JSON config file, and re-creates a fresh default
+    session on the new config. A relative path is resolved like the
+    ``--config`` CLI argument: searched in the CWD first, then recursively in
+    each parent directory up to the filesystem root.
+    """
+    if len(task_split) < 2 or not task_split[1].strip():
+        print_error('Command must be /config:<path.json>')
+        return None, False
+    config_str = ':'.join(task_split[1:]).strip().strip('"').strip("'")
+    # Resolve like the ``--config`` CLI argument: a relative path is searched
+    # in the CWD and recursively upward through each parent directory (then
+    # near the kimix package and on PATH), not only in the current directory.
+    from kimix.utils.config import _resolve_config_file
+
+    config_path = _resolve_config_file(Path(config_str))
+
+    # Validate the new config BEFORE tearing anything down, so a bad path or
+    # broken JSON never destroys the running session. This also shields the
+    # CLI from ``kimix.utils.config.init``'s ``sys.exit(1)`` error path.
+    if config_path is None:
+        print_error(f'Config file not found: {config_str}')
+        return None, False
+    try:
+        config_data = orjson.loads(config_path.read_bytes())
+    except orjson.JSONDecodeError as e:
+        print_error(f'Invalid JSON in config file: {config_path} ({e})')
+        return None, False
+    if not isinstance(config_data, dict) or not config_data:
+        print_error(f'Config file must contain a non-empty JSON object: {config_path}')
+        return None, False
+
+    # Destroy the current default session (if any).
+    session = get_default_session()
+    if session is not None:
+        close_session(session)
+        _globals._default_session = None
+        _globals._default_role = None
+
+    # Clear the current provider config so nothing leaks from the old config
+    # (e.g. stale sub-providers when the new file declares none).
+    base.set_default_provider(None)
+    base.set_default_sub_providers(None)
+
+    # Load the new JSON config, preserving the current runtime flags
+    # (yolo / think / manually-cot / color / clean mode).
+    from kimix.utils.config import init as kimix_config_init
+
+    kimix_config_init(
+        config_path=config_path,
+        yolo=base._default_yolo,
+        think=base._default_thinking,
+        skill_dir=None,
+        manually_cot=base._default_manually_cot,
+        colorful_print=base._colorful_print,
+        clean=bool(constants.CLEAN_MODE),
+    )
+
+    if base._default_provider is None:
+        print_error(f'No provider config loaded from {config_path}')
+        return None, False
+
+    # Re-create a fresh default session on the new config.
+    try:
+        _create_default_session(False)
+    except Exception as e:
+        print_error(f'Failed to create session with new config: {e}')
+        return None, False
+
+    model = base._default_provider.get('model', 'unknown')
+    print_success(f'Config reloaded from {config_path} (model: {model}). New default session created.')
+    return None, False
+
+
 def _cmd_supervisor(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
     """Start a supervisor session with multi-line input text."""
     print(
@@ -3566,6 +3643,7 @@ _command_map = {
     'supervisor': _cmd_supervisor,
     'swarm': _cmd_swarm,
     'init': _cmd_init,
+    'config': _cmd_config,
     'todo': _cmd_todo,
     'code': _cmd_code
 }
@@ -3577,6 +3655,7 @@ _command_map_keys = set(_command_map.keys())
 # Argument-type categories used by the readline Tab completer in utils.py.
 _command_arg_types: dict[str, str] = {
     "file": "file",
+    "config": "file",
     "todo": "file",
     "export": "file",
     "plan": "file",

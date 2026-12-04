@@ -46,6 +46,7 @@ Available commands:
   {colorful_text('/fix:<command>', fg=Color.YELLOW)}  - Run a command and fix errors if any
   {colorful_text('/txt', fg=Color.YELLOW)} - Input multiple line text
   {colorful_text('/init', fg=Color.YELLOW)} - Initialize default LLM config
+  {colorful_text('/config:<path.json>', fg=Color.YELLOW)} - Reload config from a JSON file (like --config), re-create default session
   {colorful_text('/compact', fg=Color.YELLOW)} - Compact conversation context
   {colorful_text('/subagent:<on|off>', fg=Color.YELLOW)} - Enable or disable subagent tools in this session
   {colorful_text('/continue', fg=Color.YELLOW)} - Let the agent continue its unfinished work in the current session
