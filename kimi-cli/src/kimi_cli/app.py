@@ -244,19 +244,22 @@ class KimiCLI:
         # determine yolo mode
         yolo = yolo if yolo else config.default_yolo
 
+        from kimi_cli.utils import startup_profile
+
         if llm is None:
-            llm = create_llm(
-                provider,
-                model,
-                thinking=thinking,
-                session_id=session.id,
-                oauth=oauth,
-                max_tokens=config.max_tokens,
-                temperature=config.temperature,
-                top_p=config.top_p,
-                top_k=config.top_k,
-                thinking_effort=config.thinking_effort,
-            )
+            with startup_profile.span(f"create_llm({provider.type})"):
+                llm = create_llm(
+                    provider,
+                    model,
+                    thinking=thinking,
+                    session_id=session.id,
+                    oauth=oauth,
+                    max_tokens=config.max_tokens,
+                    temperature=config.temperature,
+                    top_p=config.top_p,
+                    top_k=config.top_k,
+                    thinking_effort=config.thinking_effort,
+                )
         else:
             llm.max_context_size = model.max_context_size
             if model.capabilities is not None:
@@ -269,16 +272,17 @@ class KimiCLI:
             logger.info("Using LLM model: {model}", model=model)
             logger.info("Thinking mode: {thinking}", thinking=thinking)
 
-        runtime = await Runtime.create(
-            config,
-            oauth,
-            llm,
-            session,
-            yolo,
-            afk=afk,
-            runtime_afk=runtime_afk,
-            skills_dirs=skills_dirs,
-        )
+        with startup_profile.span("Runtime.create"):
+            runtime = await Runtime.create(
+                config,
+                oauth,
+                llm,
+                session,
+                yolo,
+                afk=afk,
+                runtime_afk=runtime_afk,
+                skills_dirs=skills_dirs,
+            )
         runtime.resumed = resumed
         runtime.notifications.recover()
         runtime.background_tasks.reconcile()
@@ -309,30 +313,32 @@ class KimiCLI:
             # monkeypatchable in tests).
             _discover_mcp_configs = getattr(sys.modules[__name__], "discover_mcp_configs")
             discovered_mcp_configs = _discover_mcp_configs(str(session.work_dir))
-        agent = await load_agent(
-            agent_file,
-            runtime,
-            mcp_configs=discovered_mcp_configs or [],
-            start_mcp_loading=start_mcp_loading,
-            **load_agent_custom_arguments,
-        )
+        with startup_profile.span("load_agent"):
+            agent = await load_agent(
+                agent_file,
+                runtime,
+                mcp_configs=discovered_mcp_configs or [],
+                start_mcp_loading=start_mcp_loading,
+                **load_agent_custom_arguments,
+            )
         _phase_timings_ms["mcp_ms"] = int((time.monotonic() - _phase_t) * 1000)
 
-        context = Context.from_file_backend(session.context_file)
-        await context.restore()
+        with startup_profile.span("context_and_soul_init"):
+            context = Context.from_file_backend(session.context_file)
+            await context.restore()
 
-        if context.system_prompt is not None:
-            agent = dataclasses.replace(agent, system_prompt=context.system_prompt)
-        else:
-            await context.write_system_prompt(agent.get_system_prompt())
+            if context.system_prompt is not None:
+                agent = dataclasses.replace(agent, system_prompt=context.system_prompt)
+            else:
+                await context.write_system_prompt(agent.get_system_prompt())
 
-        soul = KimiSoul(agent, context=context, anonymous=anonymous)
+            soul = KimiSoul(agent, context=context, anonymous=anonymous)
 
-        # Create and inject hook engine
-        from kimi_cli.hooks.engine import HookEngine
+            # Create and inject hook engine
+            from kimi_cli.hooks.engine import HookEngine
 
-        hook_engine = HookEngine(config.hooks, cwd=str(session.work_dir))
-        soul.set_hook_engine(hook_engine)
+            hook_engine = HookEngine(config.hooks, cwd=str(session.work_dir))
+            soul.set_hook_engine(hook_engine)
         runtime.hook_engine = hook_engine
 
         return KimiCLI(soul, runtime, env_overrides, bg_refresh_task)

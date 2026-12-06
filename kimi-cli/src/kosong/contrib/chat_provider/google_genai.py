@@ -1,23 +1,25 @@
-try:
-    from google import genai as _  # noqa: F401
-except ModuleNotFoundError as exc:
+from __future__ import annotations
+
+import importlib.util
+
+if importlib.util.find_spec("google.genai") is None:
     raise ModuleNotFoundError(
         "Google Gemini support requires the optional dependency 'google-genai'. "
         'Install with `pip install "kosong[contrib]"`.'
-    ) from exc
+    )
 
 import json
 import mimetypes
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self, TypedDict, Unpack, cast
 
-import httpx
+lazy import httpx
 import orjson
 import pybase64 as base64
-from google import genai
-from google.genai import client as genai_client
-from google.genai import errors as genai_errors
-from google.genai.types import (
+lazy from google import genai
+lazy from google.genai import client as genai_client
+lazy from google.genai import errors as genai_errors
+lazy from google.genai.types import (
     Content,
     FunctionCall,
     FunctionDeclaration,
@@ -106,14 +108,31 @@ class GoogleGenAI:
         self._model = model
         self._stream = stream
         self._base_url = base_url
-        http_options = HttpOptions(base_url=base_url, headers=default_headers)
-        self._client: genai_client.Client = genai.Client(
-            http_options=http_options,
-            api_key=api_key,
-            vertexai=vertexai,
-            **client_kwargs,
-        )
+        self._api_key = api_key
+        self._vertexai = vertexai
+        self._default_headers = default_headers
+        self._client_kwargs: dict[str, Any] = dict(client_kwargs)
+        self._client_instance: genai_client.Client | None = None
         self._generation_kwargs: GoogleGenAI.GenerationKwargs = {}
+
+    @property
+    def _client(self) -> genai_client.Client:
+        if self._client_instance is None:
+            http_options = HttpOptions(
+                base_url=self._base_url,
+                headers=self._default_headers,
+            )
+            self._client_instance = genai.Client(
+                http_options=http_options,
+                api_key=self._api_key,
+                vertexai=self._vertexai,
+                **self._client_kwargs,
+            )
+        return self._client_instance
+
+    @_client.setter
+    def _client(self, value: genai_client.Client) -> None:
+        self._client_instance = value
 
     @property
     def model_name(self) -> str:

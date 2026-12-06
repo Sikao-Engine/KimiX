@@ -19,6 +19,7 @@ from typing import Any
 # ``curr_dir`` that real runs need immediately.
 lazy import kimix.base as base
 lazy import orjson
+lazy from kimi_cli.utils import startup_profile
 lazy from kimix.ui.printing import print_debug, print_warning
 lazy from . import utils  # noqa: F401  (re-exported for historical import paths)
 
@@ -210,6 +211,11 @@ def set_arg() -> tuple[str | None, argparse.Namespace]:
     parser.add_argument("-no_yolo", "--no_yolo", action="store_true", help="Disable YOLO mode")
     parser.add_argument("--manually-cot", action="store_true", help="Enable manually CoT mode")
     parser.add_argument(
+        "--profile-startup",
+        action="store_true",
+        help="Print a breakdown of startup timings before the first prompt",
+    )
+    parser.add_argument(
         "-s",
         "--skill-dir",
         type=str,
@@ -250,29 +256,36 @@ def set_arg() -> tuple[str | None, argparse.Namespace]:
     if args.command is None and args.connect is not None:
         return "connect", args
 
+    if getattr(args, "profile_startup", False):
+        startup_profile.enable()
+
     # Extract --config from remaining args if not already set
     # (handles the case where --config appears after the subcommand)
     if getattr(args, "config", None) is None:
         _extract_config_from_remaining(args, remaining)
 
-    args.mcp_config = _load_project_mcp_config()
+    with startup_profile.span("load_project_mcp_config"):
+        args.mcp_config = _load_project_mcp_config()
 
     # Initialize global state via kimix.utils.config.init()
-    from kimix.utils.config import init as kimix_init
+    with startup_profile.span("import_kimix_utils_config"):
+        from kimix.utils.config import init as kimix_init
 
-    kimix_init(
-        config_path=getattr(args, "config", None),
-        yolo=not args.no_yolo,
-        think=not args.no_think,
-        skill_dir=args.skill_dir,
-        manually_cot=args.manually_cot,
-        colorful_print=not args.no_color,
-        clean=args.clean,
-    )
+    with startup_profile.span("kimix_init"):
+        kimix_init(
+            config_path=getattr(args, "config", None),
+            yolo=not args.no_yolo,
+            think=not args.no_think,
+            skill_dir=args.skill_dir,
+            manually_cot=args.manually_cot,
+            colorful_print=not args.no_color,
+            clean=args.clean,
+        )
 
     # If no provider config was loaded, run the interactive init flow (or fall
     # back to a non-interactive template) so the CLI has a usable LLM config.
-    _maybe_run_default_config_init(args)
+    with startup_profile.span("maybe_run_default_config_init"):
+        _maybe_run_default_config_init(args)
 
     if args.command == "mcp":
         print_debug(f"Starting kimix mcp {args.mcp_command}.")

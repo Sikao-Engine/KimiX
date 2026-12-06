@@ -12,18 +12,20 @@ from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
-from playwright.async_api import (
-    Browser,
-    BrowserContext,
-    ElementHandle,
-    Page,
-    Playwright,
-    async_playwright,
-)
-from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+if TYPE_CHECKING:
+    from playwright.async_api import (
+        Browser,
+        BrowserContext,
+        ElementHandle,
+        Page,
+        Playwright,
+    )
+
+lazy from playwright.async_api import async_playwright
+lazy from playwright.async_api import Error as PlaywrightError
+lazy from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from kimi_cli import logger
 from kimi_cli.tools.browser_use.discovery import clean_executable_path, discover_browsers

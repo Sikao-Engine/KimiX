@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 from kimi_cli.tools.common import _maybe_export_output
-from kimi_cli.tools.web.web_fetcher import fetch_to_markdown
+lazy from kimi_cli.tools.web.web_fetcher import fetch_to_markdown
 
 
 class Params(BaseModel):

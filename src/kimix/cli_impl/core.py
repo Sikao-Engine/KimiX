@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 lazy from kimi_cli import native_loader
+lazy from kimi_cli.utils import startup_profile
 
 lazy import kimix.base as base
 lazy import kimix.utils._globals as _globals
@@ -76,26 +77,72 @@ def _enable_line_editing() -> None:
 
 def _client_cli() -> None:
     cache_dir = constants.curr_dir / ".kimix_cache"
-    with CLIIPCServer(cache_dir, constants.curr_dir) as ipc_server:
+    with startup_profile.span("ipc_server_start"):
+        ipc_ctx = CLIIPCServer(cache_dir, constants.curr_dir)
+        ipc_server = ipc_ctx.__enter__()
+    try:
         # Reap stale registrations and identify other CLIs in this project.
-        discover_servers(
-            cache_dir,
-            constants.curr_dir,
-            exclude_pid=ipc_server.pid,
-        )
+        with startup_profile.span("ipc_discover_servers"):
+            discover_servers(
+                cache_dir,
+                constants.curr_dir,
+                exclude_pid=ipc_server.pid,
+            )
         _set_active_ipc_server(ipc_server)
         try:
             _client_cli_loop(ipc_server)
         finally:
             _set_active_ipc_server(None)
+    finally:
+        ipc_ctx.__exit__(None, None, None)
+
+
+def _prewarm_provider_sdk() -> None:
+    """Import the active provider's heavy HTTP SDK in a background thread.
+
+    Chat providers construct their SDK clients lazily so CLI startup does not
+    block for 1-3 seconds before showing the first prompt. In interactive mode,
+    kicking off the SDK module import on a daemon thread right as the prompt
+    appears lets the import finish while the user types their first command,
+    eliminating the cold-import hit on the first LLM turn as well.
+    """
+    if not sys.stdin.isatty():
+        return
+    provider = base._default_provider
+    provider_type = provider.get("type") if isinstance(provider, dict) else None
+    if provider_type == "anthropic":
+        module_name = "anthropic"
+    elif provider_type in ("kimi", "openai_legacy", "openai_responses", "xai"):
+        module_name = "openai"
+    elif provider_type in ("google_genai", "gemini", "vertexai"):
+        module_name = "google.genai"
+    else:
+        return
+    if module_name in sys.modules:
+        return
+
+    import importlib
+    import threading
+
+    def _worker() -> None:
+        try:
+            importlib.import_module(module_name)
+        except BaseException:
+            pass
+
+    threading.Thread(target=_worker, name="kimix-sdk-prewarm", daemon=True).start()
 
 
 def _client_cli_loop(ipc_server: CLIIPCServer) -> None:
     global exec_ctx
     _enable_line_editing()
     input_str = None
-    _create_default_session(False)
+    with startup_profile.span("create_default_session"):
+        _create_default_session(False)
     assert get_default_session()
+    startup_profile.mark("ready_for_input")
+    startup_profile.print_report()
+    _prewarm_provider_sdk()
     text_arr: list[str] = []
 
     while True:
@@ -268,9 +315,11 @@ def _run_cli() -> None:
     # (``runtime_py`` ~6 ms) and ``kimix.ui.printing`` (~11 ms) out of the
     # ``kimix --help`` path entirely. Nothing in ``set_arg()`` depends on the
     # native probe; it only logs availability before a real run starts.
-    subcmd, args = set_arg()
+    with startup_profile.span("set_arg"):
+        subcmd, args = set_arg()
 
-    _check_native()
+    with startup_profile.span("check_native"):
+        _check_native()
 
     if subcmd == "connect":
         _connect_cli(args.connect)

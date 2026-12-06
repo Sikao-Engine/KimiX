@@ -1,12 +1,14 @@
+from __future__ import annotations
+
 import copy
 import json
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Self, Unpack, cast
 
-import httpx
-from openai import AsyncStream, Omit, OpenAIError, omit
-from openai.types import ReasoningEffort
-from openai.types.chat import (
+lazy import httpx
+lazy from openai import AsyncStream, Omit, OpenAIError, omit
+lazy from openai.types import ReasoningEffort
+lazy from openai.types.chat import (
     ChatCompletion,
     ChatCompletionChunk,
     ChatCompletionMessageParam,
@@ -54,6 +56,17 @@ if TYPE_CHECKING:
         _: RetryableChatProvider = openai_legacy
 
 
+_UNSET_REASONING_EFFORT: Any = object()
+
+
+def _is_unset_effort(value: Any) -> bool:
+    if value is _UNSET_REASONING_EFFORT:
+        return True
+    if value is None or isinstance(value, str):
+        return False
+    return value is omit
+
+
 def _reasoning_effort_to_extra_body_level(reasoning_effort: ReasoningEffort | Omit | None) -> str:
     """Map ReasoningEffort to the three-level effort string for extra_body.reasoning.effort.
 
@@ -62,7 +75,7 @@ def _reasoning_effort_to_extra_body_level(reasoning_effort: ReasoningEffort | Om
     as-is so that all ``extra_body`` fields that encode effort remain
     consistent with each other.
     """
-    if reasoning_effort is None or reasoning_effort is omit:
+    if reasoning_effort is None or _is_unset_effort(reasoning_effort):
         return "no_think"
     if reasoning_effort in ("low", "minimal"):
         return "low"
@@ -147,7 +160,7 @@ class OpenAILegacy(OpenAICompatibleProviderMixin):
         """The underlying `AsyncOpenAI` client."""
         self.model = model
         self.stream = stream
-        self._reasoning_effort: ReasoningEffort | Omit = omit
+        self._reasoning_effort: ReasoningEffort | Omit = _UNSET_REASONING_EFFORT
         self._reasoning_key = reasoning_key
         self._gemini_schema_compat = (
             looks_like_gemini_backend(model=model, base_url=base_url)
@@ -181,7 +194,7 @@ class OpenAILegacy(OpenAICompatibleProviderMixin):
 
     @property
     def thinking_effort(self) -> ThinkingEffort | None:
-        if self._reasoning_effort is omit:
+        if _is_unset_effort(self._reasoning_effort):
             return None
         return reasoning_effort_to_thinking_effort(self._reasoning_effort)
 
@@ -211,13 +224,13 @@ class OpenAILegacy(OpenAICompatibleProviderMixin):
         # was not explicitly configured. This prevents server validation errors from APIs
         # (e.g. One API) that require reasoning_effort when messages contain reasoning_content.
         # See: https://github.com/MoonshotAI/kimi-cli/issues/1616
-        if reasoning_effort is omit and self._reasoning_key:
+        if _is_unset_effort(reasoning_effort) and self._reasoning_key:
             has_think_part = any(
                 isinstance(part, ThinkPart) for message in history for part in message.content
             )
             if has_think_part:
                 reasoning_effort = "medium"
-        reasoning_enabled = reasoning_effort is not None and reasoning_effort is not omit
+        reasoning_enabled = reasoning_effort is not None and not _is_unset_effort(reasoning_effort)
 
         messages: list[ChatCompletionMessageParam] = []
         if system_prompt:
@@ -258,9 +271,10 @@ class OpenAILegacy(OpenAICompatibleProviderMixin):
         # Bypass SDK-side ReasoningEffort validation so non-standard effort values
         # such as "max" can be forwarded to OpenAI-compatible backends that accept
         # them. The value is still sent in the request body via extra_body.
-        if reasoning_effort is not omit:
+        if not _is_unset_effort(reasoning_effort):
             extra_body = generation_kwargs.setdefault("extra_body", {})
             extra_body["reasoning_effort"] = reasoning_effort
+        sdk_reasoning_effort = omit if _is_unset_effort(reasoning_effort) else reasoning_effort
         try:
             response = await self.client.chat.completions.create(
                 model=self.model,
@@ -268,7 +282,7 @@ class OpenAILegacy(OpenAICompatibleProviderMixin):
                 tools=(self._convert_tool(tool) for tool in tools),
                 stream=self.stream,
                 stream_options={"include_usage": True} if self.stream else omit,
-                reasoning_effort=reasoning_effort,
+                reasoning_effort=sdk_reasoning_effort,
                 **generation_kwargs,
             )
             return OpenAILegacyStreamedMessage(response, self._reasoning_key)
@@ -326,7 +340,7 @@ class OpenAILegacy(OpenAICompatibleProviderMixin):
         """
 
         model_parameters: dict[str, Any] = {"base_url": str(self.client.base_url)}
-        if self._reasoning_effort is not omit:
+        if not _is_unset_effort(self._reasoning_effort):
             model_parameters["reasoning_effort"] = self._reasoning_effort
         return model_parameters
 

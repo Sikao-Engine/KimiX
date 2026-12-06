@@ -31,7 +31,7 @@ from kosong.tooling import (
     alias_note,
 )
 
-from .conflict_detect import (
+lazy from .conflict_detect import (
     ConflictError,
     format_conflict_summary,
     format_conflict_warning,
@@ -41,39 +41,39 @@ from .conflict_detect import (
     scan_conflict_lines,
     scan_file_for_conflicts,
 )
-from .glob import (
+lazy from .glob import (
     _get_gitignore_rules,
     _is_ignored_by_gitignore,
     _is_unsafe_recursive_pattern,
 )
-from .read_archive import (
+lazy from .read_archive import (
     ArchiveReader,
     format_archive_listing,
     is_archive_path,
     sniff_archive,
 )
-from .read_extract import (
+lazy from .read_extract import (
     ExtractionError,
     extract_document_text,
     is_extractable_document,
 )
-from .read_markit import (
+lazy from .read_markit import (
     extract_document_markdown,
     html_to_text,
     is_html_document,
     is_markdown_document,
     markdown_to_text,
 )
-from .read_pdf_pages import render_pdf_page
-from .read_profiles import (
+lazy from .read_pdf_pages import render_pdf_page
+lazy from .read_profiles import (
     MAX_PROFILE_SUMMARY_BYTES,
     is_cpuprofile_path,
     is_sample_profile_path,
     render_cpu_profile,
     render_sample_profile,
 )
-from .read_sqlite import is_sqlite_path, read_sqlite, sniff_sqlite
-from .snapshot_store import record_file_snapshot
+lazy from .read_sqlite import is_sqlite_path, read_sqlite, sniff_sqlite
+lazy from .snapshot_store import record_file_snapshot
 from .utils import resolve_vfs
 
 MAX_LINES = 5000

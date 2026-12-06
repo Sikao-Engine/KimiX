@@ -42,6 +42,13 @@ def resolve_tool_class(module: Any, attr: str) -> type | None:
     tool_cls = getattr(module, attr, None)
     if isinstance(tool_cls, type):
         return tool_cls
+    # Fast-path static tool-name map so packages with lazy exports do not
+    # reify unrelated sibling tool modules via ``dir(module)``.
+    name_map = getattr(module, "_TOOL_CLASS_BY_NAME", None)
+    if isinstance(name_map, dict) and attr in name_map:
+        target_cls = getattr(module, name_map[attr], None)
+        if isinstance(target_cls, type):
+            return target_cls
     if attr in _MERGED_TOOL_NAME_TARGETS.get(module.__name__, ()):
         attr = _MERGED_TOOL_NAME_TARGETS[module.__name__][attr]
         tool_cls = getattr(module, attr, None)

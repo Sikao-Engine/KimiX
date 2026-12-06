@@ -1,10 +1,12 @@
-try:
-    import anthropic as _  # noqa: F401
-except ModuleNotFoundError as exc:
+from __future__ import annotations
+
+import importlib.util
+
+if importlib.util.find_spec("anthropic") is None:
     raise ModuleNotFoundError(
         "Anthropic support requires the optional dependency 'anthropic'. "
         'Install with `pip install "kosong[contrib]"`.'
-    ) from exc
+    )
 
 import asyncio
 import contextlib
@@ -12,36 +14,36 @@ import json
 from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Self, TypedDict, Unpack, cast
 
-import httpx
-import httpx2
+lazy import httpx
+lazy import httpx2
 import orjson
 import regex as re
-from anthropic import (
+lazy from anthropic import (
     AnthropicError,
     AsyncAnthropic,
     AsyncStream,
     omit,
 )
-from anthropic import (
+lazy from anthropic import (
     APIConnectionError as AnthropicAPIConnectionError,
 )
-from anthropic import (
+lazy from anthropic import (
     APIStatusError as AnthropicAPIStatusError,
 )
-from anthropic import (
+lazy from anthropic import (
     APITimeoutError as AnthropicAPITimeoutError,
 )
-from anthropic import (
+lazy from anthropic import (
     AuthenticationError as AnthropicAuthenticationError,
 )
-from anthropic import (
+lazy from anthropic import (
     PermissionDeniedError as AnthropicPermissionDeniedError,
 )
-from anthropic import (
+lazy from anthropic import (
     RateLimitError as AnthropicRateLimitError,
 )
-from anthropic.lib.streaming import MessageStopEvent
-from anthropic.types import (
+lazy from anthropic.lib.streaming import MessageStopEvent
+lazy from anthropic.types import (
     ContentBlockParam,
     MessageDeltaEvent,
     MessageDeltaUsage,
@@ -58,10 +60,10 @@ from anthropic.types import (
     ToolResultBlockParam,
     Usage,
 )
-from anthropic.types import (
+lazy from anthropic.types import (
     Message as AnthropicMessage,
 )
-from anthropic.types.tool_result_block_param import Content as ToolResultContent
+lazy from anthropic.types.tool_result_block_param import Content as ToolResultContent
 
 from kosong.chat_provider import (
     DEFAULT_MAX_RETRIES,
@@ -292,22 +294,18 @@ class Anthropic:
             if supported_efforts is not None
             else self._DEFAULT_SUPPORTED_EFFORTS
         )
-        # Provide our own httpx2.AsyncClient so the Anthropic SDK does not create
-        # its default ``AsyncHttpxClientWrapper``. That wrapper's ``__del__``
-        # schedules ``self.aclose()`` as a task on the running loop; on
-        # Windows/Python 3.14, if the loop is torn down before the task finishes,
-        # the unretrieved exception surfaces as a noisy
-        # ``RuntimeError: Event loop is closed`` traceback.  The anthropic SDK
-        # 1.0+ is built on httpx2, so the injected client must be an
-        # ``httpx2.AsyncClient`` (a plain ``httpx.AsyncClient`` is rejected).
+        # Defer creating the underlying ``AsyncAnthropic`` and ``httpx2.AsyncClient``
+        # until the first API call (or explicit ``_client`` access) so CLI startup
+        # does not pay the ~2 s ``import anthropic`` cost before the user can type.
         client_kwargs = dict(client_kwargs)
         # Apply a default SDK-level retry budget for transient errors such as
         # 429 Rate Limit and 5xx server errors.  Callers may override this by
         # passing ``max_retries`` explicitly in ``client_kwargs``.
         client_kwargs.setdefault("max_retries", DEFAULT_MAX_RETRIES)
-        if "http_client" not in client_kwargs:
-            client_kwargs["http_client"] = httpx2.AsyncClient()
-        self._client = AsyncAnthropic(api_key=api_key, base_url=base_url, **client_kwargs)
+        self._api_key = api_key
+        self._base_url = base_url
+        self._client_kwargs: dict[str, Any] = client_kwargs
+        self._client_instance: AsyncAnthropic | None = None
         self._tool_message_conversion: ToolMessageConversion | None = tool_message_conversion
         self._metadata = metadata
         self._generation_kwargs: Anthropic.GenerationKwargs = {
@@ -322,6 +320,35 @@ class Anthropic:
             self._loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
         except RuntimeError:
             self._loop = None
+
+    @property
+    def _client(self) -> AsyncAnthropic:
+        if self._client_instance is None:
+            # Provide our own httpx2.AsyncClient so the Anthropic SDK does not create
+            # its default ``AsyncHttpxClientWrapper``. That wrapper's ``__del__``
+            # schedules ``self.aclose()`` as a task on the running loop; on
+            # Windows/Python 3.14, if the loop is torn down before the task finishes,
+            # the unretrieved exception surfaces as a noisy
+            # ``RuntimeError: Event loop is closed`` traceback.  The anthropic SDK
+            # 1.0+ is built on httpx2, so the injected client must be an
+            # ``httpx2.AsyncClient`` (a plain ``httpx.AsyncClient`` is rejected).
+            client_kwargs = dict(self._client_kwargs)
+            if "http_client" not in client_kwargs:
+                client_kwargs["http_client"] = httpx2.AsyncClient()
+            self._client_instance = AsyncAnthropic(
+                api_key=self._api_key,
+                base_url=self._base_url,
+                **client_kwargs,
+            )
+            try:
+                self._loop = asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+        return self._client_instance
+
+    @_client.setter
+    def _client(self, value: AsyncAnthropic) -> None:
+        self._client_instance = value
 
     @property
     def model_name(self) -> str:
@@ -560,13 +587,15 @@ class Anthropic:
 
         Safe to call multiple times; subsequent calls are no-ops.
         """
+        if self._client_instance is None:
+            return
         running_loop = asyncio.get_running_loop()
         if running_loop.is_closed() or (self._loop is not None and running_loop is not self._loop):
             # The client was bound to a different (or already-closed) event loop.
             # Abandon it silently; the OS will reclaim the sockets.
             return
         try:
-            await self._client.close()
+            await self._client_instance.close()
         except RuntimeError as exc:
             if "Event loop is closed" in str(exc):
                 return
@@ -584,6 +613,8 @@ class Anthropic:
         event loop is running the close is scheduled as a task; otherwise the
         client is abandoned because there is no loop left to drain it.
         """
+        if self._client_instance is None:
+            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -597,7 +628,7 @@ class Anthropic:
             # from here would raise RuntimeError('Event loop is closed').
             return
         try:
-            result = self._client.close()
+            result = self._client_instance.close()
         except Exception:
             return
         try:

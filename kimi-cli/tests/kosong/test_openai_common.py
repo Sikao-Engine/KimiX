@@ -145,7 +145,8 @@ def test_openai_legacy_applies_default_max_retries(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(openai_common, "AsyncOpenAI", FakeAsyncOpenAI)
 
-    OpenAILegacy(model="gpt-4.1", api_key="test-key")
+    provider = OpenAILegacy(model="gpt-4.1", api_key="test-key")
+    _ = provider.client
 
     assert captured["max_retries"] == DEFAULT_MAX_RETRIES
 
@@ -159,7 +160,8 @@ def test_openai_legacy_respects_explicit_max_retries(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(openai_common, "AsyncOpenAI", FakeAsyncOpenAI)
 
-    OpenAILegacy(model="gpt-4.1", api_key="test-key", max_retries=7)
+    provider = OpenAILegacy(model="gpt-4.1", api_key="test-key", max_retries=7)
+    _ = provider.client
 
     assert captured["max_retries"] == 7
 

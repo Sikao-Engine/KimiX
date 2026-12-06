@@ -2191,15 +2191,59 @@ class KimiToolset:
             InvalidToolError(KimiCLIException, ValueError): When any tool cannot be loaded.
         """
 
-        good_tools: list[str] = []
-        bad_tools: list[str] = []
+        from kimi_cli.utils import startup_profile
 
-        for tool_path in tool_paths:
+        # On Windows, ``find_bash()`` and ``find_pwsh()`` each spawn external
+        # probe processes (``where.exe`` / ``bash.exe``). When shell tools are
+        # in the manifest and their caches are cold, launch the probes in
+        # background threads BEFORE loading the remaining tools so OS child-
+        # process startup overlaps with Python tool imports. Tools are still
+        # registered on ``self`` in exact ``tool_paths`` order.
+        shell_paths = {
+            p
+            for p in tool_paths
+            if sys.platform == "win32" and (p.endswith(":bash") or p.endswith(":pwsh"))
+        }
+        probe_pool, probe_futures = self._start_windows_shell_probes(shell_paths)
+        loaded_by_path: dict[str, ToolType | None] = {}
+        skipped_paths: set[str] = set()
+
+        def _load_one(tool_path: str) -> None:
             try:
-                tool = self._load_tool(tool_path, dependencies)
+                if startup_profile.is_enabled():
+                    with startup_profile.span(f"tool:{tool_path.rsplit(':', 1)[-1]}"):
+                        loaded_by_path[tool_path] = self._load_tool(tool_path, dependencies)
+                else:
+                    loaded_by_path[tool_path] = self._load_tool(tool_path, dependencies)
             except SkipThisTool:
                 logger.info("Skipping tool: {tool_path}", tool_path=tool_path)
+                skipped_paths.add(tool_path)
+
+        try:
+            if probe_futures:
+                # Load non-shell tools first while the OS runs shell probes in parallel.
+                for tool_path in tool_paths:
+                    if tool_path not in shell_paths:
+                        _load_one(tool_path)
+                with startup_profile.span("wait_shell_probes"):
+                    for fut in probe_futures:
+                        fut.result()
+                for tool_path in tool_paths:
+                    if tool_path in shell_paths:
+                        _load_one(tool_path)
+            else:
+                for tool_path in tool_paths:
+                    _load_one(tool_path)
+        finally:
+            if probe_pool is not None:
+                probe_pool.shutdown(wait=False)
+
+        good_tools: list[str] = []
+        bad_tools: list[str] = []
+        for tool_path in tool_paths:
+            if tool_path in skipped_paths:
                 continue
+            tool = loaded_by_path.get(tool_path)
             if tool:
                 self.add(tool)
                 good_tools.append(tool_path)
@@ -2208,6 +2252,44 @@ class KimiToolset:
         logger.info("Loaded tools: {good_tools}", good_tools=good_tools)
         if bad_tools:
             raise InvalidToolError(f"Invalid tools: {bad_tools}")
+
+    @staticmethod
+    def _start_windows_shell_probes(
+        shell_paths: set[str],
+    ) -> tuple[Any, list[Any]]:
+        """Start ``find_bash`` / ``find_pwsh`` probes concurrently on Windows when cold."""
+        if not shell_paths:
+            return None, []
+        from concurrent.futures import ThreadPoolExecutor
+
+        from kimi_cli.tools.file.bash import bash_tool, pwsh_tool
+
+        want_bash = any(p.endswith(":bash") for p in shell_paths)
+        want_pwsh = any(p.endswith(":pwsh") for p in shell_paths)
+        bash_cold = (
+            want_bash
+            and hasattr(bash_tool.find_bash, "cache_info")
+            and bash_tool.find_bash.cache_info().currsize == 0
+        )
+        pwsh_cold = (
+            want_pwsh
+            and hasattr(pwsh_tool.find_pwsh, "cache_info")
+            and pwsh_tool.find_pwsh.cache_info().currsize == 0
+        )
+        if not (bash_cold or pwsh_cold):
+            return None, []
+
+        def _probe_bash() -> None:
+            if bash_tool._should_enable_bash():
+                bash_tool.find_bash()
+
+        pool = ThreadPoolExecutor(max_workers=2)
+        futures: list[Any] = []
+        if bash_cold:
+            futures.append(pool.submit(_probe_bash))
+        if pwsh_cold:
+            futures.append(pool.submit(pwsh_tool.find_pwsh))
+        return pool, futures
 
     @staticmethod
     def _load_tool(tool_path: str, dependencies: dict[type[Any], Any]) -> ToolType | None:

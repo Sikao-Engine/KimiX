@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import mimetypes
+lazy import mimetypes
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import Literal
@@ -26,8 +26,16 @@ _EXTRA_MIME_TYPES = {
     ".cts": "text/typescript",
 }
 
-for suffix, mime_type in _EXTRA_MIME_TYPES.items():
-    mimetypes.add_type(mime_type, suffix)
+_EXTRA_MIME_TYPES_REGISTERED = False
+
+
+def _ensure_extra_mime_types() -> None:
+    global _EXTRA_MIME_TYPES_REGISTERED
+    if _EXTRA_MIME_TYPES_REGISTERED:
+        return
+    _EXTRA_MIME_TYPES_REGISTERED = True
+    for suffix, mime_type in _EXTRA_MIME_TYPES.items():
+        mimetypes.add_type(mime_type, suffix)
 
 _IMAGE_MIME_BY_SUFFIX = {
     ".png": "image/png",
@@ -234,6 +242,7 @@ def detect_file_type(path: str | PurePath, header: bytes | None = None) -> FileT
     elif suffix in _VIDEO_MIME_BY_SUFFIX:
         media_hint = FileType(kind="video", mime_type=_VIDEO_MIME_BY_SUFFIX[suffix])
     else:
+        _ensure_extra_mime_types()
         mime_type, _ = mimetypes.guess_type(str(path))
         if mime_type:
             if mime_type.startswith("image/"):

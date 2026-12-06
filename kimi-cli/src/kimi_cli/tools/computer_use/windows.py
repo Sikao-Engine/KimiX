@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import regex as re
-from PIL import Image, ImageDraw, ImageGrab
+lazy from PIL import Image, ImageDraw, ImageGrab
 
 # pywinauto 0.6.9 has invalid escape sequences in docstrings (keyboard.py: "\;",
 # linux/keyboard.py: "\e"), emitting SyntaxWarning on Python 3.12+ when compiled

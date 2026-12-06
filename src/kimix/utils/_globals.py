@@ -4,11 +4,11 @@ import threading
 from pathlib import Path
 from typing import Any
 
-import orjson
-from kaos.path import KaosPath
-from kimi_agent_sdk import Session
+lazy import orjson
+lazy from kaos.path import KaosPath
+lazy from kimi_agent_sdk import Session
 
-from kimi_cli.metadata import load_metadata
+lazy from kimi_cli.metadata import load_metadata
 
 _default_session: Session | None = None
 _default_role: Any = None

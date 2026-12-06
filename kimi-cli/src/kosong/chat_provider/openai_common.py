@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import contextlib
 import copy
@@ -11,20 +13,20 @@ from collections.abc import AsyncIterator, Awaitable, Iterator, Mapping, Sequenc
 from pathlib import Path
 from typing import Any, TypeGuard, cast
 
-import certifi
-import httpx
-import openai
+lazy import certifi
+lazy import httpx
+lazy import openai
 import orjson
 import regex as re
-from openai import AsyncOpenAI, AsyncStream, OpenAIError
-from openai.types import ReasoningEffort
-from openai.types.chat import (
+lazy from openai import AsyncOpenAI, AsyncStream, OpenAIError
+lazy from openai.types import ReasoningEffort
+lazy from openai.types.chat import (
     ChatCompletion,
     ChatCompletionChunk,
     ChatCompletionMessageFunctionToolCall,
     ChatCompletionToolParam,
 )
-from openai.types.completion_usage import CompletionUsage
+lazy from openai.types.completion_usage import CompletionUsage
 from pydantic import BaseModel, ValidationError
 from typing_extensions import TypedDict
 
@@ -685,11 +687,22 @@ class OpenAICompatibleProviderMixin:
         # 429 Rate Limit and 5xx server errors.  Callers may override this by
         # passing ``max_retries`` explicitly in ``client_kwargs``.
         self._client_kwargs.setdefault("max_retries", DEFAULT_MAX_RETRIES)
-        self.client: AsyncOpenAI = create_openai_client(
-            api_key=self._api_key,
-            base_url=self._base_url,
-            client_kwargs=self._client_kwargs,
-        )
+        self._client_instance: AsyncOpenAI | None = None
+
+    @property
+    def client(self) -> AsyncOpenAI:
+        """Lazily construct the underlying ``AsyncOpenAI`` client on first use."""
+        if self._client_instance is None:
+            self._client_instance = create_openai_client(
+                api_key=self._api_key,
+                base_url=self._base_url,
+                client_kwargs=self._client_kwargs,
+            )
+        return self._client_instance
+
+    @client.setter
+    def client(self, value: AsyncOpenAI) -> None:
+        self._client_instance = value
 
     def on_retryable_error(self, error: BaseException) -> bool:
         old_client = self.client
@@ -719,8 +732,10 @@ class OpenAICompatibleProviderMixin:
         close (including the harmless ``RuntimeError: Event loop is closed``
         that can occur on Windows/Python 3.14 during shutdown) are swallowed.
         """
+        if self._client_instance is None:
+            return
         try:
-            await self.client.close()
+            await self._client_instance.close()
         except RuntimeError as exc:
             if "Event loop is closed" not in str(exc):
                 raise

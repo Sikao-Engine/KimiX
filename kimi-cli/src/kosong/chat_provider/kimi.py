@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import copy
 import json
 import mimetypes
@@ -5,16 +7,17 @@ import os
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, Self, Unpack, cast
 
-import httpx
+lazy import httpx
 import regex as re
-from openai import AsyncOpenAI, AsyncStream, BaseModel, OpenAIError, omit
-from openai._types import RequestFiles, RequestOptions
-from openai.types.chat import (
+lazy from openai import AsyncOpenAI, AsyncStream, OpenAIError, omit
+lazy from openai._types import RequestFiles, RequestOptions
+lazy from openai.types.chat import (
     ChatCompletion,
     ChatCompletionChunk,
     ChatCompletionMessageParam,
     ChatCompletionToolParam,
 )
+from pydantic import BaseModel
 from typing_extensions import TypedDict
 
 from kosong.chat_provider import (

@@ -386,7 +386,10 @@ class TestAnthropicRetryPolicy:
             "kosong.contrib.chat_provider.anthropic.AsyncAnthropic", FakeAsyncAnthropic
         )
 
-        Anthropic(model="claude-sonnet-4-20250514", api_key="test-key", default_max_tokens=1024)
+        provider = Anthropic(
+            model="claude-sonnet-4-20250514", api_key="test-key", default_max_tokens=1024
+        )
+        _ = provider._client
 
         assert captured["max_retries"] == DEFAULT_MAX_RETRIES
 
@@ -401,11 +404,12 @@ class TestAnthropicRetryPolicy:
             "kosong.contrib.chat_provider.anthropic.AsyncAnthropic", FakeAsyncAnthropic
         )
 
-        Anthropic(
+        provider = Anthropic(
             model="claude-sonnet-4-20250514",
             api_key="test-key",
             default_max_tokens=1024,
             max_retries=9,
         )
+        _ = provider._client
 
         assert captured["max_retries"] == 9

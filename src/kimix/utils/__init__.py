@@ -1,4 +1,4 @@
-from ._globals import (
+lazy from ._globals import (
     _default_session,
     _should_print_usage,
     _cli_sessions,
@@ -6,15 +6,15 @@ from ._globals import (
     _remove_cli_session,
     _refresh_cli_sessions,
 )
-from .config import _create_config, init
-from .event_loop import (
+lazy from .config import _create_config, init
+lazy from .event_loop import (
     close_process_event_loop,
     get_process_event_loop,
     run_on_event_loop,
 )
-from .system_prompt import _SYSTEM_PROMP, get_system_prompt, SystemPromptType
-from .windows_env import refresh_env_from_registry
-from .session import (
+lazy from .system_prompt import _SYSTEM_PROMP, get_system_prompt, SystemPromptType
+lazy from .windows_env import refresh_env_from_registry
+lazy from .session import (
     context_path,
     delete_session_dir,
     make_kaos_dir,
@@ -37,7 +37,7 @@ from .session import (
     clear_default_context,
     compact_default_context,
 )
-from .prompt import (
+lazy from .prompt import (
     prompt_async,
     prompt,
     prompt_path,
@@ -46,7 +46,7 @@ from .prompt import (
     build_planner_provider_dict,
     lock_planner_session_read_only,
 )
-from .tool_calls import (
+lazy from .tool_calls import (
     ToolInvocation,
     collect_tool_invocations,
     iter_tool_invocations,
@@ -54,7 +54,7 @@ from .tool_calls import (
     split_tool_result,
     tool_call_error_dicts,
 )
-from .fix_error import fix_error, async_prompt, async_fix_error
+lazy from .fix_error import fix_error, async_prompt, async_fix_error
 
 __all__ = [
     "SystemPromptType",

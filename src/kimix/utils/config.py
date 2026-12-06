@@ -6,9 +6,9 @@ import sys
 from pathlib import Path
 import orjson
 import kimix.base as base
-from kimi_cli.config import BackgroundConfig, LoopControl, SecretStr, NotificationConfig, MCPConfig, OAuthRef, OpenAISettings  # type: ignore[attr-defined]
-from kimi_agent_sdk import Config
-from . import _globals
+lazy from kimi_cli.config import BackgroundConfig, LoopControl, SecretStr, NotificationConfig, MCPConfig, OAuthRef, OpenAISettings  # type: ignore[attr-defined]
+lazy from kimi_agent_sdk import Config
+lazy from . import _globals
 
 
 # ── Provider validation constants ──────────────────────────────────────────
@@ -668,14 +668,15 @@ def init(
     """
     # Lazy imports to avoid circular dependencies:
     #   session.py imports _create_config from this module,
-    #   so we import session internals only inside this function body.
-    from kimix.utils.session import close_session
+    #   so we import session internals only when an existing session must be closed.
     from kimix.cli_impl import constants
     from kimix.ui.printing import print_debug, print_error, print_warning
     from kaos.path import KaosPath
 
     # 1. Dispose existing default session (if any)
     if _globals._default_session is not None:
+        from kimix.utils.session import close_session
+
         sess = _globals._default_session
         _globals._default_session = None
         close_session(sess)

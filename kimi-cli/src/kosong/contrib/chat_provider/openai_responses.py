@@ -1,13 +1,15 @@
+from __future__ import annotations
+
 import uuid
 import json
 from collections.abc import AsyncIterator, Sequence
 from typing import TYPE_CHECKING, Any, Self, Unpack, cast, get_args
 
-import httpx
-import openai
+lazy import httpx
+lazy import openai
 import regex as re
-from openai import AsyncStream, OpenAIError
-from openai.types.responses import (
+lazy from openai import AsyncStream, OpenAIError
+lazy from openai.types.responses import (
     Response,
     ResponseInputItemParam,
     ResponseInputParam,
@@ -18,18 +20,18 @@ from openai.types.responses import (
     ResponseUsage,
     ToolParam,
 )
-from openai.types.responses.response_function_call_output_item_list_param import (
+lazy from openai.types.responses.response_function_call_output_item_list_param import (
     ResponseFunctionCallOutputItemListParam,
 )
-from openai.types.responses.response_input_file_content_param import (
+lazy from openai.types.responses.response_input_file_content_param import (
     ResponseInputFileContentParam,
 )
-from openai.types.responses.response_input_file_param import ResponseInputFileParam
-from openai.types.responses.response_input_message_content_list_param import (
+lazy from openai.types.responses.response_input_file_param import ResponseInputFileParam
+lazy from openai.types.responses.response_input_message_content_list_param import (
     ResponseInputMessageContentListParam,
 )
-from openai.types.shared.reasoning_effort import ReasoningEffort
-from openai.types.shared_params.responses_model import ResponsesModel
+lazy from openai.types.shared.reasoning_effort import ReasoningEffort
+lazy from openai.types.shared_params.responses_model import ResponsesModel
 
 from kosong.chat_provider import (
     ChatProvider,
@@ -92,11 +94,14 @@ def get_openai_models_set() -> set[str]:
     return chat_models | response_models
 
 
-_openai_models = get_openai_models_set()
+_openai_models: set[str] | None = None
 
 
 def is_openai_model(model_name: str) -> bool:
     """Judge if the model name is an OpenAI model."""
+    global _openai_models
+    if _openai_models is None:
+        _openai_models = get_openai_models_set()
     return model_name in _openai_models
 
 

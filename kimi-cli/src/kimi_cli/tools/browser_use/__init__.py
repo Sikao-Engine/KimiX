@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 import regex as re
-from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+lazy from playwright.async_api import Error as PlaywrightError
+lazy from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from pydantic import BaseModel, Field, model_validator
 
 from kimi_cli import logger

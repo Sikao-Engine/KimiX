@@ -7,6 +7,7 @@ from typing import Any, Callable, Optional
 
 from kaos.path import KaosPath
 from kimi_cli.soul.agent import Runtime
+from kimi_cli.utils import startup_profile
 from kosong.chat_provider import ChatProvider
 
 import kimix.base as base
@@ -134,7 +135,8 @@ async def _create_session_async(
     else:
         await KaosPath('.kimix_cache').mkdir(parents=True, exist_ok=True)
         work_dir = KaosPath('.')
-    cfg, provider_dict = _create_config(provider_dict)
+    with startup_profile.span("_create_config"):
+        cfg, provider_dict = _create_config(provider_dict)
     session = None
     agent_file = _resolve_agent_file(agent_file, agent_type)
     skills_dirs = _ensure_skill_dirs(
@@ -173,23 +175,24 @@ async def _create_session_async(
             if not base._quiet:
                 base._stream.colorful_print_word(f'Session {session_id} not found.', fg=Color.BRIGHT_CYAN, require_new_line=True)
     if not session:
-        session = await Session.create(
-            session_id=session_id,
-            work_dir=work_dir,
-            skills_dirs=skills_dirs,
-            yolo=base._default_yolo,
-            thinking=base._default_thinking,
-            config=cfg,
-            agent_file=agent_file,
-            config_json=config_json,
-            # custom arguments
-            custom_system_prompt=system_prompts,
-            chat_provider=chat_provider,
-            vfs_path=vfs_path,
-            anonymous=anonymous,
-            custom_data=custom_data,
-            start_mcp_loading=False,
-        )
+        with startup_profile.span("Session.create"):
+            session = await Session.create(
+                session_id=session_id,
+                work_dir=work_dir,
+                skills_dirs=skills_dirs,
+                yolo=base._default_yolo,
+                thinking=base._default_thinking,
+                config=cfg,
+                agent_file=agent_file,
+                config_json=config_json,
+                # custom arguments
+                custom_system_prompt=system_prompts,
+                chat_provider=chat_provider,
+                vfs_path=vfs_path,
+                anonymous=anonymous,
+                custom_data=custom_data,
+                start_mcp_loading=False,
+            )
     # save config
     custom_config = session.get_custom_config()
     if chat_provider:

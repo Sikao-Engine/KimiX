@@ -704,21 +704,24 @@ class Session:
         chat_provider: ChatProvider | None = custom_arguments.pop("chat_provider", None)
         if chat_provider is not None:
             llm = LLM(chat_provider, 0, set())
-        cli = await KimiCLI.create(
-            cli_session,
-            config=config,
-            model_name=model,
-            thinking=thinking,
-            llm=llm,
-            yolo=yolo,
-            plan_mode=plan_mode,
-            agent_file=agent_file,
-            mcp_configs=mcp_configs,
-            skills_dirs=resolved_skills_dirs,
-            max_steps_per_turn=max_steps_per_turn,
-            max_retries_per_step=max_retries_per_step,
-            **custom_arguments,
-        )
+        from kimi_cli.utils import startup_profile
+
+        with startup_profile.span("KimiCLI.create"):
+            cli = await KimiCLI.create(
+                cli_session,
+                config=config,
+                model_name=model,
+                thinking=thinking,
+                llm=llm,
+                yolo=yolo,
+                plan_mode=plan_mode,
+                agent_file=agent_file,
+                mcp_configs=mcp_configs,
+                skills_dirs=resolved_skills_dirs,
+                max_steps_per_turn=max_steps_per_turn,
+                max_retries_per_step=max_retries_per_step,
+                **custom_arguments,
+            )
         session = Session(cli)
         session._anonymous = anonymous if anonymous else session_id is None
         session._register_shutdown_cleanup()
@@ -740,7 +743,8 @@ class Session:
             "max_retries_per_step": max_retries_per_step,
         }
         session._create_kwargs.update(custom_arguments)
-        await _start_configured_servers(session, work_dir_path, config_json)
+        with startup_profile.span("start_configured_servers"):
+            await _start_configured_servers(session, work_dir_path, config_json)
         return session
 
     @staticmethod
@@ -818,21 +822,24 @@ class Session:
         chat_provider: ChatProvider | None = custom_arguments.pop("chat_provider", None)
         if chat_provider is not None:
             llm = LLM(chat_provider, 0, set())
-        cli = await KimiCLI.create(
-            cli_session,
-            config=config,
-            model_name=model,
-            thinking=thinking,
-            llm=llm,
-            yolo=yolo,
-            plan_mode=plan_mode,
-            agent_file=agent_file,
-            mcp_configs=mcp_configs,
-            skills_dirs=resolved_skills_dirs,
-            max_steps_per_turn=max_steps_per_turn,
-            max_retries_per_step=max_retries_per_step,
-            **custom_arguments,
-        )
+        from kimi_cli.utils import startup_profile
+
+        with startup_profile.span("KimiCLI.create"):
+            cli = await KimiCLI.create(
+                cli_session,
+                config=config,
+                model_name=model,
+                thinking=thinking,
+                llm=llm,
+                yolo=yolo,
+                plan_mode=plan_mode,
+                agent_file=agent_file,
+                mcp_configs=mcp_configs,
+                skills_dirs=resolved_skills_dirs,
+                max_steps_per_turn=max_steps_per_turn,
+                max_retries_per_step=max_retries_per_step,
+                **custom_arguments,
+            )
         session = Session(cli)
         session._anonymous = anonymous if anonymous else session_id is None
         session._register_shutdown_cleanup()

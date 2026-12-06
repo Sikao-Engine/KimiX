@@ -36,7 +36,7 @@ from kosong.chat_provider.openai_common import (
     reasoning_effort_to_thinking_effort,
 )
 from kosong.contrib.chat_provider.common import normalize_history
-from kosong.contrib.chat_provider.openai_legacy import OpenAILegacy, OpenAILegacyStreamedMessage
+from kosong.contrib.chat_provider.openai_legacy import OpenAILegacy, _is_unset_effort, OpenAILegacyStreamedMessage
 from kosong.message import ImageURLPart, Message, TextPart
 from kosong.tooling import Tool
 
@@ -124,7 +124,7 @@ class ThinkingControlledOpenAIProvider(CompatibleOpenAIProvider):
         ):
             # Disabled thinking never carries a top-level reasoning_effort.
             reasoning_effort = omit
-        if reasoning_effort is not omit:
+        if not _is_unset_effort(reasoning_effort):
             extra_body["reasoning_effort"] = reasoning_effort
         if extra_body:
             generation_kwargs["extra_body"] = extra_body
@@ -136,6 +136,7 @@ class ThinkingControlledOpenAIProvider(CompatibleOpenAIProvider):
             self._convert_message(message) for message in normalize_history(history)
         )
 
+        sdk_reasoning_effort = omit if _is_unset_effort(reasoning_effort) else reasoning_effort
         try:
             response = await self.client.chat.completions.create(
                 model=self.model,
@@ -143,7 +144,7 @@ class ThinkingControlledOpenAIProvider(CompatibleOpenAIProvider):
                 tools=(self._convert_tool(tool) for tool in tools),
                 stream=self.stream,
                 stream_options={"include_usage": True} if self.stream else omit,
-                reasoning_effort=reasoning_effort,
+                reasoning_effort=sdk_reasoning_effort,
                 **generation_kwargs,
             )
             return OpenAILegacyStreamedMessage(response, self._reasoning_key)
