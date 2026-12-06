@@ -620,7 +620,9 @@ def _load_and_set_provider(
     from kimix.ui.printing import print_debug
 
     if config_path is not None:
-        origin_dir = Path(config_path).resolve().parent
+        resolved_config_path = Path(config_path).resolve()
+        origin_dir = resolved_config_path.parent
+        print_debug(f"Config dir: {origin_dir} ({resolved_config_path.name})")
     else:
         origin_dir = Path.cwd()
     _expand_config_sub_provider_links(config_data, origin_dir)
