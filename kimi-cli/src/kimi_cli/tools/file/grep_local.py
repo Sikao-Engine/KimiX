@@ -2,6 +2,11 @@
 The local version of the Grep tool using ripgrep.
 Be cautious that `KaosPath` is not used in this implementation.
 
+Search targets are NOT restricted to the workspace: grep is read-only, so any
+readable path (absolute, or a relative path that resolves outside the work
+directory) is searched as given instead of failing with
+``Path outside workspace``.
+
 The native (``kimix_native`` / ``runtime_py``) grep kernel is intentionally
 NOT used here: this tool always spawns the ripgrep binary (optionally wrapped
 by rtk for output dedup).  The pure-Python ``backup_grep`` path is the only
@@ -26,7 +31,6 @@ from typing import Any, Literal, override
 import regex as re
 from pydantic import AliasChoices, BaseModel, Field, field_validator
 
-from kaos.path import KaosPath
 from kimi_cli._ripgrep_common import (
     RG_VERSION,
     _detect_rg_target,
@@ -72,8 +76,6 @@ from kimi_cli.tools.file.output_utils import (
 from kimi_cli.tools.utils import ToolResultBuilder
 from kimi_cli.utils.logging import logger
 from kimi_cli.utils.path import (
-    is_within_workspace,
-    kaos_path_from_user_input,
     local_path_for_cwd,
     normalize_user_path,
 )
@@ -142,7 +144,9 @@ class Params(BaseModel):
     path: str | list[str] = Field(
         description=(
             "File or directory to search. Defaults to the session workspace; "
-            "a relative path resolves against it. Also accepts embedded "
+            "a relative path resolves against it. Paths outside the workspace "
+            "are allowed (absolute, or relative via `..`) — search is "
+            "read-only. Also accepts embedded "
             "line-range selectors (`file.py:50-100`, `file.py:50+10`, "
             "`file.py:301-`, `file.py:5-16,960-973`, `..` alias), archive "
             "members (`bundle.zip:src/foo.ts`, combined "
@@ -865,7 +869,6 @@ def _glob_chars(s: str) -> bool:
 async def _resolve_selector_specs(
     entries: list[str],
     work_dir,
-    additional_dirs: list,
     scratch_dir: Path | None,
 ) -> tuple[_GrepCtx | None, list[str], list[GrepPathSpec], ToolError | None]:
     """Resolve path entries (possibly with selectors/archives) to search targets.
@@ -873,6 +876,10 @@ async def _resolve_selector_specs(
     Returns ``(ctx, resolved_paths, specs, error)``; ``ctx`` is None on error.
     ``resolved_paths[i]`` corresponds to ``specs[i]`` (scratch path for
     materialized archive members, absolute resolved path otherwise).
+
+    Paths outside the workspace are allowed: grep is read-only, so a search
+    target is never rejected for living outside the work directory (matching
+    ``glob``, which dropped the same restriction).
     """
     cwd = local_path_for_cwd(work_dir)
     specs: list[GrepPathSpec] = []
@@ -940,16 +947,6 @@ async def _resolve_selector_specs(
             resolved.append(raw)
             continue
         p = (cwd / Path(normalize_user_path(raw)).expanduser()).resolve()
-        logical = KaosPath(str(p)).canonical()
-        original_is_absolute = kaos_path_from_user_input(raw).is_absolute()
-        if (
-            not is_within_workspace(logical, work_dir, additional_dirs)
-            and not original_is_absolute
-        ):
-            return None, [], [], ToolError(
-                message=f"`{raw.replace(chr(92), '/')}` is outside the workspace.",
-                brief="Path outside workspace",
-            )
         resolved.append(str(p))
     ctx = _GrepCtx(
         prefix_base=str(cwd),
@@ -1121,7 +1118,9 @@ class Grep(CallableTool2[Params]):
         super().__init__(self.name, self.description, self.params)
         self._runtime = runtime
         self._work_dir = runtime.builtin_args.KIMI_WORK_DIR
-        self._additional_dirs = runtime.additional_dirs
+        # NOTE: ``runtime.additional_dirs`` is intentionally not consulted: grep
+        # is read-only and now accepts ANY searchable path, including paths
+        # outside the workspace (relative escapes and absolute paths alike).
         self._vfs = vfs
 
         bin_name = _rg_binary_name()
@@ -1218,20 +1217,10 @@ class Grep(CallableTool2[Params]):
                     brief=f"Reserved device name | {_format_cmd(params, rtk_path=rtk_path, path_input=path_input)}",
                 )
 
-            # Validate workspace using the work-dir-resolved path.
-            logical_search_path = KaosPath(str(search_path)).canonical()
-            original_is_absolute = kaos_path_from_user_input(path_input).is_absolute()
-            if (
-                not is_within_workspace(
-                    logical_search_path, self._work_dir, self._additional_dirs
-                )
-                and not original_is_absolute
-            ):
-                display_path = path_input.replace("\\", "/")
-                return ToolError(
-                    message=f"`{display_path}` is outside the workspace.",
-                    brief=f"Path outside workspace | {_format_cmd(params, rtk_path=rtk_path, path_input=path_input)}",
-                )
+            # Paths outside the workspace are allowed: grep is read-only, so a
+            # search target is never rejected for living outside the work
+            # directory (matching `glob`, which dropped the same restriction).
+            logger.debug("Grep search path: {path}", path=str(search_path))
 
             logger.debug("Using ripgrep binary: {rg_bin}", rg_bin=rg_path)
             if rtk_path is not None:
@@ -1406,7 +1395,7 @@ class Grep(CallableTool2[Params]):
                 scratch_dir = Path(tmp_dir.name)
 
             ctx, resolved, specs, err = await _resolve_selector_specs(
-                entries, self._work_dir, self._additional_dirs, scratch_dir
+                entries, self._work_dir, scratch_dir
             )
             if err is not None or ctx is None:
                 return err if err is not None else ToolError(
@@ -1908,18 +1897,8 @@ class Grep(CallableTool2[Params]):
                         brief=f"Reserved device name | {_format_cmd(params)}",
                     )
 
-                # Validate workspace
-                logical_search_path = KaosPath(str(search_path)).canonical()
-                original_is_absolute = kaos_path_from_user_input(entry_display).is_absolute()
-                if (
-                    not is_within_workspace(logical_search_path, self._work_dir, self._additional_dirs)
-                    and not original_is_absolute
-                ):
-                    display_path = entry_display.replace("\\", "/")
-                    return ToolError(
-                        message=f"`{display_path}` is outside the workspace.",
-                        brief=f"Path outside workspace | {_format_cmd(params)}",
-                    )
+                # Paths outside the workspace are allowed (read-only search).
+                logger.debug("Grep search path: {path}", path=str(search_path))
 
                 # Translate search path through VFS for I/O
                 if self._vfs is not None:
@@ -1948,7 +1927,6 @@ class Grep(CallableTool2[Params]):
                 ctx, resolved, specs, err = await _resolve_selector_specs(
                     entries,
                     self._work_dir,
-                    self._additional_dirs,
                     Path(tmp_dir.name) if tmp_dir is not None else None,
                 )
                 if err is not None or ctx is None:

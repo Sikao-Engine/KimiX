@@ -1178,7 +1178,12 @@ async def test_backup_grep_invalid_pattern(grep_tool: Grep, temp_work_dir: KaosP
 
 
 async def test_backup_grep_path_outside_workspace(grep_tool: Grep):
-    """backup_grep rejects relative paths that resolve outside the workspace."""
+    """backup_grep no longer rejects relative paths outside the workspace.
+
+    The path here does not exist, so the search fails with "does not exist" —
+    the point is that the removed `Path outside workspace` gate is gone (see
+    ``test_grep_outside_workspace.py`` for the positive cases).
+    """
     grep_tool._rg_path = None
     grep_tool._rg_path_task = None
 
@@ -1186,7 +1191,8 @@ async def test_backup_grep_path_outside_workspace(grep_tool: Grep):
         Params(pattern="test", path="../outside_workspace", output_mode="files_with_matches")
     )
     assert result.is_error
-    assert "outside the workspace" in result.message.lower()
+    assert "outside the workspace" not in result.message.lower()
+    assert "does not exist" in result.message.lower()
 
 
 async def test_backup_grep_path_not_found(grep_tool: Grep, temp_work_dir: KaosPath):
@@ -1618,12 +1624,13 @@ def test_is_eagain():
 # --- [out of work-dir] warning tests ---
 # Product gap (not a platform difference): only the write/edit/hash_line tools
 # annotate their messages with `[out of work-dir]`, and Grep deliberately
-# accepts absolute paths outside the workspace without any such marker. These
-# tests pin the unimplemented feature, so they xfail everywhere instead of
-# being skipped on Windows only.
+# accepts paths outside the workspace (absolute and relative `..` alike, see
+# ``test_grep_outside_workspace.py``) without any such marker. These tests pin
+# the unimplemented feature, so they xfail everywhere instead of being skipped
+# on Windows only.
 _OUT_OF_WORKDIR_GAP = (
     "Grep does not implement the [out of work-dir] message prefix "
-    "(only write/edit annotate outside-work-dir calls; absolute paths outside "
+    "(only write/edit annotate outside-work-dir calls; paths outside "
     "the workspace are accepted silently)"
 )
 

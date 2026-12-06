@@ -43,8 +43,9 @@ def runtime_with_additional_dir(runtime: Runtime, additional_dir: KaosPath) -> R
 # containment check at all — its `_validate_directory` helper is disabled, so
 # an absolute directory outside work_dir/additional_dirs/skills_dirs is
 # searched instead of rejected with "outside the workspace" (a missing one
-# reports "does not exist" instead). Only read/grep/write/edit implement
-# workspace rules, and they allow absolute paths outside the workspace too.
+# reports "does not exist" instead). Only read/write/edit implement
+# workspace rules, and they allow absolute paths outside the workspace too;
+# grep dropped its gate as well (any readable path is searched).
 # Tests that pin the missing rejection xfail on every platform instead of
 # being skipped on Windows only.
 _GLOB_NO_CONTAINMENT = (
