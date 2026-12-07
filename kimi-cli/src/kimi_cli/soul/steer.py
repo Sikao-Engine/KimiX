@@ -1,6 +1,6 @@
 """Mid-stream steering API for a running agent loop.
 
-``Steer`` is the upper-level entry point (used by ``kimix.utils.prompt``) to
+``Steer`` is the upper-level entry point (used by ``kimix.utils.prompting``) to
 push a follow-up message into a **running** agent loop no matter what state the
 session is in — including while the model is mid-stream printing reasoning
 (``ThinkPart``) or text (``TextPart``).

@@ -1115,7 +1115,7 @@ class SessionManager:
 
             if entry._cancel_event is None or not entry._cancel_event.is_set():
                 from kimix.utils.config import get_backup_providers
-                from kimix.utils.prompt import (
+                from kimix.utils.prompting import (
                     _get_active_provider_dict,
                     _provider_key,
                     _switch_session_provider,

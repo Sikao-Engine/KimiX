@@ -34,7 +34,7 @@
 
 ### 执行流程 (`prompt_plan_async`)
 
-参考 `src/kimix/utils/prompt.py` 和 `src/kimix/cli_impl/commands.py`：
+参考 `src/kimix/utils/prompting.py` 和 `src/kimix/cli_impl/commands.py`：
 
 #### 阶段 1：计划生成
 
@@ -82,7 +82,7 @@
 
 ## 长提示词与错误处理
 
-参考 `src/kimix/utils/prompt.py` 中的 `prompt_async`：
+参考 `src/kimix/utils/prompting.py` 中的 `prompt_async`：
 
 ### 自动截断超长提示词
 

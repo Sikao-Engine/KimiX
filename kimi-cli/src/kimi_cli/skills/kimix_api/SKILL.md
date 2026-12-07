@@ -43,7 +43,7 @@ _(Verified against `kimix` 0.1.29 — re-check signatures when bumping the versi
 ## File / Plan / Fix (`kimix.utils`)
 
 - `prompt_path(path, split_word=None, session=None, after_prompt_coro=None)`.
-- `fix_error(command, extra_prompt=None, keycode=..., skip_success=True, session=None, max_loop=4, merge_wire_messages=False)` (+ `fix_error_async` — coroutine, importable from `kimix.utils.fix_error` only, **not** in the `kimix.utils` top level).
+- `fix_error(command, extra_prompt=None, keycode=..., skip_success=True, session=None, max_loop=4, merge_wire_messages=False)` (+ `fix_error_async` — coroutine, importable from `kimix.utils.auto_fix` only, **not** in the `kimix.utils` top level).
 - `prompt_plan(requirement, plan_file="plan.md")` / `prompt_plan_async` — TodoMaker planner → review → implement → verify; `build_planner_provider_dict()`, `lock_planner_session_read_only(session)`.
 
 ## Configuration Variables (`kimix.base`)
@@ -163,8 +163,8 @@ Tools are registered as `module:name` in the agent JSON (e.g. `kimi_cli.tools.fi
 | `kimix.utils` | Session management, prompting, plan execution, error fixing, init, prompt string utilities |
 | `kimix.utils.config` | `init`, `_create_config`, `load_config_json`, provider helpers |
 | `kimix.utils.event_loop` | `get_process_event_loop`, `run_on_event_loop`, `close_process_event_loop` |
-| `kimix.utils.fix_error` | `fix_error`, `fix_error_async`, `async_prompt`, `async_fix_error` |
-| `kimix.utils.prompt` | `prompt`, `prompt_async`, `prompt_plan(_async)`, `prompt_path`, `prepare_prompt_text`, `steer_session(_sync)` |
+| `kimix.utils.auto_fix` | `fix_error`, `fix_error_async`, `async_prompt`, `async_fix_error` |
+| `kimix.utils.prompting` | `prompt`, `prompt_async`, `prompt_plan(_async)`, `prompt_path`, `prepare_prompt_text`, `steer_session(_sync)` |
 | `kimix.utils.prompt_str` | `escape_file_paths`, `clean_text`, `prefilter_tool_result` |
 | `kimix.utils.session` | Session creation, resumption, context management, lifecycle |
 | `kimix.utils.system_prompt` | System prompt types and builders |

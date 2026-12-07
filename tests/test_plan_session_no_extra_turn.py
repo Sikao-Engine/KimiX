@@ -36,7 +36,7 @@ from kosong.chat_provider import StreamedMessagePart, ThinkingEffort, TokenUsage
 from kosong.message import Message, TextPart, ToolCall
 from kosong.tooling import Tool
 
-from kimix.utils.prompt import lock_planner_session_read_only
+from kimix.utils.prompting import lock_planner_session_read_only
 from kimix.utils.session import _create_session_async, close_session_async
 from kimix.utils.system_prompt import SystemPromptType
 

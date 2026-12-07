@@ -37,7 +37,7 @@ lazy from .session import (
     clear_default_context,
     compact_default_context,
 )
-lazy from .prompt import (
+lazy from .prompting import (
     prompt_async,
     prompt,
     prompt_path,
@@ -54,7 +54,7 @@ lazy from .tool_calls import (
     split_tool_result,
     tool_call_error_dicts,
 )
-lazy from .fix_error import fix_error, async_prompt, async_fix_error
+lazy from .auto_fix import fix_error, async_prompt, async_fix_error
 
 __all__ = [
     "SystemPromptType",

@@ -1,4 +1,4 @@
-"""Tests for backup-provider failover in ``kimix.utils.prompt``.
+"""Tests for backup-provider failover in ``kimix.utils.prompting``.
 
 Covers:
   - ``base.get_default_sub_providers_by_role`` (unit)
@@ -9,7 +9,6 @@ Covers:
 from __future__ import annotations
 
 import asyncio
-import importlib
 from dataclasses import dataclass
 from typing import Any, Callable
 from unittest.mock import AsyncMock, MagicMock
@@ -19,7 +18,7 @@ import pytest
 import kimix.base as base
 from kimix.utils import config as config_mod
 
-prompt_mod = importlib.import_module("kimix.utils.prompt")
+import kimix.utils.prompting as prompt_mod
 
 # Each provider gets 3 retries inside _run_prompt_attempts
 _RETRIES = 3

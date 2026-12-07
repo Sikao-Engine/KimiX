@@ -5,7 +5,7 @@ Prints each web request and its formatted arguments for debugging purposes.
 Matches the interface consumed by `src/kimix/server/app.py`.
 
 SessionStateClass holds a real SDK Session and runs prompts via a background
-work thread that calls prompt_async from kimix.utils.prompt.
+work thread that calls prompt_async from kimix.utils.prompting.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from kimix.ui.printing import MessageType
 from kimix.ui.stream import format_tool_args
 from kimix.server.bus import bus, BusEvent
 from kimix.utils.session import _create_session_async
-from kimix.utils.prompt import (
+from kimix.utils.prompting import (
     build_planner_provider_dict,
     lock_planner_session_read_only,
 )
@@ -49,7 +49,7 @@ class SessionStateClass:
 
     The work thread runs an asyncio event loop that:
       1. Pops prompt text from ``input_queue``.
-      2. Calls ``prompt_async`` (from ``kimix.utils.prompt``) with an
+      2. Calls ``prompt_async`` (from ``kimix.utils.prompting``) with an
          ``output_function`` that pushes captured chunks into ``output_queue``.
     """
 
@@ -193,7 +193,7 @@ async def _process_prompt(
     state: SessionStateClass, text: str
 ) -> None:
     """Call prompt_async with an output_function that enqueues messages."""
-    from kimix.utils.prompt import prompt_async
+    from kimix.utils.prompting import prompt_async
 
     # Emit running status
     bus.emit(BusEvent(type="session.status", properties={

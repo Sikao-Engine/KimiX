@@ -18,10 +18,10 @@ import os
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Self, Unpack, cast
 
-import httpx
-from openai import OpenAIError, omit
-from openai.types import ReasoningEffort
-from openai.types.chat import ChatCompletionMessageParam
+lazy import httpx
+lazy from openai import OpenAIError, omit
+lazy from openai.types import ReasoningEffort
+lazy from openai.types.chat import ChatCompletionMessageParam
 
 from kosong.chat_provider import (
     ChatProvider,
@@ -322,7 +322,7 @@ class DeepSeek(ThinkingControlledOpenAIProvider):
             and cast("dict[str, Any]", thinking).get("type") == "disabled"
         ):
             return "off"
-        if self._reasoning_effort is not omit:
+        if not _is_unset_effort(self._reasoning_effort):
             return reasoning_effort_to_thinking_effort(
                 cast(ReasoningEffort, self._reasoning_effort)
             )
@@ -420,7 +420,7 @@ class ZAI(ThinkingControlledOpenAIProvider):
             and cast("dict[str, Any]", thinking).get("type") == "disabled"
         ):
             return "off"
-        if self._reasoning_effort is not omit:
+        if not _is_unset_effort(self._reasoning_effort):
             return reasoning_effort_to_thinking_effort(
                 cast(ReasoningEffort, self._reasoning_effort)
             )

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,7 +8,7 @@ from typing import Any
 
 from kimi_cli.wire.types import TextPart
 
-prompt_mod = importlib.import_module("kimix.utils.prompt")
+import kimix.utils.prompting as prompt_mod
 
 
 @dataclass

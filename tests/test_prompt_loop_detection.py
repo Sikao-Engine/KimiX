@@ -3,14 +3,13 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from typing import Any
-import importlib
 
 import pytest
 from kosong.message import TextPart
 
 from kimi_cli.llm import LoopDetectedError
 
-prompt_mod = importlib.import_module("kimix.utils.prompt")
+import kimix.utils.prompting as prompt_mod
 _PROMPT_MODULE = prompt_mod.__name__
 
 

@@ -1,6 +1,6 @@
 """One long-lived event loop per thread for the synchronous entry points.
 
-Every synchronous entry point that drives a session — :func:`kimix.utils.prompt.prompt`,
+Every synchronous entry point that drives a session — :func:`kimix.utils.prompting.prompt`,
 ``prompt_plan``, ``fix_error``, ``clear_default_context``, ``create_session``, … —
 used to wrap its work in its own :func:`asyncio.run`.  That creates a **fresh**
 event loop and then closes it again, while the objects the conversation built
@@ -12,7 +12,7 @@ loop that is already gone, so the next conversation fails with::
 
     RuntimeError: Event loop is closed
 
-raised through ``src/kimix/utils/prompt.py`` — the outermost frame of the
+raised through ``src/kimix/utils/prompting.py`` — the outermost frame of the
 traceback is ``prompt()`` calling ``asyncio.run``.
 
 This module gives the process a single per-thread event loop that is created on

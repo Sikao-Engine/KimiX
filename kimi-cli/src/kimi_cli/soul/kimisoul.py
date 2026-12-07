@@ -1368,7 +1368,7 @@ class KimiSoul:
         try:
             self._loop = asyncio.get_running_loop()
             # The soul persists across prompts, and each prompt may run in a
-            # fresh event loop (e.g. ``kimix.utils.prompt.prompt`` wraps every
+            # fresh event loop (e.g. ``kimix.utils.prompting.prompt`` wraps every
             # prompt in its own ``asyncio.run``). ``asyncio.Event``/``Queue``
             # bind to the loop on first use, so recreate them here — otherwise
             # the second prompt raises ``RuntimeError: <asyncio.locks.Event

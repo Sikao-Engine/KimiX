@@ -456,7 +456,7 @@ def test_soul_reuse_across_separate_event_loops(
     """A KimiSoul reused across prompts survives fresh event loops.
 
     Regression test: the soul persists across prompts and each prompt may run
-    in its own event loop (``kimix.utils.prompt.prompt`` wraps every prompt in
+    in its own event loop (``kimix.utils.prompting.prompt`` wraps every prompt in
     a fresh ``asyncio.run``). ``asyncio.Event``/``Queue`` bind to the loop on
     first use, so reusing the same soul previously raised ``RuntimeError:
     <asyncio.locks.Event ...> is bound to a different event loop`` on the

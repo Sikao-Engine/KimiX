@@ -445,7 +445,7 @@ class StreamPrintState(Enum):
 # Multi-thread printing state
 # ---------------------------------------------------------------------------
 # Several agents (e.g. parallel subagents driven through
-# ``kimix.utils.prompt``) stream fragments — text, thinking, tool blocks —
+# ``kimix.utils.prompting``) stream fragments — text, thinking, tool blocks —
 # from different threads into the same terminal.  Two kinds of state are
 # therefore kept separate:
 #

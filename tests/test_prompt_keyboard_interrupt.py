@@ -21,7 +21,6 @@ fully unwound, and the session is immediately reusable.
 from __future__ import annotations
 
 import asyncio
-import importlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,7 +29,7 @@ from kimi_cli.wire.types import TextPart
 
 from kimix.utils.event_loop import get_process_event_loop
 
-prompt_mod = importlib.import_module("kimix.utils.prompt")
+import kimix.utils.prompting as prompt_mod
 
 
 @dataclass

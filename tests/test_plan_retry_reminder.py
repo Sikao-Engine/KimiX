@@ -35,7 +35,6 @@ instead of re-prompting. These tests cover:
   symbols appear nowhere in the source tree
 """
 
-import importlib
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -43,11 +42,8 @@ import pytest
 
 import kimix.base as base
 
-# NB: ``import kimix.utils.prompt as prompt_mod`` would bind the *function*
-# ``prompt`` re-exported by kimix.utils.__init__ (it shadows the submodule
-# attribute); importlib reliably returns the module object.
-prompt_mod = importlib.import_module("kimix.utils.prompt")
-from kimix.utils.prompt import prompt_plan_async
+import kimix.utils.prompting as prompt_mod
+from kimix.utils.prompting import prompt_plan_async
 
 REQUIREMENT = "  Add --max-distance and --ao-gamma to the AO baker.  "
 
@@ -329,7 +325,7 @@ class TestCallSiteDriftGuard:
     """The retry contract must hold identically at all three plan call sites."""
 
     SITES = [
-        "src/kimix/utils/prompt.py",
+        "src/kimix/utils/prompting.py",
         "src/kimix/server/session_manager.py",
         "src/kimix/server/dummy_session_manager.py",
     ]

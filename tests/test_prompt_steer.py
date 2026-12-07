@@ -1,4 +1,4 @@
-"""Tests for ``kimix.utils.prompt.steer_session`` / ``steer_session_sync``.
+"""Tests for ``kimix.utils.prompting.steer_session`` / ``steer_session_sync``.
 
 Covers:
   - returning False when the session has no resolvable soul
@@ -24,7 +24,7 @@ from kimi_cli.wire.types import TurnEnd
 from kosong.message import ContentPart, Message, TextPart
 from kosong.tooling.empty import EmptyToolset
 
-from kimix.utils.prompt import steer_session, steer_session_sync
+from kimix.utils.prompting import steer_session, steer_session_sync
 
 
 class _SleepyStreamedMessage:

@@ -141,7 +141,7 @@ session = get_default_session()
 Send a prompt to the Kimi agent and get a response.
 
 ```python
-# File: src/kimix/utils/prompt.py
+# File: src/kimix/utils/prompting.py
 from kimix.utils import prompt, prompt_async
 
 # Simple prompt
@@ -397,7 +397,7 @@ sync_all()
 ### Async Prompt Helpers
 
 ```python
-# File: src/kimix/utils/fix_error.py
+# File: src/kimix/utils/auto_fix.py
 from kimix.utils import async_prompt, async_fix_error
 
 # Run prompt in background thread (creates new session if None, closes after)
@@ -450,7 +450,7 @@ proc = run_script("./my_script.py")
 ## File Operations (kimix.utils)
 
 ```python
-# File: src/kimix/utils/prompt.py
+# File: src/kimix/utils/prompting.py
 from kimix.utils import prompt_path
 from pathlib import Path
 
@@ -469,9 +469,9 @@ prompt_path(
 ## Error Fix Loop (kimix.utils)
 
 ```python
-# File: src/kimix/utils/fix_error.py
+# File: src/kimix/utils/auto_fix.py
 from kimix.utils import fix_error
-from kimix.utils.fix_error import fix_error_async
+from kimix.utils.auto_fix import fix_error_async
 
 # Automatically detect and fix errors from a command (sync)
 success = fix_error(
@@ -503,7 +503,7 @@ success = await fix_error_async(
 Generate an implementation plan with a dedicated `TodoMaker` planner session, review it interactively, then implement it with the default Worker session.
 
 ```python
-# File: src/kimix/utils/prompt.py
+# File: src/kimix/utils/prompting.py
 from kimix.utils import prompt_plan, prompt_plan_async
 from pathlib import Path
 
@@ -728,7 +728,7 @@ from kimix.utils import (
 # _cli_sessions / _add_cli_session / _remove_cli_session / _refresh_cli_sessions are
 # session-state internals originating in kimix.utils._globals (re-exported via __all__).
 from kimix.utils.system_prompt import SystemPromptType, SystemPromptCallback
-from kimix.utils.fix_error import fix_error_async  # Not in top-level __all__
+from kimix.utils.auto_fix import fix_error_async  # Not in top-level __all__
 from kimix.utils.prompt_str import escape_file_paths, clean_text  # Not in top-level __all__
 
 from kimix.base import (
@@ -1218,8 +1218,8 @@ Each prune pass logs:
 | `kimix.utils` | High-level session management, prompting, plan execution, error fixing, initialization, and prompt string utilities |
 | `kimix.utils._globals` | Module-level session state: `_default_session`, `_should_print_usage`, and the `_cli_sessions` cache with `_add/_remove/_refresh` accessors |
 | `kimix.utils.config` | Kimix global initialization (`init`) and `Config` construction from provider dicts (`_create_config`) |
-| `kimix.utils.fix_error` | Iterative error detection and auto-fix loop (`fix_error`, `fix_error_async`, `async_prompt`, `async_fix_error`) |
-| `kimix.utils.prompt` | Prompt helpers, plan generation/implementation (`prompt_plan`, `prompt_path`, `prompt`, `prompt_async`) |
+| `kimix.utils.auto_fix` | Iterative error detection and auto-fix loop (`fix_error`, `fix_error_async`, `async_prompt`, `async_fix_error`) |
+| `kimix.utils.prompting` | Prompt helpers, plan generation/implementation (`prompt_plan`, `prompt_path`, `prompt`, `prompt_async`) |
 | `kimix.utils.prompt_str` | Prompt sanitization: escape file paths, clean invisible characters |
 | `kimix.utils.event_loop` | Process-wide event loop: `get_process_event_loop`, `run_on_event_loop`, `close_process_event_loop` |
 | `kimix.utils.session` | Session creation, resumption, context management, and lifecycle (incl. `clear_context`/`compact_context` — not top-level re-exports) |

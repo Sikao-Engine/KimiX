@@ -1,4 +1,4 @@
-"""Regressions for the per-conversation event loop in ``kimix.utils.prompt``.
+"""Regressions for the per-conversation event loop in ``kimix.utils.prompting``.
 
 ``prompt()`` (the synchronous entry point used by the REPL, ``/continue``,
 ``/plan`` and the manual-CoT loop) used to wrap *every* conversation in its own
@@ -11,7 +11,7 @@ bound to a closed loop, so the second conversation raised::
 
     RuntimeError: Event loop is closed
 
-with ``src/kimix/utils/prompt.py`` as the outermost frame of the traceback
+with ``src/kimix/utils/prompting.py`` as the outermost frame of the traceback
 (``prompt()`` calling ``asyncio.run``).  These tests pin down the invariant that
 must hold instead: all conversations of a process share one live event loop.
 """
@@ -19,14 +19,13 @@ must hold instead: all conversations of a process share one live event loop.
 from __future__ import annotations
 
 import asyncio
-import importlib
 from dataclasses import dataclass
 from typing import Any
 
 import pytest
 from kimi_cli.wire.types import TextPart
 
-prompt_mod = importlib.import_module("kimix.utils.prompt")
+import kimix.utils.prompting as prompt_mod
 
 
 # --------------------------------------------------------------------------- #

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from kimix.utils.prompt import prepare_prompt_text
+from kimix.utils.prompting import prepare_prompt_text
 from kimix.utils.prompt_str import (
     clean_text,
     escape_file_paths,

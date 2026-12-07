@@ -1186,7 +1186,7 @@ class OAuthManager:
         """Return an ``asyncio.Lock`` bound to the *current* event loop.
 
         The ``OAuthManager`` persists across prompts, and each prompt may run in
-        a fresh event loop (e.g. ``kimix.utils.prompt.prompt`` wraps every
+        a fresh event loop (e.g. ``kimix.utils.prompting.prompt`` wraps every
         prompt in its own ``asyncio.run``). An ``asyncio.Lock`` created for a
         previous prompt would raise ``RuntimeError: ... is bound to a different
         event loop`` on the next one, so cache a lock per loop.

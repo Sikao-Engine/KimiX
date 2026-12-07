@@ -3,7 +3,7 @@ from kimi_agent_sdk import Session
 from kimix.base import run_process_with_error_async, run_thread
 from kimix.ui.printing import MessageType, print_success
 from .event_loop import run_on_event_loop
-from .prompt import prompt, prompt_async
+from .prompting import prompt, prompt_async
 from .session import _create_default_session
 
 

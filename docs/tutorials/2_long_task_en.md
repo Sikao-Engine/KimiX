@@ -20,7 +20,7 @@ Add complete error handling to this project:
 
 ### Execution Flow (`prompt_plan_async`)
 
-See `src/kimix/utils/prompt.py` and `src/kimix/cli_impl/commands.py`.
+See `src/kimix/utils/prompting.py` and `src/kimix/cli_impl/commands.py`.
 
 #### Phase 1: Plan Generation
 

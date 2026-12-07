@@ -10,7 +10,6 @@ receiving every reasoning chunk — the setting is display-only.
 from __future__ import annotations
 
 import asyncio
-import importlib
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -25,7 +24,7 @@ import kimix.ui.printing as printing_mod
 import kimix.ui.stream as stream_mod
 from kimix.ui.printing import MessageType
 
-prompt_mod = importlib.import_module("kimix.utils.prompt")
+import kimix.utils.prompting as prompt_mod
 
 
 @dataclass
@@ -44,7 +43,7 @@ class FakeSession:
         self._tmp_data: dict[str, Any] = {}
         self._parts = parts
         if show_thinking_stream is not None:
-            # Mirrors the live path kimix.utils.prompt resolves the setting from:
+            # Mirrors the live path kimix.utils.prompting resolves the setting from:
             # session._cli.soul.agent.runtime.config
             self._cli = SimpleNamespace(
                 soul=SimpleNamespace(

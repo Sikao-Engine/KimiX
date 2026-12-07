@@ -572,7 +572,7 @@ def test_oauth_refresh_lock_reusable_across_event_loops(config: Config) -> None:
     """The OAuthManager's refresh lock survives fresh event loops.
 
     Regression test: the ``OAuthManager`` persists across prompts and each
-    prompt may run in its own event loop (``kimix.utils.prompt.prompt`` wraps
+    prompt may run in its own event loop (``kimix.utils.prompting.prompt`` wraps
     every prompt in a fresh ``asyncio.run``). ``asyncio.Lock`` binds to the
     loop on first acquire, so the lock must be recreated per loop instead of
     being bound to the first prompt's loop.

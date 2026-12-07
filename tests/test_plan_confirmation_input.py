@@ -28,7 +28,6 @@ that contract:
 * drift guard: no bare ``input()`` confirmation survives in the source.
 """
 
-import importlib
 import re
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -38,9 +37,7 @@ import pytest
 import kimix.base as base
 from kimix.cli_impl import utils as cli_utils
 
-# NB: ``import kimix.utils.prompt as prompt_mod`` binds the *function*
-# ``prompt`` re-exported by kimix.utils.__init__; importlib returns the module.
-prompt_mod = importlib.import_module("kimix.utils.prompt")
+import kimix.utils.prompting as prompt_mod
 
 REQUIREMENT = "Add --max-distance and --ao-gamma to the AO baker."
 

@@ -2,7 +2,7 @@
 
 Multiple subagents stream fragments (text, thinking, tool blocks) from their
 own threads through the shared ``kimix.ui.printing._stream`` /
-``kimix.ui.stream`` helpers (``kimix.utils.prompt`` is called once per agent
+``kimix.ui.stream`` helpers (``kimix.utils.prompting`` is called once per agent
 thread).  These tests pin the two halves of the fix:
 
 * decision state (newline bookkeeping, ``StreamPrintState``, the
@@ -14,7 +14,6 @@ thread).  These tests pin the two halves of the fix:
 
 from __future__ import annotations
 
-import importlib
 import threading
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -25,9 +24,7 @@ import kimix.ui.stream as stream_mod
 from kimix.ui.printing import PrintStream, StreamPrintState
 from kimi_cli.wire.types import TextPart, ThinkPart
 
-# ``kimix.utils.prompt`` re-exports the ``prompt`` *function*, shadowing the
-# submodule — go through importlib to get the module itself.
-prompt_mod = importlib.import_module("kimix.utils.prompt")
+import kimix.utils.prompting as prompt_mod
 
 
 def _collector() -> tuple[list[str], Any]:

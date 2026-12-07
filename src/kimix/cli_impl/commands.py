@@ -890,7 +890,7 @@ def _session_is_done(session: Any) -> bool:
     """
     if getattr(session, '_done', False):
         return True
-    from kimix.utils.prompt import _get_session_todos
+    from kimix.utils.prompting import _get_session_todos
 
     todos = _get_session_todos(session)
     if not todos:

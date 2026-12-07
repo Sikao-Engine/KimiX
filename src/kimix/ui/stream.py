@@ -186,7 +186,7 @@ def print_transition_usage(session: Session | None, message_type: MessageType | 
     banner normally.
 
     Public because the collapsed ``thinking...`` indicator in
-    :mod:`kimix.utils.prompt` renders ``ThinkPart`` messages itself — bypassing
+    :mod:`kimix.utils.prompting` renders ``ThinkPart`` messages itself — bypassing
     :func:`print_agent_json` — and must still record the reasoning block, which
     in turn is what makes the following thinking → tool switch show.
     """
@@ -981,7 +981,7 @@ def finish_streamed_line(
     streamed tool-call argument line and deliver the pending coalesced
     ``ToolCallingPart`` snapshot.  Exposed for callers that render a wire
     message themselves instead of going through ``print_agent_json`` — e.g. the
-    collapsed ``thinking...`` indicator in :mod:`kimix.utils.prompt`, which must
+    collapsed ``thinking...`` indicator in :mod:`kimix.utils.prompting`, which must
     not append its text to a half-open ``⚡ tool`` line or jump ahead of text
     that is still buffered.
     """

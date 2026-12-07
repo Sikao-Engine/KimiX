@@ -655,7 +655,7 @@ def _parent_show_thinking_stream(session: Any, config: Config | None) -> bool | 
     raw reasoning into a collapsed main run or hide it from a streaming one.
 
     Resolution mirrors the main agent's own prompt loop
-    (``kimix.utils.prompt._resolve_show_thinking_stream``) over the sources this
+    (``kimix.utils.prompting._resolve_show_thinking_stream``) over the sources this
     tool can see: a per-session ``custom_config`` override — the workspace JSON
     that produced the typed config — then the ``Config`` the parent runtime
     handed this tool.  ``None`` means "cannot tell": the child's prompt then

@@ -15,7 +15,6 @@ place the banner is printed — would be swallowed too.
 from __future__ import annotations
 
 import asyncio
-import importlib
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -29,7 +28,7 @@ import kimix.ui.printing as printing_mod
 import kimix.ui.stream as stream_mod
 from kimix.ui.printing import MessageType
 
-prompt_mod = importlib.import_module("kimix.utils.prompt")
+import kimix.utils.prompting as prompt_mod
 
 
 @dataclass

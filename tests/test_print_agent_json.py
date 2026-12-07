@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -19,7 +18,7 @@ from kosong.tooling import ToolReturnValue
 import kimix.base as base
 import kimix.ui.stream as stream_mod
 
-prompt_mod = importlib.import_module("kimix.utils.prompt")
+import kimix.utils.prompting as prompt_mod
 
 
 @dataclass
@@ -53,7 +52,7 @@ class FakeSession:
         if tool_names is not None:
             # Stub the session._cli.soul.agent.toolset.tools chain used by
             # kimix.ui.stream._session_tool_names for display-name resolution.
-            # ``find`` is stubbed too: kimix.utils.prompt looks up the
+            # ``find`` is stubbed too: kimix.utils.prompting looks up the
             # todo_list tool instance via toolset.find("todo_list").
             self._cli = SimpleNamespace(
                 soul=SimpleNamespace(

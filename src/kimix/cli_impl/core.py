@@ -165,7 +165,7 @@ def _client_cli_loop(ipc_server: CLIIPCServer) -> None:
                 task = input_str[1:]
                 split_idx = task.strip().find(":")
                 if split_idx >= 0:
-                    task_split = [task[:split_idx], task[split_idx + 1 :]]
+                    task_split = [task[:split_idx], task[split_idx + 1:]]
                 else:
                     task_split = [task]
                 handler = _command_map.get(task_split[0], _cmd_unknown)

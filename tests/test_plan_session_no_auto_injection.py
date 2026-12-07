@@ -28,7 +28,6 @@ Coverage:
 - end-to-end: ``prompt_plan_async`` locks the planner session read-only
 """
 
-import importlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -37,11 +36,8 @@ import pytest
 
 import kimix.base as base
 
-# NB: ``import kimix.utils.prompt as prompt_mod`` would bind the *function*
-# ``prompt`` re-exported by kimix.utils.__init__ (it shadows the submodule
-# attribute); importlib reliably returns the module object.
-prompt_mod = importlib.import_module("kimix.utils.prompt")
-from kimix.utils.prompt import (
+import kimix.utils.prompting as prompt_mod
+from kimix.utils.prompting import (
     build_planner_provider_dict,
     lock_planner_session_read_only,
     prompt_plan_async,
@@ -221,7 +217,7 @@ class TestCallSiteDriftGuard:
     """Every planner-session creation site must use the shared helpers."""
 
     SITES = [
-        "src/kimix/utils/prompt.py",
+        "src/kimix/utils/prompting.py",
         "src/kimix/server/session_manager.py",
         "src/kimix/server/dummy_session_manager.py",
     ]
