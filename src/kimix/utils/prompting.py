@@ -1291,7 +1291,94 @@ async def _ask_user(question: str) -> str | None:
         return None
 
 
-async def prompt_plan_async(requirement: str, plan_file: str | Path = "plan.md") -> None:
+def _planner_display_session(planner_session: Session) -> Any:
+    """The session whose ``show_thinking_stream`` a planner turn must follow.
+
+    Plan mode runs in its own short-lived session created from
+    :func:`build_planner_provider_dict`, i.e. from *provider* settings only: its
+    ``Config`` is a fresh schema default and says nothing about the user's
+    reasoning-display preference.  The planner prints on the console of the
+    session that spawned it, so that session's live config is the source of
+    truth — the same rule the ``subagent`` tool applies when it forwards
+    ``_parent_show_thinking_stream`` to a child run.
+
+    Falls back to the planner session itself for embedded use (no default
+    session), where :func:`_resolve_show_thinking_stream` then reads whatever
+    that session carries and finally the schema default.
+    """
+    try:
+        from kimix.utils import _globals as _session_globals
+
+        owner = _session_globals._default_session
+    except Exception:
+        owner = None
+    return owner if owner is not None else planner_session
+
+
+async def _run_planner_turn(
+    planner_session: Session,
+    prompt_text: str,
+    *,
+    display_session: Any = None,
+    show_thinking_stream: bool | None = None,
+) -> None:
+    """Stream one planner turn, honouring the reasoning-display setting.
+
+    Plan mode used to hand every wire message straight to
+    :func:`print_agent_json`, so a planner dumped its raw reasoning even with
+    ``show_thinking_stream = false`` — the collapsed ``thinking...`` indicator
+    of the regular prompt loop was simply never involved.  This mirrors
+    :func:`_run_prompt_attempts` for the planner's own stream: reasoning is
+    absorbed by :class:`_ThinkingIndicator` when streaming is off, everything
+    else is rendered as before, and the open block is always closed (token
+    summary printed) even when the turn dies mid-stream.
+    """
+    owner = display_session if display_session is not None else planner_session
+    effective_show_thinking_stream = _resolve_show_thinking_stream(
+        owner, override=show_thinking_stream
+    )
+    indicator = _ThinkingIndicator(
+        planner_session,
+        None,
+        enabled=not effective_show_thinking_stream,
+        format_output=True,
+    )
+    try:
+        async for message in planner_session.prompt(prompt_text):
+            if indicator.absorb(message):
+                continue
+            await print_agent_json(message, planner_session, None, True)
+    finally:
+        indicator.finish()
+        # The planner stream is rendered with ``format_output=True``, which
+        # buffers assistant text until a non-text message arrives.  Close the
+        # turn like the regular prompt loop does, so a plan whose last step is
+        # prose is not left unprinted in the buffer.  Rendering must never mask
+        # the error that ended a failed turn, hence the guard.
+        try:
+            print_agent_json_flush_text()
+        except Exception:
+            pass
+
+
+async def prompt_plan_async(
+    requirement: str,
+    plan_file: str | Path = "plan.md",
+    *,
+    show_thinking_stream: bool | None = None,
+) -> None:
+    """Run plan mode: generate a plan, review it, then implement it.
+
+    ``show_thinking_stream`` decides whether the *planner* session's reasoning
+    content is printed to the CLI, exactly like :func:`prompt_async` for a
+    regular turn: True streams the raw thinking text, False collapses it to the
+    compact ``thinking...`` liveness indicator, and None — the default —
+    resolves the value from the session that spawned the planner (live
+    ``Config`` → ``custom_config`` → schema default).  A planner session is
+    created fresh for every run, so without that indirection its own config
+    would always answer with the schema default and plan mode would ignore the
+    user's setting.
+    """
     import kimi_cli.tools.note as note
 
     plan_file = Path(plan_file)
@@ -1330,6 +1417,11 @@ async def prompt_plan_async(requirement: str, plan_file: str | Path = "plan.md")
         )
         planner_session.get_custom_data()["plan_writing_path"] = plan_file
 
+        # Reasoning display is a preference of the session that owns the
+        # terminal; the planner is a fresh session, so resolve it from its
+        # owner instead of from the planner's own schema-default config.
+        planner_display_session = _planner_display_session(planner_session)
+
         # Lock the planner session to read-only so it cannot write to the filesystem
         # or modify external state — its sole job is to generate a plan via write_plan.
         # This also blocks notification delivery into the plan session.
@@ -1358,8 +1450,12 @@ async def prompt_plan_async(requirement: str, plan_file: str | Path = "plan.md")
                 fg=Color.BRIGHT_CYAN,
                 require_new_line=True,
             )
-            async for message in planner_session.prompt(reminder):
-                await print_agent_json(message, planner_session, None, True)
+            await _run_planner_turn(
+                planner_session,
+                reminder,
+                display_session=planner_display_session,
+                show_thinking_stream=show_thinking_stream,
+            )
             base._stream.print_word("\n", require_new_line=True)
         except KeyboardInterrupt:
             if planner_session:
@@ -1440,8 +1536,12 @@ async def prompt_plan_async(requirement: str, plan_file: str | Path = "plan.md")
                     fg=Color.BRIGHT_CYAN,
                     require_new_line=True,
                 )
-                async for message in planner_session.prompt(revision_reminder):
-                    await print_agent_json(message, planner_session, None, True)
+                await _run_planner_turn(
+                    planner_session,
+                    revision_reminder,
+                    display_session=planner_display_session,
+                    show_thinking_stream=show_thinking_stream,
+                )
                 base._stream.print_word("\n", require_new_line=True)
 
                 # Re-open the updated plan file for review
@@ -1499,8 +1599,25 @@ async def prompt_plan_async(requirement: str, plan_file: str | Path = "plan.md")
             await close_session_async(planner_session)
 
 
-def prompt_plan(requirement: str, plan_file: str | Path = "plan.md") -> None:
+def prompt_plan(
+    requirement: str,
+    plan_file: str | Path = "plan.md",
+    *,
+    show_thinking_stream: bool | None = None,
+) -> None:
+    """Synchronous :func:`prompt_plan_async`.
+
+    ``show_thinking_stream`` is forwarded verbatim, so an embedding caller can
+    pin the planner's reasoning display instead of letting it resolve from the
+    session that spawned the planner (the usual case).
+    """
     # Same event loop as ``prompt``: the planner session is prompted repeatedly
     # (plan generation, revisions, implementation) and must keep its loop-bound
     # state across those conversations.
-    run_on_event_loop(prompt_plan_async(requirement, plan_file))
+    run_on_event_loop(
+        prompt_plan_async(
+            requirement,
+            plan_file,
+            show_thinking_stream=show_thinking_stream,
+        )
+    )

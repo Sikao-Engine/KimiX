@@ -136,7 +136,9 @@ def test_prompt_plan_drives_the_planner_on_one_loop(monkeypatch: pytest.MonkeyPa
     """``prompt_plan`` loops over planner conversations: same invariant."""
     loops: list[asyncio.AbstractEventLoop] = []
 
-    async def fake_prompt_plan_async(requirement: str, plan_file: Any = "plan.md") -> None:
+    async def fake_prompt_plan_async(
+        requirement: str, plan_file: Any = "plan.md", *, show_thinking_stream: Any = None
+    ) -> None:
         loops.append(asyncio.get_running_loop())
 
     monkeypatch.setattr(prompt_mod, "prompt_plan_async", fake_prompt_plan_async)
