@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field, model_validator
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 
 # Hard floor: refuse to compact while context usage is below this ratio.
-MIN_CONTEXT_USAGE = 0.30
+MIN_CONTEXT_USAGE = 0.15
 
 
 class CompactParams(BaseModel):
@@ -55,7 +55,7 @@ class compact(CallableTool2):  # noqa: N801
         "Call when context usage is high to free up context. "
         "Optionally pass an instruction and a compaction mode. "
         "[IMPORTANT] Do not call more than once every 5 steps, or below 70% usage. "
-        "Rejected below 30%."
+        "Rejected below 15%."
     )
     params = CompactParams
 
