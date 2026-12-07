@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -55,6 +56,7 @@ from kimix.ui.printing import (
     MessageType,
     PrintStream,
     StreamPrintState,
+    _PRINT_LOCK,
     _quiet,
     _stream,
     colorful_text,
@@ -280,9 +282,17 @@ def _format_tool_result(result: ToolResult) -> str:
 
 _LAST_TOOL_CALL_KEY = "_kimix_last_tool_call"
 _TOOL_CALL_STREAM_KEY = "_kimix_tool_call_stream"
-_TOOL_CALL_PART_PENDING_KEY = "_kimix_tool_call_part_pending"
-_TOOL_CALL_PART_EMITTED_LEN_KEY = "_kimix_tool_call_part_emitted_len"
-_TOOL_CALL_MERGE_TARGET_KEY = "_kimix_tool_call_merge_target"
+_TOOL_CALL_STREAMS_KEY = "_kimix_tool_call_streams"
+
+# Capacity of the tool-call record history (LRU, per session).
+#
+# Parallel tool calls keep one printing record *each* — the record a
+# ``ToolCallPart`` fragment belongs to is found by tool-call id / arrival
+# order (see :class:`_ToolCallStreams`) — and recently finished records stay
+# reachable so a late fragment of a just-finished call still lands on its own
+# line.  The history is bounded: an unbounded ``id -> record`` map would keep
+# every tool call of the whole session alive forever.
+_TOOL_CALL_RECORD_HISTORY = 8
 
 # Minimum payload size before a cumulative ``ToolCallingPart`` snapshot is
 # emitted to ``output_function``; afterwards the emission threshold doubles
@@ -292,27 +302,56 @@ _TOOL_CALL_MERGE_TARGET_KEY = "_kimix_tool_call_merge_target"
 _TOOL_CALL_PART_MIN_EMIT_BYTES = 4096
 
 
+_ORPHAN_TOOL_CALL_STREAMS: "_ToolCallStreams | None" = None
+
+
+def _tool_call_streams(
+    session: Session, *, create: bool = False
+) -> "_ToolCallStreams | None":
+    """Return the session's tool-call printing registry (optionally create it).
+
+    The registry lives in ``session._tmp_data`` so it is cleared together with
+    the rest of a session's scratch state.  A session object without that dict
+    (a lightweight double in tests, a custom ``Session`` implementation) falls
+    back to one bounded module-level registry: printing must keep working
+    without inventing per-session storage the session does not have.
+    """
+    global _ORPHAN_TOOL_CALL_STREAMS
+    tmp_data = getattr(session, "_tmp_data", None)
+    if tmp_data is None:
+        if _ORPHAN_TOOL_CALL_STREAMS is None and create:
+            _ORPHAN_TOOL_CALL_STREAMS = _ToolCallStreams(session)
+        return _ORPHAN_TOOL_CALL_STREAMS
+    streams = tmp_data.get(_TOOL_CALL_STREAMS_KEY)
+    if streams is None and create:
+        streams = _ToolCallStreams(session)
+        tmp_data[_TOOL_CALL_STREAMS_KEY] = streams
+    return streams
+
+
 def _flush_tool_call_part_output(
     session: Session,
     output_function: Callable[[str, MessageType], Any] | None,
 ) -> None:
-    """Emit any pending coalesced ``ToolCallingPart`` snapshot.
+    """Emit pending coalesced ``ToolCallingPart`` snapshots.
 
-    Called when the tool call finishes (a non-``ToolCallPart`` wire message
+    Called when a tool call finishes (a non-``ToolCallPart`` wire message
     arrives) or is superseded by a new ``ToolCall``, guaranteeing the final
-    full snapshot is always delivered exactly once.
+    full snapshot of every in-flight call is delivered exactly once.  The
+    coalescing state lives on each call's record, so parallel calls no longer
+    overwrite each other's snapshot.
     """
     if output_function is None:
         return
-    tmp_data = getattr(session, "_tmp_data", None)
-    if not tmp_data or not tmp_data.pop(_TOOL_CALL_PART_PENDING_KEY, None):
+    streams = _tool_call_streams(session)
+    if streams is None:
         return
-    last_tc: ToolCall | None = tmp_data.get(_LAST_TOOL_CALL_KEY)
-    if last_tc is None:
-        return
-    payload = f"{last_tc.function.name} {last_tc.function.arguments or ''}"
-    output_function(payload, MessageType.ToolCallingPart)
-    tmp_data[_TOOL_CALL_PART_EMITTED_LEN_KEY] = len(payload)
+    for record in streams.pending_snapshots():
+        payload = f"{record.raw_name} {record.tool_call.function.arguments or ''}"
+        output_function(payload, MessageType.ToolCallingPart)
+        record.emitted_len = len(payload)
+        record.pending_snapshot = False
+
 
 # Mapping from argument-key aliases to the canonical key used for
 # streaming decisions, color lookup, and display.
@@ -509,9 +548,8 @@ class _ToolCallStreamPrinter:
 
     Lifecycle: created when a ``ToolCall`` arrives; :meth:`feed` is called per
     ``ToolCallPart`` fragment; :meth:`finish` is called when the arguments JSON
-    parses completely, when a new ``ToolCall`` supersedes this one, or when any
-    non-``ToolCallPart`` wire message arrives (safety net for truncated or
-    malformed JSON).
+    parses completely, when a non-``ToolCallPart`` wire message arrives (safety
+    net for truncated or malformed JSON), or when the tool result is printed.
 
     Each argument is printed beneath the ``⚡ Name`` header. String values
     for keys in :data:`_STREAM_ARG_KEYS` are printed decoded, fragment by
@@ -522,6 +560,11 @@ class _ToolCallStreamPrinter:
     buffered and printed on completion — inline as `` key: value`` for
     keys in :data:`_INLINE_ARG_KEYS`, otherwise as compact ``key:\nvalue``
     lines.
+
+    Output goes through *sink* when one is given — the call's
+    :class:`_ToolCallRecord`, which owns the terminal line and keeps parallel
+    calls from writing into each other's arguments line.  Without a sink the
+    printer writes straight to the terminal, so it stays usable standalone.
     """
 
     # Lexer states.
@@ -562,9 +605,11 @@ class _ToolCallStreamPrinter:
         "command": Color.BRIGHT_BLUE,
     }
 
-    def __init__(self, tool_name: str, session: Session) -> None:
+    def __init__(self, tool_name: str, session: Session, sink: Any = None) -> None:
         self._tool_name = tool_name
         self._session = session
+        # ``None`` = write straight to the terminal (standalone use).
+        self._sink = sink
         self._state = self._EXPECT_VALUE
         self._stack: list[str] = []
         self._current_key = ""
@@ -586,6 +631,31 @@ class _ToolCallStreamPrinter:
         """Return the foreground color for a streamed argument key."""
         return _ToolCallStreamPrinter._STREAM_KEY_COLORS.get(key, GRAY_LIGHT)
 
+    # ----------------------------------------------------------- output sink
+
+    def _write(self, text: str, fg: Any = None, flush: bool = False) -> None:
+        """Emit one fragment of this call's output.
+
+        Attached to a session, the fragment is routed through the call's
+        :class:`_ToolCallRecord`, which owns the terminal line and buffers the
+        fragment while *another* parallel call is still streaming on it.
+        Standalone printers write straight to the shared stream.
+        """
+        sink = self._sink
+        if sink is None:
+            _stream.colorful_print_word(
+                text, fg=fg, require_new_line=False, flush=flush)
+        else:
+            sink.write(text, fg=fg, flush=flush)
+
+    def _end_line(self) -> None:
+        """Terminate the line this call has been printing on."""
+        sink = self._sink
+        if sink is None:
+            _stream.print_word("", True, flush=True)
+        else:
+            sink.close_line()
+
     # ------------------------------------------------------------------ API
 
     def feed(self, fragment: str) -> None:
@@ -595,8 +665,7 @@ class _ToolCallStreamPrinter:
         if fragment:
             self._json_parts.append(fragment)
             if self._broken:
-                _stream.colorful_print_word(
-                    fragment, fg=GRAY_LIGHT, require_new_line=False, flush=True)
+                self._write(fragment, fg=GRAY_LIGHT, flush=True)
             else:
                 try:
                     self._lex(fragment)
@@ -604,8 +673,7 @@ class _ToolCallStreamPrinter:
                 except Exception:
                     # Defensive fallback: never let a lexer error break output.
                     self._broken = True
-                    _stream.colorful_print_word(
-                        fragment, fg=GRAY_LIGHT, require_new_line=False, flush=True)
+                    self._write(fragment, fg=GRAY_LIGHT, flush=True)
         self._check_complete()
 
     def finish(self) -> None:
@@ -633,7 +701,7 @@ class _ToolCallStreamPrinter:
                 self._flush_emit(flush=True)
         except Exception:
             pass
-        _stream.print_word("", True, flush=True)
+        self._end_line()
         _stream._state = StreamPrintState.Other
         # Release accumulated fragments promptly; they are no longer needed.
         self._json_parts.clear()
@@ -865,12 +933,11 @@ class _ToolCallStreamPrinter:
             self._stream_color = self._stream_color_for_key(self._current_key)
             if self._current_key in _INLINE_ARG_KEYS:
                 # Inline: print a space, no label — value follows on same line.
-                _stream.colorful_print_word(
-                    " ", fg=GRAY, require_new_line=False, flush=True)
+                self._write(" ", fg=GRAY, flush=True)
             else:
-                _stream.colorful_print_word(
+                self._write(
                     f"{self._separator()}{self._current_key}:\n",
-                    fg=GRAY, require_new_line=False, flush=True)
+                    fg=GRAY, flush=True)
 
     def _end_string_value(self) -> None:
         if self._string_streamed:
@@ -906,8 +973,7 @@ class _ToolCallStreamPrinter:
         canonical_key = _canonical_key(self._current_key) if self._current_key else ""
         segment = f" {canonical_key}:{text}" if canonical_key \
             else f" {text}"
-        _stream.colorful_print_word(
-            segment, fg=Color.BRIGHT_MAGENTA, require_new_line=False, flush=True)
+        self._write(segment, fg=Color.BRIGHT_MAGENTA, flush=True)
 
     def _separator(self) -> str:
         # Each tool argument starts on its own line beneath the tool header.
@@ -929,8 +995,7 @@ class _ToolCallStreamPrinter:
         if flush or self._bytes_since_flush >= self._FLUSH_INTERVAL_BYTES:
             self._bytes_since_flush = 0
             flush = True
-        _stream.colorful_print_word(
-            chunk, fg=self._stream_color, require_new_line=False, flush=flush)
+        self._write(chunk, fg=self._stream_color, flush=flush)
 
     def _after_comma(self) -> None:
         if self._stack and self._stack[-1] == '{':
@@ -944,29 +1009,330 @@ class _ToolCallStreamPrinter:
         self._state = self._AFTER_VALUE if self._stack else self._DONE
 
 
-def _json_tail_may_complete(args: str) -> bool:
-    """Cheap structural gate before attempting a full JSON parse of an
-    accumulated (usually still incomplete) tool-arguments string.
+class _ToolCallRecord:
+    """Printing state of one streamed tool call.
 
-    Tool-call arguments are JSON objects, so a complete document can only end
-    with ``}`` (or ``]`` / ``"`` for exotic non-object args). Skipping the
-    parse attempt for every other fragment avoids re-parsing the whole
-    growing string per fragment — O(N^2) failed parses per tool call.
+    One record per tool call: its ``⚡ Name`` header line, the incremental
+    arguments printer writing onto that line, and the output buffered while
+    *another* call's line is open.  A record is created when the ``ToolCall``
+    header arrives, and stays in the session's :class:`_ToolCallStreams`
+    history after it finishes so a late ``ToolCallPart`` still finds its call.
     """
-    tail = args[-256:].rstrip()
-    return bool(tail) and tail[-1] in '}]"'
+
+    __slots__ = (
+        "tool_call",
+        "tool_call_id",
+        "raw_name",
+        "display_name",
+        "seq",
+        "printer",
+        "ever_printed",
+        "printer_finished",
+        "deferred",
+        "emitted_len",
+        "pending_snapshot",
+        "_streams",
+    )
+
+    def __init__(
+        self,
+        streams: "_ToolCallStreams",
+        tool_call: ToolCall,
+        display_name: str,
+        seq: int,
+    ) -> None:
+        self._streams = streams
+        self.tool_call = tool_call
+        self.tool_call_id = tool_call.id
+        self.raw_name = tool_call.function.name
+        self.display_name = display_name
+        self.seq = seq
+        self.printer = _ToolCallStreamPrinter(
+            display_name, streams.session, sink=self)
+        self.ever_printed = False
+        self.printer_finished = False
+        # Output that arrived while another call owned the terminal line:
+        # (text, foreground color, flush) in arrival order.
+        self.deferred: list[tuple[str, Any, bool]] = []
+        # ``output_function`` snapshot coalescing (per call, not per session).
+        self.emitted_len = 0
+        self.pending_snapshot = False
+
+    # -- sink protocol used by _ToolCallStreamPrinter -------------------------
+    def write(self, text: str, fg: Any = None, flush: bool = False) -> None:
+        """Print one fragment on this call's line (or buffer it)."""
+        self._streams.write(self, text, fg=fg, flush=flush)
+
+    def close_line(self) -> None:
+        """Terminate this call's line and let the next queued call print."""
+        self._streams.close_line(self)
+
+    def finish(self) -> None:
+        """Flush the arguments printer (idempotent)."""
+        self.printer.finish()
+
+
+class _ToolCallStreams:
+    """Per-session printing records for streamed tool calls — bounded LRU.
+
+    **The problem this solves.**  Providers that stream tool calls header-first
+    (Anthropic "tool_use", OpenAI *Responses* style ``ToolCall(arguments="")``
+    + one ``ToolCallPart`` per call) emit *all* the headers of a parallel batch
+    before any arguments::
+
+        ToolCall(id=0, bash, "")        → ⚡ bash
+        ToolCall(id=1, bash, "")        → ⚡ bash      (steals the line)
+        ToolCallPart('{"command": "command0"}')
+        ToolCallPart('{"command": "command1"}')
+
+    A single printer slot ("the last tool call wins") printed the first call's
+    arguments onto the second call's line — or dropped them entirely::
+
+        ⚡ bash
+        ⚡ bash command1
+
+    **The fix.**  Every tool call keeps its own record, so a fragment can only
+    ever reach its own call's line.  A terminal appends, so at most one record
+    owns the open line: a record that cannot own it buffers its output (in
+    arrival order) and is promoted — header plus buffered arguments together —
+    as soon as the line is released::
+
+        ⚡ bash command0
+        ⚡ bash command1
+
+    A record releases the line when its arguments JSON completes, and the
+    oldest in-flight record is promoted next (FIFO by arrival).  A record whose
+    line was already terminated repaints its header on a fresh line instead of
+    gluing its output onto somebody else's line.
+
+    Records live in an LRU bounded by :data:`_TOOL_CALL_RECORD_HISTORY`, so the
+    per-session tool-call state cannot grow with every call of a long session
+    while late fragments of a just-finished call still resolve.
+    """
+
+    def __init__(self, session: Session, limit: int = _TOOL_CALL_RECORD_HISTORY) -> None:
+        self.session = session
+        self._limit = max(1, limit)
+        # id -> record, ordered least- to most-recently used (an OrderedDict so
+        # eviction is O(1)); ``record.seq`` carries the arrival order used for
+        # FIFO promotion, which LRU touches must not disturb.
+        self._records: OrderedDict[str, _ToolCallRecord] = OrderedDict()
+        # Tool-call id of the record that owns the currently open line.
+        self._owner: str | None = None
+        self._seq = 0
+
+    # ------------------------------------------------------------- creation
+    def open(self, tool_call: ToolCall, display_name: str) -> _ToolCallRecord:
+        """Register a new tool call and paint its ``⚡ Name`` header when possible.
+
+        The header is printed immediately when the terminal line is free (the
+        long-standing behaviour: a tool call shows up as soon as it is
+        announced).  While another parallel call still owns the line the header
+        waits in the queue, which is exactly what keeps the two calls' argument
+        lines separate.
+        """
+        with _PRINT_LOCK:
+            # A reused tool-call id (replayed wire history) must not inherit
+            # the previous call's line ownership.
+            previous = self._records.pop(tool_call.id, None)
+            if previous is not None and self._owner == tool_call.id:
+                self._release_line()
+            record = _ToolCallRecord(self, tool_call, display_name, self._seq)
+            self._seq += 1
+            self._records[tool_call.id] = record
+            self._evict()
+            if self._owner is None:
+                self._activate(record)
+            return record
+
+    def get(self, tool_call_id: str) -> _ToolCallRecord | None:
+        """Look a record up by tool-call id (marks it as recently used)."""
+        with _PRINT_LOCK:
+            record = self._records.get(tool_call_id)
+            if record is not None:
+                self._records.move_to_end(tool_call_id)
+            return record
+
+    def routing_target(self) -> _ToolCallRecord | None:
+        """Record that receives the next id-less ``ToolCallPart`` fragment.
+
+        Wire ``ToolCallPart`` carries no tool-call id, so a fragment goes to the
+        oldest call whose arguments JSON is still incomplete — the same
+        first-in-first-out assumption the execution-side merger makes, and the
+        order providers emit parallel fragments in.  ``None`` means no call is
+        streaming any more (truncated or already completed stream).
+
+        Ambiguity is inherent: a fragment arriving while an earlier call has
+        announced itself but printed no argument yet is indistinguishable from
+        that earlier call's own first fragment.  FIFO is the only order the
+        wire format justifies, and it is what keeps the common case — every
+        parallel call delivers its arguments, in order — correct.
+        """
+        with _PRINT_LOCK:
+            for record in self._by_arrival():
+                if not record.printer_finished:
+                    return record
+            return None
+
+    def records(self) -> list["_ToolCallRecord"]:
+        """In-flight and recently finished records, in arrival order."""
+        with _PRINT_LOCK:
+            return self._by_arrival()
+
+    def pending_snapshots(self) -> list["_ToolCallRecord"]:
+        """Records with a coalesced ``ToolCallingPart`` snapshot to deliver."""
+        with _PRINT_LOCK:
+            return [r for r in self._by_arrival() if r.pending_snapshot]
+
+    # -------------------------------------------------------------- writing
+    def write(self, record: _ToolCallRecord, text: str, fg: Any = None, flush: bool = False) -> None:
+        """Print *text* on *record*'s line, buffering it when the line is taken."""
+        with _PRINT_LOCK:
+            if self._owner != record.tool_call_id:
+                if not self._claim_line(record):
+                    record.deferred.append((text, fg, flush))
+                    return
+            elif not _stream.holds_terminal():
+                # Another agent's thread took the shared terminal in between:
+                # repaint this call's header instead of appending the fragment
+                # to somebody else's output.
+                self._owner = None
+                if not self._claim_line(record):
+                    record.deferred.append((text, fg, flush))
+                    return
+            _stream.colorful_print_word(
+                text, fg=fg, require_new_line=False, flush=flush)
+
+    def close_line(self, record: _ToolCallRecord) -> None:
+        """Mark *record*'s arguments as finished and release the line."""
+        with _PRINT_LOCK:
+            record.printer_finished = True
+            if self._owner != record.tool_call_id:
+                # Its whole block is still queued; it is painted on promotion.
+                return
+            self._release_line()
+            self._promote()
+
+    def finish_all(self) -> None:
+        """Finish every in-flight record and paint whatever is still queued.
+
+        Called before output that is not a streamed tool call (tool result,
+        assistant text, usage banner, ...): nothing may stay buffered, and no
+        tool line may stay open, once other output starts.
+        """
+        with _PRINT_LOCK:
+            for record in self._by_arrival():
+                if not record.printer_finished:
+                    # Closing a printer may promote the next record, which then
+                    # paints its own header + buffered arguments in order.
+                    record.finish()
+            for record in self._by_arrival():
+                if not self._needs_line(record):
+                    continue
+                if self._claim_line(record):
+                    self._release_line()
+            self._release_line()
+
+    # ------------------------------------------------------------- internal
+    def _by_arrival(self) -> list[_ToolCallRecord]:
+        return sorted(self._records.values(), key=_record_seq)
+
+    def _needs_line(self, record: _ToolCallRecord) -> bool:
+        """Whether *record* still has output the terminal has not shown."""
+        return bool(record.deferred) or not record.ever_printed
+
+    def _claim_line(self, record: _ToolCallRecord) -> bool:
+        """Give the open line to *record*; return False when it must stay queued."""
+        owner_id = self._owner
+        if owner_id is not None and owner_id != record.tool_call_id:
+            owner = self._records.get(owner_id)
+            if owner is not None and not owner.printer_finished:
+                # Another call is still streaming its arguments: wait our turn
+                # so its arguments stay on its own line.
+                return False
+            self._release_line()
+        if self._owner is not None:
+            return False
+        self._activate(record)
+        return True
+
+    def _activate(self, record: _ToolCallRecord) -> None:
+        """Paint *record*'s header on a fresh line and replay its buffered output."""
+        name = record.display_name
+        _stream.colorful_print_word(
+            f"⚡ {name}",
+            fg=_tool_header_color(name),
+            require_new_line=True,
+            flush=True,
+        )
+        record.ever_printed = True
+        self._owner = record.tool_call_id
+        deferred, record.deferred = record.deferred, []
+        for text, fg, flush in deferred:
+            _stream.colorful_print_word(
+                text, fg=fg, require_new_line=False, flush=flush)
+
+    def _release_line(self) -> None:
+        """Terminate the open line (no-op when none is open)."""
+        if self._owner is None:
+            return
+        self._owner = None
+        _stream.print_word("", True, flush=True)
+
+    def _promote(self) -> None:
+        """Let the oldest call that still has output to show own the line."""
+        if self._owner is not None:
+            return
+        for record in self._by_arrival():
+            if not self._needs_line(record):
+                continue
+            if self._claim_line(record):
+                return
+
+    def _evict(self) -> None:
+        """Drop least-recently-used records beyond the history bound.
+
+        Only records that are completely painted (finished, own no line, and
+        have nothing buffered) are dropped, so eviction can never swallow
+        output; a burst of more than :attr:`_limit` parallel calls simply keeps
+        its in-flight records alive.
+        """
+        while len(self._records) > self._limit:
+            victim = next(
+                (
+                    tool_call_id
+                    for tool_call_id, record in self._records.items()
+                    if record.printer_finished
+                    and not record.deferred
+                    and tool_call_id != self._owner
+                ),
+                None,
+            )
+            if victim is None:
+                return
+            self._records.pop(victim, None)
+
+
+def _record_seq(record: _ToolCallRecord) -> int:
+    """Arrival order of a tool-call record (module-level for a fast sort key)."""
+    return record.seq
 
 
 def _finish_tool_call_stream(session: Session) -> None:
-    """Finish and remove any active tool-call stream printer for the session."""
+    """Finish every streamed tool-call line for the session.
+
+    All in-flight calls are flushed in arrival order and their lines are
+    terminated; the records themselves stay in the bounded history so a
+    late fragment still resolves to its own call.
+    """
     tmp_data = getattr(session, "_tmp_data", None)
     if not tmp_data:
         return
-    printer = tmp_data.pop(_TOOL_CALL_STREAM_KEY, None)
-    if printer is not None:
-        printer.finish()
-    # Clear any stale merge target (safety net for truncated streams).
-    tmp_data.pop(_TOOL_CALL_MERGE_TARGET_KEY, None)
+    streams = tmp_data.get(_TOOL_CALL_STREAMS_KEY)
+    if streams is not None:
+        streams.finish_all()
+    tmp_data.pop(_TOOL_CALL_STREAM_KEY, None)
+    tmp_data.pop(_LAST_TOOL_CALL_KEY, None)
 
 
 def finish_streamed_line(
@@ -977,13 +1343,14 @@ def finish_streamed_line(
     """Close any line a live stream left open before other output is printed.
 
     Mirrors the pre-processing :func:`print_agent_json` does for every non
-    tool-call message: render any buffered assistant text, terminate the
-    streamed tool-call argument line and deliver the pending coalesced
-    ``ToolCallingPart`` snapshot.  Exposed for callers that render a wire
-    message themselves instead of going through ``print_agent_json`` — e.g. the
-    collapsed ``thinking...`` indicator in :mod:`kimix.utils.prompting`, which must
-    not append its text to a half-open ``⚡ tool`` line or jump ahead of text
-    that is still buffered.
+    tool-call message: render any buffered assistant text, finish *every*
+    in-flight streamed tool call (parallel calls each own a line — see
+    :class:`_ToolCallStreams`, and their buffered output is painted in arrival
+    order), and deliver the pending coalesced ``ToolCallingPart`` snapshots.
+    Exposed for callers that render a wire message themselves instead of going
+    through ``print_agent_json`` — e.g. the collapsed ``thinking...`` indicator
+    in :mod:`kimix.utils.prompting`, which must not append its text to a
+    half-open ``⚡ tool`` line or jump ahead of text that is still buffered.
     """
     if format_output and _stream._state == StreamPrintState.Text:
         _flush_agent_json_text()
@@ -998,77 +1365,48 @@ def _handle_tool_call(
     session: Session,
     format_output: bool = False,
 ) -> None:
+    streams = _tool_call_streams(session, create=True)
     if isinstance(wire_msg, ToolCall):
-        # A new tool call supersedes any previous one: flush its pending
-        # coalesced output first so callbacks stay in wire order.
+        # A new tool call is *not* a reason to close the previous one: with
+        # parallel calls every header arrives before any argument, so closing
+        # the earlier line here is exactly what used to swallow its
+        # arguments.  The registry keeps one record per call and lets the
+        # earlier call finish on its own line (see _ToolCallStreams).
         _flush_tool_call_part_output(session, output_function)
-        session._tmp_data.pop(_TOOL_CALL_PART_EMITTED_LEN_KEY, None)
         session._tmp_data[_LAST_TOOL_CALL_KEY] = wire_msg
-        session._tmp_data[wire_msg.id] = wire_msg
         name = wire_msg.function.name
         args = wire_msg.function.arguments
-        # Track merge target for ToolCallPart routing: when parallel tool
-        # calls arrive, each streamed fragment must merge into the correct
-        # pending call (not just the last one).  A call with empty or
-        # still-incomplete arguments becomes the merge target; a call with
-        # already-complete arguments clears it.
-        if args is None or args == "" or not _json_tail_may_complete(args):
-            if _TOOL_CALL_MERGE_TARGET_KEY not in session._tmp_data:
-                session._tmp_data[_TOOL_CALL_MERGE_TARGET_KEY] = wire_msg
-        else:
-            session._tmp_data.pop(_TOOL_CALL_MERGE_TARGET_KEY, None)
         # Every tool call streams — there is no whitelist and no legacy
-        # compact path.  A new tool call supersedes any previous stream
-        # printer.
-        _finish_tool_call_stream(session)
-        # The header shows the resolved canonical name — the name the
-        # toolset will actually execute after its own auto-correction (the
-        # raw wire name may be a hallucination such as ``write_file`` or
+        # compact path.  The header shows the resolved canonical name — the
+        # name the toolset will actually execute after its own auto-correction
+        # (the raw wire name may be a hallucination such as ``write_file`` or
         # ``AppendFile``).
         resolved_name = _resolve_display_tool_name(name, session)
-        _stream.colorful_print_word(
-            f"⚡ {resolved_name}", fg=_tool_header_color(resolved_name), require_new_line=True, flush=True)
         _stream._state = StreamPrintState.Other
+        assert streams is not None  # created above (`create=True`)
+        record = streams.open(wire_msg, resolved_name)
         # NOTE: empty initial arguments (``args == ""`` or ``None``) must NOT
         # skip the stream printer. Anthropic-protocol and OpenAI-Responses
         # providers emit the streamed call header as ``ToolCall(arguments="")``
         # and deliver the arguments via subsequent ``ToolCallPart`` fragments.
-        printer = _ToolCallStreamPrinter(resolved_name, session)
-        session._tmp_data[_TOOL_CALL_STREAM_KEY] = printer
+        session._tmp_data[_TOOL_CALL_STREAM_KEY] = record.printer
         if args:
-            printer.feed(args)
+            record.printer.feed(args)
         if output_function:
             output_function(
                 f"{name} {args or ''}", MessageType.ToolCalling)
         return
     else:  # ToolCallPart
-        # Route the fragment to the correct pending call.  When multiple
-        # parallel tool calls are in flight, ``_LAST_TOOL_CALL_KEY`` may
-        # point to a *later* call whose parts have already started arriving,
-        # while this fragment belongs to an earlier still-pending call.  Use
-        # the dedicated merge-target pointer when available.
-        last_tc: ToolCall = (
-            session._tmp_data.get(_TOOL_CALL_MERGE_TARGET_KEY)
-            or session._tmp_data.get(_LAST_TOOL_CALL_KEY)
-        )
-        if last_tc is not None:
-            last_tc.merge_in_place(wire_msg)
-        # Clear the merge target when the merged arguments become
-        # structurally complete (valid JSON).  This lets the next
-        # ToolCallPart fall back to ``_LAST_TOOL_CALL_KEY`` (the next
-        # pending call).
-        if last_tc is not None and _TOOL_CALL_MERGE_TARGET_KEY in session._tmp_data:
-            merged_args = last_tc.function.arguments
-            if merged_args and _json_tail_may_complete(merged_args):
-                try:
-                    orjson.loads(merged_args)
-                    session._tmp_data.pop(_TOOL_CALL_MERGE_TARGET_KEY, None)
-                except (orjson.JSONDecodeError, TypeError, ValueError):
-                    pass
-        printer: _ToolCallStreamPrinter | None = session._tmp_data.get(_TOOL_CALL_STREAM_KEY)
-        if printer is not None:
-            printer.feed(wire_msg.arguments_part or "")
-        if last_tc is not None:
+        # Route the fragment to *its own* call.  A wire ``ToolCallPart``
+        # carries no call id, so the fragment belongs to the oldest call whose
+        # arguments JSON is still open — with parallel calls that is the call
+        # whose fragments are currently streaming, never a later call that has
+        # already announced its (still empty) arguments.
+        record = streams.routing_target() if streams is not None else None
+        if record is not None:
+            record.tool_call.merge_in_place(wire_msg)
+            session._tmp_data[_TOOL_CALL_STREAM_KEY] = record.printer
+            record.printer.feed(wire_msg.arguments_part or "")
             if output_function:
                 # Coalesce cumulative snapshots: building and emitting the
                 # full accumulated arguments for every fragment is O(N^2) in
@@ -1076,24 +1414,25 @@ def _handle_tool_call(
                 # snapshot, so only emit at geometrically growing thresholds;
                 # the final snapshot is flushed by
                 # _flush_tool_call_part_output when the tool call ends.
-                name = last_tc.function.name
-                payload_len = len(name) + 1 + len(last_tc.function.arguments or '')
-                emitted_len: int = session._tmp_data.get(
-                    _TOOL_CALL_PART_EMITTED_LEN_KEY, 0)
-                if payload_len >= max(
-                        _TOOL_CALL_PART_MIN_EMIT_BYTES, emitted_len * 2):
-                    output_function(
-                        f"{name} {last_tc.function.arguments or ''}",
-                        MessageType.ToolCallingPart)
-                    session._tmp_data[_TOOL_CALL_PART_EMITTED_LEN_KEY] = payload_len
-                    session._tmp_data.pop(_TOOL_CALL_PART_PENDING_KEY, None)
+                payload = (
+                    f"{record.raw_name} {record.tool_call.function.arguments or ''}"
+                )
+                if len(payload) >= max(
+                    _TOOL_CALL_PART_MIN_EMIT_BYTES, record.emitted_len * 2
+                ):
+                    output_function(payload, MessageType.ToolCallingPart)
+                    record.emitted_len = len(payload)
+                    record.pending_snapshot = False
                 else:
-                    session._tmp_data[_TOOL_CALL_PART_PENDING_KEY] = True
-        elif output_function:
-            part = wire_msg.arguments_part or ""
-            if part:
-                output_function(part, MessageType.ToolCallingPart)
-        if printer is None:
+                    record.pending_snapshot = True
+        else:
+            # No in-flight call to merge into (truncated or already completed
+            # stream): keep the raw fragment flowing to programmatic
+            # consumers instead of dropping it on the floor.
+            if output_function:
+                part = wire_msg.arguments_part or ""
+                if part:
+                    output_function(part, MessageType.ToolCallingPart)
             _stream.print_word('', True)
         _stream._state = StreamPrintState.Other
 
@@ -1105,31 +1444,25 @@ def _handle_tool_result(wire_msg: ToolResult, output_function: Callable[[str, Me
     result_text = _format_tool_result(wire_msg)
 
     prefix = ("✗ " if rv.is_error else "✓ ")
-    tc: ToolCall | None = _session._tmp_data.pop(wire_msg.tool_call_id, None)
+    # The result belongs to one specific call: look *that* record up instead of
+    # touching whatever call happens to be latest, so a result arriving while a
+    # parallel call is still streaming cannot corrupt the in-flight display.
+    streams = _tool_call_streams(_session)
+    record = streams.get(wire_msg.tool_call_id) if streams is not None else None
+    name = record.raw_name if record is not None else None
+    if name is None:
+        # Fallback for a result whose call never streamed (replayed history,
+        # evicted record): use the last announced call only when it *is* this
+        # call — otherwise the name would be a different call's.
+        last_tc: ToolCall | None = _session._tmp_data.get(_LAST_TOOL_CALL_KEY)
+        if last_tc is not None and last_tc.id == wire_msg.tool_call_id:
+            name = last_tc.function.name
+            _session._tmp_data.pop(_LAST_TOOL_CALL_KEY, None)
 
-    # The tool call is finished: drop the stale "last tool call"
-    # reference (only if it still points to this call, so a newer
-    # in-flight call is not clobbered) together with the merge target.
-    #
-    # The pops are conditional on the id match: when the result
-    # belongs to an *earlier* call while a later one is still in
-    # flight, touching either entry corrupts the in-flight call's
-    # state.
-    last_tc: ToolCall | None = _session._tmp_data.get(_LAST_TOOL_CALL_KEY)
-    if last_tc is not None and last_tc.id == wire_msg.tool_call_id:
-        _session._tmp_data.pop(_LAST_TOOL_CALL_KEY, None)
-        _session._tmp_data.pop(_TOOL_CALL_MERGE_TARGET_KEY, None)
-        if tc is None:
-            tc = last_tc
-    # Safety: if the tool call was stored by id, it's done — clean up
-    # any stale merge target that might still point to this call.
-    if tc is not None:
-        _session._tmp_data.pop(_TOOL_CALL_MERGE_TARGET_KEY, None)
-
-    if tc:
+    if name is not None:
         # Primary: show "✓ ToolName" (or "✗ ToolName")
         _stream.colorful_print_word(
-            f"{prefix}{tc.function.name}",
+            f"{prefix}{name}",
             fg=Color.BRIGHT_RED if rv.is_error else Color.BRIGHT_GREEN,
             require_new_line=True,
             flush=True,
@@ -1266,6 +1599,13 @@ async def print_agent_json(
     own ``key:\n`` line, while short arguments print inline on the header
     line as `` key:value`` segments.  The design is fully generic — new
     tools need no per-tool display code.
+
+    Parallel tool calls each keep their own printing record
+    (:class:`_ToolCallStreams`), so a batch whose headers all arrive before
+    its arguments still renders one complete line per call::
+
+        ⚡ bash command0
+        ⚡ bash command1
 
     With ``merge_wire_messages=True`` a single complete ``ToolCall`` arrives,
     so the full decoded value is printed in one go by the same stream

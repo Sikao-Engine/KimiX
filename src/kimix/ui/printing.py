@@ -543,6 +543,19 @@ class PrintStream:
         with _PRINT_LOCK:
             return self._line_open and self._last_write_ident == threading.get_ident()
 
+    def holds_terminal(self) -> bool:
+        """True when the last write to the shared terminal came from this thread.
+
+        Unlike :meth:`own_line_open` this does not require the line to be
+        unterminated: a streaming block may legitimately end its latest write
+        on a newline (a ``key:\\n`` argument label, a wrapped line, ...) and
+        still own the terminal.  Multi-line writers use this to tell "my own
+        output is in progress" from "another agent's thread took the terminal
+        in between" without depending on the current line's newline state.
+        """
+        with _PRINT_LOCK:
+            return self._last_write_ident == threading.get_ident()
+
     def print_word(self, word: str, require_new_line: bool, raw_word: str | None = None, flush: bool = False) -> None:
         """Print a word, auto-inserting a leading newline when the previous
         output didn't end with one. Pass ``flush=True`` for live streaming output.

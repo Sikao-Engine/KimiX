@@ -622,7 +622,11 @@ class _ThinkingIndicator:
         self._dots = 0
         self._dots_in_line = 0
         # Never append the indicator to a half-open "⚡ tool" line, and never
-        # print it ahead of assistant text that is still buffered.
+        # print it ahead of assistant text that is still buffered.  With
+        # parallel tool calls several such lines can be in flight at once
+        # (each call owns its own printing record — see
+        # ``kimix.ui.stream._ToolCallStreams``); this flushes every one of them
+        # in arrival order before the indicator takes the terminal.
         finish_streamed_line(self.session, self.output_function, self.format_output)
         # Record ``Thinking`` as the current block type exactly as the
         # streaming path does.  This call prints no banner itself (the banner
