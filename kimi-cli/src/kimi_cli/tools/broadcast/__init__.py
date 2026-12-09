@@ -1,9 +1,17 @@
 """``broadcast`` tool: publish a message to the other agents in this work dir.
 
 The tool itself only *writes*: the message lands in the shared SQLite bus
-(:mod:`kimi_cli.tools.broadcast.bus`) and every other agent process running in
-the same work directory picks it up on its own poll tick and steers it into its
-context (see ``KimiSoul._broadcast_poll_once``).
+(:mod:`kimi_cli.tools.broadcast.bus`).  Two things then deliver it:
+
+* every other agent session in **this** process (the root soul and each subagent)
+  is woken immediately through the in-process hub
+  (:mod:`kimi_cli.tools.broadcast.hub`), so its poller reads the message as soon
+  as the publish returns;
+* agent sessions in **other** processes wake up on their own poll tick (see
+  ``KimiSoul._broadcast_poll_once``).
+
+Either way the reader steers the message into its own context, and never reads
+its own publish back.
 """
 
 from __future__ import annotations
@@ -20,6 +28,7 @@ from kimi_cli.tools.broadcast.bus import (
     BroadcastError,
     remember_local_publish,
 )
+from kimi_cli.tools.broadcast.hub import notify_local
 from kimi_cli.tools.prompt_common import accepts_alias_text
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 
@@ -48,9 +57,10 @@ class Broadcast(CallableTool2):
 
     name: str = "broadcast"
     description: str = (
-        "Publish a message to the other agent processes running in this work directory. "
-        "The text is stored in the shared `.kimix_cache/_broadcast.db` bus and every other "
-        "running agent in this directory receives it within a few seconds as an out-of-band "
+        "Publish a message to the other agent sessions running in this work directory. "
+        "The text is stored in the shared `.kimix_cache/_broadcast.db` bus. Sibling sessions "
+        "of this process (other agent sessions, subagents) receive it right away, and agents "
+        "in other processes on their next poll (about a second), each as an out-of-band "
         "steer message in its own context. Use it to share findings, claim files, or hand "
         "work to a sibling agent. Your own session does not re-read what you published."
     )
@@ -61,9 +71,11 @@ class Broadcast(CallableTool2):
         self._runtime = runtime
         work_dir = Path(str(runtime.session.work_dir))
         self._bus = BroadcastBus(work_dir=work_dir)
-        # Sharing the bus with the soul poller of the same process would echo
-        # this agent's own messages back into its context, so the key is
-        # remembered process-wide and skipped by the readers.
+        # Identity of the publishing *session* (not the process): the poller of
+        # every other session in this process skips it as the sender, and each
+        # reader skips its own publishes.  The soul of this same runtime shares
+        # the value, so an agent never reads its own message back.
+        self._endpoint = runtime.broadcast_endpoint
         self._work_dir = work_dir
 
     async def __call__(self, params: BroadcastParams) -> ToolReturnValue:
@@ -84,11 +96,21 @@ class Broadcast(CallableTool2):
                 message=f"Failed to broadcast: {exc}",
                 brief="broadcast failed",
             )
-        remember_local_publish(message.time, self._bus.path)
+        remember_local_publish(
+            message.time, self._bus.path, publisher=self._endpoint
+        )
+        # Wake the sibling sessions of *this* process instead of letting them
+        # wait for their next poll tick; other processes poll the file.
+        woken = notify_local(db_path=self._bus.path, publisher=self._endpoint)
+        delivery = (
+            f"{woken} sibling session(s) in this process were woken"
+            if woken
+            else "sibling sessions in this process pick it up on their next poll"
+        )
         return ToolOk(
             output=(
                 f"Broadcast #{message.time} published ({len(content)} chars) to "
-                f"{self._bus.path}. Other agents in this work directory will receive it "
-                f"on their next poll (within a few seconds)."
+                f"{self._bus.path}; {delivery} and agents in other processes on their "
+                f"next poll (about a second)."
             )
         )

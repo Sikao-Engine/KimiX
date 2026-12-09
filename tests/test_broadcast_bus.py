@@ -473,6 +473,23 @@ def test_local_publish_registry_is_scoped_per_database(tmp_path: Path) -> None:
     _forget_local_publishes()
 
 
+def test_local_publish_registry_is_scoped_per_session(tmp_path: Path) -> None:
+    """A sibling session's publish is not *our* own message.
+
+    Root and subagent sessions share the process but own one context each, so the
+    tag is the session (``Runtime.broadcast_endpoint``), not the process.
+    """
+    db_path = tmp_path / DB_FILE_NAME
+    key = now_ms()
+    remember_local_publish(key, db_path, publisher="root")
+    assert is_local_publish(key, db_path, consumer="root") is True
+    assert is_local_publish(key, db_path, consumer="subagent") is False
+
+    remember_local_publish(key + 1, db_path, publisher="subagent")
+    assert is_local_publish(key + 1, db_path, consumer="subagent") is True
+    assert is_local_publish(key + 1, db_path, consumer="root") is False
+
+
 def test_local_publish_registry_stays_bounded(tmp_path: Path) -> None:
     _forget_local_publishes()
     db_path = tmp_path / "_broadcast.db"

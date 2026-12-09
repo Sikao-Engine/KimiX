@@ -2,17 +2,24 @@
 
 ``KimiSoul`` keeps a read cursor (``_broadcast_last_time``) into the shared
 ``.kimix_cache/_broadcast.db`` bus, initialized when the session is created.  A
-background poller -- throttled to one read -> re-format -> steer cycle every
-three seconds, never per turn -- steers what *other* processes published into
-the running context, bounded by the model's context window.
+background poller -- at most one read -> re-format -> steer cycle per second, and
+immediately after an in-process sibling publishes -- steers what *other* agent
+sessions published into the running context, bounded by the model's context
+window.  Both the root soul and every subagent soul consume the bus, because each
+owns its own context and read cursor.
 
 These probes pin:
   * the cursor is created at session start and only moves forward;
   * external messages become steer messages, our own publishes do not;
+  * a sibling session of the same process (root vs. subagent) does receive the
+    message, and a same-process publish wakes the reading poller at once;
+  * a backlog that landed while the session was idle is already in the context of
+    the turn's *first* request;
   * the injected block respects the context budget (truncation), or the batch is
     deferred when there is no room;
   * an unconsumed steer rewinds the cursor instead of losing the message;
-  * the poller is throttled, root-only, cancellable, and failure-isolated;
+  * the poller is throttled, cancellable, failure-isolated, and runs for every
+    session;
   * a session start prunes messages older than the retention window.
 """
 
@@ -23,6 +30,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +63,11 @@ from kimi_cli.tools.broadcast.bus import (
     now_ms,
 )
 from kimi_cli.tools.broadcast.format import ELLIPSIS
+from kimi_cli.tools.broadcast.hub import (
+    clear_agents,
+    subscribe_agent,
+    subscribed_endpoints,
+)
 from kimi_cli.utils.aioqueue import QueueShutDown
 from kimi_cli.utils.environment import Environment
 from kimi_cli.utils.tokens import count_tokens
@@ -76,6 +89,9 @@ class _ScriptedProvider:
         self._texts = list(texts) or ["ok"]
         self._calls = 0
         self._delay = delay
+        #: History snapshot of every request, so a test can assert what the model
+        #: saw on its *first* step of a turn.
+        self.histories: list[list[Any]] = []
 
     @property
     def name(self) -> str:
@@ -97,6 +113,7 @@ class _ScriptedProvider:
     ) -> _ScriptedMessage:
         text = self._texts[min(self._calls, len(self._texts) - 1)]
         self._calls += 1
+        self.histories.append(list(history))
         return _ScriptedMessage([TextPart(text=text)], delay=self._delay)
 
 
@@ -212,12 +229,36 @@ def _drain_steers(soul: KimiSoul) -> list[Any]:
     return drained
 
 
+async def _wait_until(
+    predicate: Callable[[], bool], *, timeout: float = 3.0, interval: float = 0.01
+) -> bool:
+    """Wait for *predicate* to become true, up to *timeout* seconds."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(interval)
+    return bool(predicate())
+
+
+async def _silent_ui_loop(wire: Wire) -> None:
+    """Drain the wire until it shuts down (these tests render nothing)."""
+    wire_ui = wire.ui_side(merge=False)
+    while True:
+        try:
+            await wire_ui.receive()
+        except QueueShutDown:
+            return
+
+
 @pytest.fixture(autouse=True)
 def _clean_local_publishes():
-    """Keep the process-wide own-publish registry from leaking between tests."""
+    """Keep the process-wide publish/hub registries from leaking between tests."""
     _forget_local_publishes()
+    clear_agents()
     yield
     _forget_local_publishes()
+    clear_agents()
 
 
 @pytest.fixture
@@ -237,9 +278,9 @@ def test_read_cursor_starts_at_session_creation(tmp_path: Path) -> None:
     assert started <= soul._broadcast_last_time <= finished
 
 
-def test_poll_default_interval_is_three_seconds(soul: KimiSoul) -> None:
-    assert soul._broadcast_poll_interval == 3.0
-    assert _BROADCAST_POLL_INTERVAL_S == 3.0
+def test_poll_default_interval_is_one_second(soul: KimiSoul) -> None:
+    assert soul._broadcast_poll_interval == 1.0
+    assert _BROADCAST_POLL_INTERVAL_S == 1.0
 
 
 def test_bus_lives_in_the_session_work_dir(soul: KimiSoul, tmp_path: Path) -> None:
@@ -314,6 +355,68 @@ async def test_poll_keeps_foreign_messages_when_mixed_with_own(
     steered = _drain_steers(soul)
     assert "foreign note" in steered[0]
     assert "own note" not in steered[0]
+
+
+# ---------------------------------------------------------------------------
+# Sibling sessions of the same process (root <-> subagent)
+# ---------------------------------------------------------------------------
+
+
+async def test_subagent_session_receives_a_root_broadcast(tmp_path: Path) -> None:
+    """Root and subagents share one process but own one context each.
+
+    The process-wide publish registry used to be tagged by process, which made
+    the root's message look like the root's *own* message to every sibling and
+    silently dropped it there.  Every other session must get it.
+    """
+    root_runtime = _make_runtime(tmp_path)
+    sub_runtime = _make_runtime(tmp_path, role="subagent")
+    root = _make_soul(tmp_path, root_runtime)
+    sub = _make_soul(tmp_path, sub_runtime)
+    tool = Broadcast(root_runtime)
+
+    assert (await tool(BroadcastParams(content="root handoff"))).is_error is False
+
+    # The publisher never reads its own message back...
+    assert await root._broadcast_poll_once() == 0
+    assert _drain_steers(root) == []
+    # ...the sibling session does.
+    assert await sub._broadcast_poll_once() == 1
+    steered = _drain_steers(sub)
+    assert len(steered) == 1
+    assert "root handoff" in steered[0]
+
+
+async def test_root_session_receives_a_subagent_broadcast(tmp_path: Path) -> None:
+    root_runtime = _make_runtime(tmp_path)
+    sub_runtime = _make_runtime(tmp_path, role="subagent")
+    root = _make_soul(tmp_path, root_runtime)
+    sub = _make_soul(tmp_path, sub_runtime)
+    tool = Broadcast(sub_runtime)
+
+    assert (await tool(BroadcastParams(content="subagent finding"))).is_error is False
+
+    assert await sub._broadcast_poll_once() == 0
+    assert await root._broadcast_poll_once() == 1
+    assert "subagent finding" in _drain_steers(root)[0]
+
+
+async def test_tool_wakes_a_subscribed_sibling(tmp_path: Path) -> None:
+    """Publishing announces the message to the other sessions of this process."""
+    runtime = _make_runtime(tmp_path)
+    tool = Broadcast(runtime)
+    wakes: list[int] = []
+    subscribe_agent(
+        endpoint="sibling-session",
+        db_path=broadcast_db_path(tmp_path / "work"),
+        wake=lambda: wakes.append(1),
+    )
+
+    result = await tool(BroadcastParams(content="ping"))
+
+    assert result.is_error is False
+    assert wakes == [1], "the sibling was not woken"
+    assert "1 sibling session(s)" in getattr(result, "output", "")
 
 
 # ---------------------------------------------------------------------------
@@ -504,6 +607,62 @@ async def test_poller_reads_a_backlog_right_away_on_a_fresh_turn(soul: KimiSoul)
     assert ticks[0] - started < 1.0
 
 
+async def test_sibling_publish_wakes_the_poller_immediately(tmp_path: Path) -> None:
+    """A same-process publish is read at once, not on the next interval tick.
+
+    The poll interval is set far beyond the test timeout, so only the in-process
+    wake-up (``hub.notify_local``) can deliver the message in time.
+    """
+    root_runtime = _make_runtime(tmp_path)
+    sub_runtime = _make_runtime(tmp_path, role="subagent")
+    sub = _make_soul(tmp_path, sub_runtime)
+    sub._broadcast_poll_interval = 30.0
+    sub._broadcast_last_poll_at = time.monotonic()
+    sub._start_broadcast_poller()
+    try:
+        started = time.monotonic()
+        result = await Broadcast(root_runtime)(BroadcastParams(content="instant handoff"))
+        assert result.is_error is False
+        delivered = await _wait_until(lambda: not sub._steer_queue.empty(), timeout=3.0)
+        elapsed = time.monotonic() - started
+    finally:
+        await sub._stop_broadcast_poller()
+
+    assert delivered, "the woken poller never read the message"
+    assert elapsed < 3.0, f"delivery took {elapsed:.2f}s"
+    assert "instant handoff" in _drain_steers(sub)[0]
+
+
+async def test_kick_between_turns_is_read_at_the_next_turn_start(soul: KimiSoul) -> None:
+    """An idle session records the kick and polls first thing on the next turn."""
+    soul._broadcast_poll_interval = 30.0
+    soul._broadcast_last_poll_at = time.monotonic()  # we polled a moment ago
+    soul._on_broadcast_kick()  # a sibling published while this session was idle
+    assert soul._broadcast_pending_kick is True
+
+    ticks: list[float] = []
+
+    async def _tick() -> int:
+        ticks.append(time.monotonic())
+        return 0
+
+    soul._broadcast_poll_once = _tick  # type: ignore[method-assign]
+    started = time.monotonic()
+    soul._start_broadcast_poller()
+    await asyncio.sleep(0.05)
+    await soul._stop_broadcast_poller()
+
+    assert ticks, "a pending kick must bypass the throttle"
+    assert ticks[0] - started < 1.0
+
+
+def test_kick_without_a_poller_does_not_raise(soul: KimiSoul) -> None:
+    """A publish may land when no loop/poller exists (between turns)."""
+    assert soul._broadcast_loop is None
+    soul._on_broadcast_kick()
+    assert soul._broadcast_pending_kick is True
+
+
 async def test_poller_honours_the_throttle_after_a_recent_poll(soul: KimiSoul) -> None:
     soul._broadcast_poll_interval = 0.2
     ticks: list[float] = []
@@ -535,11 +694,19 @@ async def test_poller_is_not_started_twice(soul: KimiSoul) -> None:
     assert soul._broadcast_task is None
 
 
-async def test_poller_is_not_started_for_subagents(tmp_path: Path) -> None:
+async def test_poller_runs_for_subagent_sessions_too(tmp_path: Path) -> None:
+    """A subagent owns its own context, so it has to consume the bus as well."""
     runtime = _make_runtime(tmp_path, role="subagent")
     soul = _make_soul(tmp_path, runtime)
+    soul._broadcast_poll_interval = 0.05
     soul._start_broadcast_poller()
+    try:
+        assert soul._broadcast_task is not None
+        assert subscribed_endpoints() == [runtime.broadcast_endpoint]
+    finally:
+        await soul._stop_broadcast_poller()
     assert soul._broadcast_task is None
+    assert subscribed_endpoints() == [], "a stopped poller must drop its wake hook"
 
 
 async def test_poller_stop_is_safe_without_a_task(soul: KimiSoul) -> None:
@@ -653,6 +820,61 @@ async def test_running_turn_picks_up_a_peer_broadcast(tmp_path: Path) -> None:
     assert "please also check the docs" in broadcast_messages[0]
     assert soul._broadcast_delivered >= 1
     assert soul._broadcast_task is None
+
+
+async def test_subagent_turn_appends_a_root_broadcast_to_its_context(tmp_path: Path) -> None:
+    """End to end: a subagent's own turn reads and injects a peer's message.
+
+    Subagents used to be excluded from the bus entirely (only the root soul of a
+    process polled), so a subagent context never saw a broadcast.
+    """
+    root_runtime = _make_runtime(tmp_path)
+    sub_runtime = _make_runtime(
+        tmp_path, provider=_ScriptedProvider(["working on it", "done"], delay=0.1), role="subagent"
+    )
+    sub = _make_soul(tmp_path, sub_runtime)
+    sub._broadcast_poll_interval = 0.05
+
+    published = await Broadcast(root_runtime)(BroadcastParams(content="root says hi"))
+    assert published.is_error is False, published
+
+    await run_soul(sub, "subagent work", _silent_ui_loop, asyncio.Event())
+
+    user_texts = [
+        "".join(part.text for part in message.content if isinstance(part, TextPart))
+        for message in sub.context.history
+        if message.role == "user"
+    ]
+    assert any("root says hi" in text for text in user_texts), user_texts
+
+
+async def test_first_request_of_a_turn_carries_the_idle_time_backlog(tmp_path: Path) -> None:
+    """A message published while the session was idle is in the *first* request.
+
+    The background poller only fills the steer queue, which the loop drains at
+    step boundaries, so without the inline read at turn init the model's first
+    step would miss the message entirely (and a long first step would delay it by
+    many seconds).
+    """
+    provider = _ScriptedProvider(["done"])
+    root_runtime = _make_runtime(tmp_path)
+    sub_runtime = _make_runtime(tmp_path, provider=provider, role="subagent")
+    sub = _make_soul(tmp_path, sub_runtime)
+    # Far beyond the test duration: the background poller cannot deliver in time.
+    sub._broadcast_poll_interval = 30.0
+    sub._broadcast_last_poll_at = time.monotonic()
+
+    published = await Broadcast(root_runtime)(BroadcastParams(content="idle time note"))
+    assert published.is_error is False, published
+
+    await run_soul(sub, "do the work", _silent_ui_loop, asyncio.Event())
+
+    assert provider.histories, "the model was never called"
+    first_request = " ".join(
+        "".join(part.text for part in message.content if isinstance(part, TextPart))
+        for message in provider.histories[0]
+    )
+    assert "idle time note" in first_request, first_request
 
 
 async def test_poller_steer_is_never_swallowed_by_turn_init_drain(

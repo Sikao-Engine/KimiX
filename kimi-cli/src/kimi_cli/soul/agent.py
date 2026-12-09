@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import inspect
+import uuid
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -93,9 +94,17 @@ class Runtime:
 
     current_prompt: str | None = None
     """The current user prompt string, set by prompt_async before each prompt.
+    Consumed by the todo tool (ALL_DONE_REMINDER) and kimix.utils.prompting's
+    _maybe_build_todo_reminder to inject the original request into reminders.
+    """
+    broadcast_endpoint: str = field(default_factory=lambda: uuid.uuid4().hex)
+    """Identity of this agent session on the work directory's broadcast bus.
 
-  Consumed by the todo tool (ALL_DONE_REMINDER) and kimix.utils.prompting's
-  _maybe_build_todo_reminder to inject the original request into reminders.
+    One id per ``Runtime`` (hence per agent session: the root and each subagent
+    get their own, because ``copy_for_subagent`` builds a fresh ``Runtime``).
+    The ``broadcast`` tool tags its publishes with it and each session's poller
+    skips only its own tag, so a subagent still receives its parent's messages
+    while never reading its own back.  See ``kimi_cli.tools.broadcast.hub``.
     """
 
     def __post_init__(self) -> None:

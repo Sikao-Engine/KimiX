@@ -109,6 +109,10 @@ from kimi_cli.tools.broadcast.bus import (
     now_ms,
 )
 from kimi_cli.tools.broadcast.format import format_broadcast_batch
+from kimi_cli.tools.broadcast.hub import (
+    subscribe_agent as subscribe_broadcast_agent,
+    unsubscribe_agent as unsubscribe_broadcast_agent,
+)
 from kimi_cli.tools.todo import Todo, TodoList
 from kimi_cli.tools.utils import ToolRejectedError
 from kimi_cli.utils.export import perform_export
@@ -484,14 +488,15 @@ Dropping the *oldest* entry keeps the freshest intent, which matches the UI
 semantics of "the newest steer wins".
 """
 
-_BROADCAST_POLL_INTERVAL_S = 3.0
-"""Minimum seconds between two broadcast-bus operations of a running soul.
+_BROADCAST_POLL_INTERVAL_S = 1.0
+"""Seconds between two broadcast-bus reads of a running soul.
 
-The read -> re-format -> steer cycle is throttled by a background poller
-instead of running once per turn/step: a long turn then still picks up sibling
-messages promptly, and a burst of turns cannot hammer the shared database.  The
-throttle is anchored to the previous poll, so the first tick of a new turn runs
-immediately when the last poll is older than this interval.
+This is the *upper* bound on delivery latency for a message published by another
+process, and only while this soul's poller runs: a publish by a session of the
+same process wakes the poller immediately (``tools/broadcast/hub.py``), and a
+backlog is read the moment a turn starts.  One indexed range scan per second per
+running agent is negligible (microseconds on an idle bus), so the interval stays
+short enough that a peer's coordination note lands before the model's next step.
 """
 
 _BROADCAST_SAFETY_TOKENS = 2048
@@ -722,19 +727,35 @@ class KimiSoul:
 
         # Cross-process broadcast bus (``broadcast`` tool).  Every agent process
         # in this work directory shares ``.kimix_cache/_broadcast.db``;
-        # ``_broadcast_last_time`` is this session's read cursor and starts at
+        # ``_broadcast_last_time`` is *this session's* read cursor and starts at
         # session-creation time so a fresh session only receives what other
         # agents publish from now on.  The cursor is a millisecond epoch key and
         # the bus keys are strictly increasing, so ``time >= cursor`` never
         # misses a message and only needs one rowid range scan per poll.
+        # Root and subagent sessions own a cursor each: every session must be
+        # woken and must inject the message into its own context.
         self._broadcast_bus = BroadcastBus(work_dir=agent.runtime.session.work_dir)
         self._broadcast_last_time: int = now_ms()
         self._broadcast_poll_interval: float = _BROADCAST_POLL_INTERVAL_S
         self._broadcast_task: asyncio.Task[None] | None = None
+        # Identity of this session on the bus (``Runtime.broadcast_endpoint``): it
+        # tags our own publishes (so we never read them back) and keys this
+        # session in the in-process wake-up registry.  The ``broadcast`` tool of
+        # the same runtime reuses the value, so publishing and reading agree.
+        self._broadcast_endpoint: str = agent.runtime.broadcast_endpoint
+        # Woken by ``hub.notify_local`` when a sibling session of this process
+        # publishes: the poll loop then ticks now instead of waiting out the
+        # interval.  Re-created per run, because an ``asyncio.Event`` binds to the
+        # loop that first awaits it and a soul may run each prompt on a new loop.
+        self._broadcast_wake_event = asyncio.Event()
+        self._broadcast_loop: asyncio.AbstractEventLoop | None = None
+        # A publish happened while this session was idle (no poller running), so
+        # the next turn must poll immediately instead of honouring the throttle.
+        self._broadcast_pending_kick: bool = False
         # Cursor value from before the first steered-but-not-yet-consumed batch,
         # used to rewind instead of losing messages when a turn ends early.
         self._broadcast_cursor_backup: int | None = None
-        # Monotonic timestamp of the last poll cycle; the 3s throttle is
+        # Monotonic timestamp of the last poll cycle; the interval throttle is
         # anchored to it, so a turn starting after an idle stretch reads the
         # backlog right away (see ``_broadcast_poll_loop``).
         self._broadcast_last_poll_at: float = 0.0
@@ -1191,6 +1212,9 @@ class KimiSoul:
             and the cursor moves past them.
         """
         self._broadcast_polls += 1
+        # A kick that triggered this tick is satisfied by the read below: any row
+        # published before the read is in the result set.
+        self._broadcast_pending_kick = False
         cursor = self._broadcast_last_time
         try:
             # SQLite may wait on another process' write lock; keep that off the
@@ -1210,13 +1234,16 @@ class KimiSoul:
             return 0
 
         next_cursor = messages[-1].time + 1
-        # Skip this process' own publishes: an agent must not read its own
+        # Skip only *this session's* own publishes: an agent must not read its own
         # broadcast back (that would also loop: publish -> steer -> reply ->
-        # publish -> ...).
+        # publish -> ...), while a sibling session in the same process (the root
+        # vs. a subagent) has its own context and must still receive it.
         foreign = [
             message
             for message in messages
-            if not is_local_publish(message.time, self._broadcast_bus.path)
+            if not is_local_publish(
+                message.time, self._broadcast_bus.path, consumer=self._broadcast_endpoint
+            )
         ]
         if not foreign:
             self._broadcast_last_time = next_cursor
@@ -1266,36 +1293,76 @@ class KimiSoul:
     def _start_broadcast_poller(self) -> None:
         """Start the background poller for this run (no-op when already running).
 
-        Subagents share their parent's work directory *and* process, so only the
-        root soul of a process consumes the bus — otherwise one message would be
-        injected once per sibling context.
+        Every live session consumes the bus for itself: the root soul **and** each
+        subagent soul owns its own context, its own read cursor and its own
+        poller, so a peer's broadcast is injected into every other session instead
+        of only into whichever session happens to be the root of the process.
+        Sessions of one process are additionally woken by
+        :func:`~kimi_cli.tools.broadcast.hub.notify_local` the moment a sibling
+        publishes, so they tick at once instead of waiting out the interval.
         """
-        if not self.is_root:
-            return
         if self._broadcast_poll_interval <= 0 or self._runtime.llm is None:
             return
         task = self._broadcast_task
         if task is not None and not task.done():
             return
+        self._broadcast_loop = asyncio.get_running_loop()
+        # Fresh per run: an ``asyncio.Event`` binds to the loop of its first await.
+        self._broadcast_wake_event = asyncio.Event()
+        if self._broadcast_pending_kick:
+            # A message landed while this session sat idle between turns: read it
+            # now instead of after the remains of the throttle window.
+            self._broadcast_last_poll_at = 0.0
+        subscribe_broadcast_agent(
+            endpoint=self._broadcast_endpoint,
+            db_path=self._broadcast_bus.path,
+            wake=self._on_broadcast_kick,
+        )
         self._broadcast_task = asyncio.create_task(
             self._broadcast_poll_loop(), name="kimi-broadcast-poller"
         )
 
+    def _on_broadcast_kick(self) -> None:
+        """Ask the poller to read the bus now (thread-safe, never raises).
+
+        Called by :func:`~kimi_cli.tools.broadcast.hub.notify_local` from the
+        publishing session.  When no poller runs (this session is idle between
+        turns, or runs on a loop that already ended) the kick is only *recorded*:
+        the next turn then polls immediately instead of waiting out the interval.
+        """
+        self._broadcast_pending_kick = True
+        loop = self._broadcast_loop
+        if loop is None or loop.is_closed():
+            return
+        with suppress(RuntimeError):
+            # Only fails when the loop shut down between the checks above.
+            loop.call_soon_threadsafe(self._broadcast_wake_event.set)
+
+    async def _wait_for_broadcast_kick(self, timeout: float) -> None:
+        """Sleep up to *timeout* seconds, returning at once after a kick."""
+        wake = self._broadcast_wake_event
+        if not wake.is_set():
+            with suppress(TimeoutError):
+                await asyncio.wait_for(wake.wait(), timeout)
+        wake.clear()
+
     async def _broadcast_poll_loop(self) -> None:
-        """Poll the shared bus at most once every ``_broadcast_poll_interval``.
+        """Poll the shared bus at least once per ``_broadcast_poll_interval``.
 
         The wait is anchored to the *previous* poll, not to the loop start: a
         turn that begins after an idle stretch reads the backlog immediately
         (so the model sees it in its first request of the turn) while a rapid
         sequence of turns still cannot poll the database more often than the
-        configured interval.
+        configured interval.  A wake-up from a sibling publish cuts the wait
+        short (see ``_on_broadcast_kick``), so an in-process message is read
+        within one loop iteration of being published.
         """
         interval = self._broadcast_poll_interval
         try:
             while True:
                 remaining = interval - (time.monotonic() - self._broadcast_last_poll_at)
                 if remaining > 0:
-                    await asyncio.sleep(remaining)
+                    await self._wait_for_broadcast_kick(remaining)
                 # Stamp before the work so a failing database is not hammered.
                 self._broadcast_last_poll_at = time.monotonic()
                 try:
@@ -1308,7 +1375,9 @@ class KimiSoul:
             raise
 
     async def _stop_broadcast_poller(self) -> None:
-        """Cancel the background poller and wait for it to settle."""
+        """Cancel the background poller, drop its wake hook and wait for it."""
+        unsubscribe_broadcast_agent(self._broadcast_endpoint)
+        self._broadcast_loop = None
         task, self._broadcast_task = self._broadcast_task, None
         if task is None:
             return
@@ -1442,11 +1511,19 @@ class KimiSoul:
         self._steer_wake_event.clear()
 
         # Cross-process broadcast: poll the shared bus while this turn runs
-        # (throttled to ``_broadcast_poll_interval``, never per step/turn).
+        # (at most once per ``_broadcast_poll_interval``, never per step/turn,
+        # but immediately when a sibling session of this process publishes).
         # Started *after* the stale-steer drain on purpose: the poller's first
         # tick may fire immediately (a backlog is delivered with no extra wait),
         # and a steer queued before this point would be discarded as stale —
         # while the read cursor had already moved past it.
+        #
+        # Messages that landed while this session was idle are read *here*, inline,
+        # and injected before the first request of the turn: the background poller
+        # only hands a batch to the steer queue, which the loop drains at step
+        # boundaries — a peer note would otherwise miss the model's first step.
+        await self._broadcast_poll_once()
+        await self._consume_pending_steers()
         self._start_broadcast_poller()
 
         # ── 1a. MCP deferred loading ──────────────────────────────────────────

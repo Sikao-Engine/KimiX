@@ -1,8 +1,9 @@
 """Performance smoke tests for the ``broadcast`` bus hot paths.
 
-The poller runs every three seconds for the whole life of a turn, so its *idle*
-cost has to stay in the microsecond range even when the shared table holds tens
-of thousands of messages; the tool's ``append`` is on the interactive path.
+The poller of every running session reads the shared table at most once a second
+(and immediately after an in-process sibling publishes), so its *idle* cost has to
+stay in the microsecond range even when the table holds tens of thousands of
+messages; the tool's ``append`` is on the interactive path.
 
 Thresholds are deliberately loose (>= 10x the measured median on a developer
 Windows box) so the probes catch an accidental table scan / re-open per call,

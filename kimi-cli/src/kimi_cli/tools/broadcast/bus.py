@@ -36,6 +36,14 @@ Every storage failure surfaces as :class:`BroadcastError`; callers (the tool
 and the soul poller) decide whether to report or swallow it.  A corrupt file
 is quarantined (renamed aside, WAL/SHM companions included) and recreated once,
 and reads/prunes never create the database file as a side effect.
+
+Delivery
+--------
+The file is the only cross-process channel, so a remote session sees a message
+on its next poll tick (see :mod:`kimi_cli.tools.broadcast.hub` for the
+in-process wake-up that makes a sibling session poll *immediately* instead of
+waiting for the interval).  Each session filters out only its own publishes,
+which is why the local-publish registry below is tagged with the session id.
 """
 
 from __future__ import annotations
@@ -93,13 +101,16 @@ _PRAGMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
-#: Keys published by *this* process, per database.  The soul poller skips them
-#: so an agent never reads its own broadcast back (which would also be a
-#: feedback loop: broadcast -> own steer -> reply -> broadcast -> ...).
+#: Keys published by a session *in this process*, per database, tagged with the
+#: publishing session id.  The soul poller skips only its **own** publishes, so an
+#: agent never reads its own broadcast back (which would also be a feedback loop:
+#: broadcast -> own steer -> reply -> broadcast -> ...) while sibling sessions of
+#: the same process (the root soul and its subagents, which share one process but
+#: own one context each) still see each other's messages.
 _LOCAL_KEY_LIMIT = 8192
 _local_keys_lock = threading.Lock()
-_local_keys: deque[tuple[str, int]] = deque()
-_local_key_set: set[tuple[str, int]] = set()
+_local_keys: deque[tuple[str, int, str | None]] = deque()
+_local_key_set: set[tuple[str, int, str | None]] = set()
 #: ``str(db_path) -> abspath`` memo.  The poller resolves one database path per
 #: message otherwise (``os.path.abspath`` costs microseconds), and a poll can
 #: carry up to ``READ_LIMIT`` messages.
@@ -107,7 +118,7 @@ _LOCAL_PATH_CACHE: dict[str, str] = {}
 _LOCAL_PATH_CACHE_LIMIT = 64
 
 
-def _normalized_path(db_path: str | os.PathLike[str] | Path) -> str:
+def normalized_db_path(db_path: str | os.PathLike[str] | Path) -> str:
     """Absolute form of *db_path*, memoized for the hot filter loop."""
     raw = db_path if isinstance(db_path, str) else str(db_path)
     cached = _LOCAL_PATH_CACHE.get(raw)
@@ -121,16 +132,29 @@ def _normalized_path(db_path: str | os.PathLike[str] | Path) -> str:
     return normalized
 
 
-def _local_key(key: int, db_path: str | os.PathLike[str] | Path) -> tuple[str, int]:
-    """Registry key: the database file *and* the message key."""
-    return (_normalized_path(db_path), int(key))
+def _local_key(
+    key: int,
+    db_path: str | os.PathLike[str] | Path,
+    session: str | None,
+) -> tuple[str, int, str | None]:
+    """Registry key: the database file, the message key and the session tag."""
+    return (normalized_db_path(db_path), int(key), session)
 
 
 def remember_local_publish(
-    key: int, db_path: str | os.PathLike[str] | Path
+    key: int,
+    db_path: str | os.PathLike[str] | Path,
+    *,
+    publisher: str | None = None,
 ) -> None:
-    """Remember that *key* in *db_path* was published by this process."""
-    entry = _local_key(key, db_path)
+    """Remember that *key* in *db_path* was published by *publisher*.
+
+    *publisher* is the publishing **agent session** id
+    (``Runtime.broadcast_endpoint``), not the process: the root soul and the
+    subagent souls it spawns share one process yet own separate contexts, so
+    tagging by process would hide their messages from each other.
+    """
+    entry = _local_key(key, db_path, publisher)
     with _local_keys_lock:
         if len(_local_keys) >= _LOCAL_KEY_LIMIT:
             _local_key_set.discard(_local_keys.popleft())
@@ -138,9 +162,18 @@ def remember_local_publish(
         _local_key_set.add(entry)
 
 
-def is_local_publish(key: int, db_path: str | os.PathLike[str] | Path) -> bool:
-    """Whether *key* in *db_path* was published by this process (best effort)."""
-    return _local_key(key, db_path) in _local_key_set
+def is_local_publish(
+    key: int,
+    db_path: str | os.PathLike[str] | Path,
+    *,
+    consumer: str | None = None,
+) -> bool:
+    """Whether *key* in *db_path* was published by *consumer* itself.
+
+    Best effort: the registry only knows about publishes made by this process
+    (bounded ring, no persistence), so ``False`` means "not known to be mine".
+    """
+    return _local_key(key, db_path, consumer) in _local_key_set
 
 
 def _forget_local_publishes() -> None:
