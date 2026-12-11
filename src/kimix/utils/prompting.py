@@ -23,7 +23,7 @@ from kimix.ui.stream import (
     print_transition_usage,
 )
 from kimi_cli.tools.common import _export_to_temp_file
-from kimix.utils.event_loop import run_on_event_loop
+from kimix.utils.event_loop import run_in_daemon_thread, run_on_event_loop
 from kimix.utils.session import (
     _create_default_session,
     _create_default_session_async,
@@ -1296,6 +1296,18 @@ async def _ask_user(question: str) -> str | None:
     to abort instead of looping on an empty channel. The question goes through
     the same stream as every other CLI prompt (and is flushed before blocking),
     so it is always visible before the terminal waits for input.
+
+    The read runs on a private **daemon** thread
+    (:func:`kimix.utils.event_loop.run_in_daemon_thread`), never on
+    ``asyncio.to_thread``.  A confirmation prompt blocks for as long as the user
+    stares at it, and the process-lifetime event loop's default executor is a
+    :class:`ThreadPoolExecutor` whose workers ``concurrent.futures.thread``
+    joins during interpreter shutdown.  Pressing Ctrl+C at the question
+    cancels *this* coroutine but not the worker parked in ``input()``, so the
+    process printed ``bye.`` and then hung forever in that join (and the next
+    Ctrl+C raised inside ``t.join()``: "Exception ignored on threading
+    shutdown").  A daemon thread is never joined, so the interrupt only costs a
+    parked thread that dies with the process.
     """
     from kimix.cli_impl.utils import _input
 
@@ -1307,7 +1319,7 @@ async def _ask_user(question: str) -> str | None:
         flush=True,
     )
     try:
-        return await asyncio.to_thread(_input)
+        return await run_in_daemon_thread(_input)
     except (EOFError, KeyboardInterrupt):
         base._stream.colorful_print_word(
             "\nNo answer received, plan mode ended without implementing the plan.\n",

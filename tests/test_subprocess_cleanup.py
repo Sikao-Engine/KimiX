@@ -231,3 +231,92 @@ def test_close_process_event_loop_releases_abandoned_child(
 
     assert open_pipe_transports(loop) == []
     _assert_quiet_teardown(capsys)
+
+
+class _ForeignProxy:
+    """Mirrors ``openai._utils._proxy.LazyProxy``: ``__class__`` runs code."""
+
+    probes = 0
+
+    @property
+    def __class__(self):  # noqa: A003 - deliberately shadows the real class
+        type(self).probes += 1
+        raise RuntimeError("lazy import inside __class__")
+
+
+def test_open_pipe_transports_never_probes_a_foreign_class_attribute(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gc sweep must identify transports by exact type, never ``isinstance``.
+
+    ``isinstance()`` falls back to the ``__class__`` *attribute* for every
+    object whose real type does not match, and that attribute can be a property
+    running arbitrary code — OpenAI's lazy proxy lazy-imports the huge
+    ``openai.resources.realtime`` tree there.  Inside the ``atexit`` sweep that
+    cost seconds of imports and blew up with ``KeyboardInterrupt`` from
+    ``importlib`` when a Ctrl+C landed in the middle.
+    """
+    from kimi_cli.utils import subprocess_cleanup as cleanup
+
+    class _FakeTransport:
+        _sock = None
+        _loop = None
+
+    monkeypatch.setattr(cleanup, "_proactor_pipe_transport_type", lambda: _FakeTransport)
+    proxy = _ForeignProxy()
+    assert gc.is_tracked(proxy)  # the sweep really sees it
+    _ForeignProxy.probes = 0
+
+    # Documented old behaviour: isinstance() ran the property (and died in it).
+    with pytest.raises(RuntimeError, match="lazy import"):
+        isinstance(proxy, _FakeTransport)
+    assert _ForeignProxy.probes == 1
+    _ForeignProxy.probes = 0
+
+    assert cleanup.open_pipe_transports() == []
+    assert _ForeignProxy.probes == 0
+
+
+def test_pipe_transport_classes_include_every_loaded_subclass() -> None:
+    """Real transports subclass ``_ProactorBasePipeTransport``, not the reverse."""
+    from kimi_cli.utils import subprocess_cleanup as cleanup
+
+    class _Base:
+        pass
+
+    class _Child(_Base):
+        pass
+
+    assert cleanup._pipe_transport_classes(_Base) == frozenset({_Base, _Child})
+
+
+def test_release_all_pipe_transports_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An atexit hook must not print "Exception ignored in atexit callback"."""
+    from kimi_cli.utils import subprocess_cleanup as cleanup
+
+    def _sweep(*args: object, **kwargs: object) -> list[object]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cleanup, "open_pipe_transports", _sweep)
+    assert cleanup.release_all_pipe_transports() == 0
+
+
+def test_release_all_pipe_transports_skips_a_transport_that_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One broken transport must not abort the sweep (or escape as a traceback)."""
+    from kimi_cli.utils import subprocess_cleanup as cleanup
+
+    transports = [object(), object(), object()]
+    monkeypatch.setattr(cleanup, "open_pipe_transports", lambda loop=None: list(transports))
+    closed: list[object] = []
+
+    def _force(transport: object) -> bool:
+        closed.append(transport)
+        if len(closed) == 1:
+            raise KeyboardInterrupt
+        return len(closed) == 2  # the second is "released", the third is not
+
+    monkeypatch.setattr(cleanup, "_force_close_transport", _force)
+    assert cleanup.release_all_pipe_transports() == 1
+    assert closed == transports

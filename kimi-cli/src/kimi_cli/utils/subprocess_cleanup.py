@@ -312,18 +312,56 @@ async def reap_process(
     return getattr(proc, "returncode", None)
 
 
+def _pipe_transport_classes(transport_type: type) -> frozenset[type]:
+    """*transport_type* plus every loaded subclass, as a set of exact types.
+
+    The sweep must never ask a foreign object what it is.  ``isinstance()``
+    falls back to the ``__class__`` **attribute** whenever the exact-type and
+    subclass fast paths miss, and *that attribute can be a property running
+    arbitrary code* — ``openai._utils._proxy.LazyProxy`` defines one that lazy
+    imports (``openai.resources.realtime`` and its whole type tree).  An
+    ``atexit`` sweep therefore spent seconds importing OpenAI inside
+    ``open_pipe_transports`` and, when a Ctrl+C landed in that import, died
+    with an "Exception ignored in atexit callback" traceback straight out of
+    ``importlib``.  Comparing ``type(obj)`` only reads the object header, so no
+    user code can run.
+    """
+    classes: set[type] = set()
+    pending = [transport_type]
+    while pending:
+        cls = pending.pop()
+        if cls in classes:
+            continue
+        classes.add(cls)
+        try:
+            pending.extend(cls.__subclasses__())
+        except Exception:  # pragma: no cover - defensive: exotic metaclass
+            continue
+    return frozenset(classes)
+
+
 def open_pipe_transports(loop: asyncio.AbstractEventLoop | None = None) -> list[Any]:
     """Every still-open Proactor pipe transport, optionally only *loop*'s.
 
     Used at loop teardown, where transports are no longer reachable from the
     loop itself and a garbage-collector sweep is the only way to find them.
+
+    Membership is decided on ``type(obj)`` (see :func:`_pipe_transport_classes`),
+    never with ``isinstance``: this runs over *every* live object, including
+    third-party proxies whose ``__class__`` property triggers lazy imports, and
+    it also runs as an ``atexit`` hook where running arbitrary code is fatal.
     """
-    transport_type = _proactor_pipe_transport_type()
-    if transport_type is None:
+    try:
+        transport_type = _proactor_pipe_transport_type()
+        if transport_type is None:
+            return []
+        transport_types = _pipe_transport_classes(transport_type)
+        objects = gc.get_objects()
+    except Exception:  # pragma: no cover - defensive: never fail a sweep
         return []
     found: list[Any] = []
-    for obj in gc.get_objects():
-        if not isinstance(obj, transport_type):
+    for obj in objects:
+        if type(obj) not in transport_types:
             continue
         try:
             if obj._sock is None:
@@ -436,11 +474,25 @@ def release_all_pipe_transports() -> int:
     may still be alive, and force-closing their pipes from here races
     ``_call_connection_lost`` (the reported ``AttributeError``) and breaks the
     overlapped I/O they are waiting on.  Their handles die with the process.
+
+    An atexit callback must never raise: at that point nobody can handle the
+    error, the interpreter prints "Exception ignored in atexit callback" over
+    the user's goodbye, and the remaining transports are left for asyncio's
+    deallocator to warn about.  Every step is therefore guarded, including the
+    ``BaseException`` a late Ctrl+C raises: it drops the current transport
+    instead of escaping as a traceback.
     """
     released = 0
-    for transport in open_pipe_transports():
-        if _force_close_transport(transport):
-            released += 1
+    try:
+        transports = open_pipe_transports()
+    except BaseException:  # pragma: no cover - defensive: sweep must not raise
+        return 0
+    for transport in transports:
+        try:
+            if _force_close_transport(transport):
+                released += 1
+        except BaseException:  # pragma: no cover - defensive: per-transport
+            continue
     return released
 
 

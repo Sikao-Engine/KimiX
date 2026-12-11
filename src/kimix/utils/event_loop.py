@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import threading
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from typing import Any, TypeVar
 
 from kimi_cli.utils.subprocess_cleanup import close_loop_pipe_transports
@@ -40,6 +40,7 @@ from kimi_cli.utils.subprocess_cleanup import close_loop_pipe_transports
 __all__ = [
     "close_process_event_loop",
     "get_process_event_loop",
+    "run_in_daemon_thread",
     "run_on_event_loop",
 ]
 
@@ -65,6 +66,11 @@ def _install_daemon_executor(loop: asyncio.AbstractEventLoop) -> None:
     The stock ``ThreadPoolExecutor`` uses non-daemon worker threads, which can
     delay interpreter shutdown; ``kimi_cli`` already ships a daemon-thread
     variant for exactly this reason.
+
+    Note that ``concurrent.futures.thread._python_exit`` joins daemon workers
+    too, so this only keeps *short* jobs from delaying the exit.  Anything that
+    can block indefinitely (a user prompt) must use
+    :func:`run_in_daemon_thread` instead of ``asyncio.to_thread``.
     """
     try:
         from kimi_cli.utils.executor import DaemonThreadPoolExecutor
@@ -210,6 +216,71 @@ def _run_in_worker_thread(coro: Coroutine[Any, Any, _T]) -> _T:
     if failure:
         raise failure[0]
     return result[0]
+
+
+async def run_in_daemon_thread(
+    func: Callable[..., _T],
+    /,
+    *args: Any,
+    **kwargs: Any,
+) -> _T:
+    """Await the blocking *func* on a private **daemon** thread.
+
+    ``asyncio.to_thread`` runs on the loop's default :class:`ThreadPoolExecutor`,
+    whose workers are registered in ``concurrent.futures.thread._threads_queues``
+    and joined by ``_python_exit`` at interpreter shutdown — ``daemon=True`` on
+    the worker does not exempt it, the hook joins every queued thread
+    unconditionally.  A blocking *user prompt* therefore wedges the whole process
+    on the way out::
+
+        bye.
+        Exception ignored on threading shutdown:
+        Traceback (most recent call last):
+          File ".../concurrent/futures/thread.py", line 31, in _python_exit
+            t.join()
+        KeyboardInterrupt
+
+    Nothing ever answers that read again — the prompt coroutine was cancelled,
+    so the worker stays parked in ``input()``/``Queue.get()`` forever and the
+    join never returns.  The CLI then only dies on the *second* Ctrl+C, which
+    raises inside ``t.join()`` and leaves the interpreter finalising with a
+    half-broken thread list.
+
+    A plain daemon thread is invisible to both ``_python_exit`` and
+    ``threading._shutdown``, so an interrupted prompt costs one parked daemon
+    thread that dies with the process instead of a hung interpreter.  The
+    result is handed back through ``call_soon_threadsafe``; when the awaiting
+    task was cancelled (or the loop closed) the value is dropped.
+
+    Raises whatever *func* raised, in the awaiting task.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[_T] = loop.create_future()
+
+    def _deliver(setter: Callable[[Any], None], value: Any) -> None:
+        # Runs on the loop thread. The awaiting task may have been cancelled
+        # while the worker was still running, so the future can be done.
+        if future.done():
+            return
+        setter(value)
+
+    def _post(setter: Callable[[Any], None], value: Any) -> None:
+        try:
+            loop.call_soon_threadsafe(_deliver, setter, value)
+        except RuntimeError:  # pragma: no cover - loop closed before delivery
+            pass
+
+    def _runner() -> None:
+        try:
+            result = func(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the awaiting task
+            _post(future.set_exception, exc)
+        else:
+            _post(future.set_result, result)
+
+    name = getattr(func, "__name__", "blocking-call")
+    threading.Thread(target=_runner, name=f"kimix-blocking-{name}", daemon=True).start()
+    return await future
 
 
 def close_process_event_loop() -> None:

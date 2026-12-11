@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 
 import pytest
 
 from kimix.utils.event_loop import (
     close_process_event_loop,
     get_process_event_loop,
+    run_in_daemon_thread,
     run_on_event_loop,
 )
 
@@ -166,3 +168,63 @@ def test_keyboard_interrupt_drain_is_bounded_when_task_ignores_cancellation(
     stop_stubborn = True
     run_on_event_loop(asyncio.sleep(0.1))
     assert _pending_tasks() == []
+
+
+async def test_run_in_daemon_thread_returns_the_result_from_a_daemon_thread() -> None:
+    """Blocking work runs off-loop, on a thread the interpreter never joins."""
+    seen: list[threading.Thread] = []
+
+    def _work(value: int) -> int:
+        seen.append(threading.current_thread())
+        return value * 2
+
+    assert await run_in_daemon_thread(_work, 21) == 42
+    assert len(seen) == 1
+    assert seen[0] is not threading.current_thread()
+    # Daemon: ``threading._shutdown()`` skips it, and a plain Thread never enters
+    # ``concurrent.futures.thread._threads_queues`` (joined by ``_python_exit``).
+    assert seen[0].daemon is True
+    assert seen[0].name == "kimix-blocking-_work"
+
+
+async def test_run_in_daemon_thread_reraises_in_the_awaiting_task() -> None:
+    def _boom() -> None:
+        raise ValueError("boom")
+
+    with pytest.raises(ValueError, match="boom"):
+        await run_in_daemon_thread(_boom)
+
+
+async def test_cancelled_run_in_daemon_thread_drops_its_late_result() -> None:
+    """A cancelled waiter must not see the value, and delivery must stay quiet."""
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def _blocking() -> str:
+        started.set()
+        release.wait(30)
+        finished.set()
+        return "late"
+
+    loop = asyncio.get_running_loop()
+    reported: list[dict[str, object]] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: reported.append(context))
+    try:
+        task = asyncio.create_task(run_in_daemon_thread(_blocking))
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        while not finished.is_set():
+            await asyncio.sleep(0.01)
+        # Give the delivery callback a chance to run (and to blow up, if buggy).
+        for _ in range(3):
+            await asyncio.sleep(0.01)
+    finally:
+        release.set()
+        loop.set_exception_handler(previous_handler)
+    assert reported == []

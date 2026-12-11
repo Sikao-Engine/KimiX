@@ -22,6 +22,23 @@ class DaemonThreadPoolExecutor(concurrent.futures.ThreadPoolExecutor):
     This subclass overrides ``_adjust_thread_count`` so that every worker
     thread is created as a daemon thread.  Daemon threads are **not** joined
     during interpreter shutdown, which eliminates the race entirely.
+
+    What this does *not* fix: ``concurrent.futures.thread._python_exit`` — the
+    module-level hook ``threading._shutdown()`` runs before ``atexit`` — joins
+    **every** thread in ``_threads_queues``, daemon or not::
+
+        def _python_exit():
+            ...
+            for t, q in items:
+                t.join()
+
+    A work item that blocks indefinitely (``input()``, ``Queue.get()``, a
+    prompt waiting for the user) therefore still wedges interpreter shutdown:
+    the process prints its goodbye and never returns.  Long-blocking user
+    prompts must not run on a pool at all — see
+    ``kimix.utils.event_loop.run_in_daemon_thread``, which uses a plain
+    (unregistered) daemon thread that both ``threading._shutdown`` and
+    ``_python_exit`` ignore.
     """
 
     def __init__(
