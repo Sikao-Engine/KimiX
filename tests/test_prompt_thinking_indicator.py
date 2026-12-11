@@ -2,8 +2,8 @@
 
 With streaming disabled the prompt loop must not dump the raw reasoning text:
 it prints ``thinking...`` once, one liveness dot every few seconds while the
-model is still thinking, and a one-line ``done, <n> tokens`` summary when the
-block ends.  ``output_function`` consumers (SSE feeds, CoT extraction) keep
+model is still thinking, and a one-line ``<n> tokens, <tps> tps`` summary when
+the block ends.  ``output_function`` consumers (SSE feeds, CoT extraction) keep
 receiving every reasoning chunk — the setting is display-only.
 """
 
@@ -83,6 +83,19 @@ def _capture_stream(monkeypatch: Any) -> list[str]:
 
 def _plain(chunks: list[str]) -> str:
     return printing_mod._strip_ansi("".join(chunks))
+
+
+class _Clock:
+    """Deterministic, monotonically non-decreasing stand-in for ``time.monotonic``."""
+
+    def __init__(self, start: float = 100.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
 
 
 async def _run_attempts(
@@ -282,19 +295,65 @@ def test_prompt_path_forwards_show_thinking_stream(
 # ---------------------------------------------------------------------------
 
 
+def test_format_thinking_summary_computes_tps() -> None:
+    assert prompt_mod._format_thinking_summary(1234, 2.0) == " 1,234 tokens, 617.0 tps\n"
+    assert prompt_mod._format_thinking_summary(0, 2.0) == " 0 tokens, 0.0 tps\n"
+    # A missing/degenerate clock must never divide by zero.
+    assert prompt_mod._format_thinking_summary(10, 0.0) == " 10 tokens, 0.0 tps\n"
+    assert prompt_mod._format_thinking_summary(10, -1.0) == " 10 tokens, 0.0 tps\n"
+
+
 def test_indicator_collapses_reasoning_and_reports_tokens(monkeypatch: Any) -> None:
     chunks = _capture_stream(monkeypatch)
+    clock = _Clock()
+    monkeypatch.setattr(prompt_mod.time, "monotonic", clock)
     indicator = prompt_mod._ThinkingIndicator(FakeSession([]), None, enabled=True)
     reasoning = "step one. " * 40
+    tokens = count_tokens(reasoning)
 
     assert indicator.absorb(ThinkPart(think=reasoning)) is True
     assert indicator.active is True
+    clock.advance(2.5)
     indicator.finish()
     assert indicator.active is False
 
     plain = _plain(chunks)
-    assert plain == f"thinking... done, {count_tokens(reasoning):,} tokens\n"
+    assert plain == f"thinking... {tokens:,} tokens, {tokens / 2.5:.1f} tps\n"
     assert "step one." not in plain
+
+
+def test_indicator_restarts_clock_for_each_reasoning_block(monkeypatch: Any) -> None:
+    chunks = _capture_stream(monkeypatch)
+    clock = _Clock()
+    monkeypatch.setattr(prompt_mod.time, "monotonic", clock)
+    indicator = prompt_mod._ThinkingIndicator(FakeSession([]), None, enabled=True)
+
+    assert indicator.absorb(ThinkPart(think="first block")) is True
+    clock.advance(4.0)
+    assert indicator.absorb(TextPart(text="answer")) is False
+    clock.advance(10.0)  # idle time between blocks must not count toward the next one
+    assert indicator.absorb(ThinkPart(think="second")) is True
+    clock.advance(0.5)
+    indicator.finish()
+
+    first_tokens = count_tokens("first block")
+    second_tokens = count_tokens("second")
+    plain = _plain(chunks)
+    assert f" {first_tokens:,} tokens, {first_tokens / 4.0:.1f} tps\n" in plain
+    assert f" {second_tokens:,} tokens, {second_tokens / 0.5:.1f} tps\n" in plain
+
+
+def test_indicator_without_begin_clock_does_not_divide_by_zero(monkeypatch: Any) -> None:
+    chunks = _capture_stream(monkeypatch)
+    indicator = prompt_mod._ThinkingIndicator(FakeSession([]), None, enabled=True)
+    indicator._active = True
+    indicator._chunks.append("manual")
+
+    indicator.finish()
+
+    assert _plain(chunks) == (
+        f" {count_tokens('manual'):,} tokens, 0.0 tps\n"
+    )
 
 
 def test_indicator_passes_non_reasoning_messages_through(monkeypatch: Any) -> None:
@@ -309,7 +368,8 @@ def test_indicator_passes_non_reasoning_messages_through(monkeypatch: Any) -> No
 
     plain = _plain(chunks)
     assert plain.startswith("thinking...")
-    assert f"done, {count_tokens('hmm'):,} tokens\n" in plain
+    assert f" {count_tokens('hmm'):,} tokens, " in plain
+    assert " tps\n" in plain
 
 
 def test_indicator_ignores_encrypted_reasoning(monkeypatch: Any) -> None:
@@ -355,8 +415,10 @@ async def test_indicator_prints_one_dot_per_interval(monkeypatch: Any) -> None:
     # The heartbeat must stop as soon as the block ends.
     assert indicator._dots == dots_while_thinking
     plain = _plain(chunks)
-    assert plain.count(".") == 3 + dots_while_thinking  # "thinking..." + one dot per tick
-    assert "done," in plain
+    # Count dots on the indicator itself, excluding the decimal point in ``<tps>``.
+    indicator_part = plain[: plain.index(" tokens, ")]
+    assert indicator_part.count(".") == 3 + dots_while_thinking
+    assert " tps\n" in plain
 
 
 @pytest.mark.asyncio
@@ -376,7 +438,7 @@ async def test_indicator_starts_a_new_line_every_dot_batch(monkeypatch: Any) -> 
     # One short "thinking" group per batch of dots — never one endless line.
     assert plain.count("thinking...") == len(lines)
     assert len(lines) == 1 + (indicator._dots - 1) // 2
-    assert all(len(line) <= len("thinking... done, 1,234 tokens") for line in lines)
+    assert all(len(line) <= len("thinking.... 1,234 tokens, 123.4 tps") for line in lines)
 
 
 # ---------------------------------------------------------------------------
@@ -407,10 +469,11 @@ async def test_prompt_collapses_reasoning_when_stream_disabled(monkeypatch: Any)
     plain = _plain(chunks)
     assert "secret chain of thought" not in plain
     assert plain.count("thinking...") == 1
-    assert f" done, {count_tokens(reasoning):,} tokens\n" in plain
+    assert f" {count_tokens(reasoning):,} tokens, " in plain
+    assert " tps\n" in plain
     assert "final answer" in plain
     # The summary is printed before the visible answer.
-    assert plain.index("done,") < plain.index("final answer")
+    assert plain.index(" tps\n") < plain.index("final answer")
     # Data consumers are not affected by the display setting.
     assert [t for t, ty in received if ty == MessageType.Thinking] == [
         reasoning[:120],
@@ -451,7 +514,7 @@ async def test_prompt_streams_reasoning_when_enabled(monkeypatch: Any) -> None:
     plain = _plain(chunks)
     assert "[Think] visible thought" in plain
     assert "thinking..." not in plain
-    assert "done," not in plain
+    assert " tps" not in plain
 
 
 @pytest.mark.asyncio
@@ -468,7 +531,7 @@ async def test_prompt_argument_streams_over_a_collapsed_session(monkeypatch: Any
     plain = _plain(chunks)
     assert "[Think] visible thought" in plain
     assert "thinking..." not in plain
-    assert "done," not in plain
+    assert " tps" not in plain
 
 
 @pytest.mark.asyncio
@@ -486,7 +549,8 @@ async def test_prompt_argument_collapses_over_a_streaming_session(monkeypatch: A
     plain = _plain(chunks)
     assert "secret chain of thought" not in plain
     assert plain.count("thinking...") == 1
-    assert f" done, {count_tokens(reasoning):,} tokens\n" in plain
+    assert f" {count_tokens(reasoning):,} tokens, " in plain
+    assert " tps\n" in plain
     assert "answer" in plain
 
 

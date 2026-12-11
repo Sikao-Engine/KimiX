@@ -549,6 +549,12 @@ def _count_thinking_tokens(text: str) -> int:
         return max(len(text) // 4, 1)
 
 
+def _format_thinking_summary(tokens: int, elapsed: float) -> str:
+    """One-line ``<tokens> tokens, <tps> tps`` summary of a reasoning block."""
+    tps = tokens / elapsed if elapsed > 0 else 0.0
+    return f" {tokens:,} tokens, {tps:.1f} tps\n"
+
+
 class _ThinkingIndicator:
     """Collapse a reasoning block into ``thinking...``, dots and a token summary.
 
@@ -557,14 +563,14 @@ class _ThinkingIndicator:
     ``output_function`` consumers still receive every ``ThinkPart``.  What the
     user sees is:
 
-    ``thinking...``          once when the block starts, and again after
-                             every ``_THINKING_DOTS_PER_LINE`` dots so one
-                             line never runs away
-    ``.``                    one dot every ``_THINKING_DOT_INTERVAL`` seconds
-    `` done, 1,234 tokens``  once, on a single line, when the block ends
+    ``thinking...``                    once when the block starts, and again after
+                                       every ``_THINKING_DOTS_PER_LINE`` dots so one
+                                       line never runs away
+    ``.``                              one dot every ``_THINKING_DOT_INTERVAL`` seconds
+    `` 1,234 tokens, 56.7 tps``        once, on a single line, when the block ends
 
-    so a long reasoning phase still proves the stream is alive, and its cost is
-        reported in one short line.  The ``Context usage`` banner of the text →
+    so a long reasoning phase still proves the stream is alive, and its cost and
+        throughput are reported in one short line.  The ``Context usage`` banner of the text →
         thinking → tool-calling block switch is printed as usual — but only once
         the assistant output is done: neither reasoning nor text is ever *opened*
         by a banner, so collapsing reasoning never hides it, the reasoning block
@@ -589,6 +595,7 @@ class _ThinkingIndicator:
         self._heartbeat: asyncio.Task[None] | None = None
         self._dots = 0
         self._dots_in_line = 0
+        self._started_at: float | None = None
 
     @property
     def active(self) -> bool:
@@ -619,6 +626,7 @@ class _ThinkingIndicator:
 
     def _begin(self) -> None:
         self._active = True
+        self._started_at = time.monotonic()
         self._dots = 0
         self._dots_in_line = 0
         # Never append the indicator to a half-open "⚡ tool" line, and never
@@ -682,11 +690,13 @@ class _ThinkingIndicator:
         if not self._active:
             return
         self._active = False
+        started_at, self._started_at = self._started_at, None
+        elapsed = time.monotonic() - started_at if started_at is not None else 0.0
         text = "".join(self._chunks)
         self._chunks.clear()
         tokens = _count_thinking_tokens(text)
         base._stream.colorful_print_word(
-            f" done, {tokens:,} tokens\n",
+            _format_thinking_summary(tokens, elapsed),
             fg=Color.BRIGHT_CYAN,
             # Append the summary to this block's own dots line; start a fresh
             # line instead when another agent's thread owns the open terminal

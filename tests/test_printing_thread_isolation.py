@@ -267,15 +267,15 @@ def test_thinking_indicator_interleaved_threads(monkeypatch: Any) -> None:
     # A opens "thinking..." (line left open); B's header first terminates it;
     # A's summary can no longer append to its own line (B owns the open line),
     # so it lands on a fresh line; B's summary follows on its own line.
-    assert plain == (
-        "thinking...\n"
-        "thinking...\n"
-        f" done, {tokens_a:,} tokens\n"
-        f" done, {tokens_b:,} tokens\n"
-    )
+    lines = plain.splitlines()
+    assert lines[:2] == ["thinking...", "thinking..."]
+    assert len(lines) == 4
+    for line, tokens in zip(lines[2:], (tokens_a, tokens_b), strict=True):
+        assert line.startswith(f" {tokens:,} tokens, ")
+        assert line.endswith(" tps")
     # The pre-fix corruption fused these onto shared lines.
     assert "thinking...thinking..." not in plain
-    assert "thinking... done," not in plain
+    assert "thinking... " not in plain
 
 
 def test_thinking_indicator_tick_recovers_taken_over_line(monkeypatch: Any) -> None:

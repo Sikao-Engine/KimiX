@@ -151,7 +151,7 @@ async def test_thinking_text_tool_step_prints_a_single_banner_after_text(monkeyp
     # Indicator → summary → text → banner → ⚡ tool.
     assert (
         plain.index("thinking...")
-        < plain.index("done,")
+        < plain.index(" tps\n")
         < plain.index("Now the commit gate")
         < plain.index(banners[0])
         < plain.index("⚡")
@@ -213,7 +213,7 @@ async def test_banner_follows_indicator_after_buffered_text_is_flushed(
     assert (
         plain.index("buffered answer")
         < plain.index("thinking...")
-        < plain.index("done,")
+        < plain.index(" tps\n")
         < plain.index("tail")
         < plain.index("Context usage:")
         < plain.index("⚡")
@@ -242,7 +242,7 @@ async def test_tool_call_after_collapsed_reasoning_prints_its_banner(
     assert "plan the command" not in plain
     # The banner lands after the reasoning summary and before the ⚡ header,
     # i.e. nothing opened the reasoning block with it.
-    assert plain.index("done,") < plain.index(banners[0]) < plain.index("⚡")
+    assert plain.index(" tps\n") < plain.index(banners[0]) < plain.index("⚡")
 
 
 # ---------------------------------------------------------------------------
@@ -264,7 +264,7 @@ def test_indicator_opens_thinking_block_without_banner(monkeypatch: Any) -> None
     plain = _plain(chunks)
     # Opening a reasoning block prints no banner — only the indicator itself.
     assert "Context usage:" not in plain
-    assert plain.index("thinking...") < plain.index("done,")
+    assert plain.index("thinking...") < plain.index(" tps\n")
     recorded = getattr(session, stream_mod._PRINT_AGENT_JSON_MESSAGE_TYPE_ATTR)
     assert recorded is MessageType.Thinking
     # Recording the block type is what makes the next *tool* switch print the
@@ -276,7 +276,7 @@ def test_indicator_opens_thinking_block_without_banner(monkeypatch: Any) -> None
     stream_mod.print_transition_usage(session, MessageType.ToolCalling)
     plain = _plain(chunks)
     assert plain.count("Context usage: 12.5% (1024 tokens)") == 1
-    assert plain.index("done,") < plain.index("Context usage:")
+    assert plain.index(" tps\n") < plain.index("Context usage:")
 
 
 def test_indicator_never_prints_banner_while_reasoning(monkeypatch: Any) -> None:
@@ -378,7 +378,7 @@ async def test_thinking_only_turn_prints_no_banner(monkeypatch: Any) -> None:
     plain = _plain(chunks)
     assert "Context usage:" not in plain
     assert "thinking..." in plain
-    assert "done," in plain
+    assert " tps\n" in plain
 
 
 # ---------------------------------------------------------------------------
