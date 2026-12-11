@@ -271,7 +271,8 @@ def test_thinking_indicator_interleaved_threads(monkeypatch: Any) -> None:
     assert lines[:2] == ["thinking...", "thinking..."]
     assert len(lines) == 4
     for line, tokens in zip(lines[2:], (tokens_a, tokens_b), strict=True):
-        assert line == f" {tokens:,} tokens"
+        assert line.startswith(f" {tokens:,} tokens, ")
+        assert line.endswith(" tps")
     # The pre-fix corruption fused these onto shared lines.
     assert "thinking...thinking..." not in plain
     assert "thinking... " not in plain

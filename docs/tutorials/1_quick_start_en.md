@@ -79,7 +79,7 @@ Run `/init` in the interactive terminal to create the default config interactive
 | `oauth` | No | OAuth config, e.g. `{"storage": "file", "key": "my-key"}` |
 | `loop_control` | No | Loop params: `max_steps_per_turn`, `max_retries_per_step`, `reserved_context_size`, `compaction_trigger_ratio` |
 | `max_tokens` | No | Max tokens per request |
-| `show_thinking_stream` | No | Stream the full reasoning text. Default `false`: a compact `thinking...` line with one liveness dot every 3 seconds, then a one-line reasoning-token summary. Each LLM response additionally reports its measured throughput once the stream ends (`1200 tokens, 68.3 tps`), timed from the first streamed part to the last one, excluding both the time-to-first-token and local rendering |
+| `show_thinking_stream` | No | Stream the full reasoning text. Default `false`: a compact `thinking...` line with one liveness dot every 3 seconds, then one summary line (`1200 tokens, 68.3 tps`) when the reasoning block ends — the token count covers that block, and the rate is timed on this client from the block's first streamed chunk to its last one, excluding both the time-to-first-token and local rendering. That summary is the only place throughput is printed; no extra line follows the response |
 | `thinking_effort` | No | `off`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `temperature` | No | Sampling temperature `[0.0, 2.0]` |
 | `background` | No | Background task settings |

@@ -37,7 +37,6 @@ from kimi_cli.wire.types import (
     DiffDisplayBlock,
     DisplayBlock,
     ShellDisplayBlock,
-    StatusUpdate,
     StepBegin,
     StepInterrupted,
     TextPart,
@@ -1548,54 +1547,6 @@ def _handle_other(_wire_msg: Any, _output_function: Callable[[str, MessageType],
     _stream._state = StreamPrintState.Other
 
 
-def print_stream_throughput(
-    wire_msg: StatusUpdate,
-    _output_function: Callable[[str, MessageType], Any] | None = None,
-    _session: Session | None = None,
-    _format_output: bool = False,
-) -> None:
-    """Report the measured throughput of one LLM response, in tokens/second.
-
-    A ``StatusUpdate`` is emitted once per step, *after* its response stream has
-    ended, and carries the two values a rate needs: the provider-reported
-    completion tokens (``token_usage.output``) and the window the bottom layer
-    measured between the first and the last streamed part (``stream_seconds``,
-    ``tokens_per_second``). Printing from there is what makes the number the
-    real rate of the network stream:
-
-    * the collapsed ``thinking...`` line ends mid-response — text or tool calls
-      may still follow — so at that moment neither the final token count nor the
-      final chunk is known;
-    * a merged wire stream delivers a whole reasoning block as *one*
-      ``ThinkPart``, so a clock started when the UI received it spans ≈0 s
-      while carrying thousands of tokens (the old, wildly inflated numbers);
-    * a slow consumer (markdown rendering, a busy terminal) stretches the very
-      same window on the UI side instead.
-
-    Measured inside the receive loop, neither the provider's
-    time-to-first-token nor any client-side delay is part of the rate, so the
-    value stays comparable across providers and transports.
-    """
-    # Whatever follows (text of the next step, tool results) starts on its own
-    # line — the same state transition the generic handler performs.
-    _stream._state = StreamPrintState.Other
-    if _quiet:
-        return
-    tokens = wire_msg.token_usage.output if wire_msg.token_usage is not None else None
-    tps = wire_msg.tokens_per_second
-    if not tokens or tps is None:
-        return
-    _stream.colorful_print_word(
-        f" {tokens:,} tokens, {tps:.1f} tps\n",
-        fg=Color.BRIGHT_CYAN,
-        # The line describes the response, not whatever tool call happened to
-        # be announced just before the stream ended: start on a fresh line so it
-        # can never be glued onto a half-written "⚡ tool" line.
-        require_new_line=True,
-        flush=True,
-    )
-
-
 _PRINT_AGENT_JSON_DISPATCH: dict[type, Callable[[Any, Callable[[str, MessageType], Any] | None, Session, bool], None]] = {
     ToolCall: _handle_tool_call,
     ToolCallPart: _handle_tool_call,
@@ -1605,7 +1556,6 @@ _PRINT_AGENT_JSON_DISPATCH: dict[type, Callable[[Any, Callable[[str, MessageType
     StepInterrupted: _handle_noop,
     CompactionEnd: _handle_noop,
     CompactionBegin: _handle_compaction_begin,
-    StatusUpdate: print_stream_throughput,
     ThinkPart: _handle_think_part,
     TextPart: _handle_text_part,
 }
