@@ -75,7 +75,7 @@ from dataclasses import dataclass
 
 from loguru import logger
 
-from kosong._generate import GenerateResult, generate
+from kosong._generate import GenerateResult, StreamTiming, generate
 from kosong.chat_provider import ChatProvider, ChatProviderError, StreamedMessagePart, TokenUsage
 from kosong.message import Message, ToolCall
 from kosong.tooling import ToolError, ToolResult, ToolResultFuture, Toolset
@@ -97,6 +97,7 @@ __all__ = [
     # classes and functions
     "generate",
     "GenerateResult",
+    "StreamTiming",
     "step",
     "StepResult",
 ]
@@ -178,6 +179,7 @@ async def step(
         result.usage,
         tool_calls,
         tool_result_futures,
+        timing=result.timing,
     )
 
 
@@ -185,18 +187,22 @@ async def step(
 class StepResult:
     id: str | None
     """The ID of the generated message."""
-
     message: Message
     """The message generated in this step."""
-
     usage: TokenUsage | None
     """The token usage in this step."""
-
     tool_calls: list[ToolCall]
     """All the tool calls generated in this step."""
-
     _tool_result_futures: dict[str, ToolResultFuture]
     """@private The futures of the results of the spawned tool calls."""
+    timing: StreamTiming | None = None
+    """When this step's LLM response was streamed, as this client saw it.
+
+    Measured by :func:`kosong.generate` inside its receive loop, so throughput
+    derived from it (``timing.output_tokens / timing.seconds``) reflects the
+    network stream instead of how fast the caller drained or rendered it.
+    """
+
 
     async def tool_results(self) -> list[ToolResult]:
         """All the tool results returned by corresponding tool calls."""

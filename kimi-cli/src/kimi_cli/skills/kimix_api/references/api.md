@@ -362,6 +362,10 @@ from kimix.base import print_agent_json
 #   ` key:value` segments. Every tool streams — there is no whitelist and no
 #   legacy compact path; new tools need no per-tool display code.
 # - ToolResult: prints ✓/✗ result line; calls output_function with MessageType.ToolResult
+# - StatusUpdate: prints the measured throughput of the LLM response once its
+# stream ended (" 1,500 tokens, 72.5 tps"; see print_stream_throughput) — the
+# window is timing.stream_seconds measured in kosong.generate's receive loop,
+# so it excludes time-to-first-token and local rendering
 # - Type transitions: prints black context usage/token count using the provided session
 await print_agent_json(
     wire_msg=message,

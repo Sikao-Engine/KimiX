@@ -278,8 +278,26 @@ class StatusUpdate(BaseModel):
     """The maximum number of tokens the context can hold."""
     token_usage: TokenUsage | None = None
     """The token usage statistics of the current step."""
+    stream_seconds: float | None = None
+    """How long the step's LLM response kept streaming parts.
+
+    Measured inside the receive loop of `kosong.generate`, between the first
+    and the last streamed part, so it excludes the provider's
+    time-to-first-token and every client-side rendering delay.
+    """
+    tokens_per_second: float | None = None
+    """Completion throughput of the step's LLM response, in tokens/second.
+
+    ``token_usage.output`` divided by `stream_seconds` — i.e. the real rate of
+    the network stream, not of the time the client spent consuming it. None
+    when either value is unknown, or when the response was not measurably
+    streamed (a single-shot provider delivers every part at once).
+    """
+    time_to_first_token: float | None = None
+    """Seconds from sending the request to receiving its first streamed part."""
     message_id: str | None = None
     """The message ID of the current step."""
+
     mcp_status: MCPStatusSnapshot | None = None
     """The current MCP startup snapshot. None means no change."""
 

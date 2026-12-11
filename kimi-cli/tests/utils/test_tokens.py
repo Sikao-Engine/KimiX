@@ -11,10 +11,11 @@ from kimi_cli.utils.tokens import (
     count_message_tokens,
     count_tokens,
     count_tool_tokens,
+    estimate_output_tokens,
     estimate_request_overhead,
 )
-from kimi_cli.wire.types import TextPart
-from kosong.message import Message
+from kimi_cli.wire.types import TextPart, ThinkPart
+from kosong.message import Message, ToolCall
 from kosong.tooling import Tool
 
 
@@ -210,3 +211,49 @@ class TestEstimateRequestOverhead:
         assert estimate_request_overhead(prompt, tools) == (
             count_tokens(prompt) + count_tool_tokens(tools)
         )
+
+
+class TestEstimateOutputTokens:
+    """The completion-token estimate used when a provider reports no usage."""
+
+    def test_empty_message(self):
+        assert estimate_output_tokens(Message(role="assistant", content=[])) == 0
+
+    def test_counts_reasoning_and_text(self):
+        reasoning = "let me think about this " * 10
+        text = "the answer is 42 " * 10
+        message = Message(
+            role="assistant",
+            content=[ThinkPart(think=reasoning), TextPart(text=text)],
+        )
+        expected = count_tokens(reasoning) + count_tokens(text)
+        assert estimate_output_tokens(message) == expected
+        assert expected > 0
+
+    def test_counts_tool_call_arguments(self):
+        arguments = '{"command": "' + "x" * 200 + '"}'
+        call = ToolCall(
+            id="call-1",
+            function=ToolCall.FunctionBody(name="bash", arguments=arguments),
+        )
+        message = Message(role="assistant", content=[], tool_calls=[call])
+        expected = count_tokens(call.function.name) + count_tokens(arguments)
+        assert estimate_output_tokens(message) == expected
+
+    def test_counts_every_output_kind_together(self):
+        call = ToolCall(
+            id="call-1",
+            function=ToolCall.FunctionBody(name="bash", arguments='{"command": "ls"}'),
+        )
+        message = Message(
+            role="assistant",
+            content=[ThinkPart(think="hmm"), TextPart(text="ok")],
+            tool_calls=[call],
+        )
+        expected = (
+            count_tokens("hmm")
+            + count_tokens("ok")
+            + count_tokens("bash")
+            + count_tokens('{"command": "ls"}')
+        )
+        assert estimate_output_tokens(message) == expected

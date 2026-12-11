@@ -1,5 +1,6 @@
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from time import perf_counter
 
 from loguru import logger
 
@@ -8,12 +9,114 @@ from kosong.chat_provider import (
     APIEmptyResponseError,
     APITimeoutError,
     ChatProvider,
+    StreamedMessage,
     StreamedMessagePart,
     TokenUsage,
 )
 from kosong.message import ContentPart, Message, TextPart, ThinkPart, ToolCall
 from kosong.tooling import Tool
 from kosong.utils.aio import Callback, callback
+
+MIN_STREAM_SECONDS = 0.05
+"""Shortest first-part→last-part window that counts as a *streamed* response.
+
+A provider that answers in one shot (``stream = False``, or a gateway that
+buffers the whole body) delivers every part inside the same event-loop
+iteration, so the window between its first and its last part is milliseconds
+wide. Dividing completion tokens by that window yields a meaningless
+six-figure "tokens per second"; such responses report no throughput at all
+(:attr:`StreamTiming.tokens_per_second` is ``None``) while every other
+timing (start, end, part count) is still reported truthfully.  The threshold
+is deliberately low: a short answer from a fast model may genuinely stream
+for only ~100 ms, and its rate is still worth reporting.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class StreamTiming:
+    """Where in wall-clock time one streamed LLM response spent its bytes.
+
+    Every instant is a :func:`time.perf_counter` value taken by
+    :func:`generate`, i.e. the moment *this client* received the part, not the
+    moment it called the provider and not the moment the UI finished rendering
+    it.  That is the window real throughput has to be measured over:
+
+    * starting the clock at the request (or at the first *printed* chunk) mixes
+      the provider's time-to-first-token into the rate and under-reports it;
+    * stopping it when the consumer stops rendering (``StatusUpdate`` handling,
+      wire merging, a slow terminal) folds client-side latency into the window
+      and mis-reports it in either direction;
+    * a merged wire stream delivers a whole reasoning block as *one*
+      ``ThinkPart``, so any clock started when that part is handed to the UI
+      spans ≈ 0 s while carrying thousands of tokens.
+
+    The window here is measured where the parts actually arrive, once per LLM
+    request, and it covers every part type (reasoning, text and tool-call
+    arguments) of that response.
+    """
+
+    request_at: float | None = None
+    """``perf_counter()`` when the request was handed to the chat provider."""
+    first_part_at: float | None = None
+    """``perf_counter()`` when the first streamed part arrived (*any* part)."""
+    last_part_at: float | None = None
+    """``perf_counter()`` when the last streamed part arrived."""
+    part_count: int = 0
+    """How many parts the provider streamed for this response."""
+    output_tokens: int | None = None
+    """Completion tokens reported by the provider, when it reports usage."""
+
+    @property
+    def seconds(self) -> float | None:
+        """Seconds the provider kept streaming parts (``first`` → ``last``).
+
+        ``None`` when fewer than two parts were timestamped or the clock did
+        not advance — there is no window to divide by.
+        """
+        if self.first_part_at is None or self.last_part_at is None:
+            return None
+        span = self.last_part_at - self.first_part_at
+        return span if span > 0 else None
+
+    @property
+    def time_to_first_token(self) -> float | None:
+        """Seconds from sending the request to receiving the first part."""
+        if self.request_at is None or self.first_part_at is None:
+            return None
+        ttft = self.first_part_at - self.request_at
+        return ttft if ttft >= 0 else None
+
+    @property
+    def tokens_per_second(self) -> float | None:
+        """Completion tokens per second over :attr:`seconds`.
+
+        ``None`` when the token count is unknown, the window is missing, or the
+        response was not actually streamed (see :data:`MIN_STREAM_SECONDS`).
+        """
+        seconds = self.seconds
+        if seconds is None or seconds < MIN_STREAM_SECONDS or not self.output_tokens:
+            return None
+        return self.output_tokens / seconds
+
+    def with_output_tokens(self, output_tokens: int | None) -> StreamTiming:
+        """A copy of this timing carrying *output_tokens* instead of the usage count.
+
+        Used by callers that must fall back to a local token estimate because
+        the provider never reported usage for this response.
+        """
+        return replace(self, output_tokens=output_tokens)
+
+
+def _reported_output_tokens(stream: StreamedMessage) -> int | None:
+    """Completion tokens *stream* reported, if it reported any.
+
+    Read after the stream is exhausted, which is when a provider's final usage
+    chunk has landed.  The ``isinstance`` guard keeps a shim that exposes
+    ``usage`` as a plain method (instead of the property every real provider
+    implements) from poisoning the timing: it simply reports no token count.
+    """
+    usage = stream.usage
+    return usage.output if isinstance(usage, TokenUsage) else None
 
 
 async def generate(
@@ -52,9 +155,34 @@ async def generate(
     pending_part: StreamedMessagePart | None = None  # message part that is currently incomplete
 
     logger.trace("Generating with history: {history}", history=history)
+    # ── stream clock ──────────────────────────────────────────────────────────
+    # Every instant below is taken in this receive loop, i.e. when the part
+    # physically arrived from the provider, before the caller's callback gets
+    # to render anything. That keeps the measured window a property of the
+    # *network stream*, not of how fast (or how lazily) the consumer drains it.
+    request_at = perf_counter()
+    first_part_at: float | None = None
+    last_part_at: float | None = None
+    part_count = 0
     stream = await chat_provider.generate(system_prompt, tools, history)
+
+    def _timing() -> StreamTiming:
+        """Timeline of this response (usage is final only after the stream ends)."""
+        return StreamTiming(
+            request_at=request_at,
+            first_part_at=first_part_at,
+            last_part_at=last_part_at,
+            part_count=part_count,
+            output_tokens=_reported_output_tokens(stream),
+        )
+
     try:
         async for part in stream:
+            part_at = perf_counter()
+            if first_part_at is None:
+                first_part_at = part_at
+            last_part_at = part_at
+            part_count += 1
             logger.trace("Received part: {part}", part=part)
             if on_message_part:
                 await callback(on_message_part, part.model_copy(deep=True))
@@ -93,6 +221,7 @@ async def generate(
                     id=stream.id,
                     message=message,
                     usage=stream.usage,
+                    timing=_timing(),
                 )
         raise
 
@@ -125,6 +254,7 @@ async def generate(
         id=stream.id,
         message=message,
         usage=stream.usage,
+        timing=_timing(),
     )
 
 
@@ -138,6 +268,9 @@ class GenerateResult:
     """The generated message."""
     usage: TokenUsage | None
     """The token usage of the generated message."""
+    timing: StreamTiming | None = None
+    """When this response was streamed, as this client saw it (``None`` for
+    synthetic streams that never went through :func:`generate`)."""
 
 
 def _sanitize_tool_call_arguments(tool_call: ToolCall) -> None:

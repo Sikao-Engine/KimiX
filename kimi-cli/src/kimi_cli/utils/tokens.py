@@ -87,6 +87,30 @@ def count_message_tokens(messages: Sequence[Message], model: str | None = None) 
     return total
 
 
+def estimate_output_tokens(message: Message, model: str | None = None) -> int:
+    """Estimate the completion tokens of one generated assistant message.
+
+    Throughput needs a token count for every response it reports. Providers
+    normally send the final usage chunk, but some gateways omit it (proxies,
+    non-usage-aware backends), so the count falls back to this estimate. It
+    covers every token the model *generated* — reasoning, visible text and
+    tool-call arguments — i.e. what ``TokenUsage.output`` would have counted,
+    which keeps the reported rate comparable across providers.
+    """
+    from kimi_cli.wire.types import TextPart, ThinkPart
+
+    total = 0
+    for part in message.content:
+        if isinstance(part, ThinkPart):
+            total += count_tokens(part.think, model=model)
+        elif isinstance(part, TextPart):
+            total += count_tokens(part.text, model=model)
+    for tool_call in message.tool_calls or ():
+        total += count_tokens(tool_call.function.name, model=model)
+        total += count_tokens(tool_call.function.arguments or "", model=model)
+    return total
+
+
 def count_tool_tokens(tools: Sequence[Tool], model: str | None = None) -> int:
     """Estimate the token cost of the tool schemas sent with every request.
 

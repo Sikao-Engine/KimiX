@@ -222,13 +222,12 @@ async def test_plan_mode_collapses_reasoning_when_stream_disabled(
     assert "secret chain of thought" not in plain
     # ...it collapses to the same indicator a regular prompt prints.
     assert plain.count("thinking...") == 1
-    assert f" {count_tokens(reasoning):,} tokens, " in plain
-    assert " tps\n" in plain
+    assert f" {count_tokens(reasoning):,} tokens\n" in plain
     # The visible output is untouched: header, prose and the summary line.
     assert "Generating plan..." in plain
     assert "Plan saved to plan.md." in plain
     assert plain.index("Generating plan...") < plain.index("thinking...")
-    assert plain.index(" tps\n") < plain.index("Plan saved to plan.md.")
+    assert plain.index(" tokens\n") < plain.index("Plan saved to plan.md.")
 
 
 @pytest.mark.asyncio
@@ -375,8 +374,7 @@ async def test_plan_turn_closes_the_indicator_when_the_stream_dies(
     # The block is closed (token summary) instead of being left open, and the
     # plan written before the failure is salvaged.
     assert "thinking..." in plain
-    assert f" {count_tokens(reasoning):,} tokens, " in plain
-    assert " tps\n" in plain
+    assert f" {count_tokens(reasoning):,} tokens\n" in plain
     assert "Plan generation failed" not in plain
     assert planner.cancelled is True
 

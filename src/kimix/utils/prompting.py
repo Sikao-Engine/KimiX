@@ -549,10 +549,23 @@ def _count_thinking_tokens(text: str) -> int:
         return max(len(text) // 4, 1)
 
 
-def _format_thinking_summary(tokens: int, elapsed: float) -> str:
-    """One-line ``<tokens> tokens, <tps> tps`` summary of a reasoning block."""
-    tps = tokens / elapsed if elapsed > 0 else 0.0
-    return f" {tokens:,} tokens, {tps:.1f} tps\n"
+def _format_thinking_summary(tokens: int) -> str:
+    """One-line ``<tokens> tokens`` summary of a reasoning block.
+
+    Deliberately *no* throughput here.  A tokens/second rate is only defined
+    over the whole LLM response — from the first part that reached this client
+    to the last one — and this line is printed while that response is still
+    streaming (the reasoning block just ended, text or tool calls may follow).
+    Dividing by the time the block was *displayed* instead of the time the
+    provider spent streaming it is what made the old ``tps`` value wrong: a
+    merged wire stream delivers the entire reasoning block as one ``ThinkPart``
+    (≈0 s for thousands of tokens), a slow terminal stretches the same window,
+    and the provider's latency to the first token was never part of the model's
+    generation rate.  The real rate is measured in ``kosong.generate``'s
+    receive loop and reported by the step's ``StatusUpdate`` — see
+    :func:`kimix.ui.stream.print_stream_throughput`.
+    """
+    return f" {tokens:,} tokens\n"
 
 
 class _ThinkingIndicator:
@@ -563,20 +576,22 @@ class _ThinkingIndicator:
     ``output_function`` consumers still receive every ``ThinkPart``.  What the
     user sees is:
 
-    ``thinking...``                    once when the block starts, and again after
-                                       every ``_THINKING_DOTS_PER_LINE`` dots so one
-                                       line never runs away
-    ``.``                              one dot every ``_THINKING_DOT_INTERVAL`` seconds
-    `` 1,234 tokens, 56.7 tps``        once, on a single line, when the block ends
+    ``thinking...``        once when the block starts, and again after every
+                           ``_THINKING_DOTS_PER_LINE`` dots so one line never
+                           runs away
+    ``.``                  one dot every ``_THINKING_DOT_INTERVAL`` seconds
+    `` 1,234 tokens``      once, on a single line, when the block ends
 
-    so a long reasoning phase still proves the stream is alive, and its cost and
-        throughput are reported in one short line.  The ``Context usage`` banner of the text →
-        thinking → tool-calling block switch is printed as usual — but only once
-        the assistant output is done: neither reasoning nor text is ever *opened*
-        by a banner, so collapsing reasoning never hides it, the reasoning block
-        is never opened with one, and a thinking → text → tool step keeps a
-        single banner, right before the tool call.
-        """
+    so a long reasoning phase still proves the stream is alive, and its cost is
+    reported in one short line; the throughput of the response follows from the
+    step's ``StatusUpdate`` (see :func:`kimix.ui.stream.print_stream_throughput`).
+    The ``Context usage`` banner of the text → thinking → tool-calling block
+    switch is printed as usual — but only once the assistant output is done:
+    neither reasoning nor text is ever *opened* by a banner, so collapsing
+    reasoning never hides it, the reasoning block is never opened with one, and
+    a thinking → text → tool step keeps a single banner, right before the tool
+    call.
+    """
 
     def __init__(
         self,
@@ -595,7 +610,6 @@ class _ThinkingIndicator:
         self._heartbeat: asyncio.Task[None] | None = None
         self._dots = 0
         self._dots_in_line = 0
-        self._started_at: float | None = None
 
     @property
     def active(self) -> bool:
@@ -626,7 +640,6 @@ class _ThinkingIndicator:
 
     def _begin(self) -> None:
         self._active = True
-        self._started_at = time.monotonic()
         self._dots = 0
         self._dots_in_line = 0
         # Never append the indicator to a half-open "⚡ tool" line, and never
@@ -683,20 +696,18 @@ class _ThinkingIndicator:
         )
 
     def finish(self) -> None:
-        """Close the open block: cancel the heartbeat and print the summary line."""
+        """Close the open block: cancel the heartbeat and print the token summary."""
         task, self._heartbeat = self._heartbeat, None
         if task is not None:
             task.cancel()
         if not self._active:
             return
         self._active = False
-        started_at, self._started_at = self._started_at, None
-        elapsed = time.monotonic() - started_at if started_at is not None else 0.0
         text = "".join(self._chunks)
         self._chunks.clear()
         tokens = _count_thinking_tokens(text)
         base._stream.colorful_print_word(
-            _format_thinking_summary(tokens, elapsed),
+            _format_thinking_summary(tokens),
             fg=Color.BRIGHT_CYAN,
             # Append the summary to this block's own dots line; start a fresh
             # line instead when another agent's thread owns the open terminal

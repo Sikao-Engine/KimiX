@@ -181,6 +181,9 @@ async def test_wire_message_serde():
 
     msg = StatusUpdate(
         context_usage=0.5,
+        stream_seconds=12.5,
+        tokens_per_second=48.0,
+        time_to_first_token=0.75,
         mcp_status=MCPStatusSnapshot(
             loading=True,
             connected=0,
@@ -197,6 +200,9 @@ async def test_wire_message_serde():
                 "context_tokens": None,
                 "max_context_tokens": None,
                 "token_usage": None,
+                "stream_seconds": 12.5,
+                "tokens_per_second": 48.0,
+                "time_to_first_token": 0.75,
                 "message_id": None,
                 "mcp_status": {
                     "loading": True,

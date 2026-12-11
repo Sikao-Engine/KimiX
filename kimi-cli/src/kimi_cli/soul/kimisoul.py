@@ -120,6 +120,7 @@ from kimi_cli.utils.logging import logger
 from kimi_cli.utils.tokens import (
     count_message_tokens,
     count_tokens,
+    estimate_output_tokens,
     estimate_request_overhead,
 )
 from kimi_cli.wire.file import WireFile
@@ -523,6 +524,48 @@ class TurnOutcome:
     stop_reason: TurnStopReason
     final_message: Message | None
     step_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class StreamThroughput:
+    """Measured completion throughput of one step's LLM response."""
+
+    stream_seconds: float | None = None
+    """How long the response kept arriving (first streamed part → last one)."""
+    tokens_per_second: float | None = None
+    """Completion tokens per second over :attr:`stream_seconds`."""
+    time_to_first_token: float | None = None
+    """Seconds from sending the request to receiving its first part."""
+
+
+_NO_THROUGHPUT = StreamThroughput()
+
+
+def _stream_throughput(result: StepResult) -> StreamThroughput:
+    """Measure the throughput of the LLM response *result* carries.
+
+    ``StreamTiming`` is taken inside :func:`kosong.generate`'s receive loop, so
+    its window is the network stream itself: the first part that reached this
+    client → the last part it received. Neither the provider's
+    time-to-first-token nor however long this process took to render or merge
+    the parts is part of it — which is exactly what a "tokens per second"
+    number has to mean to be comparable across providers.
+
+    The token count is the provider-reported ``usage.output`` (reasoning,
+    text and tool-call arguments). Gateways that never send a usage chunk get
+    an estimate from the generated message instead, so the rate stays
+    available.
+    """
+    timing = result.timing
+    if timing is None:
+        return _NO_THROUGHPUT
+    if timing.output_tokens is None:
+        timing = timing.with_output_tokens(estimate_output_tokens(result.message))
+    return StreamThroughput(
+        stream_seconds=timing.seconds,
+        tokens_per_second=timing.tokens_per_second,
+        time_to_first_token=timing.time_to_first_token,
+    )
 
 
 def _current_turn_start_index(history: Sequence[Message]) -> int | None:
@@ -2333,14 +2376,25 @@ class KimiSoul:
         # ═══════════════════════════════════════════════════════════════════════
         llm_elapsed = time.monotonic() - t0
         usage = result.usage
+        throughput = _stream_throughput(result)
         logger.info(
-            "LLM step completed in {elapsed:.1f}s (input={input_tokens}, output={output_tokens})",
+            "LLM step completed in {elapsed:.1f}s (input={input_tokens}, output={output_tokens}, "
+            "stream={stream}s, ttft={ttft}s, tps={tps})",
             elapsed=llm_elapsed,
             input_tokens=usage.input if usage else "?",
             output_tokens=usage.output if usage else "?",
+            stream=f"{throughput.stream_seconds:.2f}" if throughput.stream_seconds else "?",
+            ttft=f"{throughput.time_to_first_token:.2f}"
+            if throughput.time_to_first_token is not None
+            else "?",
+            tps=f"{throughput.tokens_per_second:.1f}" if throughput.tokens_per_second else "?",
         )
         status_update = StatusUpdate(
-            token_usage=usage, message_id=result.id
+            token_usage=usage,
+            message_id=result.id,
+            stream_seconds=throughput.stream_seconds,
+            tokens_per_second=throughput.tokens_per_second,
+            time_to_first_token=throughput.time_to_first_token,
         )
         if usage is not None:
             # mark the token count for the context before the step
