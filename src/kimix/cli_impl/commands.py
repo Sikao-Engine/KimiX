@@ -39,6 +39,7 @@ import kimix.utils._globals as _globals
 from kimix.base import sync_all
 from kimix.ui.printing import (
     Color,
+    colorful_print,
     colorful_text,
     print_debug,
     print_error,
@@ -54,7 +55,6 @@ from kimix.utils import (
     collect_tool_invocations,
     compact_default_context,
     create_session,
-    create_supervisor_session,
     fix_error,
     get_default_session,
     print_usage,
@@ -627,30 +627,55 @@ def _cmd_config(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]
 
 
 def _cmd_supervisor(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
-    """Start a supervisor session with multi-line input text."""
-    print(
-        f'\n>>>> Start input for supervisor, end with {colorful_text("/end", Color.YELLOW)}, '
-        f'cancel with {colorful_text("/cancel", Color.YELLOW)}')
-    text, _ = _read_multi_line(text_arr)
-    task_prompt = '\n'.join(text).strip()
-    if not task_prompt:
-        print_warning('No input provided for supervisor.')
+    """Start or resume the resumable plan, implementation, and review workflow."""
+    from kimix.utils.supervisor import (
+        run_supervisor,
+        supervisor_workflow_exists,
+        validate_supervisor_name,
+    )
+
+    supplied_name = ':'.join(task_split[1:]).strip() if len(task_split) > 1 else ''
+    generated_name = not supplied_name
+    if generated_name:
+        name = uuid.uuid4().hex[:12]
+        while supervisor_workflow_exists(name):
+            name = uuid.uuid4().hex[:12]
+    else:
+        name = supplied_name
+        try:
+            validate_supervisor_name(name)
+        except ValueError as exc:
+            print_error(str(exc))
+            return None, False
+
+    task_prompt = None
+    if supervisor_workflow_exists(name):
+        print_debug(f'Resuming supervisor workflow {name}...')
+    else:
+        print(
+            f'\n>>>> Start input for supervisor {name}, end with {colorful_text("/end", Color.YELLOW)}, '
+            f'cancel with {colorful_text("/cancel", Color.YELLOW)}')
+        text, cancelled = _read_multi_line(text_arr)
+        if cancelled:
+            return None, False
+        task_prompt = '\n'.join(text).strip()
+        if not task_prompt:
+            print_warning('No input provided for supervisor.')
+            return None, False
+
+    if generated_name:
+        colorful_print(f'Supervisor workflow name: {name}', fg=Color.BLUE)
+
+    try:
+        run_supervisor(name, task_prompt)
+    except Exception as exc:
+        print_error(
+            f'Supervisor workflow {name!r} is saved but incomplete: {exc}\n'
+            f'Resume it with {colorful_text(f"/supervisor:{name}", Color.YELLOW)}'
+        )
         return None, False
 
-    print_debug('Creating supervisor session...')
-    try:
-        supervisor_session = create_supervisor_session()
-    except Exception as e:
-        print_error(f'Failed to create supervisor session: {e}')
-        return None, False
-
-    try:
-        prompt(prompt_str=task_prompt, session=supervisor_session, format_output=True)
-    except Exception as e:
-        print_error(f'Supervisor prompt failed: {e}')
-    finally:
-        close_session(supervisor_session)
-
+    print_success(f'Supervisor workflow {name!r} completed; temporary workflow state removed.')
     return None, False
 
 
