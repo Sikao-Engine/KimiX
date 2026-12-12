@@ -12,7 +12,7 @@ import regex as re
 from kaos.path import KaosPath
 from kimi_cli.utils.io import atomic_json_write
 
-from kimix.ui.printing import MessageType, print_warning
+from kimix.ui.printing import MessageType, print_warning, colorful_print, Color
 
 _WORKFLOW_PREFIX = "spvs_"
 _STATE_FILE = "workflow.json"
@@ -88,12 +88,14 @@ class SupervisorState:
         if not isinstance(requirement, str) or not requirement.strip():
             raise SupervisorWorkflowError(f"Workflow state at {path} has no original request.")
         if stage not in _STAGES:
-            raise SupervisorWorkflowError(f"Workflow state at {path} has an invalid stage: {stage!r}.")
+            raise SupervisorWorkflowError(
+                f"Workflow state at {path} has an invalid stage: {stage!r}.")
 
         def non_negative_int(key: str) -> int:
             value = raw.get(key, 0)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise SupervisorWorkflowError(f"Workflow field {key!r} must be a non-negative integer.")
+                raise SupervisorWorkflowError(
+                    f"Workflow field {key!r} must be a non-negative integer.")
             return value
 
         compacted = raw.get("review_compacted", False)
@@ -101,7 +103,8 @@ class SupervisorState:
             raise SupervisorWorkflowError("Workflow field 'review_compacted' must be a boolean.")
         session_id = raw.get("implementation_session_id", "")
         if not isinstance(session_id, str):
-            raise SupervisorWorkflowError("Workflow field 'implementation_session_id' must be text.")
+            raise SupervisorWorkflowError(
+                "Workflow field 'implementation_session_id' must be text.")
         last_error = raw.get("last_error")
         if last_error is not None and not isinstance(last_error, str):
             raise SupervisorWorkflowError("Workflow field 'last_error' must be text or null.")
@@ -472,6 +475,7 @@ def _run_review(state: SupervisorState, directory: Path, default_session: Any) -
     from kimix.utils.session import compact_context
 
     if not state.review_compacted:
+        colorful_print(text='Compacting reviewer context...', fg=Color.BRIGHT_MAGENTA, flush=True)
         compact_context(default_session)
         state.review_compacted = True
         state.save(directory)
