@@ -385,3 +385,206 @@ def test_implementation_session_creation_failure_destroys_partially_configured_w
         supervisor._create_implementation_session(default_session, state, tmp_path)
 
     assert destroyed == [(worker, "spvs_broken_implementation")]
+
+
+def _session_with_usage(usage: float | None) -> Any:
+    """Main-session double reporting a fixed context-usage ratio."""
+    return SimpleNamespace(
+        get_custom_config=lambda: {"provider_dict": {"type": "main"}},
+        status=SimpleNamespace(context_usage=usage),
+    )
+
+
+def test_three_steps_use_main_session_for_planning_and_review_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, default_session: Any, worker_session: Any
+) -> None:
+    _install_common_mocks(monkeypatch, default_session, worker_session)
+    sessions: list[tuple[str, Any]] = []
+
+    def fake_prompt(prompt_str: str, session: Any, **kwargs: Any) -> None:
+        if session is worker_session:
+            sessions.append(("implement", session))
+            kwargs["output_function"]("Done.", MessageType.Text)
+        elif "planning specialist" in prompt_str:
+            sessions.append(("plan", session))
+            _write_plan(tmp_path, "three-steps")
+        else:
+            sessions.append(("review", session))
+
+    monkeypatch.setattr(utils, "prompt", fake_prompt)
+    monkeypatch.setattr(session_utils, "compact_context", lambda _session: None)
+
+    supervisor.run_supervisor("three-steps", "implement the request", work_dir=tmp_path)
+
+    assert [stage for stage, _session in sessions] == ["plan", "implement", "review"]
+    # The first and third step share the user's main session; only the second
+    # step gets the workflow-owned worker.
+    assert sessions[0][1] is default_session
+    assert sessions[2][1] is default_session
+    assert sessions[1][1] is worker_session
+    assert not supervisor.supervisor_workflow_dir("three-steps", tmp_path).exists()
+
+
+def test_failed_workflow_removes_worker_session_but_keeps_resume_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, default_session: Any, worker_session: Any
+) -> None:
+    _install_common_mocks(monkeypatch, default_session, worker_session)
+    # Simulate a lost live session (nothing can be closed or deleted through the
+    # SDK object): the workflow itself must still remove the worker's session.
+    monkeypatch.setattr(supervisor, "_destroy_implementation_session", lambda *_args: None)
+    worker_dir = tmp_path / ".kimix_cache" / "spvs_failing_implementation"
+    worker_dir.mkdir(parents=True)
+    (worker_dir / "context.jsonl").write_text("scratch", encoding="utf-8")
+
+    def fake_prompt(prompt_str: str, session: Any, **kwargs: Any) -> None:
+        if session is worker_session:
+            raise TimeoutError("worker timed out")
+        _write_plan(tmp_path, "failing")
+
+    monkeypatch.setattr(utils, "prompt", fake_prompt)
+    directory = supervisor.supervisor_workflow_dir("failing", tmp_path)
+
+    with pytest.raises(TimeoutError, match="worker timed out"):
+        supervisor.run_supervisor("failing", "implement the request", work_dir=tmp_path)
+
+    assert not worker_dir.exists()
+    state = supervisor.SupervisorState.load(directory, expected_name="failing")
+    assert state.stage == "implement"
+    assert state.implementation_session_id == "spvs_failing_implementation"
+    assert directory.exists()
+
+
+def test_worker_creation_failure_removes_partial_session_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, default_session: Any
+) -> None:
+    worker_dir = tmp_path / ".kimix_cache" / "spvs_partial_implementation"
+
+    def failing_create_session(**_kwargs: Any) -> Any:
+        worker_dir.mkdir(parents=True)
+        (worker_dir / "context.jsonl").write_text("scratch", encoding="utf-8")
+        raise ConnectionError("provider unavailable")
+
+    monkeypatch.setattr(utils, "create_session", failing_create_session)
+    monkeypatch.setattr(base, "get_default_sub_provider", lambda _role: None)
+    monkeypatch.setattr("kimix.utils.config.sub_provider_differs", lambda *_args: False)
+    state = supervisor.SupervisorState(name="partial", requirement="task")
+
+    with pytest.raises(ConnectionError, match="provider unavailable"):
+        supervisor._create_implementation_session(default_session, state, tmp_path)
+
+    assert not worker_dir.exists()
+    assert state.implementation_session_id == "spvs_partial_implementation"
+
+
+@pytest.mark.parametrize(
+    ("usage", "compacted"),
+    [(0.0, False), (0.049, False), (0.05, True), (0.75, True)],
+)
+def test_review_compaction_depends_on_main_session_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    worker_session: Any,
+    usage: float,
+    compacted: bool,
+) -> None:
+    main_session = _session_with_usage(usage)
+    _install_common_mocks(monkeypatch, main_session, worker_session)
+    events: list[str] = []
+
+    def fake_prompt(prompt_str: str, session: Any, **kwargs: Any) -> None:
+        if session is worker_session:
+            events.append("implement")
+            kwargs["output_function"]("Done.", MessageType.Text)
+        elif "planning specialist" in prompt_str:
+            events.append("plan")
+            _write_plan(tmp_path, "usage")
+        else:
+            events.append("review")
+
+    monkeypatch.setattr(utils, "prompt", fake_prompt)
+    monkeypatch.setattr(
+        session_utils, "compact_context", lambda _session: events.append("compact")
+    )
+
+    supervisor.run_supervisor("usage", "implement the request", work_dir=tmp_path)
+
+    expected = ["plan", "implement", "compact", "review"] if compacted else [
+        "plan",
+        "implement",
+        "review",
+    ]
+    assert events == expected
+
+
+@pytest.mark.parametrize(
+    ("session", "expected"),
+    [
+        (SimpleNamespace(), True),
+        (SimpleNamespace(status=None), True),
+        (_session_with_usage(None), True),
+        (_session_with_usage(-1.0), True),
+        (_session_with_usage(0.0), False),
+        (_session_with_usage(0.0499), False),
+        (_session_with_usage(0.05), True),
+    ],
+)
+def test_review_compaction_policy_treats_unknown_usage_as_compaction(
+    session: Any, expected: bool
+) -> None:
+    assert supervisor._review_needs_compaction(session) is expected
+
+
+def test_review_retry_compacts_once_usage_rises_above_threshold(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, worker_session: Any
+) -> None:
+    main_session = _session_with_usage(0.01)
+    _install_common_mocks(monkeypatch, main_session, worker_session)
+    events: list[str] = []
+    fail_review = True
+
+    def fake_prompt(prompt_str: str, session: Any, **kwargs: Any) -> None:
+        nonlocal fail_review
+        if session is worker_session:
+            events.append("implement")
+            kwargs["output_function"]("Done.", MessageType.Text)
+        elif "planning specialist" in prompt_str:
+            events.append("plan")
+            _write_plan(tmp_path, "grow")
+        else:
+            events.append("review")
+            if fail_review:
+                fail_review = False
+                raise ConnectionError("review provider unavailable")
+
+    monkeypatch.setattr(utils, "prompt", fake_prompt)
+    monkeypatch.setattr(
+        session_utils, "compact_context", lambda _session: events.append("compact")
+    )
+    directory = supervisor.supervisor_workflow_dir("grow", tmp_path)
+
+    with pytest.raises(ConnectionError, match="review provider unavailable"):
+        supervisor.run_supervisor("grow", "implement the request", work_dir=tmp_path)
+
+    state = supervisor.SupervisorState.load(directory, expected_name="grow")
+    assert state.stage == "review"
+    # A skipped compaction is not recorded as done, so a later resume may still
+    # compact once the main session has grown.
+    assert state.review_compacted is False
+    assert events == ["plan", "implement", "review"]
+
+    main_session.status.context_usage = 0.4
+    events.clear()
+    supervisor.run_supervisor("grow", work_dir=tmp_path)
+
+    assert events == ["compact", "review"]
+    assert not directory.exists()
+
+
+def test_worker_directory_removal_ignores_an_empty_session_id(tmp_path: Path) -> None:
+    cache = tmp_path / ".kimix_cache"
+    cache.mkdir()
+    (cache / "keep.json").write_text("{}", encoding="utf-8")
+
+    supervisor._remove_worker_directory(tmp_path, "")
+
+    assert (cache / "keep.json").exists()

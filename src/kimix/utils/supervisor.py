@@ -12,7 +12,7 @@ import regex as re
 from kaos.path import KaosPath
 from kimi_cli.utils.io import atomic_json_write
 
-from kimix.ui.printing import MessageType, print_warning, colorful_print, Color
+from kimix.ui.printing import Color, MessageType, colorful_print, print_warning
 
 _WORKFLOW_PREFIX = "spvs_"
 _STATE_FILE = "workflow.json"
@@ -21,6 +21,8 @@ _IMPLEMENTATION_REPORT = "implementation.md"
 _VALID_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _STAGES = frozenset({"plan", "implement", "review", "done"})
 _Stage = Literal["plan", "implement", "review", "done"]
+#: Main-session context usage below which the review stage skips compaction.
+_COMPACT_USAGE_THRESHOLD = 0.05
 
 
 class SupervisorWorkflowError(RuntimeError):
@@ -315,10 +317,46 @@ class _TextOutputRecorder:
         self._stream.close()
 
 
+def _implementation_session_id(name: str) -> str:
+    """Session id of the workflow-owned worker used by the second step."""
+    return f"spvs_{name}_implementation"
+
+
 def _default_session() -> Any:
+    """Return the main (default) session shared by the first and third steps.
+
+    Only the implementation step gets a separate session; planning and review
+    deliberately reuse the user's main conversation so the workflow sees the
+    same context the user sees.
+    """
     from kimix.utils import _create_default_session, get_default_session
 
     return get_default_session() or _create_default_session()
+
+
+def _context_usage(session: Any) -> float | None:
+    """Return *session*'s recorded context-usage ratio, or ``None`` if unknown."""
+    status = getattr(session, "status", None)
+    if status is None:
+        return None
+    try:
+        usage = float(getattr(status, "context_usage", -1.0))
+    except (TypeError, ValueError):
+        return None
+    return usage if usage >= 0.0 else None
+
+
+def _review_needs_compaction(session: Any) -> bool:
+    """Whether the review stage compacts the main session before running.
+
+    The third step inherits the planner's context, so compacting it before the
+    review makes room for the reviewing turn.  A session that is still almost
+    empty gains nothing from that summary but pays a full model round trip, so
+    usage below :data:`_COMPACT_USAGE_THRESHOLD` is left untouched.  An
+    unmeasurable session keeps the historical behavior and compacts.
+    """
+    usage = _context_usage(session)
+    return usage is None or usage >= _COMPACT_USAGE_THRESHOLD
 
 
 def _create_implementation_session(default_session: Any, state: SupervisorState, work_dir: Path) -> Any:
@@ -342,30 +380,55 @@ def _create_implementation_session(default_session: Any, state: SupervisorState,
     except Exception:
         weaker_provider = False
 
-    session_id = f"spvs_{state.name}_implementation"
+    session_id = _implementation_session_id(state.name)
     state.implementation_session_id = session_id
-    session = create_session(
-        session_id=session_id,
-        work_dir=KaosPath(str(work_dir)),
-        agent_file=base._default_agent_file_dir / "agent_subagent.json",
-        agent_type=SystemPromptType.TrivialSubAgent,
-        provider_dict=provider,
-        chat_provider=chat_provider,
-        resume=True,
-        # A named, workflow-owned session survives a hard process failure and can
-        # be resumed. Unlike anonymous sessions, it does not install a shutdown
-        # callback that strongly retains the instance until interpreter exit.
-        anonymous=False,
-        weaker_provider=weaker_provider,
-    )
+    session: Any = None
     try:
+        session = create_session(
+            session_id=session_id,
+            work_dir=KaosPath(str(work_dir)),
+            agent_file=base._default_agent_file_dir / "agent_subagent.json",
+            agent_type=SystemPromptType.TrivialSubAgent,
+            provider_dict=provider,
+            chat_provider=chat_provider,
+            resume=True,
+            # A named, workflow-owned session survives a hard process failure
+            # and can be resumed. Unlike anonymous sessions, it does not install
+            # a shutdown callback that strongly retains the instance until
+            # interpreter exit.
+            anonymous=False,
+            weaker_provider=weaker_provider,
+        )
         child_config = session.get_custom_config()
         if child_config is not None:
             child_config["is_sub_agent"] = True
         return session
     except BaseException:
-        _destroy_implementation_session(session, work_dir, session_id)
+        if session is None:
+            # ``create_session`` failed before returning an instance, so only a
+            # partially created on-disk session can be removed here.
+            _remove_worker_directory(work_dir, session_id)
+        else:
+            _destroy_implementation_session(session, work_dir, session_id)
         raise
+
+
+def _remove_worker_directory(work_dir: Path, session_id: str) -> None:
+    """Delete a workflow-owned worker's session directory, if it exists.
+
+    ``session_id`` must be derived from the already validated workflow name,
+    never from a persisted path fragment. This fallback also covers hard-kill
+    residue left behind when no live SDK session exists to close.
+    """
+    if not session_id:
+        # Never let an empty id resolve to the shared ``.kimix_cache`` root.
+        return
+    try:
+        shutil.rmtree(work_dir / ".kimix_cache" / session_id)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print_warning(f"Failed to remove supervisor worker scratch directory: {exc}")
 
 
 def _destroy_implementation_session(
@@ -391,15 +454,7 @@ def _destroy_implementation_session(
     except Exception as exc:
         print_warning(f"Failed to delete supervisor implementation session data: {exc}")
 
-    # The fallback path is derived from the validated workflow name, never from
-    # an arbitrary path in the persisted state. It also covers hard-kill residue.
-    worker_directory = work_dir / ".kimix_cache" / session_id
-    try:
-        shutil.rmtree(worker_directory)
-    except FileNotFoundError:
-        pass
-    except OSError as exc:
-        print_warning(f"Failed to remove supervisor worker scratch directory: {exc}")
+    _remove_worker_directory(work_dir, session_id)
 
 
 def _run_planning(state: SupervisorState, directory: Path, default_session: Any) -> None:
@@ -434,7 +489,7 @@ def _run_implementation(state: SupervisorState, directory: Path, default_session
     from kimix.utils import prompt
 
     state.implementation_attempts += 1
-    state.implementation_session_id = f"spvs_{state.name}_implementation"
+    state.implementation_session_id = _implementation_session_id(state.name)
     state.save(directory)
     session = _create_implementation_session(default_session, state, work_dir)
     recorder: _TextOutputRecorder | None = None
@@ -471,14 +526,18 @@ def _run_implementation(state: SupervisorState, directory: Path, default_session
 
 
 def _run_review(state: SupervisorState, directory: Path, default_session: Any) -> None:
+    """Complete the third step in the main session, compacting only if it pays."""
     from kimix.utils import prompt
     from kimix.utils.session import compact_context
 
-    if not state.review_compacted:
+    if not state.review_compacted and _review_needs_compaction(default_session):
         colorful_print(text='Compacting reviewer context...', fg=Color.BRIGHT_MAGENTA, flush=True)
         compact_context(default_session)
         state.review_compacted = True
         state.save(directory)
+    # A skipped compaction is deliberately not recorded as done: a resumed review
+    # re-measures the main session and compacts once it has grown past the
+    # threshold (e.g. after a review turn that failed halfway through).
 
     report_path = directory / _IMPLEMENTATION_REPORT
     try:
@@ -511,17 +570,9 @@ def _run_review(state: SupervisorState, directory: Path, default_session: Any) -
 def _cleanup_workflow(state: SupervisorState, directory: Path, work_dir: Path) -> None:
     # A worker resumed after a hard process kill is deliberately non-anonymous so
     # its context survives. It is still scratch owned by this workflow.
-    if state.implementation_session_id:
-        # Never trust a persisted path fragment for recursive deletion. The id is
-        # derived from the already validated workflow name instead.
-        worker_id = f"spvs_{state.name}_implementation"
-        worker_directory = work_dir / ".kimix_cache" / worker_id
-        try:
-            shutil.rmtree(worker_directory)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            print_warning(f"Failed to remove supervisor worker scratch directory: {exc}")
+    # Never trust a persisted path fragment for recursive deletion: the id is
+    # derived from the already validated workflow name instead.
+    _remove_worker_directory(work_dir, _implementation_session_id(state.name))
     shutil.rmtree(directory)
 
 
@@ -530,9 +581,12 @@ def run_supervisor(
 ) -> None:
     """Run or resume a named workflow, retaining its directory after any stage failure.
 
-    All prompts disable the graceful prompt-error swallowing used by ordinary chat
-    turns. Provider, environment, and tool-loop exceptions therefore pause the
-    state machine and leave enough durable data for a later ``/supervisor:<name>``.
+    The workflow has exactly three steps: planning and review run in the user's
+    main session, while implementation runs in a separate workflow-owned worker
+    session that is deleted on every exit path. All prompts disable the graceful
+    prompt-error swallowing used by ordinary chat turns, so provider,
+    environment, and tool-loop exceptions pause the state machine and leave
+    enough durable data for a later ``/supervisor:<name>``.
     """
     root = Path.cwd() if work_dir is None else Path(work_dir)
     state, directory = _load_or_create_state(name, requirement, root)
@@ -554,5 +608,10 @@ def run_supervisor(
         state.last_error = f"{type(exc).__name__}: {exc}"
         state.save(directory)
         raise
-
-    _cleanup_workflow(state, directory, root)
+    else:
+        _cleanup_workflow(state, directory, root)
+    finally:
+        # The second step's worker is scratch state: its session data never
+        # outlives the workflow, even when a stage failed and the durable plan
+        # state is kept for a later resume.
+        _remove_worker_directory(root, _implementation_session_id(name))
