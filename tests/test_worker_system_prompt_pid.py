@@ -44,6 +44,7 @@ _WORKER_ROLES = (
     SystemPromptType.Worker,
     SystemPromptType.Thinker,
     SystemPromptType.TrivialSubAgent,
+    SystemPromptType.Student,
 )
 
 _NON_WORKER_ROLES = (

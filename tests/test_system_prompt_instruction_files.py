@@ -112,6 +112,7 @@ class TestInstructionFilesPerRole:
             SystemPromptType.Supervisor,
             SystemPromptType.SwarmLeader,
             SystemPromptType.TrivialSubAgent,
+            SystemPromptType.Student,
         ],
     )
     def test_roles_that_use_agent_md_also_get_claude_md(self, tmp_path: Path, role: SystemPromptType):

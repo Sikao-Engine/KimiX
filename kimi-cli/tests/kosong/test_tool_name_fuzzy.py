@@ -327,6 +327,55 @@ def test_normalized_redirects_no_self_mappings():
         )
 
 
+class TestSupervisorAskRedirects:
+    """The supervisor-workflow ``ask`` tool gets explicit aliases only.
+
+    ``ask`` is a canonical tool name, so it must never need a redirect itself;
+    ``AskSupervisor``/``QuerySupervisor`` exist so a hallucinated spelling still
+    reaches it. The unrelated ``Ask`` -> ``AskUserQuestion`` redirect must stay
+    exactly as it was: a session without ``ask`` relies on it.
+    """
+
+    VALID = ["ask", "AskUserQuestion", "read"]
+
+    def test_supervisor_aliases_resolve_to_canonical_ask(self):
+        from kosong.tooling import _TOOL_NAME_REDIRECTS_NORMALIZED, TOOL_NAME_REDIRECTS
+
+        for alias in ("AskSupervisor", "QuerySupervisor", "SupervisorQuestion"):
+            assert TOOL_NAME_REDIRECTS[alias] == "ask"
+            resolution = resolve_tool_name(
+                alias, self.VALID, redirects=_TOOL_NAME_REDIRECTS_NORMALIZED
+            )
+            assert resolution.name == "ask", alias
+            assert resolution.corrected is True
+
+    def test_canonical_ask_resolves_to_itself(self):
+        from kosong.tooling import _TOOL_NAME_REDIRECTS_NORMALIZED
+
+        resolution = resolve_tool_name(
+            "ask", self.VALID, redirects=_TOOL_NAME_REDIRECTS_NORMALIZED
+        )
+        assert resolution.name == "ask"
+        assert resolution.corrected is False
+
+    def test_plain_ask_still_redirects_to_ask_user_question(self):
+        from kosong.tooling import _TOOL_NAME_REDIRECTS_NORMALIZED, TOOL_NAME_REDIRECTS
+
+        assert TOOL_NAME_REDIRECTS["Ask"] == "AskUserQuestion"
+        # "Ask" is not an exact match of any model-facing name above, so the
+        # existing redirect decides it.
+        resolution = resolve_tool_name(
+            "Ask", self.VALID, redirects=_TOOL_NAME_REDIRECTS_NORMALIZED
+        )
+        assert resolution.name == "AskUserQuestion"
+        # In a session without `ask`, an exact "ask" still resolves through the
+        # legacy normalized redirect to the user-question tool.
+        only_user_question = resolve_tool_name(
+            "ask", ["AskUserQuestion", "read"], redirects=_TOOL_NAME_REDIRECTS_NORMALIZED
+        )
+        assert only_user_question.name == "AskUserQuestion"
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # _score_argument_fit tests
 # ══════════════════════════════════════════════════════════════════════════════

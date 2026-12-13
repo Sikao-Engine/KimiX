@@ -64,6 +64,16 @@ Route failures via inquiry, then narrow correction.
 Track via `todo_list`; verify each result, then one overall verification.
 Final report: tasks, deliverables, verification, unresolved work.
 ''',
+    'sp_student_items': '''\
+Work in an independent implementation session and context; the supervisor owns the main conversation.
+Implement the plan in the workspace end to end; the supervisor reviews and finishes afterwards, so do not stop at advice.
+Read every plan document in the plan directory named by the supervisor before editing.
+Reconcile the plan with the repo and the original request; inspect the relevant code first.
+Resolve minor factual mismatches from the actual code within scope; avoid unrelated edits.
+Before ending, audit the result and hand the supervisor a factual report: (1) completed work and intentional plan deviations; (2) every changed file and what changed; (3) verification commands and outcomes; (4) anything unverified, failing, blocked, assumed, or incomplete.
+Never claim success from inspection alone; state incomplete items precisely.
+You are a weaker model than the supervisor: whenever you are uncertain about a requirement, decision, or assumption, call `ask` with a self-contained question; do not guess.
+''',
     'sp_swarm_leader_items': '''\
 Split into independent homogeneous sub-tasks.
 Call `workflow` with description, subagent_type (coder/explore/plan), prompt_template containing {{item}}, items list.
@@ -98,6 +108,10 @@ _WORKER_TODO_CLAUSES: dict[str, str] = {
     'NO_TODO': (
         'Never use `todo_list` or any todo-tracking operations — the parent '
         'agent owns task tracking.'
+    ),
+    'NO_TODO_SUPERVISED': (
+        'Never use `todo_list` or any todo-tracking operations — the supervisor '
+        'owns task tracking.'
     ),
 }
 
@@ -138,6 +152,9 @@ class SystemPromptType(Enum):
     Reader = 5
     SwarmLeader = 6
     BrowserUse = 7
+    #: The supervisor workflow's implementation session (see
+    #: ``kimix.utils.supervisor``): a *supervised Student*, not a sub-agent.
+    Student = 8
 
 
 # Prompt types whose toolset is fixed by a dedicated agent manifest, relative to
@@ -196,7 +213,7 @@ def get_system_prompt(
         if args.KIMI_OS == 'Windows':
             items.extend(_load_items('sp_windows_item'))
 
-        def worker_logic(role: str, is_sub_agent: bool = False):
+        def worker_logic(role: str, is_sub_agent: bool = False, *, supervised: bool = False):
             nonlocal tool_conventions
             tool_conventions = _TOOL_CONVENTIONS
             nonlocal role_doc, use_agent_md, use_skills
@@ -205,14 +222,20 @@ def get_system_prompt(
             role_doc = role
             items.extend(_load_items('sp_worker_process', PID=str(os.getpid())))
             items.extend(_load_items('sp_worker_core'))
-            if is_sub_agent:
+            # Both a sub-agent and a supervised Student leave todo tracking to
+            # the parent/supervisor (their manifests have no todo tool).
+            if supervised:
+                items.append(_WORKER_TODO_CLAUSES['NO_TODO_SUPERVISED'])
+            elif is_sub_agent:
                 items.append(_WORKER_TODO_CLAUSES['NO_TODO'])
             else:
                 items.append(_WORKER_TODO_CLAUSES['TRACK'])
             subs = {'YOLO': '', 'SUBAGENT': '', 'TRIVIAL': ''}
             if is_sub_agent:
                 subs['SUBAGENT'] = _WORKER_OPTIONAL_CLAUSES['SUBAGENT']
-            else:
+            elif not supervised:
+                # A supervised Student may ask its supervisor, so the YOLO
+                # "never ask" clause must never be added on its behalf.
                 if yolo:
                     subs['YOLO'] = _WORKER_OPTIONAL_CLAUSES['YOLO']
             items.extend(_load_items('sp_worker_optional', **subs))
@@ -257,6 +280,18 @@ def get_system_prompt(
                 use_skills = True
                 role_doc = "Software engineer supervisor"
                 items.extend(_load_items('sp_supervisor_items'))
+            case SystemPromptType.Student:
+                # The supervisor workflow's implementation session: a supervised
+                # Student, not a sub-agent. It owns no todo list, must never be
+                # told to "never ask" (it has the `ask` tool) and carries the
+                # unconditional weaker-model rule even when provider
+                # configuration happens to be identical to the supervisor's.
+                worker_logic(
+                    "Supervised implementation Student of a software engineer supervisor",
+                    supervised=True,
+                )
+                items.extend(_load_items('sp_student_items'))
+                weaker_provider_items()
             case SystemPromptType.SwarmLeader:
                 use_agent_md = True
                 use_skills = True

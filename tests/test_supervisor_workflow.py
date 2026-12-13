@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import gc
+import threading
+import time
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +19,35 @@ import kimix.utils.session as session_utils
 from kimix.ui.printing import MessageType
 from kimix.utils import _globals, supervisor
 from kimix.utils.system_prompt import SystemPromptType
+
+
+class _EventLog:
+    """Thread-safe ordered event recorder.
+
+    Compaction deliberately runs on the supervisor bridge's worker thread, so
+    the ordering asserts in these tests must never touch a bare list from two
+    threads.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.events: list[str] = []
+
+    def add(self, event: str) -> None:
+        with self._lock:
+            self.events.append(event)
+
+    def index(self, event: str) -> int:
+        with self._lock:
+            return self.events.index(event)
+
+    def count(self, event: str) -> int:
+        with self._lock:
+            return self.events.count(event)
+
+    def clear(self) -> None:
+        with self._lock:
+            self.events.clear()
 
 
 @pytest.fixture
@@ -37,7 +69,7 @@ def _install_common_mocks(
     monkeypatch.setattr(
         supervisor,
         "_create_implementation_session",
-        lambda _default, _state, _work_dir: worker,
+        lambda _default, _state, _work_dir, _bridge: worker,
     )
     destroyed: list[str] = []
     monkeypatch.setattr(
@@ -60,18 +92,22 @@ def test_supervisor_runs_all_stages_and_cleans_up(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, default_session: Any, worker_session: Any
 ) -> None:
     _install_common_mocks(monkeypatch, default_session, worker_session)
-    events: list[str] = []
+    log = _EventLog()
+    compact_started = threading.Event()
     monkeypatch.setattr(
         supervisor,
         "_destroy_implementation_session",
-        lambda _session, _work_dir, _session_id: events.append("destroy"),
+        lambda _session, _work_dir, _session_id: log.add("destroy"),
     )
     prompts: dict[str, str] = {}
 
     def fake_prompt(prompt_str: str, session: Any, **kwargs: Any) -> None:
         assert kwargs["ensure_todo_finished"] is False
         if session is worker_session:
-            events.append("implement")
+            # The compaction was submitted before the implementation step and
+            # is really running on another thread by the time it starts.
+            assert compact_started.wait(5), "background compaction never started"
+            log.add("implement")
             prompts["implement"] = prompt_str
             assert kwargs["info_print"] is False
             assert kwargs["merge_wire_messages"] is True
@@ -79,25 +115,35 @@ def test_supervisor_runs_all_stages_and_cleans_up(
             kwargs["output_function"]("private reasoning", MessageType.Thinking)
             return
         if "planning specialist" in prompt_str:
-            events.append("plan")
+            log.add("plan")
             prompts["plan"] = prompt_str
             assert "do not alter source code" in prompt_str
             assert "implement a feature" in prompt_str
             _write_plan(tmp_path)
             return
-        events.append("review")
+        log.add("review")
         prompts["review"] = prompt_str
 
+    def fake_compact(_session: Any) -> None:
+        compact_started.set()
+        log.add("compact")
+
     monkeypatch.setattr(utils, "prompt", fake_prompt)
-    monkeypatch.setattr(
-        session_utils, "compact_context", lambda session: events.append("compact")
-    )
+    monkeypatch.setattr(session_utils, "compact_context", fake_compact)
 
     supervisor.run_supervisor("task", "implement a feature", work_dir=tmp_path)
 
-    assert events == ["plan", "implement", "destroy", "compact", "review"]
+    assert log.events[0] == "plan"
+    assert log.index("plan") < log.index("implement") < log.index("review")
+    assert log.index("implement") < log.index("destroy")
+    assert log.index("compact") < log.index("review")
     assert "implementation-plan.md" not in prompts["implement"]
     assert str((tmp_path / ".kimix_cache" / "spvs_task" / "plan").resolve()) in prompts["implement"]
+    # The generic implementation role and handoff moved into the Student system
+    # prompt; the turn prompt keeps only dynamic plan/request material.
+    assert "implementation subagent" not in prompts["implement"]
+    assert "Completed work and intentional plan deviations" not in prompts["implement"]
+    assert "<user_request>\nimplement a feature\n</user_request>" in prompts["implement"]
     review = prompts["review"]
     plan_path = str((tmp_path / ".kimix_cache" / "spvs_task" / "plan").resolve())
     assert "<user_request>\nimplement a feature\n</user_request>" in review
@@ -117,25 +163,25 @@ def test_plan_artifact_is_salvaged_after_prompt_failure(
 ) -> None:
     _install_common_mocks(monkeypatch, default_session, worker_session)
     first_attempt = True
-    events: list[str] = []
+    log = _EventLog()
 
     def fake_prompt(prompt_str: str, session: Any, **kwargs: Any) -> None:
         nonlocal first_attempt
         if session is worker_session:
-            events.append("implement")
+            log.add("implement")
             kwargs["output_function"]("Implementation complete.", MessageType.Text)
         elif "planning specialist" in prompt_str:
-            events.append("plan")
+            log.add("plan")
             _write_plan(tmp_path, "recover")
             if first_attempt:
                 first_attempt = False
                 raise ConnectionError("planner disconnected after writing")
         else:
-            events.append("review")
+            log.add("review")
 
     monkeypatch.setattr(utils, "prompt", fake_prompt)
     monkeypatch.setattr(
-        session_utils, "compact_context", lambda _session: events.append("compact")
+        session_utils, "compact_context", lambda _session: log.add("compact")
     )
     directory = supervisor.supervisor_workflow_dir("recover", tmp_path)
 
@@ -147,12 +193,17 @@ def test_plan_artifact_is_salvaged_after_prompt_failure(
     assert state.plan_attempts == 1
     assert "planner disconnected" in (state.last_error or "")
     assert directory.exists()
+    # A failed planning attempt never starts the implementation-stage compaction.
+    assert "compact" not in log.events
 
-    events.clear()
+    log.clear()
     supervisor.run_supervisor("recover", work_dir=tmp_path)
 
     # The durable plan is sufficient; a second planner turn is unnecessary.
-    assert events == ["implement", "compact", "review"]
+    assert "plan" not in log.events
+    assert log.count("review") == 1
+    assert log.index("implement") < log.index("review")
+    assert log.index("compact") < log.index("review")
     assert not directory.exists()
 
 
@@ -190,7 +241,10 @@ def test_implementation_failure_preserves_partial_report_and_retries(
     assert state.stage == "implement"
     assert state.implementation_attempts == 1
     assert destroyed == ["spvs_worker_implementation"]
-    assert not compactions
+    # The background compaction overlapped the failed attempt and finished
+    # successfully, so the workflow records it and a retry need not compact.
+    assert compactions == [default_session]
+    assert state.review_compacted is True
     assert "Partial implementation report." in (directory / "implementation.md").read_text(
         encoding="utf-8"
     )
@@ -202,6 +256,7 @@ def test_implementation_failure_preserves_partial_report_and_retries(
     assert len(review_prompts) == 1
     assert "Partial implementation report." in review_prompts[0]
     assert "Final implementation report." in review_prompts[0]
+    # No second compaction: the first attempt's background compaction counted.
     assert compactions == [default_session]
     assert destroyed == ["spvs_worker_implementation", "spvs_worker_implementation"]
     assert not directory.exists()
@@ -213,18 +268,18 @@ def test_review_retry_skips_completed_compaction(
     _install_common_mocks(monkeypatch, default_session, worker_session)
     fail_review = True
     review_prompts: list[str] = []
-    events: list[str] = []
+    log = _EventLog()
 
     def fake_prompt(prompt_str: str, session: Any, **kwargs: Any) -> None:
         nonlocal fail_review
         if session is worker_session:
-            events.append("implement")
+            log.add("implement")
             kwargs["output_function"]("Claims tests passed.", MessageType.Text)
         elif "planning specialist" in prompt_str:
-            events.append("plan")
+            log.add("plan")
             _write_plan(tmp_path, "review")
         else:
-            events.append("review")
+            log.add("review")
             review_prompts.append(prompt_str)
             if fail_review:
                 fail_review = False
@@ -232,7 +287,7 @@ def test_review_retry_skips_completed_compaction(
 
     monkeypatch.setattr(utils, "prompt", fake_prompt)
     monkeypatch.setattr(
-        session_utils, "compact_context", lambda _session: events.append("compact")
+        session_utils, "compact_context", lambda _session: log.add("compact")
     )
     directory = supervisor.supervisor_workflow_dir("review", tmp_path)
 
@@ -243,12 +298,16 @@ def test_review_retry_skips_completed_compaction(
     assert state.stage == "review"
     assert state.review_compacted is True
     assert state.review_attempts == 1
-    assert events == ["plan", "implement", "compact", "review"]
+    assert log.events[0] == "plan"
+    assert log.index("implement") < log.index("review")
+    assert log.index("compact") < log.index("review")
 
-    events.clear()
+    log.clear()
     supervisor.run_supervisor("review", work_dir=tmp_path)
 
-    assert events == ["review"]
+    # The retry goes straight to review: no second implementation, no second
+    # compaction.
+    assert log.events == ["review"]
     assert len(review_prompts) == 2
     assert "previous review attempt" in review_prompts[1]
     assert "Claims tests passed." in review_prompts[1]
@@ -299,6 +358,7 @@ def test_implementation_session_matches_subagent_configuration(
     child_config: dict[str, Any] = {}
     child = SimpleNamespace(get_custom_config=lambda: child_config)
     sub_provider = {"type": "sub", "model": "sub-model"}
+    bridge = object()
 
     def fake_create_session(**kwargs: Any) -> Any:
         captured.update(kwargs)
@@ -309,16 +369,20 @@ def test_implementation_session_matches_subagent_configuration(
     monkeypatch.setattr("kimix.utils.config.sub_provider_differs", lambda role, main: True)
     state = supervisor.SupervisorState(name="config", requirement="task")
 
-    result = supervisor._create_implementation_session(default_session, state, tmp_path)
+    result = supervisor._create_implementation_session(default_session, state, tmp_path, bridge)
 
     assert result is child
     assert captured["session_id"] == "spvs_config_implementation"
     assert captured["agent_file"] == base._default_agent_file_dir / "agent_subagent.json"
-    assert captured["agent_type"] is SystemPromptType.TrivialSubAgent
+    # The second step is a supervised Student, not a generic sub-agent.
+    assert captured["agent_type"] is SystemPromptType.Student
     assert captured["provider_dict"] is sub_provider
     assert captured["resume"] is True
     assert captured["anonymous"] is False
     assert captured["weaker_provider"] is True
+    # The bridge must exist while the toolset is built, otherwise `ask` is
+    # skipped for this session forever.
+    assert captured["custom_data"] == {"supervisor_ask_bridge": bridge}
     assert child_config["is_sub_agent"] is True
 
 
@@ -442,6 +506,7 @@ def test_failed_workflow_removes_worker_session_but_keeps_resume_state(
         _write_plan(tmp_path, "failing")
 
     monkeypatch.setattr(utils, "prompt", fake_prompt)
+    monkeypatch.setattr(session_utils, "compact_context", lambda _session: None)
     directory = supervisor.supervisor_workflow_dir("failing", tmp_path)
 
     with pytest.raises(TimeoutError, match="worker timed out"):
@@ -489,31 +554,31 @@ def test_review_compaction_depends_on_main_session_usage(
 ) -> None:
     main_session = _session_with_usage(usage)
     _install_common_mocks(monkeypatch, main_session, worker_session)
-    events: list[str] = []
+    log = _EventLog()
 
     def fake_prompt(prompt_str: str, session: Any, **kwargs: Any) -> None:
         if session is worker_session:
-            events.append("implement")
+            log.add("implement")
             kwargs["output_function"]("Done.", MessageType.Text)
         elif "planning specialist" in prompt_str:
-            events.append("plan")
+            log.add("plan")
             _write_plan(tmp_path, "usage")
         else:
-            events.append("review")
+            log.add("review")
 
     monkeypatch.setattr(utils, "prompt", fake_prompt)
     monkeypatch.setattr(
-        session_utils, "compact_context", lambda _session: events.append("compact")
+        session_utils, "compact_context", lambda _session: log.add("compact")
     )
 
     supervisor.run_supervisor("usage", "implement the request", work_dir=tmp_path)
 
-    expected = ["plan", "implement", "compact", "review"] if compacted else [
-        "plan",
-        "implement",
-        "review",
-    ]
-    assert events == expected
+    assert log.events[0] == "plan"
+    assert log.index("implement") < log.index("review")
+    if compacted:
+        assert log.index("compact") < log.index("review")
+    else:
+        assert "compact" not in log.events
 
 
 @pytest.mark.parametrize(
@@ -588,3 +653,289 @@ def test_worker_directory_removal_ignores_an_empty_session_id(tmp_path: Path) ->
     supervisor._remove_worker_directory(tmp_path, "")
 
     assert (cache / "keep.json").exists()
+# ---------------------------------------------------------------------------
+# Background compaction: overlap, failure, and cleanup
+# ---------------------------------------------------------------------------
+
+
+def test_background_compaction_overlaps_implementation_on_a_worker_thread(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, default_session: Any, worker_session: Any
+) -> None:
+    """The review compaction runs concurrently with the implementation step.
+
+    The implementation turn blocks until the compaction has really started on
+    another thread, then keeps it blocked until its own turn is underway. The
+    exact event order is enforced with two events, not by timing luck.
+    """
+    _install_common_mocks(monkeypatch, default_session, worker_session)
+    log = _EventLog()
+    compact_started = threading.Event()
+    release_compaction = threading.Event()
+    compact_threads: list[int] = []
+    implement_threads: list[int] = []
+
+    def fake_compact(_session: Any) -> None:
+        compact_threads.append(threading.get_ident())
+        log.add("compact-start")
+        compact_started.set()
+        assert release_compaction.wait(5), "implementation never released compaction"
+        log.add("compact-end")
+
+    def fake_prompt(prompt_str: str, session: Any, **kwargs: Any) -> None:
+        if session is worker_session:
+            implement_threads.append(threading.get_ident())
+            assert compact_started.wait(5), "compaction did not start before implementation"
+            log.add("implement")
+            # Still blocked: both steps really overlap.
+            assert not release_compaction.is_set()
+            release_compaction.set()
+            kwargs["output_function"]("Done.", MessageType.Text)
+        elif "planning specialist" in prompt_str:
+            log.add("plan")
+            _write_plan(tmp_path, "overlap")
+        else:
+            assert release_compaction.is_set(), "review started before compaction finished"
+            log.add("review")
+
+    monkeypatch.setattr(utils, "prompt", fake_prompt)
+    monkeypatch.setattr(session_utils, "compact_context", fake_compact)
+
+    supervisor.run_supervisor("overlap", "implement the request", work_dir=tmp_path)
+
+    assert compact_threads and compact_threads[0] != threading.get_ident()
+    assert implement_threads == [threading.get_ident()]
+    assert log.events == ["plan", "compact-start", "implement", "compact-end", "review"]
+
+
+def test_background_compaction_failure_blocks_review_and_resumes_in_foreground(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, default_session: Any, worker_session: Any
+) -> None:
+    _install_common_mocks(monkeypatch, default_session, worker_session)
+    log = _EventLog()
+    fail_compaction = True
+    review_prompts: list[str] = []
+
+    def fake_compact(_session: Any) -> None:
+        log.add("compact")
+        if fail_compaction:
+            raise ConnectionError("compaction provider unavailable")
+
+    def fake_prompt(prompt_str: str, session: Any, **kwargs: Any) -> None:
+        if session is worker_session:
+            log.add("implement")
+            kwargs["output_function"]("Done.", MessageType.Text)
+        elif "planning specialist" in prompt_str:
+            log.add("plan")
+            _write_plan(tmp_path, "compact-fail")
+        else:
+            log.add("review")
+            review_prompts.append(prompt_str)
+
+    monkeypatch.setattr(utils, "prompt", fake_prompt)
+    monkeypatch.setattr(session_utils, "compact_context", fake_compact)
+    directory = supervisor.supervisor_workflow_dir("compact-fail", tmp_path)
+
+    with pytest.raises(ConnectionError, match="compaction provider unavailable"):
+        supervisor.run_supervisor("compact-fail", "implement the request", work_dir=tmp_path)
+
+    state = supervisor.SupervisorState.load(directory, expected_name="compact-fail")
+    # The implementation finished, so the durable stage advanced; review must
+    # not run until compaction has succeeded.
+    assert state.stage == "review"
+    assert state.review_compacted is False
+    assert "implement" in log.events
+    assert "review" not in log.events
+
+    fail_compaction = False
+    log.clear()
+    supervisor.run_supervisor("compact-fail", work_dir=tmp_path)
+
+    assert log.events == ["compact", "review"]
+    assert len(review_prompts) == 1
+    assert not directory.exists()
+
+
+def test_implementation_failure_drains_compaction_and_preserves_primary_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, default_session: Any, worker_session: Any
+) -> None:
+    _install_common_mocks(monkeypatch, default_session, worker_session)
+    log = _EventLog()
+    compact_started = threading.Event()
+    release_compaction = threading.Event()
+    compact_threads: list[int] = []
+
+    def fake_compact(_session: Any) -> None:
+        compact_threads.append(threading.get_ident())
+        log.add("compact-start")
+        compact_started.set()
+        assert release_compaction.wait(5)
+        log.add("compact-end")
+        raise RuntimeError("compaction exploded")
+
+    def fake_prompt(prompt_str: str, session: Any, **kwargs: Any) -> None:
+        if session is worker_session:
+            assert compact_started.wait(5)
+            log.add("implement")
+            release_compaction.set()
+            raise TimeoutError("worker timed out")
+        elif "planning specialist" in prompt_str:
+            log.add("plan")
+            _write_plan(tmp_path, "drain")
+        else:
+            log.add("review")
+
+    monkeypatch.setattr(utils, "prompt", fake_prompt)
+    monkeypatch.setattr(session_utils, "compact_context", fake_compact)
+    directory = supervisor.supervisor_workflow_dir("drain", tmp_path)
+
+    with pytest.raises(TimeoutError, match="worker timed out"):
+        supervisor.run_supervisor("drain", "implement the request", work_dir=tmp_path)
+
+    # The background operation was drained before the workflow returned and the
+    # implementation error stayed primary (no review, no orphaned promise).
+    assert log.events == ["plan", "compact-start", "implement", "compact-end"]
+    assert compact_threads and compact_threads[0] != threading.get_ident()
+    state = supervisor.SupervisorState.load(directory, expected_name="drain")
+    assert state.stage == "implement"
+    assert state.review_compacted is False
+    assert "worker timed out" in (state.last_error or "")
+    assert directory.exists()
+
+
+def test_student_ask_tool_reaches_the_supervisor_while_compaction_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, default_session: Any, worker_session: Any
+) -> None:
+    """A Student `ask` call is queued behind compaction and returns its text."""
+    from kimi_cli.tools.ask import Ask, AskParams
+
+    _install_common_mocks(monkeypatch, default_session, worker_session)
+    log = _EventLog()
+    compact_started = threading.Event()
+    release_compaction = threading.Event()
+    thread_ids: dict[str, int] = {}
+    answers: list[str] = []
+    question = "Which module owns the workflow state machine?"
+    bridge_holder: dict[str, Any] = {}
+
+    def capture_create(_default: Any, _state: Any, _work_dir: Any, bridge: Any) -> Any:
+        bridge_holder["bridge"] = bridge
+        return worker_session
+
+    monkeypatch.setattr(supervisor, "_create_implementation_session", capture_create)
+
+    def fake_compact(_session: Any) -> None:
+        thread_ids["compact"] = threading.get_ident()
+        log.add("compact-start")
+        compact_started.set()
+        assert release_compaction.wait(5)
+        log.add("compact-end")
+
+    def fake_prompt(prompt_str: str, session: Any, **kwargs: Any) -> None:
+        if session is worker_session:
+            assert compact_started.wait(5)
+            log.add("implement")
+            assert not release_compaction.is_set()
+            bridge = bridge_holder["bridge"]
+            tool = Ask(
+                SimpleNamespace(custom_data={"supervisor_ask_bridge": bridge})
+            )
+
+            def release_when_queued() -> None:
+                """Release compaction once the question is really queued."""
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if len(bridge._futures) >= 2:  # compaction + question
+                        release_compaction.set()
+                        return
+                    time.sleep(0.01)
+                release_compaction.set()
+
+            watcher = threading.Thread(target=release_when_queued, daemon=True)
+            watcher.start()
+            result = asyncio.run(
+                asyncio.wait_for(tool(AskParams(prompt=question)), timeout=10)
+            )
+            watcher.join(timeout=5)
+            assert not result.is_error
+            answers.append(result.output)
+            kwargs["output_function"]("Done.", MessageType.Text)
+        elif "planning specialist" in prompt_str:
+            log.add("plan")
+            _write_plan(tmp_path, "ask")
+        elif prompt_str == question:
+            thread_ids["answer"] = threading.get_ident()
+            log.add("answer")
+            assert session is default_session
+            assert kwargs["ensure_todo_finished"] is False
+            assert kwargs["info_print"] is False
+            assert kwargs["merge_wire_messages"] is True
+            kwargs["output_function"]("`kimix/utils/supervisor.py`", MessageType.Text)
+            kwargs["output_function"]("hidden reasoning", MessageType.Thinking)
+        else:
+            assert answers == ["`kimix/utils/supervisor.py`"]
+            log.add("review")
+
+    monkeypatch.setattr(utils, "prompt", fake_prompt)
+    monkeypatch.setattr(session_utils, "compact_context", fake_compact)
+    directory = supervisor.supervisor_workflow_dir("ask", tmp_path)
+
+    supervisor.run_supervisor("ask", "implement the request", work_dir=tmp_path)
+
+    # The question waited behind the blocked compaction on the same single
+    # worker thread, and only the assistant text (never reasoning) came back.
+    assert answers == ["`kimix/utils/supervisor.py`"]
+    assert thread_ids["compact"] == thread_ids["answer"] != threading.get_ident()
+    assert log.events == [
+        "plan",
+        "compact-start",
+        "implement",
+        "compact-end",
+        "answer",
+        "review",
+    ]
+    assert not directory.exists()
+
+
+def test_real_student_session_exposes_ask_only_with_a_bridge(tmp_path: Path) -> None:
+    """End-to-end visibility: the real loader, the real manifest, the real gate.
+
+    Two throw-away sessions are created from the shared ``agent_subagent.json``
+    manifest with an offline provider; only the one whose creation-time
+    ``custom_data`` carries the workflow bridge gets the ``ask`` tool.
+    """
+    from kaos.path import KaosPath
+    from kimi_cli.tools.ask import SupervisorAskBridge
+
+    provider = {
+        "model": "test-model",
+        "max_context_size": 131072,
+        "capabilities": [],
+        "url": "http://127.0.0.1",
+        "type": "openai_legacy",
+        "api_key": "test-key",
+    }
+
+    def _create(session_id: str, bridge: Any) -> Any:
+        return utils.create_session(
+            session_id=session_id,
+            work_dir=KaosPath(str(tmp_path)),
+            agent_file=base._default_agent_file_dir / "agent_subagent.json",
+            agent_type=SystemPromptType.Student,
+            provider_dict=dict(provider),
+            resume=False,
+            custom_data={"supervisor_ask_bridge": bridge},
+        )
+
+    plain = _create("spvs_visibility_plain", None)
+    try:
+        assert plain._cli.soul.agent.toolset.find("ask") is None
+    finally:
+        utils.close_session(plain)
+
+    bridge = SupervisorAskBridge(SimpleNamespace(name="supervisor"))
+    session = _create("spvs_visibility_bridge", bridge)
+    try:
+        assert session._cli.soul.agent.toolset.find("ask") is not None
+    finally:
+        utils.close_session(session)
+        bridge.close()

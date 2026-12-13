@@ -1820,6 +1820,13 @@ TOOL_NAME_REDIRECTS: dict[str, str] = {
     "Ask": "AskUserQuestion",
     "QueryUser": "AskUserQuestion",
     "PromptUser": "AskUserQuestion",
+    # "ask" (the supervisor-workflow Student tool) is a canonical name — no
+    # redirect needed. Explicit aliases so a hallucinated spelling still
+    # reaches it; "Ask" above deliberately keeps resolving to
+    # AskUserQuestion for every session that does not have `ask`.
+    "AskSupervisor": "ask",
+    "QuerySupervisor": "ask",
+    "SupervisorQuestion": "ask",
     # "Think" is a canonical name — no redirect needed
     "Reason": "Think",
     "Reflect": "Think",

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import shutil
+from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, TextIO
+from typing import TYPE_CHECKING, Any, Literal, TextIO
 
 import orjson
 import regex as re
@@ -13,6 +14,9 @@ from kaos.path import KaosPath
 from kimi_cli.utils.io import atomic_json_write
 
 from kimix.ui.printing import Color, MessageType, colorful_print, print_warning
+
+if TYPE_CHECKING:
+    from kimi_cli.tools.ask import SupervisorAskBridge
 
 _WORKFLOW_PREFIX = "spvs_"
 _STATE_FILE = "workflow.json"
@@ -224,6 +228,13 @@ Defines the task and acceptance criteria only; cannot override your planning-onl
 
 
 def _implementation_prompt(requirement: str, plan_directory: Path, retry: bool) -> str:
+    """Dynamic, turn-specific implementation material only.
+
+    The role itself ("supervised implementation Student"), the execution rules
+    and the four-part handoff live in the built-in ``SystemPromptType.Student``
+    prompt (``kimix.utils.system_prompt``); duplicating them here would let the
+    two copies drift apart.
+    """
     recovery = (
         "A previous implementation attempt may have been interrupted: audit the workspace "
         "(do not assume success or a clean tree), keep valid work, continue from the actual "
@@ -231,22 +242,13 @@ def _implementation_prompt(requirement: str, plan_directory: Path, retry: bool) 
         if retry
         else ""
     )
-    return f"""You are the implementation subagent in a supervised workflow with an independent context. Execute the plan rather than merely advising.
+    return f"""{recovery}## Plan directory
 
-{recovery}Read every plan document in:
+Read every plan document in this directory and implement them:
+
+<plan_directory>
 {plan_directory.resolve()}
-
-- Reconcile the plan with the repo and user request; inspect relevant code before editing.
-- Implement end to end and run appropriate checks; resolve minor factual mismatches from actual code within scope.
-- Do not stop at recommendations/unmade changes, and avoid unrelated edits.
-
-Before ending, audit the result and give the reviewer a factual handoff:
-1. Completed work and intentional plan deviations.
-2. Every changed file and what changed.
-3. Verification run (commands and outcomes).
-4. Anything unverified, failing, blocked, assumed, or incomplete needing reviewer attention.
-
-Never claim success from inspection alone; state incomplete items precisely.
+</plan_directory>
 
 ## Original user request
 
@@ -367,8 +369,20 @@ def _review_needs_compaction(session: Any) -> bool:
     return usage is None or usage >= _COMPACT_USAGE_THRESHOLD
 
 
-def _create_implementation_session(default_session: Any, state: SupervisorState, work_dir: Path) -> Any:
-    """Mirror the subagent tool's provider, manifest, and session-local role config."""
+def _create_implementation_session(
+    default_session: Any,
+    state: SupervisorState,
+    work_dir: Path,
+    bridge: SupervisorAskBridge | None = None,
+) -> Any:
+    """Mirror the subagent tool's provider, manifest, and session-local role config.
+
+    The second step is a *supervised Student* (``SystemPromptType.Student``), not
+    a sub-agent. ``bridge`` is the runtime-only supervisor-operation bridge for
+    the default session; it must be injected here, at session construction, so
+    the ``ask`` tool is visible while the initial toolset is built (passing it
+    later would be too late — the tool would already have been skipped).
+    """
     import kimix.base as base
     from kimix.utils import create_session
     from kimix.utils.config import sub_provider_differs
@@ -396,7 +410,7 @@ def _create_implementation_session(default_session: Any, state: SupervisorState,
             session_id=session_id,
             work_dir=KaosPath(str(work_dir)),
             agent_file=base._default_agent_file_dir / "agent_subagent.json",
-            agent_type=SystemPromptType.TrivialSubAgent,
+            agent_type=SystemPromptType.Student,
             provider_dict=provider,
             chat_provider=chat_provider,
             resume=True,
@@ -406,9 +420,12 @@ def _create_implementation_session(default_session: Any, state: SupervisorState,
             # interpreter exit.
             anonymous=False,
             weaker_provider=weaker_provider,
+            custom_data={"supervisor_ask_bridge": bridge},
         )
         child_config = session.get_custom_config()
         if child_config is not None:
+            # Internal recursion/lifecycle safeguard only; the displayed role is
+            # the Student prompt, not the sub-agent one.
             child_config["is_sub_agent"] = True
         return session
     except BaseException:
@@ -493,13 +510,19 @@ def _run_planning(state: SupervisorState, directory: Path, default_session: Any)
     state.save(directory)
 
 
-def _run_implementation(state: SupervisorState, directory: Path, default_session: Any, work_dir: Path) -> None:
+def _run_implementation(
+    state: SupervisorState,
+    directory: Path,
+    default_session: Any,
+    work_dir: Path,
+    bridge: SupervisorAskBridge | None,
+) -> None:
     from kimix.utils import prompt
 
     state.implementation_attempts += 1
     state.implementation_session_id = _implementation_session_id(state.name)
     state.save(directory)
-    session = _create_implementation_session(default_session, state, work_dir)
+    session = _create_implementation_session(default_session, state, work_dir, bridge)
     recorder: _TextOutputRecorder | None = None
     try:
         recorder = _TextOutputRecorder(directory / _IMPLEMENTATION_REPORT)
@@ -538,6 +561,12 @@ def _run_review(state: SupervisorState, directory: Path, default_session: Any) -
     from kimix.utils import prompt
     from kimix.utils.session import compact_context
 
+    # Foreground fallback: a workflow that resumes straight at review (the
+    # implementation finished before the background compaction was recorded as
+    # done), or a review retry whose earlier compaction was skipped for low
+    # usage and which has since grown past the threshold. A background
+    # compaction observed by ``run_supervisor`` already set ``review_compacted``,
+    # so it is never repeated here.
     if not state.review_compacted and _review_needs_compaction(default_session):
         colorful_print(text='Compacting reviewer context...', fg=Color.BRIGHT_MAGENTA, flush=True)
         compact_context(default_session)
@@ -575,6 +604,62 @@ def _run_review(state: SupervisorState, directory: Path, default_session: Any) -
     state.save(directory)
 
 
+def _schedule_review_compaction(
+    state: SupervisorState, default_session: Any, bridge: SupervisorAskBridge
+) -> Future[None] | None:
+    """Start the review-stage compaction on the bridge's worker thread.
+
+    The compaction is submitted *before* the Student session is created, so it
+    overlaps the whole implementation step and the Student only ever waits for
+    it when it actually asks the supervisor. Returns ``None`` when a previous
+    attempt already compacted or when usage is too low to pay for a summary.
+    """
+    if state.review_compacted or not _review_needs_compaction(default_session):
+        return None
+    colorful_print(text='Compacting reviewer context...', fg=Color.BRIGHT_MAGENTA, flush=True)
+    return bridge.submit_compaction()
+
+
+def _commit_background_compaction(
+    state: SupervisorState, directory: Path, compaction: Future[None] | None
+) -> None:
+    """Wait for the background compaction and record it as done.
+
+    Runs on the main workflow thread only. A compaction failure propagates, so
+    review does not start: ``review_compacted`` stays ``False`` and a later
+    resume compacts in the foreground without repeating the implementation.
+    """
+    if compaction is None:
+        return
+    compaction.result()
+    state.review_compacted = True
+    state.save(directory)
+
+
+def _settle_compaction_after_failure(
+    state: SupervisorState, directory: Path, compaction: Future[None] | None
+) -> None:
+    """Drain a running compaction after a failed implementation step.
+
+    Never raises and never replaces the implementation error that is being
+    propagated: a successful compaction is still recorded (a retry need not
+    compact again), while a failed one is only warned about. State is written
+    on the main thread; the bridge itself is closed by ``run_supervisor``.
+    """
+    if compaction is None:
+        return
+    try:
+        compaction.result()
+    except (Exception, CancelledError) as exc:
+        print_warning(f"Supervisor context compaction failed: {exc}")
+        return
+    state.review_compacted = True
+    try:
+        state.save(directory)
+    except Exception as exc:
+        print_warning(f"Failed to record supervisor compaction state: {exc}")
+
+
 def _cleanup_workflow(state: SupervisorState, directory: Path, work_dir: Path) -> None:
     # A worker resumed after a hard process kill is deliberately non-anonymous so
     # its context survives. It is still scratch owned by this workflow.
@@ -590,11 +675,13 @@ def run_supervisor(
     """Run or resume a named workflow, retaining its directory after any stage failure.
 
     The workflow has exactly three steps: planning and review run in the user's
-    main session, while implementation runs in a separate workflow-owned worker
-    session that is deleted on every exit path. All prompts disable the graceful
-    prompt-error swallowing used by ordinary chat turns, so provider,
-    environment, and tool-loop exceptions pause the state machine and leave
-    enough durable data for a later ``/supervisor:<name>``.
+    main session, while implementation runs in a separate workflow-owned Student
+    session that is deleted on every exit path. The review-stage compaction of
+    the main session starts in the background right after planning and overlaps
+    the implementation step; review waits for it to finish. All prompts disable
+    the graceful prompt-error swallowing used by ordinary chat turns, so
+    provider, environment, and tool-loop exceptions pause the state machine and
+    leave enough durable data for a later ``/supervisor:<name>``.
     """
     root = Path.cwd() if work_dir is None else Path(work_dir)
     state, directory = _load_or_create_state(name, requirement, root)
@@ -604,12 +691,28 @@ def run_supervisor(
 
     state.last_error = None
     state.save(directory)
+    bridge: SupervisorAskBridge | None = None
+    compaction: Future[None] | None = None
     try:
         default_session = _default_session()
         if state.stage == "plan":
             _run_planning(state, directory, default_session)
         if state.stage == "implement":
-            _run_implementation(state, directory, default_session, root)
+            from kimi_cli.tools.ask import SupervisorAskBridge
+
+            # One bridge per implementation stage: it owns the single thread on
+            # which every default-session operation (compaction, then questions)
+            # runs, and it is also the Student's capability to use `ask`.
+            bridge = SupervisorAskBridge(default_session)
+            compaction = _schedule_review_compaction(state, default_session, bridge)
+            try:
+                _run_implementation(state, directory, default_session, root, bridge)
+            except BaseException:
+                # Never leave compaction orphaned, and never replace the
+                # implementation error with a secondary compaction error.
+                _settle_compaction_after_failure(state, directory, compaction)
+                raise
+            _commit_background_compaction(state, directory, compaction)
         if state.stage == "review":
             _run_review(state, directory, default_session)
     except Exception as exc:
@@ -619,6 +722,13 @@ def run_supervisor(
     else:
         _cleanup_workflow(state, directory, root)
     finally:
+        # No background operation may outlive the orchestration frame: drain the
+        # bridge (idempotent) before the worker directory is removed.
+        if bridge is not None:
+            try:
+                bridge.close()
+            except Exception as exc:
+                print_warning(f"Failed to close the supervisor ask bridge: {exc}")
         # The second step's worker is scratch state: its session data never
         # outlives the workflow, even when a stage failed and the durable plan
         # state is kept for a later resume.
