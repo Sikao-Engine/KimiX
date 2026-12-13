@@ -137,6 +137,13 @@ async def _create_session_async(
         work_dir = KaosPath('.')
     with startup_profile.span("_create_config"):
         cfg, provider_dict = _create_config(provider_dict)
+
+    # Background compaction may run on a dedicated provider (sub_providers role
+    # ``compaction``); registering is idempotent and never raises.
+    with startup_profile.span("register_compaction_provider"):
+        from kimix.utils.compaction_provider import register_compaction_provider
+
+        register_compaction_provider()
     session = None
     agent_file = _resolve_agent_file(agent_file, agent_type)
     skills_dirs = _ensure_skill_dirs(

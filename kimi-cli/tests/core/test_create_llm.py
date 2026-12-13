@@ -1022,3 +1022,196 @@ def test_create_llm_non_kimi_not_affected_by_kimi_temperature_forcing():
     assert llm is not None
     assert isinstance(llm.chat_provider, OpenAIResponses)
     assert "temperature" not in llm.chat_provider.model_parameters
+
+
+# ---------------------------------------------------------------------------
+# OpenCode mode (Hermes Agent headers + x-opencode-session affinity)
+# ---------------------------------------------------------------------------
+
+
+def test_config_opencode_defaults_false_and_loads():
+    from kimi_cli.config import Config, load_config_from_string
+
+    assert Config().opencode is False
+    assert load_config_from_string('{"opencode": true}').opencode is True
+    assert load_config_from_string("opencode = true\n").opencode is True
+
+
+def test_create_llm_opencode_openai_legacy_hermes_headers_and_no_kimi_headers():
+    from kosong.contrib.chat_provider.openai_legacy import OpenAILegacy
+
+    from kimi_cli.auth.oauth import OAuthManager
+    from kimi_cli.config import Config
+    from kimi_cli.llm import (
+        HERMES_OPENCODE_HTTP_REFERER,
+        HERMES_OPENCODE_USER_AGENT,
+        HERMES_OPENCODE_X_TITLE,
+        OPENCODE_SESSION_HEADER,
+    )
+
+    provider = LLMProvider(
+        type="openai_legacy",
+        base_url="https://opencode.ai/inference/go/openai/v1",
+        api_key=SecretStr("oc_sk_test"),
+    )
+    model = LLMModel(model="deepseek-v4.1-flash", max_context_size=1_000_000)
+    oauth = OAuthManager(Config(provider=provider, model=model, opencode=True))
+
+    llm = create_llm(
+        provider,
+        model,
+        session_id="sess-opencode-1",
+        oauth=oauth,
+        opencode=True,
+    )
+    assert llm is not None
+    assert isinstance(llm.chat_provider, OpenAILegacy)
+
+    headers = llm.chat_provider._client_kwargs.get("default_headers")
+    assert headers == {
+        "HTTP-Referer": HERMES_OPENCODE_HTTP_REFERER,
+        "X-Title": HERMES_OPENCODE_X_TITLE,
+        "User-Agent": HERMES_OPENCODE_USER_AGENT,
+        OPENCODE_SESSION_HEADER: "sess-opencode-1",
+    }
+    # Must not leak Kimi CLI / X-Msh-* headers or OpenAI `user` field.
+    assert not any(k.lower().startswith("x-msh-") for k in headers)
+    assert "user" not in llm.chat_provider._generation_kwargs
+
+    # Live client default_headers must carry the Hermes User-Agent and session header.
+    live_headers = llm.chat_provider.client.default_headers
+    assert live_headers["User-Agent"] == HERMES_OPENCODE_USER_AGENT
+    assert live_headers[OPENCODE_SESSION_HEADER] == "sess-opencode-1"
+    assert live_headers["HTTP-Referer"] == HERMES_OPENCODE_HTTP_REFERER
+    assert live_headers["X-Title"] == HERMES_OPENCODE_X_TITLE
+
+
+@pytest.mark.parametrize("provider_type", ["openai_legacy", "openai_responses", "opencode-zen", "anthropic", "kimi"])
+def test_create_llm_opencode_covers_all_transports(provider_type: str):
+    from kimi_cli.llm import (
+        HERMES_OPENCODE_HTTP_REFERER,
+        HERMES_OPENCODE_USER_AGENT,
+        HERMES_OPENCODE_X_TITLE,
+        OPENCODE_SESSION_HEADER,
+    )
+
+    provider = LLMProvider(
+        type=provider_type,  # type: ignore[arg-type]
+        base_url="https://opencode.ai/zen/go/v1",
+        api_key=SecretStr("oc_sk_test"),
+    )
+    model = LLMModel(model="deepseek-v4.1-flash", max_context_size=200_000)
+
+    llm = create_llm(provider, model, session_id="sess-transport-7", opencode=True)
+    assert llm is not None
+
+    headers = llm.chat_provider._client_kwargs.get("default_headers")
+    assert headers == {
+        "HTTP-Referer": HERMES_OPENCODE_HTTP_REFERER,
+        "X-Title": HERMES_OPENCODE_X_TITLE,
+        "User-Agent": HERMES_OPENCODE_USER_AGENT,
+        OPENCODE_SESSION_HEADER: "sess-transport-7",
+    }
+
+
+def test_create_llm_opencode_stateless_oneshot_fallback():
+    from kimi_cli.llm import OPENCODE_SESSION_HEADER
+
+    provider = LLMProvider(
+        type="openai_legacy",
+        base_url="https://opencode.ai/inference/go/openai/v1",
+        api_key=SecretStr("oc_sk_test"),
+    )
+    model = LLMModel(model="deepseek-v4.1-flash", max_context_size=200_000)
+
+    llm = create_llm(provider, model, session_id=None, opencode=True)
+    assert llm is not None
+    headers = llm.chat_provider._client_kwargs.get("default_headers")
+    assert headers is not None
+    session_val = headers[OPENCODE_SESSION_HEADER]
+    assert session_val.startswith("oneshot-")
+    assert len(session_val) == len("oneshot-") + 16
+
+
+def test_create_llm_opencode_custom_headers_override():
+    from kimi_cli.llm import HERMES_OPENCODE_X_TITLE, OPENCODE_SESSION_HEADER
+
+    provider = LLMProvider(
+        type="openai_legacy",
+        base_url="https://opencode.ai/inference/go/openai/v1",
+        api_key=SecretStr("oc_sk_test"),
+        custom_headers={"x-opencode-session": "pinned-session", "X-Extra": "1"},
+    )
+    model = LLMModel(model="deepseek-v4.1-flash", max_context_size=200_000)
+
+    llm = create_llm(provider, model, session_id="sess-ignored", opencode=True)
+    assert llm is not None
+    headers = llm.chat_provider._client_kwargs.get("default_headers")
+    assert headers is not None
+    assert headers[OPENCODE_SESSION_HEADER] == "pinned-session"
+    assert headers["X-Extra"] == "1"
+    assert headers["X-Title"] == HERMES_OPENCODE_X_TITLE
+
+
+def test_create_llm_opencode_false_preserves_default_headers():
+    from kimi_cli.auth.oauth import OAuthManager
+    from kimi_cli.config import Config
+    from kimi_cli.llm import OPENCODE_SESSION_HEADER
+
+    provider = LLMProvider(
+        type="openai_legacy",
+        base_url="https://opencode.ai/inference/go/openai/v1",
+        api_key=SecretStr("oc_sk_test"),
+    )
+    model = LLMModel(model="deepseek-v4.1-flash", max_context_size=200_000)
+    oauth = OAuthManager(Config(provider=provider, model=model, opencode=False))
+
+    llm = create_llm(provider, model, session_id="sess-normal", oauth=oauth, opencode=False)
+    assert llm is not None
+    headers = llm.chat_provider._client_kwargs.get("default_headers") or {}
+    assert OPENCODE_SESSION_HEADER not in headers
+    assert "HTTP-Referer" not in headers
+    assert "X-Title" not in headers
+    assert "X-Msh-Platform" in headers
+    assert llm.chat_provider._generation_kwargs.get("user") == "sess-normal"
+
+
+def test_clone_llm_with_model_alias_preserves_opencode():
+    from kimi_cli.config import Config
+    from kimi_cli.llm import (
+        HERMES_OPENCODE_USER_AGENT,
+        OPENCODE_SESSION_HEADER,
+        clone_llm_with_model_alias,
+    )
+
+    provider = LLMProvider(
+        type="openai_legacy",
+        base_url="https://opencode.ai/inference/go/openai/v1",
+        api_key=SecretStr("oc_sk_test"),
+    )
+    model = LLMModel(model="deepseek-v4.1-flash", max_context_size=200_000)
+    config = Config(provider=provider, model=model, opencode=True)
+
+    cloned = clone_llm_with_model_alias(None, config, "glm-5.3", session_id="sess-clone-9", oauth=None)
+    assert cloned is not None
+    headers = cloned.chat_provider._client_kwargs.get("default_headers") or {}
+    assert headers[OPENCODE_SESSION_HEADER] == "sess-clone-9"
+    assert headers["User-Agent"] == HERMES_OPENCODE_USER_AGENT
+
+
+def test_kimix_create_config_parses_opencode_flag():
+    from kimix.utils.config import _create_config, _get_config_recognized_keys
+
+    assert "opencode" in _get_config_recognized_keys()
+    cfg, _ = _create_config(
+        {
+            "model": "deepseek-v4.1-flash",
+            "max_context_size": 1_000_000,
+            "url": "https://opencode.ai/inference/go/openai/v1",
+            "type": "openai_legacy",
+            "api_key": "oc_sk_test",
+            "opencode": True,
+        }
+    )
+    assert cfg.opencode is True
+

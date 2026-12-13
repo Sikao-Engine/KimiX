@@ -405,6 +405,7 @@ async def _switch_session_provider(
         top_p=cfg.top_p,
         top_k=cfg.top_k,
         thinking_effort=cfg.thinking_effort,
+        opencode=cfg.opencode is True,
     )
     if new_llm is None:
         return False
@@ -503,6 +504,30 @@ def _config_default_show_thinking_stream() -> bool:
     return bool(Config.model_fields["show_thinking_stream"].default)
 
 
+def _session_request_started_at(session: Any) -> float | None:
+    """``time.monotonic()`` when *session*'s soul issued its latest LLM request.
+
+    ``KimiSoul.last_request_started_at`` is stamped immediately before the
+    request is handed to the chat provider, so it is the honest start of the
+    window a reasoning block's tokens/second has to be measured over: measuring
+    from the block's first streamed chunk would drop the provider's
+    time-to-first-token (the prefill of the whole prompt) out of the rate.
+
+    Returns ``None`` for test doubles, remote sessions and souls that do not
+    expose the stamp — callers then fall back to the block's first chunk, i.e.
+    the previous measurement.
+    """
+    cli = getattr(session, "_cli", None)
+    soul = getattr(cli, "soul", None) if cli is not None else None
+    if soul is None:
+        return None
+    started_at = getattr(soul, "last_request_started_at", None)
+    # ``bool`` is an ``int``; a flag is not a timestamp.
+    if isinstance(started_at, bool) or not isinstance(started_at, (int, float)):
+        return None
+    return float(started_at)
+
+
 def _resolve_show_thinking_stream(
     session: Any, *, override: bool | None = None
 ) -> bool:
@@ -553,14 +578,18 @@ def _format_thinking_summary(tokens: int, elapsed: float) -> str:
     """One-line ``<tokens> tokens, <tps> tps`` summary of a reasoning block.
 
     The rate is the one number this display can honestly produce: *elapsed* is
-    the window this client spent *receiving* the block — it starts when the
-    first reasoning chunk of the block arrived, so the provider's
-    time-to-first-token is not part of it, and ends with the last chunk — which
-    makes ``tokens / elapsed`` the throughput of the reasoning stream exactly as
-    :func:`kosong.generate` measures it for the whole response.  The block ends
-    mid-response (text or tool calls may follow), so this is the rate of the
-    reasoning part, reported where that reasoning is displayed, instead of a
-    second line printed after the step.
+    the window this client spent on the request up to the end of the reasoning
+    block.  It starts when the LLM request was issued — the soul stamps that
+    instant right before handing the request to the provider, see
+    ``KimiSoul.last_request_started_at`` — and ends with the block's last
+    reasoning chunk.  Starting the clock at the block's first chunk instead
+    (the old behaviour) left the provider's time-to-first-token out of the
+    denominator: prefill of the whole prompt can idle for seconds on a long
+    context, so the same model looked arbitrarily faster the slower it
+    prefilled.  ``tokens / elapsed`` is therefore the end-to-end throughput of
+    the request's reasoning part.  The block ends mid-response (text or tool
+    calls may follow), so it is reported where that reasoning is displayed
+    instead of as a second line printed after the step.
     """
     tps = tokens / elapsed if elapsed > 0 else 0.0
     return f" {tokens:,} tokens, {tps:.1f} tps\n"
@@ -582,7 +611,11 @@ class _ThinkingIndicator:
 
     so a long reasoning phase still proves the stream is alive, and its cost and
     throughput are reported in one short line — the only place a rate is
-    printed.  The ``Context usage`` banner of the text → thinking → tool-calling
+    printed.  The rate is measured from the *request* that produced the block
+    (the soul stamps it, see :func:`_session_request_started_at`) to the block's
+    last reasoning chunk, so the provider's prefill / time-to-first-token is
+    inside the window instead of being dropped from the denominator.  The
+    ``Context usage`` banner of the text → thinking → tool-calling
     block switch is printed as usual — but only once the assistant output is
     done: neither reasoning nor text is ever *opened* by a banner, so collapsing
     reasoning never hides it, the reasoning block is never opened with one, and
@@ -607,7 +640,7 @@ class _ThinkingIndicator:
         self._heartbeat: asyncio.Task[None] | None = None
         self._dots = 0
         self._dots_in_line = 0
-        self._started_at: float | None = None
+        self._window_started_at: float | None = None
 
     @property
     def active(self) -> bool:
@@ -638,9 +671,21 @@ class _ThinkingIndicator:
 
     def _begin(self) -> None:
         self._active = True
-        # The clock starts with the block's first chunk, so the provider's
-        # time-to-first-token never inflates the rate printed at the end.
-        self._started_at = time.monotonic()
+        # The measurement window starts at the *request*, not at this block's
+        # first chunk: the provider's time-to-first-token (prefill of the whole
+        # prompt) is part of the wait the rate has to describe. The soul stamps
+        # that instant right before it issues the request; sessions that expose
+        # no stamp (test doubles, remote wires) keep the first-chunk fallback.
+        # A stamp newer than the first chunk can only belong to a *later*
+        # request (the consumer lagged behind the wire), so it is not usable
+        # either — trust the anchor only while it precedes the block.
+        first_chunk_at = time.monotonic()
+        request_started_at = _session_request_started_at(self.session)
+        self._window_started_at = (
+            request_started_at
+            if request_started_at is not None and request_started_at <= first_chunk_at
+            else first_chunk_at
+        )
         self._dots = 0
         self._dots_in_line = 0
         # Never append the indicator to a half-open "⚡ tool" line, and never
@@ -704,7 +749,10 @@ class _ThinkingIndicator:
         if not self._active:
             return
         self._active = False
-        started_at, self._started_at = self._started_at, None
+        started_at, self._window_started_at = self._window_started_at, None
+        # The window closes with the block's last reasoning chunk (the block is
+        # closed by the next non-reasoning message), so it spans
+        # request → end of reasoning and carries the provider's prefill.
         elapsed = time.monotonic() - started_at if started_at is not None else 0.0
         text = "".join(self._chunks)
         self._chunks.clear()

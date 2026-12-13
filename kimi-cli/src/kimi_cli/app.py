@@ -259,6 +259,7 @@ class KimiCLI:
                     top_p=config.top_p,
                     top_k=config.top_k,
                     thinking_effort=config.thinking_effort,
+                    opencode=config.opencode,
                 )
         else:
             llm.max_context_size = model.max_context_size

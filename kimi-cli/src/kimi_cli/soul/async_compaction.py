@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -34,6 +35,7 @@ from kimi_cli.soul.compaction import (
 )
 from kimi_cli.soul.compaction_ledger import CompactionLedger
 from kimi_cli.soul.jsonl_search import extract_text_from_content
+from kimi_cli.soul.request_gate import LLMRequestGate
 from kimi_cli.utils.logging import logger
 from kimi_cli.utils.tokens import count_message_tokens
 from kosong.chat_provider import TokenUsage
@@ -95,16 +97,35 @@ class AsyncCompactionManager:
         enabled: bool = True,
         soft_trigger_ratio: float = 0.6,
         hard_summary_token_cap: int = 25_000,
+        gate: LLMRequestGate | None = None,
+        request_timeout_s: float = 300.0,
+        preempt_cooldown_s: float = 60.0,
     ) -> None:
         self._compaction = compaction
         self._enabled = enabled
         self._soft_trigger_ratio = soft_trigger_ratio
         self._hard_summary_token_cap = hard_summary_token_cap
+        # The gate guarantees a background request never delays an interactive
+        # one (see ``kimi_cli.soul.request_gate``).
+        self._gate = gate if gate is not None else LLMRequestGate()
+        # Hard wall-clock bound for one background summarization call: a stalled
+        # provider connection must never pin the task (and its slot) forever.
+        self._request_timeout_s = max(1.0, request_timeout_s)
+        # After a preemption/cancel, stay quiet for a while so a busy session
+        # cannot burn prefill tokens by restarting the same compaction every step.
+        self._preempt_cooldown_s = max(0.0, preempt_cooldown_s)
+        self._blocked_until: float = 0.0
+        self._blocked_reason: str | None = None
         self._task: asyncio.Task[PendingAsyncCompaction | None] | None = None
         self._pending: PendingAsyncCompaction | None = None
         self._last_error: str | None = None
         self._last_started_len: int = 0
         self._generation: int = 0
+        self._preempted: bool = False
+
+    @property
+    def gate(self) -> LLMRequestGate:
+        return self._gate
 
     @property
     def enabled(self) -> bool:
@@ -114,13 +135,14 @@ class AsyncCompactionManager:
     def state(self) -> AsyncCompactionState:
         if self._pending is not None:
             return "ready"
-        if self._task is not None and not self._task.done():
+        if self.is_running:
             return "running"
         return "idle"
 
     @property
     def is_running(self) -> bool:
-        return self._task is not None and not self._task.done()
+        task = self._task
+        return task is not None and not task.done()
 
     @property
     def has_ready(self) -> bool:
@@ -130,11 +152,41 @@ class AsyncCompactionManager:
     def last_error(self) -> str | None:
         return self._last_error
 
+    @property
+    def preempted(self) -> bool:
+        """True when the last background attempt was cancelled by a foreground request."""
+        return self._preempted
+
+    @property
+    def blocked_reason(self) -> str | None:
+        """Why new background compactions are currently suppressed, if they are."""
+        return self._blocked_reason if self._is_blocked() else None
+
+    def _is_blocked(self) -> bool:
+        return time.monotonic() < self._blocked_until
+
+    def pause_for(self, seconds: float, *, reason: str) -> None:
+        """Suppress new background compactions for *seconds* (failure isolation)."""
+        seconds = max(0.0, seconds)
+        self._blocked_until = max(self._blocked_until, time.monotonic() + seconds)
+        self._blocked_reason = reason
+        logger.info(
+            "Background async compaction paused for {secs:.0f}s ({reason})",
+            secs=seconds,
+            reason=reason,
+        )
+
+    def clear_pause(self) -> None:
+        self._blocked_until = 0.0
+        self._blocked_reason = None
+
     def soft_threshold(self, max_context_size: int) -> int:
         return max(1, int(max_context_size * self._soft_trigger_ratio))
 
     def should_start(self, token_count: int, max_context_size: int, history_len: int) -> bool:
         if not self._enabled or max_context_size <= 0 or history_len < 3:
+            return False
+        if self._is_blocked():
             return False
         if self._pending is not None or self.is_running:
             return False
@@ -149,6 +201,7 @@ class AsyncCompactionManager:
         history: Sequence[Message],
         token_count: int,
         llm: LLM,
+        max_context_size: int | None = None,
         options: CompactionOptions | None = None,
         aligned_system_prompt: str | None = None,
         aligned_tools: Sequence[Tool] | None = None,
@@ -161,9 +214,15 @@ class AsyncCompactionManager:
     ) -> bool:
         """Start background compaction if soft threshold is crossed and idle.
 
+        ``max_context_size`` is the *interactive* window used for the trigger and
+        summary-cap math; it defaults to ``llm.max_context_size`` but callers pass
+        it explicitly when ``llm`` is a dedicated (smaller/larger) compaction
+        provider so thresholds keep tracking the conversation window.
+
         Returns ``True`` if a background compaction task was launched.
         """
-        if not self.should_start(token_count, llm.max_context_size, len(history)):
+        window = max_context_size if max_context_size is not None else llm.max_context_size
+        if not self.should_start(token_count, window, len(history)):
             return False
 
         snapshot = list(history)
@@ -171,6 +230,7 @@ class AsyncCompactionManager:
         snapshot_fp = fingerprint_history_prefix(snapshot)
         self._last_started_len = snapshot_len
         self._last_error = None
+        self._preempted = False
         generation = self._generation
 
         base_opts = options if options is not None else CompactionOptions()
@@ -178,7 +238,7 @@ class AsyncCompactionManager:
             base_opts.max_summary_tokens
             if base_opts.max_summary_tokens is not None
             else compute_summary_token_cap(
-                llm.max_context_size,
+                window,
                 soft_trigger_ratio=self._soft_trigger_ratio,
                 hard_cap=self._hard_summary_token_cap,
             )
@@ -190,43 +250,54 @@ class AsyncCompactionManager:
             preserve_depth_override=base_opts.preserve_depth_override,
             max_summary_tokens=summary_cap,
         )
+        preemptions_before = self._gate.stats.preemptions
 
-        async def _worker() -> PendingAsyncCompaction | None:
+        async def _run_compaction() -> CompactionResult:
+            """One background summarization call, bounded in time."""
+            kwargs: dict[str, Any] = {
+                "custom_instruction": custom_instruction,
+                "options": effective_opts,
+            }
+            # Pass optional kwargs supported by SimpleCompaction.
+            if aligned_system_prompt is not None:
+                kwargs["aligned_system_prompt"] = aligned_system_prompt
+                kwargs["aligned_tools"] = list(aligned_tools or [])
+            if todos_loader is not None:
+                kwargs["todos_loader"] = todos_loader
+            if todos_stack_loader is not None:
+                kwargs["todos_stack_loader"] = todos_stack_loader
+            if constraints_loader is not None:
+                kwargs["constraints_loader"] = constraints_loader
+            if ledger is not None:
+                kwargs["ledger"] = ledger
+            if recorder is not None:
+                kwargs["recorder"] = recorder
+            kwargs["trigger"] = "auto"
+
             try:
-                kwargs: dict[str, Any] = {
-                    "custom_instruction": custom_instruction,
-                    "options": effective_opts,
-                }
-                # Pass optional kwargs supported by SimpleCompaction.
-                if aligned_system_prompt is not None:
-                    kwargs["aligned_system_prompt"] = aligned_system_prompt
-                    kwargs["aligned_tools"] = list(aligned_tools or [])
-                if todos_loader is not None:
-                    kwargs["todos_loader"] = todos_loader
-                if todos_stack_loader is not None:
-                    kwargs["todos_stack_loader"] = todos_stack_loader
-                if constraints_loader is not None:
-                    kwargs["constraints_loader"] = constraints_loader
-                if ledger is not None:
-                    kwargs["ledger"] = ledger
-                if recorder is not None:
-                    kwargs["recorder"] = recorder
-                kwargs["trigger"] = "auto"
-
-                try:
-                    result: CompactionResult = await self._compaction.compact(
-                        snapshot,
-                        llm,
-                        **kwargs,
-                    )
-                except TypeError:
-                    # Fallback for minimal Compaction Protocol implementations in tests.
-                    result = await self._compaction.compact(
+                return await asyncio.wait_for(
+                    self._compaction.compact(snapshot, llm, **kwargs),
+                    timeout=self._request_timeout_s,
+                )
+            except TypeError:
+                # Fallback for minimal Compaction Protocol implementations in tests.
+                return await asyncio.wait_for(
+                    self._compaction.compact(
                         snapshot,
                         llm,
                         custom_instruction=custom_instruction,
                         options=effective_opts,
-                    )
+                    ),
+                    timeout=self._request_timeout_s,
+                )
+
+        async def _worker() -> PendingAsyncCompaction | None:
+            try:
+                # Hard priority for the interactive turn: the gate keeps this
+                # request out of the provider while a user request is (or is
+                # about to be) in flight, and cancels it the moment one starts.
+                async with self._gate.background():
+                    result = await _run_compaction()
 
                 if generation != self._generation:
                     return None
@@ -260,7 +331,31 @@ class AsyncCompactionManager:
                 )
                 return pending
             except asyncio.CancelledError:
+                # Distinguish a foreground preemption (back off, then retry on a
+                # later turn) from an explicit ``cancel``/``reset_watermark``
+                # (``/clear``, manual ``/compact``, soul shutdown) which must not
+                # arm a cooldown that outlives the reset.
+                preempted = self._gate.stats.preemptions > preemptions_before
+                self._preempted = preempted
+                if preempted:
+                    self._last_error = "preempted by foreground request"
+                    if self._preempt_cooldown_s > 0 and generation == self._generation:
+                        self.pause_for(
+                            self._preempt_cooldown_s,
+                            reason="background compaction preempted by an interactive request",
+                        )
                 raise
+            except TimeoutError:
+                self._last_error = f"timeout after {self._request_timeout_s:.0f}s"
+                logger.warning(
+                    "Background async compaction timed out after {secs:.0f}s",
+                    secs=self._request_timeout_s,
+                )
+                self.pause_for(
+                    self._preempt_cooldown_s,
+                    reason="background compaction timed out",
+                )
+                return None
             except Exception as exc:  # noqa: BLE001 — background task must never crash loop
                 self._last_error = f"{type(exc).__name__}: {exc}"
                 logger.warning(
@@ -269,8 +364,24 @@ class AsyncCompactionManager:
                 )
                 return None
 
-        self._task = asyncio.create_task(_worker(), name="kimix-async-compaction")
+        task = asyncio.create_task(_worker(), name="kimix-async-compaction")
+        self._task = task
+        task.add_done_callback(self._forget_finished_task)
         return True
+
+    def _forget_finished_task(self, task: asyncio.Task[PendingAsyncCompaction | None]) -> None:
+        """Drop the finished task handle so ``is_running`` cannot stay stuck.
+
+        ``_task`` used to be cleared only by ``consume_if_compatible`` /
+        ``cancel``, so a task orphaned by loop teardown reported ``is_running``
+        forever and could make the hard-limit path wait on a dead future.
+        """
+        if self._task is task:
+            self._task = None
+        if task.cancelled():
+            return
+        with suppress(Exception):
+            task.exception()
 
     async def await_ready(self, *, timeout: float | None = None) -> PendingAsyncCompaction | None:
         """Await an in-flight background compaction (used if hard limit is hit)."""
@@ -348,6 +459,9 @@ class AsyncCompactionManager:
         self._generation += 1
         self._pending = None
         self._last_started_len = 0
+        # An explicit reset (manual ``/compact``, ``/clear``, sync auto-compaction)
+        # also lifts any preemption/timeout cooldown: the context just changed.
+        self.clear_pause()
         task = self._task
         self._task = None
         if task is not None and not task.done():

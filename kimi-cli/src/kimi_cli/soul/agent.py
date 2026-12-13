@@ -118,6 +118,13 @@ class Runtime:
     """Callback invoked when `recall(prune_ref=...)` restores an elided output."""
     on_skills_changed: Callable[[str], None] | None = None
     """Callback invoked when dynamic skill discovery detects mid-session changes."""
+    llm_request_gate: Any = None
+    """Shared foreground/background LLM request gate (see ``request_gate``).
+
+    One gate per conversation tree: the root session and every subagent runtime
+    copy share it, so a subagent's background compaction can never steal the
+    provider slot from an interactive request.
+    """
 
     def __post_init__(self) -> None:
         if self.subagent_store is None:
@@ -129,6 +136,10 @@ class Runtime:
         self.approval_runtime.bind_root_wire_hub(self.root_wire_hub)
         self.approval.set_runtime(self.approval_runtime)
         self.background_tasks.bind_runtime(self)
+        if self.llm_request_gate is None:
+            from kimi_cli.soul.request_gate import LLMRequestGate
+
+            self.llm_request_gate = LLMRequestGate()
 
     @staticmethod
     async def create(
@@ -299,6 +310,9 @@ class Runtime:
             root_wire_hub=self.root_wire_hub,
             subagent_id=agent_id,
             subagent_type=subagent_type,
+            # One gate per conversation tree: a subagent's background
+            # compaction must never take the provider slot from the root turn.
+            llm_request_gate=self.llm_request_gate,
             role="subagent",
             read_only=self.read_only,
             skill_usage_store=self.skill_usage_store,

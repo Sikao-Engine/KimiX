@@ -6,6 +6,7 @@
 - use `uv run tools/git_diff.py <file> [<file> ...]` to check file diff.
 - use `uv sync --extra=all` after update any `pyproject.toml` to verify the changes.
 - The compaction pipeline (`kimi_cli/soul/compaction.py`) includes the durable transaction ledger (`compaction_ledger.py`), balanced tool-pairing cuts (`tool_pairing.py`), and the context-overflow force-compact-and-retry loop (`context_overflow.py`). When changing compaction behavior, keep the ledger failure-isolated (it must never break compaction) and preserve balanced-cut boundaries (never split an assistant tool call from its result).
+- Background compaction (`soul/async_compaction.py`) is dispatched **only at a turn boundary** and always runs behind `soul/request_gate.py::LLMRequestGate`: an interactive request must never queue behind — or be preempted by — a bulk summarization. Never call `maybe_start()` from a step prologue, and keep the background request time-boxed/cooldown-guarded so a dead provider connection cannot wedge the CLI. `kimi-cli/tests_e2e/test_wire_background_compaction.py` (real provider `D:/ds_ali.json`) pins this.
 - **Performance rule**: Always use the following third-party libraries instead of their builtin counterparts. These are already declared as dependencies:
 
 | Third-party | Replaces | Usage |

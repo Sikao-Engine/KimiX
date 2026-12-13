@@ -310,6 +310,137 @@ def test_format_thinking_summary_reports_tokens_and_rate() -> None:
     assert prompt_mod._format_thinking_summary(1234, 0.0) == " 1,234 tokens, 0.0 tps\n"
 
 
+class _FakeTime:
+    """A stand-in for the ``time`` module with a hand-advanced clock."""
+
+    def __init__(self, now: float = 1_000.0) -> None:
+        self.now = now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def time(self) -> float:
+        return self.now
+
+
+def _session_with_request_clock(now: float | None) -> FakeSession:
+    """A session whose soul reports *now* as its latest request instant."""
+    session = FakeSession([], show_thinking_stream=False)
+    session._cli.soul.last_request_started_at = now
+    return session
+
+
+def test_session_request_started_at_reads_the_live_soul() -> None:
+    """The soul's request stamp is resolved through the session, defensively."""
+    assert prompt_mod._session_request_started_at(_session_with_request_clock(1000.0)) == 1000.0
+    # No soul at all: a bare test double has no stamp to report.
+    assert prompt_mod._session_request_started_at(FakeSession([])) is None
+    # A soul that never issued a request yet.
+    assert prompt_mod._session_request_started_at(_session_with_request_clock(None)) is None
+    # Non-numeric stamps are ignored rather than trusted (mock souls).
+    bad = _session_with_request_clock(1000.0)
+    bad._cli.soul.last_request_started_at = "soon"
+    assert prompt_mod._session_request_started_at(bad) is None
+    # ``bool`` is an ``int`` — a flag is not a timestamp.
+    assert prompt_mod._session_request_started_at(_session_with_request_clock(True)) is None
+
+
+def test_indicator_times_the_block_from_the_request_including_prefill(
+    monkeypatch: Any,
+) -> None:
+    """The window opens when the request went out, not at the first chunk.
+
+    The gap between those two instants is the provider's time-to-first-token:
+    leaving it out of the denominator made a long prefill look like a faster
+    model, so the rate has to cover the whole wait the user actually had.
+    """
+    chunks = _capture_stream(monkeypatch)
+    clock = _FakeTime()
+    monkeypatch.setattr(prompt_mod, "time", clock)
+    session = _session_with_request_clock(clock.now)  # request went out at t0
+    indicator = prompt_mod._ThinkingIndicator(session, None, enabled=True)
+
+    clock.now = 1_003.0  # 3 s of prefill before the first reasoning chunk
+    reasoning = "deep thought " * 25
+    assert indicator.absorb(ThinkPart(think=reasoning)) is True
+    clock.now = 1_005.0  # the block ends 2 s after its first chunk
+    indicator.finish()
+
+    tokens = count_tokens(reasoning)
+    plain = _plain(chunks)
+    # 5 s since the request — not the 2 s between the block's two edges.
+    assert plain == f"thinking... {tokens:,} tokens, {tokens / 5.0:.1f} tps\n"
+    assert f"{tokens / 2.0:.1f} tps" != f"{tokens / 5.0:.1f} tps"
+
+
+def test_indicator_falls_back_to_the_first_chunk_without_a_request_stamp(
+    monkeypatch: Any,
+) -> None:
+    """A session that exposes no request instant keeps the previous measurement."""
+    chunks = _capture_stream(monkeypatch)
+    clock = _FakeTime()
+    monkeypatch.setattr(prompt_mod, "time", clock)
+    indicator = prompt_mod._ThinkingIndicator(FakeSession([]), None, enabled=True)
+
+    clock.now = 1_001.0
+    reasoning = "short thought"
+    indicator.absorb(ThinkPart(think=reasoning))
+    clock.now = 1_003.5
+    indicator.finish()
+
+    tokens = count_tokens(reasoning)
+    assert _plain(chunks) == f"thinking... {tokens:,} tokens, {tokens / 2.5:.1f} tps\n"
+
+
+def test_indicator_ignores_a_stamp_from_a_later_request(monkeypatch: Any) -> None:
+    """A consumer lagging behind the wire must never get a negative window.
+
+    If the soul already stamped the *next* request, that instant lies after the
+    block's first chunk and cannot belong to this block; the first chunk is then
+    the only trustworthy anchor.
+    """
+    chunks = _capture_stream(monkeypatch)
+    clock = _FakeTime()
+    monkeypatch.setattr(prompt_mod, "time", clock)
+    session = _session_with_request_clock(clock.now + 10.0)
+    indicator = prompt_mod._ThinkingIndicator(session, None, enabled=True)
+
+    clock.now = 1_002.0
+    indicator.absorb(ThinkPart(think="lagging"))
+    clock.now = 1_004.0
+    indicator.finish()
+
+    tokens = count_tokens("lagging")
+    assert _plain(chunks) == f"thinking... {tokens:,} tokens, {tokens / 2.0:.1f} tps\n"
+
+
+def test_indicator_reanchors_every_block_on_its_own_request(monkeypatch: Any) -> None:
+    """Each block measures from the request that produced it, not the first one."""
+    chunks = _capture_stream(monkeypatch)
+    clock = _FakeTime(100.0)
+    monkeypatch.setattr(prompt_mod, "time", clock)
+    session = _session_with_request_clock(100.0)
+    indicator = prompt_mod._ThinkingIndicator(session, None, enabled=True)
+
+    clock.now = 101.0
+    assert indicator.absorb(ThinkPart(think="first block")) is True
+    clock.now = 103.0
+    # A visible answer closes the first block: 3 s since its request.
+    assert indicator.absorb(TextPart(text="answer")) is False
+
+    session._cli.soul.last_request_started_at = 200.0  # the next step's request
+    clock.now = 202.0
+    assert indicator.absorb(ThinkPart(think="second")) is True
+    clock.now = 205.0
+    indicator.finish()  # 5 s since its own request
+
+    plain = _plain(chunks)
+    first = count_tokens("first block")
+    second = count_tokens("second")
+    assert f" {first:,} tokens, {first / 3.0:.1f} tps\n" in plain
+    assert f" {second:,} tokens, {second / 5.0:.1f} tps\n" in plain
+
+
 def test_indicator_collapses_reasoning_and_reports_tokens(monkeypatch: Any) -> None:
     chunks = _capture_stream(monkeypatch)
     indicator = prompt_mod._ThinkingIndicator(FakeSession([]), None, enabled=True)
@@ -607,6 +738,38 @@ async def test_prompt_prints_the_throughput_in_the_block_summary(monkeypatch: An
     assert summary_line.endswith(" tps")
     assert plain.index(" tps") < plain.index("answer")
     assert plain.count(" tps") == 1
+
+
+@pytest.mark.asyncio
+async def test_prompt_loop_measures_the_block_from_the_request(monkeypatch: Any) -> None:
+    """End to end: the loop's summary spans the request, not just the chunks.
+
+    The soul stamps the request before the response starts; the first reasoning
+    chunk only arrives once the provider's prefill is done.  The printed rate has
+    to cover both, which is what keeps it stable across cache hits and misses.
+    """
+    chunks = _capture_stream(monkeypatch)
+    clock = _FakeTime()
+    monkeypatch.setattr(prompt_mod, "time", clock)
+    reasoning = "reasoning " * 30
+    session = _session_with_request_clock(clock.now)
+    session._parts = [ThinkPart(think=reasoning), TextPart(text="answer")]
+
+    original_prompt = session.prompt
+
+    async def prompt_after_prefill(prompt_str: str, *, merge_wire_messages: bool = False):
+        clock.now += 4.0  # the provider spent 4 s prefill-ing the request
+        async for part in original_prompt(prompt_str, merge_wire_messages=merge_wire_messages):
+            yield part
+
+    session.prompt = prompt_after_prefill  # type: ignore[method-assign]
+
+    await _run_attempts(session)
+
+    tokens = count_tokens(reasoning)
+    plain = _plain(chunks)
+    assert f" {tokens:,} tokens, {tokens / 4.0:.1f} tps\n" in plain
+    assert "answer" in plain
 
 
 @pytest.mark.asyncio

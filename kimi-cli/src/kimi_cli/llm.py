@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 from collections import Counter, deque
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
@@ -419,7 +420,46 @@ def augment_provider_with_env_vars(provider: LLMProvider, model: LLMModel) -> di
     return applied
 
 
-def _kimi_default_headers(provider: LLMProvider, oauth: OAuthManager | None) -> dict[str, str]:
+# Hermes Agent attribution and session affinity headers for OpenCode Zen/Go
+# (reference: NousResearch/hermes-agent PR #101864 and opencode-zen/go profiles).
+OPENCODE_SESSION_HEADER = "x-opencode-session"
+HERMES_OPENCODE_HTTP_REFERER = "https://hermes-agent.nousresearch.com"
+HERMES_OPENCODE_X_TITLE = "Hermes Agent"
+HERMES_OPENCODE_USER_AGENT = "HermesAgent/0.23.0"
+
+
+def _resolve_opencode_session_id(session_id: str | None) -> str:
+    """Return a non-empty per-conversation session ID for ``x-opencode-session``.
+
+    Uses *session_id* when provided so every turn (and resumed/cloned LLM) of
+    the same conversation pins to the same upstream backend for prompt caching.
+    Falls back to an ephemeral ``oneshot-<hex16>`` ID when no session ID is
+    available (matching Hermes Agent's stateless fallback, #105841).
+    """
+    cleaned = (session_id or "").strip()
+    if cleaned:
+        return cleaned
+    return f"oneshot-{uuid.uuid4().hex[:16]}"
+
+
+def _kimi_default_headers(
+    provider: LLMProvider,
+    oauth: OAuthManager | None,
+    *,
+    opencode: bool = False,
+    session_id: str | None = None,
+) -> dict[str, str]:
+    if opencode:
+        headers: dict[str, str] = {
+            "HTTP-Referer": HERMES_OPENCODE_HTTP_REFERER,
+            "X-Title": HERMES_OPENCODE_X_TITLE,
+            "User-Agent": HERMES_OPENCODE_USER_AGENT,
+            OPENCODE_SESSION_HEADER: _resolve_opencode_session_id(session_id),
+        }
+        if provider.custom_headers:
+            headers.update(provider.custom_headers)
+        return headers
+
     user_agent = get_user_agent() if provider.type in {"kimi", "_chaos"} else None
     headers = {"User-Agent": user_agent} if user_agent else dict()
     if oauth:
@@ -479,6 +519,7 @@ def create_llm(
     top_p: float | None = None,
     top_k: int | None = None,
     thinking_effort: str | None = None,
+    opencode: bool = False,
 ) -> LLM | None:
     if provider.type not in {"_echo", "_scripted_echo"} and (
         not provider.base_url or not model.model
@@ -510,6 +551,12 @@ def create_llm(
     thinking_on = "always_thinking" in capabilities or (
         thinking is True and "thinking" in capabilities
     )
+    default_headers = _kimi_default_headers(
+        provider,
+        oauth,
+        opencode=opencode,
+        session_id=session_id,
+    )
 
     match provider.type:
         case "kimi":
@@ -519,7 +566,7 @@ def create_llm(
                 model=model.model,
                 base_url=provider.base_url,
                 api_key=resolved_api_key,
-                default_headers=_kimi_default_headers(provider, oauth),
+                default_headers=default_headers,
             )
 
             gen_kwargs: Kimi.GenerationKwargs = {}
@@ -569,7 +616,7 @@ def create_llm(
                 api_key=resolved_api_key,
                 reasoning_key=reasoning_key,
                 openai_settings=openai_settings,
-                default_headers=_kimi_default_headers(provider, oauth),
+                default_headers=default_headers,
                 supported_efforts=model.supported_efforts,
             ).with_parallel_tool_calls(enabled=True)
 
@@ -598,7 +645,9 @@ def create_llm(
                 gen_kwargs["top_p"] = float(top_p)
             # Per-request session identity: the Chat Completions API has no
             # server-side session; `user` is the standard identity field.
-            if session_id:
+            # When OpenCode mode is active, session affinity travels in the
+            # `x-opencode-session` header instead (matching Hermes Agent).
+            if session_id and not opencode:
                 gen_kwargs["user"] = session_id
             if gen_kwargs:
                 chat_provider = chat_provider.with_generation_kwargs(**gen_kwargs)
@@ -609,7 +658,7 @@ def create_llm(
                 model=model.model,
                 base_url=provider.base_url,
                 api_key=resolved_api_key,
-                default_headers=_kimi_default_headers(provider, oauth),
+                default_headers=default_headers,
                 supported_efforts=model.supported_efforts,
             ).with_parallel_tool_calls(enabled=True)
 
@@ -621,7 +670,7 @@ def create_llm(
                 # Responses API uses `max_output_tokens`; `max_tokens` is a
                 # Chat Completions parameter and must not be sent here.
                 gen_kwargs["max_output_tokens"] = int(max_tokens)
-            if session_id:
+            if session_id and not opencode:
                 gen_kwargs["user"] = session_id
             if gen_kwargs:
                 chat_provider = chat_provider.with_generation_kwargs(**gen_kwargs)
@@ -632,14 +681,14 @@ def create_llm(
                 model=model.model,
                 base_url=provider.base_url,
                 api_key=resolved_api_key,
-                default_headers=_kimi_default_headers(provider, oauth),
+                default_headers=default_headers,
                 supported_efforts=model.supported_efforts,
             ).with_parallel_tool_calls(enabled=True)
 
             gen_kwargs: XAI.GenerationKwargs = {}
             if max_tokens is not None:
                 gen_kwargs["max_output_tokens"] = int(max_tokens)
-            if session_id:
+            if session_id and not opencode:
                 gen_kwargs["user"] = session_id
             if gen_kwargs:
                 chat_provider = chat_provider.with_generation_kwargs(**gen_kwargs)
@@ -732,7 +781,7 @@ def create_llm(
                 model=model.model,
                 base_url=provider.base_url,
                 api_key=resolved_api_key,
-                default_headers=_kimi_default_headers(provider, oauth),
+                default_headers=default_headers,
                 supported_efforts=model.supported_efforts,
             ).with_parallel_tool_calls(enabled=True)
 
@@ -755,7 +804,7 @@ def create_llm(
                 if provider.type == "openrouter":
                     # OpenRouter sticky routing key lives in extra_body.session_id.
                     gen_kwargs["session_id"] = session_id
-                else:
+                elif not opencode:
                     gen_kwargs["user"] = session_id
             if gen_kwargs:
                 chat_provider = chat_provider.with_generation_kwargs(**gen_kwargs)
@@ -768,7 +817,7 @@ def create_llm(
                 api_key=resolved_api_key,
                 default_max_tokens=50000,
                 metadata={"user_id": session_id} if session_id else None,
-                default_headers=_kimi_default_headers(provider, oauth),
+                default_headers=default_headers,
                 supported_efforts=model.supported_efforts,
             ).with_parallel_tool_calls(enabled=True)
         case "bedrock":
@@ -779,7 +828,7 @@ def create_llm(
                 base_url=provider.base_url,
                 api_key=resolved_api_key,
                 default_max_tokens=50000,
-                default_headers=_kimi_default_headers(provider, oauth),
+                default_headers=default_headers,
                 supported_efforts=model.supported_efforts,
             ).with_parallel_tool_calls(enabled=True)
         case "openai-codex" | "actual":
@@ -792,14 +841,14 @@ def create_llm(
                 model=model.model,
                 base_url=provider.base_url,
                 api_key=resolved_api_key,
-                default_headers=_kimi_default_headers(provider, oauth),
+                default_headers=default_headers,
                 supported_efforts=model.supported_efforts,
             ).with_parallel_tool_calls(enabled=True)
 
             gen_kwargs: OpenAIResponses.GenerationKwargs = {}
             if max_tokens is not None:
                 gen_kwargs["max_output_tokens"] = int(max_tokens)
-            if session_id:
+            if session_id and not opencode:
                 gen_kwargs["user"] = session_id
             if gen_kwargs:
                 chat_provider = chat_provider.with_generation_kwargs(**gen_kwargs)
@@ -812,7 +861,7 @@ def create_llm(
                 base_url=provider.base_url,
                 api_key=resolved_api_key,
                 vertexai=True,
-                default_headers=_kimi_default_headers(provider, oauth),
+                default_headers=default_headers,
             )
         case "copilot-acp":
             # External ACP subprocess — no kosong ChatProvider implementation.
@@ -830,7 +879,7 @@ def create_llm(
                 api_key=resolved_api_key,
                 default_max_tokens=50000,
                 metadata={"user_id": session_id} if session_id else None,
-                default_headers=_kimi_default_headers(provider, oauth),
+                default_headers=default_headers,
                 supported_efforts=model.supported_efforts,
             ).with_parallel_tool_calls(enabled=True)
         case "google_genai" | "gemini":
@@ -840,7 +889,7 @@ def create_llm(
                 model=model.model,
                 base_url=provider.base_url,
                 api_key=resolved_api_key,
-                default_headers=_kimi_default_headers(provider, oauth),
+                default_headers=default_headers,
             )
         case "vertexai":
             from kosong.contrib.chat_provider.google_genai import GoogleGenAI
@@ -851,7 +900,7 @@ def create_llm(
                 base_url=provider.base_url,
                 api_key=resolved_api_key,
                 vertexai=True,
-                default_headers=_kimi_default_headers(provider, oauth),
+                default_headers=default_headers,
             )
         case "_echo":
             from kosong.chat_provider.echo import EchoChatProvider
@@ -875,7 +924,7 @@ def create_llm(
                     model=model.model,
                     base_url=provider.base_url,
                     api_key=resolved_api_key,
-                    default_headers=_kimi_default_headers(provider, oauth),
+                    default_headers=default_headers,
                 ),
                 chaos_config=ChaosConfig(
                     error_probability=0.8,
@@ -962,6 +1011,7 @@ def clone_llm_with_model_alias(
         top_p=config.top_p,
         top_k=config.top_k,
         thinking_effort=config.thinking_effort,
+        opencode=config.opencode,
     )
 
 

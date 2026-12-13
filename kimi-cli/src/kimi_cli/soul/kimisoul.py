@@ -85,9 +85,11 @@ from kimi_cli.soul.context_overflow import (
     is_context_overflow_error,
 )
 from kimi_cli.soul.async_compaction import AsyncCompactionManager
+from kimi_cli.soul.compaction_llm import resolve_compaction_llm
 from kimi_cli.soul.constraint_ledger import ConstraintLedger
 from kimi_cli.soul.context_pruning import ContextPruner
 from kimi_cli.soul.context import Context
+from kimi_cli.soul.request_gate import LLMRequestGate
 from kimi_cli.soul.prefix_freeze import PrefixFreezeWindow
 from kimi_cli.soul.verification_gate import VerificationGate
 from kimi_cli.soul.error_log import (
@@ -754,6 +756,13 @@ class KimiSoul:
         self._current_turn_id: str = ""
         self._current_step_no: int = 0
         self._current_turn_user_text: str = ""
+        # ``time.monotonic()`` when the latest interactive LLM request was
+        # issued (see ``last_request_started_at``). Display-only telemetry: the
+        # collapsed ``thinking...`` indicator measures a reasoning block's rate
+        # from this instant, so the reported tokens/second includes the
+        # provider's time-to-first-token (prefill) instead of starting only once
+        # the first reasoning chunk has already arrived.
+        self._request_started_at: float | None = None
         self._hook_engine: HookEngine = HookEngine()
         self._verification_gate = VerificationGate(
             max_nudges=self._loop_control.verification_gate_max_nudges,
@@ -806,12 +815,26 @@ class KimiSoul:
                 with suppress(Exception):
                     setattr(agent.runtime.session, "constraint_ledger", self._constraint_ledger)
 
-        # Asynchronous background compaction manager (MiniMax Code §3.5)
+        # Interactive/background request coordination: a background compaction
+        # request may never delay (or queue in front of) a user turn.
+        existing_gate = getattr(self._runtime, "llm_request_gate", None)
+        if isinstance(existing_gate, LLMRequestGate):
+            self._llm_gate = existing_gate
+        else:
+            self._llm_gate = LLMRequestGate()
+            self._runtime.llm_request_gate = self._llm_gate
+
+        # Asynchronous background compaction manager (MiniMax Code §3.5).
+        # Started at turn end only (never in the step prologue) so the bulk
+        # summarization can never race the request that renders the turn.
         self._async_compaction = AsyncCompactionManager(
             self._compaction,
             enabled=self._loop_control.async_compaction_enabled,
             soft_trigger_ratio=self._loop_control.async_compaction_soft_ratio,
             hard_summary_token_cap=self._loop_control.compaction_max_summary_tokens,
+            gate=self._llm_gate,
+            request_timeout_s=self._loop_control.async_compaction_request_timeout_s,
+            preempt_cooldown_s=self._loop_control.async_compaction_preempt_cooldown_s,
         )
 
         # KV-cache prefix freeze window (MiniMax Code §3.4)
@@ -1018,6 +1041,28 @@ class KimiSoul:
         if self._runtime.llm is None:
             return None
         return self._runtime.llm.capabilities
+
+    @property
+    def last_request_started_at(self) -> float | None:
+        """``time.monotonic()`` when the latest interactive LLM request went out.
+
+        Stamped in ``_run_step_once`` immediately before :func:`kosong.step`
+        hands the request to the chat provider — i.e. *after* the interactive
+        ``LLMRequestGate`` was acquired, so a request that had to wait behind a
+        background compaction is not charged to the model, and every retry
+        attempt re-stamps it.
+
+        This is the anchor a *display* consumer needs to report an honest
+        tokens/second for a reasoning block: measuring from the request (instead
+        of from the block's first streamed chunk) keeps the provider's
+        time-to-first-token — the prefill of the whole prompt, seconds wide on a
+        long context — inside the window, so the rate describes the whole request
+        rather than only the part after the model had already started talking.
+
+        ``None`` until the first request of the process. Display-only: nothing
+        in the request path reads it.
+        """
+        return getattr(self, "_request_started_at", None)
 
     @property
     def is_yolo(self) -> bool:
@@ -1230,6 +1275,94 @@ class KimiSoul:
         except Exception as exc:  # noqa: BLE001 — never block shutdown
             logger.warning("SessionEnd memory extraction failed: {err}", err=exc)
             return 0
+
+    @property
+    def _request_gate(self) -> LLMRequestGate:
+        """The shared foreground/background request gate (lazily repaired).
+
+        ``object.__new__(KimiSoul)`` instances built by unit tests bypass
+        ``__init__``; they must still get a working gate instead of an
+        ``AttributeError`` on the request path.
+        """
+        gate = getattr(self, "_llm_gate", None)
+        if not isinstance(gate, LLMRequestGate):
+            gate = LLMRequestGate()
+            self._llm_gate = gate
+        return gate
+
+    def _resolve_background_compaction_llm(self) -> Any | None:
+        """Return the dedicated compaction LLM, if the embedder declared one.
+
+        ``None`` means "use the interactive LLM" — the cache-window alignment
+        arguments stay valid either way, and the gate still guarantees the
+        interactive request wins the provider slot.
+        """
+        role = self._loop_control.async_compaction_provider_role
+        try:
+            return resolve_compaction_llm(role)
+        except Exception as exc:  # noqa: BLE001 — never break a turn over this
+            logger.debug("Compaction provider resolution failed: {err}", err=exc)
+            return None
+
+    def _maybe_start_async_compaction(self) -> bool:
+        """Start background compaction at a turn boundary (never mid-step).
+
+        Called only when a turn has fully resolved (the assistant stopped, no
+        tool call pending). At that point the provider is idle and the next
+        request is at least one user think-time away, so the bulk request can
+        run without ever competing with the turn that produced the answer. If
+        the user types before it finishes, ``LLMRequestGate`` cancels it.
+        """
+        if not self._loop_control.async_compaction_enabled:
+            return False
+        manager = getattr(self, "_async_compaction", None)
+        if manager is None:
+            return False
+        llm = self._runtime.llm
+        if llm is None:
+            return False
+        window = llm.max_context_size
+        token_count = self._context.token_count_with_pending
+        history = self._context.history
+        if not manager.should_start(token_count, window, len(history)):
+            return False
+        compaction_llm = self._resolve_background_compaction_llm() or llm
+        aligned_prompt = (
+            self._build_live_system_prompt()
+            if isinstance(self._agent.toolset, KimiToolset)
+            else None
+        )
+        aligned_tools = (
+            list(self._agent.toolset.sorted_tools)
+            if isinstance(self._agent.toolset, KimiToolset)
+            else None
+        )
+        started = manager.maybe_start(
+            history=history,
+            token_count=token_count,
+            llm=compaction_llm,
+            max_context_size=window,
+            options=self._auto_compaction_options(),
+            aligned_system_prompt=aligned_prompt,
+            aligned_tools=aligned_tools,
+            todos_loader=(
+                self._load_todo_states_for_reminder
+                if self._loop_control.todo_compact_injection_enabled
+                else None
+            ),
+            constraints_loader=self._render_constraints_for_compaction,
+            ledger=self._compaction_ledger,
+            recorder=self._llm_request_recorder,
+        )
+        if started:
+            logger.debug(
+                "Started background async compaction at turn end "
+                "(tokens={tokens}, window={window}, dedicated={dedicated})",
+                tokens=token_count,
+                window=window,
+                dedicated=compaction_llm is not llm,
+            )
+        return started
 
     async def _apply_ready_async_compaction(self) -> bool:
         """Atomically swap in a completed background compaction if compatible."""
@@ -1879,7 +2012,12 @@ class KimiSoul:
                     # and swap it in rather than starting a redundant LLM call.
                     swapped_async = False
                     if self._async_compaction.is_running:
-                        await self._async_compaction.await_ready(timeout=15.0)
+                        # Bounded hand-over: a background compaction that is
+                        # still mid-request must not stall the step. Short wait
+                        # only (config), then fall through to a blocking compaction.
+                        await self._async_compaction.await_ready(
+                            timeout=self._loop_control.async_compaction_await_ready_timeout_s
+                        )
                         swapped_async = await self._apply_ready_async_compaction()
                     if not swapped_async:
                         logger.info(
@@ -1903,38 +2041,14 @@ class KimiSoul:
                             self._context.token_count_with_pending,
                             compaction_limit,
                         )
-                elif (
-                    not _should_compact
-                    and llm is not None
-                    and self._loop_control.async_compaction_enabled
-                ):
-                    # Non-blocking background compaction once soft threshold L_soft is crossed.
-                    aligned_prompt = (
-                        self._build_live_system_prompt()
-                        if isinstance(self._agent.toolset, KimiToolset)
-                        else None
-                    )
-                    aligned_tools = (
-                        list(self._agent.toolset.sorted_tools)
-                        if isinstance(self._agent.toolset, KimiToolset)
-                        else None
-                    )
-                    self._async_compaction.maybe_start(
-                        history=self._context.history,
-                        token_count=tokens_now,
-                        llm=llm,
-                        options=self._auto_compaction_options(),
-                        aligned_system_prompt=aligned_prompt,
-                        aligned_tools=aligned_tools,
-                        todos_loader=(
-                            self._load_todo_states_for_reminder
-                            if self._loop_control.todo_compact_injection_enabled
-                            else None
-                        ),
-                        constraints_loader=self._render_constraints_for_compaction,
-                        ledger=self._compaction_ledger,
-                        recorder=self._llm_request_recorder,
-                    )
+                # NOTE: background (async) compaction is deliberately NOT started
+                # here. Dispatching it in the step prologue sent a full-history
+                # summarization request microseconds *before* this step's own
+                # request; on providers that serialize (or throttle) concurrent
+                # connections the interactive request then sat behind a huge
+                # prefill and the CLI appeared hung ("Start..." with no token)
+                # until the provider timed out. It now starts at turn end, and
+                # ``LLMRequestGate`` preempts it the moment a turn begins.
                 elif _should_compact:
                     # Suppressed: repeated compaction without progress costs a full LLM
                     # call each step. The overflow recovery path still force-compacts if
@@ -2000,6 +2114,17 @@ class KimiSoul:
                 # Do NOT send StepInterrupted here — the session will be cleared
                 # and restarted, so reporting an error on the old session is
                 # misleading.
+                #
+                # A restart means the provider just failed on us (timeout /
+                # connection loss). Re-arming a full-history summarization
+                # right after recovery re-creates the very load that caused
+                # the failure, so background compaction stays quiet for a while.
+                with suppress(Exception):
+                    self._async_compaction.reset_watermark()
+                    self._async_compaction.pause_for(
+                        self._loop_control.async_compaction_restart_cooldown_s,
+                        reason="session restart after provider failure",
+                    )
                 raise
 
             except Exception as e:
@@ -2216,7 +2341,7 @@ class KimiSoul:
                 #     wire_send(TextPart(text=fallback_text))
                 #     final_message = fallback_message
 
-                return TurnOutcome(
+                outcome = TurnOutcome(
                     stop_reason=(
                         "no_tool_calls"
                         if step_outcome.stop_reason == "tool_call_repeat"
@@ -2225,6 +2350,11 @@ class KimiSoul:
                     final_message=final_message,
                     step_count=step_no,
                 )
+                # Turn boundary: the provider is idle now, so this is the only
+                # safe point to launch the bulk background summarization.
+                with suppress(Exception):
+                    self._maybe_start_async_compaction()
+                return outcome
 
             # Consume any pending steers between steps before next iteration.
             await self._consume_pending_steers()
@@ -2448,14 +2578,27 @@ class KimiSoul:
             # argument truncation/dropping (arguments arriving as "{" then
             # cut off, yielding invalid/empty tool args).
             filtered_provider = _EmptyPartFilteredChatProvider(chat_provider)
-            return await kosong.step(
-                filtered_provider,
-                system_prompt,
-                step_toolset,
-                effective_history,
-                on_message_part=_make_empty_part_filtering_callback(wire_send),
-                on_tool_result=wire_send,
-            )
+            # Interactive requests hold the gate: any in-flight background
+            # compaction is cancelled here, before the request is issued, so it
+            # can never occupy the provider slot this turn needs.
+            async with self._request_gate.foreground():
+                # This is the instant the request goes out (``kosong.step`` ->
+                # ``kosong.generate`` stamps its own ``request_at`` a few
+                # microseconds later). Recorded here — inside the gate, per
+                # attempt — because the collapsed reasoning display measures a
+                # block's tokens/second from the *request*, so that the
+                # provider's prefill (time-to-first-token) is part of the rate
+                # instead of being silently dropped. See
+                # ``last_request_started_at``.
+                self._request_started_at = time.monotonic()
+                return await kosong.step(
+                    filtered_provider,
+                    system_prompt,
+                    step_toolset,
+                    effective_history,
+                    on_message_part=_make_empty_part_filtering_callback(wire_send),
+                    on_tool_result=wire_send,
+                )
 
         max_attempts = self._loop_control.max_retries_per_step
 
@@ -2905,22 +3048,25 @@ class KimiSoul:
                     "aligned_system_prompt": self._build_live_system_prompt(),
                     "aligned_tools": list(self._agent.toolset.sorted_tools),
                 }
-            return await self._compaction.compact(
-                self._context.history,
-                self._runtime.llm,
-                custom_instruction=custom_instruction,
-                options=compaction_options,
-                recorder=self._llm_request_recorder,
-                todos_loader=(
-                    self._load_todo_states_for_reminder
-                    if self._loop_control.todo_compact_injection_enabled
-                    else None
-                ),
-                constraints_loader=self._render_constraints_for_compaction,
-                ledger=self._compaction_ledger,
-                trigger=trigger,
-                **aligned_kwargs,
-            )
+            # Blocking compaction is part of the user-visible turn: preempt any
+            # background compaction and hold the provider slot for its duration.
+            async with self._request_gate.foreground():
+                return await self._compaction.compact(
+                    self._context.history,
+                    self._runtime.llm,
+                    custom_instruction=custom_instruction,
+                    options=compaction_options,
+                    recorder=self._llm_request_recorder,
+                    todos_loader=(
+                        self._load_todo_states_for_reminder
+                        if self._loop_control.todo_compact_injection_enabled
+                        else None
+                    ),
+                    constraints_loader=self._render_constraints_for_compaction,
+                    ledger=self._compaction_ledger,
+                    trigger=trigger,
+                    **aligned_kwargs,
+                )
 
         start_time = time.monotonic()
         retry_count = 0

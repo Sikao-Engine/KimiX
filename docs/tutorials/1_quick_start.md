@@ -138,7 +138,7 @@ Kimix 通过 JSON 配置文件初始化 LLM Provider。若启动时未通过 `--
 | `oauth` | 否 | OAuth 配置，例如 `{"storage": "file", "key": "my-key"}` |
 | `loop_control` | 否 | 循环控制参数，含 `max_steps_per_turn`、`max_retries_per_step`、`reserved_context_size`、`compaction_trigger_ratio` |
 | `max_tokens` | 否 | 单次请求最大生成 token 数 |
-| `show_thinking_stream` | 否 | 是否流式展示完整思考内容。默认 `false`：只显示 `thinking...` 心跳点（每 3 秒一个点），思考结束时输出一行 `1200 tokens, 68.3 tps` —— token 是这段思考的估算量，tps 由本机收到该块第一个数据块计时到最后一个数据块得出（不含首 token 延迟与本地渲染耗时）。这一行是唯一输出吞吐的位置，整次响应结束后不会再单独输出 |
+| `show_thinking_stream` | 否 | 是否流式展示完整思考内容。默认 `false`：只显示 `thinking...` 心跳点（每 3 秒一个点），思考结束时输出一行 `1200 tokens, 68.3 tps` —— token 是这段思考的估算量，tps 由本机从该次请求发出时（早于模型预填充）计时到思考块最后一个数据块得出，因此包含首 token 延迟/预填充时间，只排除本地渲染耗时。这一行是唯一输出吞吐的位置，整次响应结束后不会再单独输出 |
 | `thinking_effort` | 否 | 思考力度，可选 `off`、`low`、`medium`、`high`、`xhigh`、`max` |
 | `temperature` | 否 | 采样温度，范围 `[0.0, 2.0]` |
 | `sub_provider` / `sub_providers` | 否 | 子 Agent 使用的 Provider。`sub_provider` 为单个 dict，`sub_providers` 为 dict 数组；每个条目需包含 `type`、`max_context_size`、`model`、`url`，可选 `role`（`sub_agent` 或 `planner`，缺省 `sub_agent`）及 `api_key` 等。当顶层缺少 `model` 时，会按优先级（无 `role` > `sub_agent` > `planner`）从子 Provider 中挑选一个作为主 Provider |

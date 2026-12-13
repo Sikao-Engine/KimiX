@@ -615,7 +615,7 @@ class WireServer:
 
         from kosong.chat_provider.kimi import Kimi
 
-        if isinstance(llm.chat_provider, Kimi):
+        if isinstance(llm.chat_provider, Kimi) and not self._soul.runtime.config.opencode:
             kimi_client = llm.chat_provider.client
             headers = dict(kimi_client._custom_headers)  # pyright: ignore[reportPrivateUsage]
             headers["User-Agent"] = f"{USER_AGENT}{ua_suffix}"

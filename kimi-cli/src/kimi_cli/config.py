@@ -526,6 +526,24 @@ Default is 3."""
     and swap the completed summary in at the next turn boundary."""
     async_compaction_soft_ratio: float = Field(default=0.6, ge=0.3, le=0.9)
     """Context usage ratio (`L_soft`) that triggers background async compaction."""
+    async_compaction_request_timeout_s: float = Field(default=300.0, ge=10.0, le=3_600.0)
+    """Wall-clock bound for one background summarization request. A stalled
+    provider connection is abandoned instead of pinning the background task."""
+    async_compaction_preempt_cooldown_s: float = Field(default=60.0, ge=0.0, le=3_600.0)
+    """Quiet period after a background compaction was preempted by an interactive
+    request or timed out; prevents re-issuing the same bulk request every turn."""
+    async_compaction_restart_cooldown_s: float = Field(default=120.0, ge=0.0, le=3_600.0)
+    """Suppression window applied when the session had to restart (provider
+    timeout / connection loss), so a recovering session never re-arms the bulk
+    summarization that contributed to the failure."""
+    async_compaction_await_ready_timeout_s: float = Field(default=2.0, ge=0.0, le=60.0)
+    """How long the hard-limit path may wait for an in-flight background
+    compaction to hand over its summary before falling back to a blocking
+    compaction (previously a fixed 15 s stall per step)."""
+    async_compaction_provider_role: str = Field(default="compaction")
+    """`sub_providers` role used for the background summarization call. When the
+    embedder declares such a provider it is used instead of the interactive LLM;
+    `"off"`/`"none"`/`"interactive"` forces the interactive LLM."""
     compaction_max_summary_tokens: int = Field(default=25_000, ge=512)
     """Hard upper bound on compaction summary tokens (`min(0.2 * L_soft, cap)`)."""
     constraint_ledger_enabled: bool = Field(default=True)
@@ -683,6 +701,14 @@ class Config(BaseModel):
     subagent: bool = Field(
         default=True,
         description="Whether subagent tools are enabled for this session",
+    )
+    opencode: bool = Field(
+        default=False,
+        description=(
+            "If true, identify the session like Hermes Agent on OpenCode Zen/Go "
+            "relays (sending Hermes Agent attribution headers and a stable "
+            "x-opencode-session header, and omitting Kimi CLI headers)."
+        ),
     )
     default_editor: str = Field(
         default="",
