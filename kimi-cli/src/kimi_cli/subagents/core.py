@@ -78,6 +78,26 @@ async def prepare_soul(
         if git_ctx:
             prompt = f"{git_ctx}\n\n{prompt}"
 
+    # 4b. Inject active session constraints into dispatched subagents verbatim
+    # as plain text (never <system-reminder>) so working constraints survive delegation.
+    if not spec.resumed:
+        constraint_ledger = getattr(runtime, "constraint_ledger", None)
+        if constraint_ledger is not None:
+            try:
+                from kimi_cli.soul.constraint_ledger import CONSTRAINT_BLOCK_HEADER
+
+                if CONSTRAINT_BLOCK_HEADER not in prompt:
+                    max_tokens = getattr(
+                        runtime.config.loop_control, "constraint_ledger_max_tokens", 500
+                    )
+                    rendered_constraints = constraint_ledger.render_for_prompt(
+                        max_tokens=max_tokens
+                    )
+                    if rendered_constraints:
+                        prompt = f"{rendered_constraints}\n\n{prompt}"
+            except Exception:  # noqa: BLE001 — failure-isolated
+                pass
+
     # 5. Write prompt snapshot (debugging aid)
     store.prompt_path(spec.agent_id).write_text(prompt, encoding="utf-8")
 

@@ -793,6 +793,36 @@ class Agent(CallableTool2):
 
         prompt = task_prompt
 
+        # Inject active working-state constraints into dispatched subagent prompts
+        # as plain Markdown text (never <system-reminder>) so user directives survive
+        # delegation verbatim.
+        if self._session is not None:
+            try:
+                from kimi_cli.soul.constraint_ledger import (
+                    CONSTRAINT_BLOCK_HEADER,
+                    ConstraintLedger,
+                )
+
+                if CONSTRAINT_BLOCK_HEADER not in prompt:
+                    ledger = getattr(self._session, "constraint_ledger", None)
+                    if ledger is None:
+                        session_dir = getattr(self._session, "dir", None)
+                        if session_dir is not None:
+                            ledger_path = Path(str(session_dir)) / ".kimix_cache" / "constraint_ledger.jsonl"
+                            if ledger_path.exists():
+                                ledger = ConstraintLedger(ledger_path)
+                    if ledger is not None:
+                        max_tokens = (
+                            getattr(self._config.loop_control, "constraint_ledger_max_tokens", 500)
+                            if self._config is not None
+                            else 500
+                        )
+                        rendered = ledger.render_for_prompt(max_tokens=max_tokens)
+                        if rendered:
+                            prompt = f"{rendered}\n\n{prompt}"
+            except Exception:  # noqa: BLE001 — failure-isolated
+                pass
+
         session, session_id, is_reused = await self._resolve_session(params)
         _get_store(self._session)
 

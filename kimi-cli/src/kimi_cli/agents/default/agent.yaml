@@ -20,6 +20,9 @@ agent:
     - "kimi_cli.tools.web:WebExtract"
     - "kimi_cli.tools.computer_use:ComputerUse"
     - "kimi_cli.tools.browser_use:BrowserUse"
+    - "kimi_cli.tools.skill:SkillTool"
+    - "kimi_cli.tools.recall:RecallTool"
+    - "kimi_cli.tools.recall:MemoryTool"
   subagents:
     coder:
       path: ./coder.yaml

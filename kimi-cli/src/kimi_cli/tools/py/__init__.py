@@ -6,7 +6,8 @@ import functools
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+import tempfile
+from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
 import regex as re
@@ -42,6 +43,8 @@ from kimi_cli.tools.prompt_common import (
 )
 
 if TYPE_CHECKING:
+    from kimi_cli.soul.agent import Runtime
+    from kimi_cli.soul.toolset import KimiToolset
     from kimi_cli.tools.background.utils import BackgroundStream
 
 
@@ -61,10 +64,29 @@ class Params(BaseModel):
         description="Output file path."
     )
     timeout: int = timeout_field()
-    mode: Literal["execute", "send", "interactive"] = mode_field(
-        execute_desc="run and wait.",
-        send_desc="background, return task_id.",
-        interactive_desc="persistent REPL, return task_id.",
+    mode: Literal["execute", "send", "interactive", "ptc"] = Field(
+        default="execute",
+        description=(
+            "'execute': run and wait. 'send': background, return task_id. "
+            "'interactive': persistent REPL, return task_id. "
+            "'ptc': Programmatic Tool Calling mode exposing host tools via `tools.<name>(...)` "
+            "over an authenticated local bridge so loops/filters keep intermediate tool outputs "
+            "out of conversation history."
+        ),
+    )
+    ptc_tools: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional allowlist of tool names exposed in mode='ptc'. "
+            "When omitted, all non-recursive session tools are available."
+        ),
+    )
+    ptc_sandbox: bool = Field(
+        default=True,
+        description=(
+            "In mode='ptc', isolate the child environment (scrubbed env, isolated temp working "
+            "directory, and optional strict AST guard when python.ptc_strict_sandbox is enabled)."
+        ),
     )
     task_id: str | None = task_id_field("code", tail="running a new script")
     wait_for_pattern: str | None = wait_for_pattern_field()
@@ -114,6 +136,8 @@ class python(CallableTool2[Params]):  # noqa: N801
     name: str = "python"
     description: str = (
         "Execute Python code or a .py file (auto-detected via `code`). "
+        "Use mode='ptc' for Programmatic Tool Calling (`tools.<name>(...)` / `tools.batch(...)`) "
+        "to loop, branch, and filter host tool results in one turn without bloating history. "
         "Scripts run with a resolved interpreter (project .venv, else backend). "
         "Install packages with '<python> -m pip install <pkg>' or 'uv pip install <pkg>' "
         "in the project dir — not bare 'pip install'. "
@@ -122,11 +146,22 @@ class python(CallableTool2[Params]):  # noqa: N801
     )
     params: type[Params] = Params
 
-    def __init__(self, session: Session):
+    def __init__(
+        self,
+        session: Session,
+        toolset: "KimiToolset | None" = None,
+        runtime: "Runtime | None" = None,
+    ):
         super().__init__()
         self._session = session
+        self._toolset: KimiToolset | None = toolset
+        self._runtime: Runtime | None = runtime
         self._semaphore = asyncio.Semaphore(8)
         self._resolved_python: str | None = None
+
+    def set_toolset(self, toolset: KimiToolset | None) -> None:
+        """Bind or update the host KimiToolset used by ``mode='ptc'``."""
+        self._toolset = toolset
 
     def _resolve_python(self, params: Params) -> str:
         """Resolve the Python executable used to run scripts.
@@ -331,6 +366,8 @@ class python(CallableTool2[Params]):  # noqa: N801
             return await self._continue_session(params)
 
         async with self._semaphore:
+            if params.mode == "ptc":
+                return await self._execute_ptc(params)
             if params.mode == "interactive":
                 return await self._start_interactive(params)
             elif params.mode == "send" or params.run_in_background:
@@ -338,6 +375,166 @@ class python(CallableTool2[Params]):  # noqa: N801
                 return await self._execute_code(params, background=True)
             else:
                 return await self._execute_code(params, background=False)
+
+    async def _execute_ptc(self, params: Params) -> ToolReturnValue:
+        """Execute a Python script in Programmatic Tool Calling (PTC) mode."""
+        if self._toolset is None:
+            return ToolError(
+                output="",
+                message=(
+                    "Programmatic Tool Calling (mode='ptc') is unavailable because no "
+                    "host KimiToolset is attached to the python tool."
+                ),
+                brief="PTC unavailable",
+            )
+
+        script_path, is_file_mode = self._resolve_script_source(params)
+        if script_path is None:
+            return ToolError(
+                output="",
+                message="No code or file provided for mode='ptc'.",
+                brief="Missing code/file",
+            )
+        source_label = "File" if is_file_mode else "Script"
+        display_script_path = _display_temp_path(script_path)
+
+        syntax_error = self._syntax_check_error(params, script_path, is_file_mode)
+        if syntax_error is not None:
+            return syntax_error
+
+        cfg = self._python_config()
+        strict_sandbox = bool(cfg.get("ptc_strict_sandbox", False))
+        if params.ptc_sandbox and strict_sandbox:
+            from kimi_cli.tools.py.ptc_runtime import check_ptc_sandbox_ast
+
+            source_text = (
+                Path(script_path).read_text(encoding="utf-8") if is_file_mode else params.code
+            )
+            ast_err = check_ptc_sandbox_ast(source_text)
+            if ast_err is not None:
+                return ToolError(
+                    output="",
+                    message=ast_err,
+                    brief="PTC sandbox violation",
+                )
+
+        from kimi_cli.soul.toolset import current_tool_call
+        from kimi_cli.tools.background.utils import remove_task_id
+        from kimi_cli.tools.py.ptc_bridge import PTCBridgeServer
+        from kimi_cli.tools.py.ptc_runtime import build_ptc_launcher_source
+
+        parent_call = current_tool_call.get()
+        parent_call_id = parent_call.id if parent_call is not None else "ptc"
+        max_ptc_calls = int(cfg.get("max_ptc_calls", 64))
+        max_ptc_concurrency = int(cfg.get("max_ptc_concurrency", 8))
+
+        bridge = PTCBridgeServer(
+            self._toolset,
+            parent_call_id=parent_call_id,
+            allowlist=params.ptc_tools,
+            max_calls=max_ptc_calls,
+            max_concurrency=max_ptc_concurrency,
+            per_call_timeout=float(params.timeout),
+        )
+        launcher_path = _create_script_file(
+            build_ptc_launcher_source(script_path), ext=".py"
+        )
+        temp_cwd_ctx: tempfile.TemporaryDirectory[str] | None = (
+            tempfile.TemporaryDirectory(prefix="kimix_ptc_") if params.ptc_sandbox else None
+        )
+        process_task: ProcessTask | None = None
+        task_id: str | None = None
+        try:
+            port = await bridge.start()
+            python_exe = self._resolve_python(params)
+            scrub_on = True if params.ptc_sandbox else (
+                bool(cfg.get("scrub_env", True)) and not bool(cfg.get("env_passthrough", False))
+            )
+            redact_on = bool(cfg.get("redact_secrets", True))
+            base_env = self._build_env(python_exe, scrub_env=scrub_on)
+            child_env = dict(base_env) if base_env is not None else dict(os.environ)
+            child_env["KIMIX_PTC_PORT"] = str(port)
+            child_env["KIMIX_PTC_TOKEN"] = bridge.token
+            child_cwd = temp_cwd_ctx.name if temp_cwd_ctx is not None else None
+
+            process_task = ProcessTask(
+                python_exe,
+                [launcher_path],
+                cwd=child_cwd,
+                env=child_env,
+                scrub_env=False,  # already scrubbed above while keeping KIMIX_PTC_* vars
+                redact=redact_on,
+            )
+            task_id = await process_task.start(self._session, "python_ptc")
+            try:
+                _completed, waited_seconds, _inactivity_timed_out = (
+                    await process_task.wait_with_monitor(params.timeout)
+                )
+            except asyncio.CancelledError:
+                await process_task.stop()
+                remove_task_id(self._session, task_id)
+                raise
+
+            if await process_task.thread_is_alive():
+                await process_task.stop()
+                remove_task_id(self._session, task_id)
+                partial = await process_task.stream.pop_output() if process_task.stream else ""
+                partial = await _maybe_export_output_async(partial)
+                return ToolError(
+                    output=partial,
+                    message=(
+                        f"PTC execution timed out after {params.timeout}s "
+                        f"({bridge.call_count} host tool call(s) executed)."
+                    ),
+                    brief="PTC timeout",
+                )
+
+            remove_task_id(self._session, task_id)
+            output = await process_task.stream.pop_output() if process_task.stream else ""
+            stream = process_task.stream
+            success = await stream.success() if stream else False
+            real_exit_code = stream.exit_code if stream else None
+            spent_seconds = _subprocess_elapsed(stream, None, waited_seconds)
+
+            processed, output_path, output_truncated, original_path = await self._process_output(
+                params, output
+            )
+            block = _build_session_output_block(
+                task_id=task_id,
+                status="completed",
+                output=processed,
+                exit_code=real_exit_code,
+                wait_matched=None,
+                elapsed_seconds=spent_seconds,
+                output_path=output_path,
+                output_truncated=output_truncated,
+                original_path=original_path,
+            )
+            summary_note = (
+                f"PTC {source_label.lower()}: `{display_script_path}` "
+                f"({bridge.call_count} host tool call(s))"
+            )
+            if not success:
+                return ToolError(
+                    output=block,
+                    message=_append_elapsed(
+                        f"PTC execution failed ({bridge.call_count} host tool call(s))",
+                        spent_seconds,
+                    ),
+                    brief="PTC execution error",
+                )
+            return ToolOk(
+                output=block,
+                message=_append_elapsed(summary_note, spent_seconds),
+                brief=f"PTC completed ({bridge.call_count} tool calls)",
+            )
+        finally:
+            await bridge.stop()
+            with contextlib.suppress(OSError):
+                Path(launcher_path).unlink(missing_ok=True)
+            if temp_cwd_ctx is not None:
+                with contextlib.suppress(Exception):
+                    temp_cwd_ctx.cleanup()
 
     async def _start_interactive(self, params: Params) -> ToolReturnValue:
         """Start an interactive Python session."""

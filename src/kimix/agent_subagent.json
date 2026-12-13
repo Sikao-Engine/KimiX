@@ -14,9 +14,12 @@
       "kimi_cli.tools.file:grep",
       "kimi_cli.tools.web.kimix_fetch:fetch_url",
       "kimi_cli.tools.web:web_search",
-        "kimi_cli.tools.broadcast:Broadcast",
-        "kimi_cli.tools.skill:skill",
-        "kimi_cli.tools.ask:ask"
+      "kimi_cli.tools.computer_use:computer_use",
+      "kimi_cli.tools.browser_use:browser_use",
+      "kimi_cli.tools.broadcast:Broadcast",
+      "kimi_cli.tools.skill:skill",
+      "kimi_cli.tools.recall:recall",
+      "kimi_cli.tools.ask:ask"
       ],
     "disabled_tools": [
       "kimi_cli.tools.file.run:Run"

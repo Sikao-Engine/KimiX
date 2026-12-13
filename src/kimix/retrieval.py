@@ -6,13 +6,15 @@ import functools
 import heapq
 import math
 import operator
+import threading
 import unicodedata
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import msgspec
 import numpy as np
+import regex as re
 import xxhash
 from numpy.typing import NDArray
 
@@ -49,7 +51,7 @@ _SIMILARITY_CACHE_MAXSIZE = 4096
 _CHAR_CACHE_MAXSIZE = 8192
 
 
-def _compat_search():
+def _compat_search() -> Any:
     global _COMPAT_SEARCH
     if _COMPAT_SEARCH is None:
         _COMPAT_SEARCH = _native_get_compat("search")
@@ -57,6 +59,99 @@ def _compat_search():
 
 _EMPTY_DOCS: NDArray[np.int32] = np.array([], dtype=np.int32)
 _EMPTY_TFS: NDArray[np.float64] = np.array([], dtype=np.float64)
+
+
+@functools.lru_cache(maxsize=_CHAR_CACHE_MAXSIZE)
+def is_cjk_char(char: str) -> bool:
+    """Return True if *char* is a CJK / Hangul / Kana ideograph or syllable."""
+    cp = ord(char)
+    return (
+        (0x4E00 <= cp <= 0x9FFF)          # CJK Unified Ideographs
+        or (0xAC00 <= cp <= 0xD7AF)       # Hangul Syllables
+        or (0x3040 <= cp <= 0x309F)       # Hiragana
+        or (0x30A0 <= cp <= 0x30FF)       # Katakana
+        or (0x3400 <= cp <= 0x4DBF)       # Extension A
+        or (0x20000 <= cp <= 0x2EBEF)     # Extensions B-F
+        or (0xF900 <= cp <= 0xFAFF)       # CJK Compatibility Ideographs
+        or (0x2F800 <= cp <= 0x2FA1F)     # CJK Compatibility Ideographs Supplement
+        or (0x30000 <= cp <= 0x3134F)     # Extension G
+        or (0x31350 <= cp <= 0x323AF)     # Extension H
+        or (0x2EBF0 <= cp <= 0x2EE5F)     # Extension I
+        or (0x1100 <= cp <= 0x11FF)       # Hangul Jamo
+        or (0xA960 <= cp <= 0xA97F)       # Hangul Jamo Extended-A
+        or (0xD7B0 <= cp <= 0xD7FF)       # Hangul Jamo Extended-B
+        or (0x31C0 <= cp <= 0x31EF)       # CJK Strokes
+        or (0x3200 <= cp <= 0x32FF)       # Enclosed CJK Letters and Months
+    )
+
+
+_HYBRID_LATIN_RE = re.compile(r"[a-z0-9]+")
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+
+
+class HybridWordCjkTokenizer:
+    """Word + CJK-bigram tokenizer suited for tool schemas, code, and history search.
+
+    Splits identifiers on punctuation/underscores and camelCase boundaries,
+    lowercases + NFKC-normalizes text, emits Latin/numeric word tokens (with
+    optional Porter stemming), and emits overlapping CJK character bigrams
+    (plus unigrams for 1-char CJK runs).
+    """
+
+    __slots__ = ("stem", "split_camel")
+
+    def __init__(self, *, stem: bool = False, split_camel: bool = True) -> None:
+        self.stem = stem
+        self.split_camel = split_camel
+
+    @staticmethod
+    def normalize(text: str) -> str:
+        lowered = text.lower()
+        if lowered.isascii():
+            return lowered
+        return unicodedata.normalize("NFKC", lowered)
+
+    def tokenize(self, text: str) -> list[str]:
+        if not text:
+            return []
+        prepared = _CAMEL_SPLIT_RE.sub(" ", text) if self.split_camel else text
+        norm = self.normalize(prepared)
+        tokens: list[str] = []
+        cjk_run: list[str] = []
+        latin_buf: list[str] = []
+
+        def _flush_cjk() -> None:
+            if not cjk_run:
+                return
+            if len(cjk_run) == 1:
+                tokens.append(cjk_run[0])
+            else:
+                for i in range(len(cjk_run) - 1):
+                    tokens.append(cjk_run[i] + cjk_run[i + 1])
+            cjk_run.clear()
+
+        def _flush_latin() -> None:
+            if not latin_buf:
+                return
+            word = "".join(latin_buf)
+            latin_buf.clear()
+            if self.stem and word.isascii() and word.isalpha() and len(word) > 2:
+                word = porter_stem(word)
+            tokens.append(word)
+
+        for ch in norm:
+            if is_cjk_char(ch):
+                _flush_latin()
+                cjk_run.append(ch)
+            elif ch.isalnum():
+                _flush_cjk()
+                latin_buf.append(ch)
+            else:
+                _flush_cjk()
+                _flush_latin()
+        _flush_cjk()
+        _flush_latin()
+        return tokens
 
 
 class NgramTokenizer:
@@ -72,40 +167,21 @@ class NgramTokenizer:
         """Lower-case and apply Unicode NFKC normalization."""
         # Native acceleration: kimix_native.index.NgramTokenizer.normalize.
         if _native_use_native("INDEX") and _NATIVE_INDEX is not None:
-            return _NATIVE_INDEX.NgramTokenizer(2).normalize(text)
+            return str(_NATIVE_INDEX.NgramTokenizer(2).normalize(text))
         lowered = text.lower()
         if lowered.isascii():
             return lowered
         return unicodedata.normalize("NFKC", lowered)
 
     @staticmethod
-    @functools.lru_cache(maxsize=_CHAR_CACHE_MAXSIZE)
     def _is_cjk(char: str) -> bool:
-        cp = ord(char)
-        return (
-            (0x4E00 <= cp <= 0x9FFF)          # CJK Unified Ideographs
-            or (0xAC00 <= cp <= 0xD7AF)       # Hangul Syllables
-            or (0x3040 <= cp <= 0x309F)       # Hiragana
-            or (0x30A0 <= cp <= 0x30FF)       # Katakana
-            or (0x3400 <= cp <= 0x4DBF)       # Extension A
-            or (0x20000 <= cp <= 0x2EBEF)     # Extensions B-F
-            or (0xF900 <= cp <= 0xFAFF)       # CJK Compatibility Ideographs
-            or (0x2F800 <= cp <= 0x2FA1F)     # CJK Compatibility Ideographs Supplement
-            or (0x30000 <= cp <= 0x3134F)     # Extension G
-            or (0x31350 <= cp <= 0x323AF)     # Extension H
-            or (0x2EBF0 <= cp <= 0x2EE5F)     # Extension I
-            or (0x1100 <= cp <= 0x11FF)       # Hangul Jamo
-            or (0xA960 <= cp <= 0xA97F)       # Hangul Jamo Extended-A
-            or (0xD7B0 <= cp <= 0xD7FF)       # Hangul Jamo Extended-B
-            or (0x31C0 <= cp <= 0x31EF)       # CJK Strokes
-            or (0x3200 <= cp <= 0x32FF)       # Enclosed CJK Letters and Months
-        )
+        return is_cjk_char(char)
 
     def _detect_n(self, text: str) -> int:
         """Auto-detect n-gram size: bigram for CJK, trigram for mixed/code."""
         # Native acceleration: kimix_native.index.NgramTokenizer.detect_n.
         if _native_use_native("INDEX") and _NATIVE_INDEX is not None:
-            return _NATIVE_INDEX.NgramTokenizer(self.n).detect_n(text)
+            return int(_NATIVE_INDEX.NgramTokenizer(self.n).detect_n(text))
         if not text:
             return self.n
         # Fast path: ASCII text cannot contain CJK, so skip the scan
@@ -132,7 +208,7 @@ class NgramTokenizer:
         """Generate overlapping character n-grams from *text*."""
         # Native acceleration: kimix_native.index.NgramTokenizer.tokenize.
         if _native_use_native("INDEX") and _NATIVE_INDEX is not None:
-            return _NATIVE_INDEX.NgramTokenizer(self.n).tokenize(text, n)
+            return list(_NATIVE_INDEX.NgramTokenizer(self.n).tokenize(text, n))
         text = self.normalize(text).strip()
         if not text:
             return []
@@ -176,13 +252,14 @@ class InvertedIndex:
         "_posting_tfs_data",
         "_posting_tfs_ptr",
         "_term_collection_freqs",
-        "_postings_sorted",
-        "_last_doc_id",
-        "_term_id_dirty",
+        "_deleted_doc_ids",
+        "_deleted_doc_ids_arr",
+        "_version_gen",
+        "_lock",
     )
 
     _MAGIC = b"KIMX"
-    _VERSION = 3
+    _VERSION = 4
 
     # msgspec Structs for index metadata serialization
     class _IndexMeta(msgspec.Struct):
@@ -194,6 +271,8 @@ class InvertedIndex:
         terms: list[str]
         doc_lengths: list[int]
         symmetric_delete: dict[int, dict[str, list[str]]]
+        doc_ids: list[int] = msgspec.field(default_factory=list)
+        deleted_doc_ids: list[int] = msgspec.field(default_factory=list)
 
     class _ForwardIndex(msgspec.Struct):
         """Forward index (document -> term frequencies)."""
@@ -223,13 +302,19 @@ class InvertedIndex:
         self._posting_tfs_data: NDArray[np.uint16] = np.array([], dtype=np.uint16)
         self._posting_tfs_ptr: NDArray[np.int32] = np.array([0], dtype=np.int32)
         self._term_collection_freqs: list[int] = []
-        self._postings_sorted: bool = True
-        self._last_doc_id: int = -1
-        self._term_id_dirty: bool = True
+        self._deleted_doc_ids: set[int] = set()
+        self._deleted_doc_ids_arr: NDArray[np.int32] = _EMPTY_DOCS
+        self._version_gen: int = 0
+        self._lock: threading.RLock = threading.RLock()
 
     @property
     def N(self) -> int:
         return self._N
+
+    @property
+    def num_docs(self) -> int:
+        """Number of active (non-deleted) documents in the index."""
+        return len(self._doc_lengths) - len(self._deleted_doc_ids)
 
     @property
     def avgdl(self) -> float:
@@ -243,40 +328,78 @@ class InvertedIndex:
     def doc_lengths_arr(self) -> NDArray[np.int32]:
         return self._doc_lengths_arr
 
-    def add_document(self, doc_id: int, tokens: list[str]) -> None:
-        """Add a document's tokens to the index."""
-        if self._finalized:
-            raise RuntimeError("Cannot add documents after finalize().")
-        counter = Counter(tokens)
-        if doc_id in self._doc_id_to_idx:
-            idx = self._doc_id_to_idx[doc_id]
+    def reopen_for_updates(self) -> None:
+        """Allow incremental document additions/updates after ``finalize()``."""
+        with self._lock:
+            self._finalized = False
+            self._symmetric_delete_index = {}
+            self._version_gen += 1
+
+    def delete_document(self, doc_id: int) -> bool:
+        """Tombstone *doc_id* so it is excluded from scoring and IDF."""
+        with self._lock:
+            idx = self._doc_id_to_idx.get(doc_id)
+            if idx is None or doc_id in self._deleted_doc_ids:
+                return False
+            self._deleted_doc_ids.add(doc_id)
+            self._deleted_doc_ids_arr = np.array(
+                sorted(self._deleted_doc_ids), dtype=np.int32
+            )
             old_len = self._doc_lengths[idx]
-            self._sum_doc_lengths += len(tokens) - old_len
-            self._doc_lengths[idx] = len(tokens)
-            self._doc_term_freqs[idx] = counter
-        else:
-            idx = len(self._doc_lengths)
-            self._doc_id_to_idx[doc_id] = idx
-            self._idx_to_doc_id.append(doc_id)
-            self._doc_lengths.append(len(tokens))
-            self._sum_doc_lengths += len(tokens)
-            self._doc_term_freqs.append(counter)
-            self._doc_token_strs.append(set())
-        self._max_doc_id = max(self._max_doc_id, doc_id)
-        self._N = self._max_doc_id + 1
-        temp_postings = self._temp_postings
-        for token, freq in counter.items():
-            pl = temp_postings.setdefault(token, _PostingList())
-            pl.doc_ids.append(doc_id)
-            pl.tfs.append(freq)
-        self._last_doc_id = doc_id
-        self._term_id_dirty = True
+            self._sum_doc_lengths = max(0, self._sum_doc_lengths - old_len)
+            self._doc_lengths[idx] = 0
+            self._doc_term_freqs[idx] = {}
+            self._doc_token_strs[idx] = set()
+            if doc_id < len(self._doc_lengths_arr):
+                self._doc_lengths_arr[doc_id] = 0
+            active = self.num_docs
+            self._avgdl = self._sum_doc_lengths / active if active > 0 else 0.0
+            self._collection_lm_cache = None
+            self._version_gen += 1
+            return True
+
+    def add_document(self, doc_id: int, tokens: list[str]) -> None:
+        """Add or update a document's tokens in the index."""
+        with self._lock:
+            if self._finalized:
+                raise RuntimeError("Cannot add documents after finalize().")
+            counter = Counter(tokens)
+            if doc_id in self._doc_id_to_idx:
+                idx = self._doc_id_to_idx[doc_id]
+                if doc_id in self._deleted_doc_ids:
+                    self._deleted_doc_ids.discard(doc_id)
+                    self._deleted_doc_ids_arr = (
+                        np.array(sorted(self._deleted_doc_ids), dtype=np.int32)
+                        if self._deleted_doc_ids
+                        else _EMPTY_DOCS
+                    )
+                old_len = self._doc_lengths[idx]
+                self._sum_doc_lengths += len(tokens) - old_len
+                self._doc_lengths[idx] = len(tokens)
+                self._doc_term_freqs[idx] = counter
+                self._doc_token_strs[idx] = set()
+            else:
+                idx = len(self._doc_lengths)
+                self._doc_id_to_idx[doc_id] = idx
+                self._idx_to_doc_id.append(doc_id)
+                self._doc_lengths.append(len(tokens))
+                self._sum_doc_lengths += len(tokens)
+                self._doc_term_freqs.append(counter)
+                self._doc_token_strs.append(set())
+            self._max_doc_id = max(self._max_doc_id, doc_id)
+            self._N = self._max_doc_id + 1
+            temp_postings = self._temp_postings
+            for token, freq in counter.items():
+                pl = temp_postings.setdefault(token, _PostingList())
+                pl.doc_ids.append(doc_id)
+                pl.tfs.append(freq)
+            self._version_gen += 1
 
     def _is_stop_ngram(self, token: str, df: int, threshold: float = 0.5) -> bool:
-        """Drop n-grams appearing in >*threshold* fraction of docs or pure punctuation."""
+        """Drop n-grams appearing in >*threshold* fraction of active docs or pure punctuation."""
         if not token:
             return True
-        if threshold > 0 and df > self._N * threshold:
+        if threshold > 0 and df > self.num_docs * threshold:
             return True
         if token.isalpha():
             return False
@@ -331,120 +454,142 @@ class InvertedIndex:
 
     def finalize(self, stop_threshold: float = 0.5, prune_df: int | None = None) -> None:
         """Convert temporary postings to compact numpy arrays."""
-        if self._finalized:
-            return
+        with self._lock:
+            if self._finalized:
+                return
 
-        # Rebuild temp_postings from scratch to handle overwrites and ensure sorted order
-        temp_postings: dict[str, _PostingList] = {}
-        for idx, doc_id in enumerate(self._idx_to_doc_id):
-            counter = self._doc_term_freqs[idx]
-            for token, freq in counter.items():
-                pl = temp_postings.setdefault(token, _PostingList())
-                pl.doc_ids.append(doc_id)
-                pl.tfs.append(freq)
-        for pl in temp_postings.values():
-            if len(pl.doc_ids) > 1:
-                postings = list(zip(pl.doc_ids, pl.tfs))
-                postings.sort(key=operator.itemgetter(0))
-                pl.doc_ids[:], pl.tfs[:] = zip(*postings) if postings else ([], [])
-        self._temp_postings = temp_postings
+            # Rebuild temp_postings from scratch to handle overwrites/deletes and sorted order
+            temp_postings: dict[str, _PostingList] = {}
+            deleted = self._deleted_doc_ids
+            for idx, doc_id in enumerate(self._idx_to_doc_id):
+                if doc_id in deleted:
+                    continue
+                counter = self._doc_term_freqs[idx]
+                for token, freq in counter.items():
+                    pl = temp_postings.setdefault(token, _PostingList())
+                    pl.doc_ids.append(doc_id)
+                    pl.tfs.append(freq)
+            for pl in temp_postings.values():
+                if len(pl.doc_ids) > 1:
+                    postings = list(zip(pl.doc_ids, pl.tfs))
+                    postings.sort(key=operator.itemgetter(0))
+                    if postings:
+                        d_tup, t_tup = zip(*postings)
+                        pl.doc_ids[:] = list(d_tup)
+                        pl.tfs[:] = list(t_tup)
+                    else:
+                        pl.doc_ids[:] = []
+                        pl.tfs[:] = []
+            self._temp_postings = temp_postings
 
-        kept_terms: dict[str, int] = {}
-        kept_doc_ids: list[list[int]] = []
-        kept_tfs: list[list[int]] = []
-        for token, pl in self._temp_postings.items():
-            df = len(pl.doc_ids)
-            if self._is_stop_ngram(token, df, stop_threshold):
-                continue
-            if prune_df is not None and df > prune_df:
-                continue
-            tid = len(kept_terms)
-            kept_terms[token] = tid
-            kept_doc_ids.append(pl.doc_ids)
-            kept_tfs.append(pl.tfs)
+            kept_terms: dict[str, int] = {}
+            kept_doc_ids: list[list[int]] = []
+            kept_tfs: list[list[int]] = []
+            for token, pl in self._temp_postings.items():
+                df = len(pl.doc_ids)
+                if self._is_stop_ngram(token, df, stop_threshold):
+                    continue
+                if prune_df is not None and df > prune_df:
+                    continue
+                tid = len(kept_terms)
+                kept_terms[token] = tid
+                kept_doc_ids.append(pl.doc_ids)
+                kept_tfs.append(pl.tfs)
 
-        # Pre-allocate flat arrays
-        total_postings = sum(len(p) for p in kept_doc_ids)
-        docs_data = np.empty(total_postings, dtype=np.int32)
-        tfs_data = np.empty(total_postings, dtype=np.uint16)
-        docs_ptr = np.empty(len(kept_doc_ids) + 1, dtype=np.int32)
-        tfs_ptr = np.empty(len(kept_tfs) + 1, dtype=np.int32)
-        docs_ptr[0] = 0
-        tfs_ptr[0] = 0
+            # Pre-allocate flat arrays
+            total_postings = sum(len(p) for p in kept_doc_ids)
+            docs_data = np.empty(total_postings, dtype=np.int32)
+            tfs_data = np.empty(total_postings, dtype=np.uint16)
+            docs_ptr = np.empty(len(kept_doc_ids) + 1, dtype=np.int32)
+            tfs_ptr = np.empty(len(kept_tfs) + 1, dtype=np.int32)
+            docs_ptr[0] = 0
+            tfs_ptr[0] = 0
 
-        idx = 0
-        for i, (doc_ids, tfs) in enumerate(zip(kept_doc_ids, kept_tfs)):
-            n = len(doc_ids)
-            if n == 1:
-                docs_data[idx] = doc_ids[0]
-                tfs_data[idx] = tfs[0]
+            idx = 0
+            for i, (doc_ids, tfs) in enumerate(zip(kept_doc_ids, kept_tfs)):
+                n = len(doc_ids)
+                if n == 1:
+                    docs_data[idx] = doc_ids[0]
+                    tfs_data[idx] = tfs[0]
+                else:
+                    docs_data[idx : idx + n] = doc_ids
+                    tfs_data[idx : idx + n] = tfs
+                idx += n
+                docs_ptr[i + 1] = idx
+                tfs_ptr[i + 1] = idx
+
+            self._term_to_id = kept_terms
+            self._posting_docs_data = docs_data
+            self._posting_tfs_data = tfs_data
+            self._posting_docs_ptr = docs_ptr
+            self._posting_tfs_ptr = tfs_ptr
+
+            by_len: dict[int, list[str]] = defaultdict(list)
+            by_len_prefix: dict[tuple[int, str], list[str]] = defaultdict(list)
+            for term in kept_terms:
+                length = len(term)
+                by_len[length].append(term)
+                by_len_prefix[(length, term[:1])].append(term)
+            self._terms_by_length = {length: tuple(terms) for length, terms in by_len.items()}
+            self._terms_by_length_prefix = {key: tuple(terms) for key, terms in by_len_prefix.items()}
+            active = self.num_docs
+            if active > 0:
+                self._avgdl = self._sum_doc_lengths / active
             else:
-                docs_data[idx : idx + n] = doc_ids  # type: ignore[call-overload]
-                tfs_data[idx : idx + n] = tfs  # type: ignore[call-overload]
-            idx += n
-            docs_ptr[i + 1] = idx
-            tfs_ptr[i + 1] = idx
-
-        self._term_to_id = kept_terms
-        self._posting_docs_data = docs_data
-        self._posting_tfs_data = tfs_data
-        self._posting_docs_ptr = docs_ptr
-        self._posting_tfs_ptr = tfs_ptr
-
-        by_len: dict[int, list[str]] = defaultdict(list)
-        by_len_prefix: dict[tuple[int, str], list[str]] = defaultdict(list)
-        for term in kept_terms:
-            length = len(term)
-            by_len[length].append(term)
-            by_len_prefix[(length, term[:1])].append(term)
-        self._terms_by_length = {length: tuple(terms) for length, terms in by_len.items()}
-        self._terms_by_length_prefix = {key: tuple(terms) for key, terms in by_len_prefix.items()}
-        if self._doc_lengths:
-            self._avgdl = self._sum_doc_lengths / len(self._doc_lengths)
+                self._avgdl = 0.0
             arr = np.zeros(self._N, dtype=np.int32)
             for idx, doc_id in enumerate(self._idx_to_doc_id):
-                arr[doc_id] = self._doc_lengths[idx]
+                if doc_id not in deleted:
+                    arr[doc_id] = self._doc_lengths[idx]
             self._doc_lengths_arr = arr
 
-        # Filter forward index only if terms were actually pruned
-        if len(kept_terms) < len(self._temp_postings):
-            self._doc_term_freqs = [
-                {t: f for t, f in doc_freqs.items() if t in kept_terms}
-                for doc_freqs in self._doc_term_freqs
-            ]
-        # _doc_token_strs is built on demand in _doc_token_set
+            # Filter forward index only if terms were actually pruned
+            if len(kept_terms) < len(self._temp_postings):
+                self._doc_term_freqs = [
+                    {t: f for t, f in doc_freqs.items() if t in kept_terms}
+                    for doc_freqs in self._doc_term_freqs
+                ]
+            # _doc_token_strs is built on demand in _doc_token_set
 
-        # Pre-compute collection LM and term collection frequencies
-        self._term_collection_freqs = [0] * len(kept_terms)
-        if self._sum_doc_lengths > 0:
-            self._collection_lm_cache = {}
-            for term, tid in kept_terms.items():
-                start = self._posting_tfs_ptr[tid]
-                end = self._posting_tfs_ptr[tid + 1]
-                cf = int(self._posting_tfs_data[start:end].sum())
-                self._term_collection_freqs[tid] = cf
-                self._collection_lm_cache[term] = cf / self._sum_doc_lengths
-        else:
-            self._collection_lm_cache = {}
+            # Pre-compute collection LM and term collection frequencies
+            self._term_collection_freqs = [0] * len(kept_terms)
+            if self._sum_doc_lengths > 0:
+                self._collection_lm_cache = {}
+                for term, tid in kept_terms.items():
+                    start = self._posting_tfs_ptr[tid]
+                    end = self._posting_tfs_ptr[tid + 1]
+                    cf = int(self._posting_tfs_data[start:end].sum())
+                    self._term_collection_freqs[tid] = cf
+                    self._collection_lm_cache[term] = cf / self._sum_doc_lengths
+            else:
+                self._collection_lm_cache = {}
 
-        self._term_id_dirty = False
-        self._temp_postings.clear()
-        self._finalized = True
+            self._temp_postings.clear()
+            self._finalized = True
+            self._version_gen += 1
 
     def get_postings(
         self, term: str
     ) -> tuple[NDArray[np.int32], NDArray[np.uint16]] | None:
         """Return (doc_ids, term_frequencies) for *term*, or ``None``."""
-        if not self._finalized:
-            self.finalize()
-        tid = self._term_to_id.get(term)
-        if tid is None:
-            return None
-        start = self._posting_docs_ptr[tid]
-        end = self._posting_docs_ptr[tid + 1]
-        docs = self._posting_docs_data[start:end]
-        tfs = self._posting_tfs_data[start:end]
-        return docs, tfs
+        with self._lock:
+            if not self._finalized:
+                self.finalize()
+            tid = self._term_to_id.get(term)
+            if tid is None:
+                return None
+            start = self._posting_docs_ptr[tid]
+            end = self._posting_docs_ptr[tid + 1]
+            docs = self._posting_docs_data[start:end]
+            tfs = self._posting_tfs_data[start:end]
+            if self._deleted_doc_ids and len(docs):
+                mask = ~np.isin(docs, self._deleted_doc_ids_arr)
+                if not np.all(mask):
+                    docs = docs[mask]
+                    tfs = tfs[mask]
+                    if len(docs) == 0:
+                        return None
+            return docs, tfs
 
     def doc_freq(self, term: str) -> int:
         """Document frequency of *term*."""
@@ -478,7 +623,7 @@ class InvertedIndex:
         for k, v in self._symmetric_delete_index.items():
             sym_delete[k] = {vk: list(vv) for vk, vv in v.items()}
 
-        # Serialize metadata with msgspec
+        # Serialize metadata with msgspec (v4 persists sparse doc_ids & tombstones)
         meta = self._IndexMeta(
             version=self._VERSION,
             N=self._N,
@@ -487,6 +632,8 @@ class InvertedIndex:
             terms=terms,
             doc_lengths=self._doc_lengths,
             symmetric_delete=sym_delete,
+            doc_ids=list(self._idx_to_doc_id),
+            deleted_doc_ids=sorted(self._deleted_doc_ids),
         )
         meta_bytes = msgspec.msgpack.encode(meta)
 
@@ -547,13 +694,36 @@ class InvertedIndex:
 
             self._N = meta.N
             self._avgdl = meta.avgdl
-            num_docs = meta.num_docs
             num_terms = len(meta.terms)
 
             self._term_to_id = {term: i for i, term in enumerate(meta.terms)}
-            self._doc_lengths = meta.doc_lengths
-            self._sum_doc_lengths = sum(meta.doc_lengths)
-            self._doc_lengths_arr = np.array(meta.doc_lengths, dtype=np.int32)
+            self._doc_lengths = list(meta.doc_lengths)
+            self._sum_doc_lengths = sum(self._doc_lengths)
+
+            # v4 stores exact doc_ids; v3 falls back to contiguous 0..n-1.
+            n_docs = len(self._doc_lengths)
+            if meta.version >= 4 and len(meta.doc_ids) == n_docs:
+                idx_to_doc_id = list(meta.doc_ids)
+            else:
+                idx_to_doc_id = list(range(n_docs))
+            self._idx_to_doc_id = idx_to_doc_id
+            self._doc_id_to_idx = {doc_id: idx for idx, doc_id in enumerate(idx_to_doc_id)}
+            self._max_doc_id = max(idx_to_doc_id) if idx_to_doc_id else -1
+            if self._N <= self._max_doc_id:
+                self._N = self._max_doc_id + 1
+            self._deleted_doc_ids = set(meta.deleted_doc_ids) if meta.version >= 4 else set()
+            self._deleted_doc_ids_arr = (
+                np.array(sorted(self._deleted_doc_ids), dtype=np.int32)
+                if self._deleted_doc_ids
+                else _EMPTY_DOCS
+            )
+
+            # Build _N-padded dense doc_lengths_arr indexed by doc_id (handles sparse IDs).
+            arr = np.zeros(self._N, dtype=np.int32)
+            for idx, doc_id in enumerate(idx_to_doc_id):
+                if doc_id not in self._deleted_doc_ids and 0 <= doc_id < self._N:
+                    arr[doc_id] = self._doc_lengths[idx]
+            self._doc_lengths_arr = arr
 
             # Read df list (num_terms * 4 bytes)
             df_data = f.read(num_terms * 4)
@@ -629,9 +799,6 @@ class InvertedIndex:
             total_tokens = self._sum_doc_lengths
             self._collection_lm_cache = {} if total_tokens > 0 else {}
 
-            self._doc_id_to_idx = {i: i for i in range(n_docs)}
-            self._idx_to_doc_id = list(range(n_docs))
-
             if has_forward_chunk:
                 self._doc_token_strs = doc_token_strs_chunk
                 self._doc_term_freqs = doc_term_freqs_chunk
@@ -658,17 +825,19 @@ class InvertedIndex:
                     docs_list = docs_arr.tolist()
                     tfs_list = tfs_arr.tolist()
                     for d_int, tf_int in zip(docs_list, tfs_list):
-                        if d_int < n_docs:
-                            self._doc_token_strs[d_int].add(term)
-                            self._doc_term_freqs[d_int][term] = tf_int
+                        doc_idx = self._doc_id_to_idx.get(d_int)
+                        if doc_idx is not None:
+                            self._doc_token_strs[doc_idx].add(term)
+                            self._doc_term_freqs[doc_idx][term] = tf_int
 
             self._finalized = True
+            self._version_gen += 1
 
 
 class BM25Scorer:
     """BM25 relevance scorer over an :class:`InvertedIndex`."""
 
-    __slots__ = ("index", "k1", "b", "_denom_base", "_tfs_buf", "_denom_buf")
+    __slots__ = ("index", "k1", "b", "_denom_base", "_denom_gen", "_tfs_buf", "_denom_buf")
 
     def __init__(
         self,
@@ -680,22 +849,35 @@ class BM25Scorer:
         self.k1 = k1
         self.b = b
         self._denom_base: NDArray[np.float64] | None = None
+        self._denom_gen: int = -1
         self._tfs_buf: NDArray[np.float64] = np.empty(0, dtype=np.float64)
         self._denom_buf: NDArray[np.float64] = np.empty(0, dtype=np.float64)
         self._build_denom_base()
 
     def _build_denom_base(self) -> None:
         avgdl = self.index.avgdl
-        if avgdl == 0:
+        if avgdl == 0 or len(self.index.doc_lengths_arr) == 0:
+            self._denom_base = None
+            self._denom_gen = self.index._version_gen
             return
         k1 = self.k1
         b = self.b
-        self._denom_base = k1 * ((1.0 - b) + (b / avgdl) * self.index.doc_lengths_arr)
+        self._denom_base = np.asarray(
+            k1 * ((1.0 - b) + (b / avgdl) * self.index.doc_lengths_arr),
+            dtype=np.float64,
+        )
+        self._denom_gen = self.index._version_gen
+
+    def _ensure_denom_base(self) -> NDArray[np.float64] | None:
+        if self._denom_gen != self.index._version_gen:
+            self._build_denom_base()
+        return self._denom_base
 
     @staticmethod
     def _idf(df: int, N: int) -> float:
         """IDF = ln(1 + (N - df + 0.5) / (df + 0.5)) - Lucene BM25 variant."""
-        return math.log(1 + (N - df + 0.5) / (df + 0.5))
+        eff_n = max(N, df)
+        return math.log(1.0 + (eff_n - df + 0.5) / (df + 0.5))
 
     def _ensure_buffers(self, size: int) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         if len(self._tfs_buf) < size:
@@ -704,7 +886,9 @@ class BM25Scorer:
             self._denom_buf = np.empty(new_size, dtype=np.float64)
         return self._tfs_buf, self._denom_buf
 
-    def _prepare_candidates(self, candidate_docs):
+    def _prepare_candidates(
+        self, candidate_docs: set[int] | NDArray[np.int32] | None
+    ) -> NDArray[np.int32] | None:
         if candidate_docs is None:
             return None
         if isinstance(candidate_docs, np.ndarray):
@@ -718,12 +902,17 @@ class BM25Scorer:
         candidate_docs: NDArray[np.int32] | None,
     ) -> tuple[NDArray[np.int32], NDArray[np.float64]]:
         """Return (doc_ids, score_deltas) for a single query token."""
+        denom_base = self._ensure_denom_base()
+        if denom_base is None:
+            return _EMPTY_DOCS, _EMPTY_TFS
         postings = self.index.get_postings(token)
         if postings is None:
             return _EMPTY_DOCS, _EMPTY_TFS
         docs, tfs = postings
         global_df = len(docs)
         if candidate_docs is not None:
+            if len(candidate_docs) == 0:
+                return _EMPTY_DOCS, _EMPTY_TFS
             if len(candidate_docs) <= 256:
                 idx = np.searchsorted(candidate_docs, docs)
                 np.minimum(idx, len(candidate_docs) - 1, out=idx)
@@ -736,14 +925,14 @@ class BM25Scorer:
             tfs = tfs[valid]
         df = len(docs)
         if df == 0:
-            return np.array([], dtype=np.int32), np.array([], dtype=np.float64)
-        idf = self._idf(global_df, self.index.N)
+            return _EMPTY_DOCS, _EMPTY_TFS
+        idf = self._idf(global_df, self.index.num_docs)
         n = len(docs)
         tfs_buf, denom_buf = self._ensure_buffers(n)
         tfs_f = tfs_buf[:n]
         denom = denom_buf[:n]
         tfs_f[:] = tfs
-        np.add(tfs_f, self._denom_base[docs], out=denom)
+        np.add(tfs_f, denom_base[docs], out=denom)
         tfs_f *= idf * (self.k1 + 1.0) * q_weight
         np.divide(tfs_f, denom, out=tfs_f)
         return docs, tfs_f
@@ -752,10 +941,11 @@ class BM25Scorer:
         self,
         query_tokens: list[str],
         candidate_docs: set[int] | None,
-    ) -> np.ndarray:
+    ) -> NDArray[np.float64]:
+        denom_base = self._ensure_denom_base()
         N = self.index.N
         scores_arr = np.zeros(N, dtype=np.float64)
-        if N == 0 or self._denom_base is None:
+        if N == 0 or denom_base is None:
             return scores_arr
         if candidate_docs is not None and len(candidate_docs) == 0:
             return scores_arr
@@ -774,8 +964,9 @@ class BM25Scorer:
         candidate_docs: set[int] | None,
     ) -> dict[int, float]:
         scores: dict[int, float] = {}
+        denom_base = self._ensure_denom_base()
         N = self.index.N
-        if N == 0 or self._denom_base is None:
+        if N == 0 or denom_base is None:
             return scores
         if candidate_docs is not None and len(candidate_docs) == 0:
             return scores
@@ -822,7 +1013,7 @@ class BM25Scorer:
         top-*k* selection when the number of documents is large, because it
         avoids materialising a full ``dict`` of all nonzero scores.
         """
-        if self.index.N == 0 or self._denom_base is None or top_k <= 0:
+        if self.index.N == 0 or self._ensure_denom_base() is None or top_k <= 0:
             return []
 
         N = self.index.N
@@ -892,7 +1083,7 @@ class LevenshteinAutomaton:
         """Compute Damerau-Levenshtein distance between *s* and *t*."""
         # Native acceleration: kimix_native.search.damerau_levenshtein.
         if _native_use_native("SEARCH") and _NATIVE_SEARCH is not None:
-            return _NATIVE_SEARCH.damerau_levenshtein(s, t)
+            return int(_NATIVE_SEARCH.damerau_levenshtein(s, t))
         if len(s) < len(t):
             s, t = t, s
         m, n = len(s), len(t)
@@ -938,7 +1129,7 @@ class LevenshteinAutomaton:
         """Lower bound on edit distance based on character frequencies."""
         # Native acceleration: kimix_native.search.freq_lower_bound.
         if _native_use_native("SEARCH") and _NATIVE_SEARCH is not None:
-            return _NATIVE_SEARCH.freq_lower_bound(self.pattern, term)
+            return int(_NATIVE_SEARCH.freq_lower_bound(self.pattern, term))
         total = 0
         matched = 0
         term_len = len(term)
@@ -958,7 +1149,9 @@ class LevenshteinAutomaton:
         total += term_len - matched
         return (total + 1) // 2
 
-    def match(self, dictionary: Iterable[str], max_expansions: int = 50) -> list[str]:
+    def match(
+        self, dictionary: InvertedIndex | Iterable[str], max_expansions: int = 50
+    ) -> list[str]:
         """Walk *dictionary* and collect up to *max_expansions* matches."""
         results: list[str] = []
         pattern_len = len(self.pattern)
@@ -969,17 +1162,17 @@ class LevenshteinAutomaton:
         has_freq_filter = len(self.pattern) <= 64
 
         # Use Symmetric Delete index for prefix_length == 1 when available
-        if prefix_length == 1 and max_edits > 0 and hasattr(dictionary, "_symmetric_delete_index"):
-            if not dictionary._symmetric_delete_index:  # type: ignore[attr-defined]
-                dictionary._build_symmetric_delete_index()  # type: ignore[attr-defined]
-            sd_index = dictionary._symmetric_delete_index  # type: ignore[attr-defined]
+        if prefix_length == 1 and max_edits > 0 and isinstance(dictionary, InvertedIndex):
+            if not dictionary._symmetric_delete_index:
+                dictionary._build_symmetric_delete_index()
+            sd_index = dictionary._symmetric_delete_index
             sd = sd_index.get(max_edits) or sd_index.get(1, {})
             if sd:
                 candidates: set[str] = set()
                 for variant in self._pattern_deletes:
                     if variant in sd:
                         candidates.update(sd[variant])
-                if dictionary.has_term(self.pattern):  # type: ignore[attr-defined]
+                if dictionary.has_term(self.pattern):
                     candidates.add(self.pattern)
                 for term in candidates:
                     if len(results) >= max_expansions:
@@ -995,25 +1188,30 @@ class LevenshteinAutomaton:
                         results.append(term)
                 return results
 
-        if hasattr(dictionary, "_terms_by_length_prefix"):
-            terms_by_prefix = dictionary._terms_by_length_prefix  # type: ignore[attr-defined]
+        if isinstance(dictionary, InvertedIndex):
+            terms_by_prefix = dictionary._terms_by_length_prefix
+            first_char = prefix[:1] if prefix_length > 0 else ""
             for length in range(
                 max(pattern_len - max_edits, prefix_length), pattern_len + max_edits + 1
             ):
-                bucket = terms_by_prefix.get((length, prefix), ()) if prefix_length > 0 else ()
-                if not bucket and prefix_length > 0:
-                    continue
-                candidates = bucket or dictionary._terms_by_length.get(length, ())  # type: ignore[attr-defined]
+                if prefix_length > 0:
+                    cand_terms = terms_by_prefix.get((length, first_char), ())
+                    if not cand_terms:
+                        continue
+                else:
+                    cand_terms = dictionary._terms_by_length.get(length, ())
                 if prefix_length == 1:
-                    for term in candidates:
+                    for term in cand_terms:
                         if len(results) >= max_expansions:
                             return results
+                        if term[:1] != first_char:
+                            continue
                         if has_freq_filter and self._freq_lower_bound(term) > max_edits:
                             continue
                         if dl(self.pattern, term) <= max_edits:
                             results.append(term)
                 else:
-                    for term in candidates:
+                    for term in cand_terms:
                         if len(results) >= max_expansions:
                             return results
                         if prefix_length > 0 and term[:prefix_length] != prefix:
@@ -1027,7 +1225,7 @@ class LevenshteinAutomaton:
             return results
 
         if hasattr(dictionary, "_terms_by_length"):
-            terms_by_length = dictionary._terms_by_length  # type: ignore[attr-defined]
+            terms_by_length = dictionary._terms_by_length
             for length in range(
                 max(pattern_len - max_edits, prefix_length), pattern_len + max_edits + 1
             ):
@@ -1073,8 +1271,8 @@ class Searcher:
         "index",
         "tokenizer",
         "scorer",
-        "k1",
-        "b",
+        "_k1",
+        "_b",
         "min_should_match",
         "fuzziness",
         "max_expansions",
@@ -1082,10 +1280,12 @@ class Searcher:
         "_expand_cache",
     )
 
+    _EXPAND_CACHE_MAXSIZE = 4096
+
     def __init__(
         self,
         index: InvertedIndex,
-        tokenizer: NgramTokenizer | None = None,
+        tokenizer: NgramTokenizer | HybridWordCjkTokenizer | None = None,
         scorer: BM25Scorer | None = None,
         k1: float = 1.2,
         b: float = 0.75,
@@ -1095,17 +1295,37 @@ class Searcher:
         prefix_length: int = 1,
     ) -> None:
         self.index = index
-        self.tokenizer = tokenizer or NgramTokenizer()
+        self.tokenizer: NgramTokenizer | HybridWordCjkTokenizer = tokenizer or NgramTokenizer()
         self.scorer = scorer or BM25Scorer(index, k1=k1, b=b)
-        self.k1 = k1
-        self.b = b
+        self._k1 = self.scorer.k1
+        self._b = self.scorer.b
         self.min_should_match = min_should_match
         self.fuzziness = fuzziness
         self.max_expansions = max_expansions
         self.prefix_length = prefix_length
-        self._expand_cache: dict[tuple[str, str | int, int, int], list[str]] = {}
+        self._expand_cache: OrderedDict[tuple[str, str | int, int, int], list[str]] = OrderedDict()
         if self.fuzziness != 0:
             self.index._build_symmetric_delete_index()
+
+    @property
+    def k1(self) -> float:
+        return self._k1
+
+    @k1.setter
+    def k1(self, value: float) -> None:
+        self._k1 = value
+        self.scorer.k1 = value
+        self.scorer._build_denom_base()
+
+    @property
+    def b(self) -> float:
+        return self._b
+
+    @b.setter
+    def b(self, value: float) -> None:
+        self._b = value
+        self.scorer.b = value
+        self.scorer._build_denom_base()
 
     @staticmethod
     def _is_latin_token(token: str) -> bool:
@@ -1126,8 +1346,10 @@ class Searcher:
             return [token] if self.index.has_term(token) else []
 
         key = (token, self.fuzziness, self.prefix_length, self.max_expansions)
-        if key in self._expand_cache:
-            return self._expand_cache[key]
+        cached = self._expand_cache.get(key)
+        if cached is not None:
+            self._expand_cache.move_to_end(key)
+            return cached
 
         automaton = LevenshteinAutomaton(
             token, max_edits=max_edits, prefix_length=self.prefix_length
@@ -1137,6 +1359,8 @@ class Searcher:
         )
         result = matches if matches else ([token] if self.index.has_term(token) else [])
         self._expand_cache[key] = result
+        if len(self._expand_cache) > self._EXPAND_CACHE_MAXSIZE:
+            self._expand_cache.popitem(last=False)
         return result
 
     def search(self, query: str, top_k: int = 10) -> list[tuple[int, float]]:
@@ -1223,8 +1447,8 @@ def jaro_similarity(s: str, t: str) -> float:
     """Return Jaro similarity between *s* and *t* (0.0–1.0)."""
     # Native acceleration: kimix_native.search.jaro_similarity.
     if _native_use_native("SEARCH") and _NATIVE_SEARCH is not None:
-        return _NATIVE_SEARCH.jaro_similarity(s, t)
-    return _compat_search()._compat_jaro_similarity(s, t)
+        return float(_NATIVE_SEARCH.jaro_similarity(s, t))
+    return float(_compat_search()._compat_jaro_similarity(s, t))
 
 
 @functools.lru_cache(maxsize=_SIMILARITY_CACHE_MAXSIZE)
@@ -1234,7 +1458,7 @@ def jaro_winkler_similarity(s: str, t: str, p: float = 0.1, max_prefix: int = 4)
     # prefix window at 4, matching this function's default; non-default
     # max_prefix keeps the pure-Python path).
     if max_prefix == 4 and _native_use_native("SEARCH") and _NATIVE_SEARCH is not None:
-        return _NATIVE_SEARCH.jaro_winkler(s, t, p)
+        return float(_NATIVE_SEARCH.jaro_winkler(s, t, p))
     jaro = jaro_similarity(s, t)
     prefix = 0
     limit = min(max_prefix, len(s), len(t))
@@ -1251,16 +1475,34 @@ def sorensen_dice_coefficient(s: str, t: str) -> float:
     """Return Sørensen–Dice coefficient based on bigram overlap."""
     # Native acceleration: kimix_native.search.sorensen_dice.
     if _native_use_native("SEARCH") and _NATIVE_SEARCH is not None:
-        return _NATIVE_SEARCH.sorensen_dice(s, t)
-    return _compat_search()._compat_sorensen_dice(s, t)
+        return float(_NATIVE_SEARCH.sorensen_dice(s, t))
+    compat = _compat_search()
+    if compat is not None:
+        return float(compat._compat_sorensen_dice(s, t))
+    if not s and not t:
+        return 1.0
+    if len(s) < 2 or len(t) < 2:
+        return 1.0 if s == t else 0.0
+    s_bi = {s[i : i + 2] for i in range(len(s) - 1)}
+    t_bi = {t[i : i + 2] for i in range(len(t) - 1)}
+    return (2.0 * len(s_bi & t_bi)) / (len(s_bi) + len(t_bi))
 
 
 def ngram_overlap(s: str, t: str, n: int = 2) -> float:
     """Return n-gram overlap ratio (intersection / union)."""
     # Native acceleration: kimix_native.search.ngram_overlap.
     if _native_use_native("SEARCH") and _NATIVE_SEARCH is not None:
-        return _NATIVE_SEARCH.ngram_overlap(s, t, n)
-    return _compat_search()._compat_ngram_overlap(s, t, n)
+        return float(_NATIVE_SEARCH.ngram_overlap(s, t, n))
+    compat = _compat_search()
+    if compat is not None:
+        return float(compat._compat_ngram_overlap(s, t, n))
+    if not s and not t:
+        return 1.0
+    s_grams = {s[i : i + n] for i in range(max(len(s) - n + 1, 0))} if len(s) >= n else ({s} if s else set())
+    t_grams = {t[i : i + n] for i in range(max(len(t) - n + 1, 0))} if len(t) >= n else ({t} if t else set())
+    union = s_grams | t_grams
+    if not union:
+        return 0.0
     return len(s_grams & t_grams) / len(union)
 
 
@@ -1275,6 +1517,9 @@ def jaccard_similarity_tokens(a: set[str], b: set[str]) -> float:
 # ---------------------------------------------------------------------------
 # SimHash – near-duplicate detection
 # ---------------------------------------------------------------------------
+
+
+_SIMHASH_TOKENIZER = HybridWordCjkTokenizer(stem=False, split_camel=True)
 
 
 class SimHash:
@@ -1292,11 +1537,14 @@ class SimHash:
         return xxhash.xxh64(token.encode("utf-8")).intdigest()
 
     def _compute(self, text: str) -> int:
+        tokens = _SIMHASH_TOKENIZER.tokenize(text)
+        if not tokens:
+            return 0
         v = [0] * self.hashbits
-        for token in set(text.split()):
+        for token, weight in Counter(tokens).items():
             h = self._hash_token(token)
             for i in range(self.hashbits):
-                v[i] += 1 if (h >> i) & 1 else -1
+                v[i] += weight if (h >> i) & 1 else -weight
         result = 0
         for i in range(self.hashbits):
             if v[i] > 0:
@@ -1515,11 +1763,27 @@ def _ndcg(scores: list[float] | np.ndarray) -> float:
     return 0.0 if ideal == 0 else _dcg(scores) / ideal
 
 
+def _ndcg_at_order(
+    labels: list[float] | NDArray[np.float64],
+    pred_scores: list[float] | NDArray[np.float64],
+) -> float:
+    """Compute NDCG of ground-truth *labels* ordered by descending *pred_scores*."""
+    n = len(labels)
+    if n == 0:
+        return 0.0
+    scores_arr = np.asarray(pred_scores, dtype=np.float64)
+    # Stable descending sort so ties preserve original index deterministically
+    order = np.argsort(-scores_arr, kind="mergesort")
+    ordered_labels = [float(labels[int(i)]) for i in order]
+    return _ndcg(ordered_labels)
+
+
 class LambdaMART:
     """Simplified LambdaMART / Coordinate-Ascent rank learner.
 
     Trains a linear weight vector over hand-crafted features to maximise
-    mean NDCG.  Inference is a single dot-product per document.
+    mean NDCG of ground-truth relevance labels ordered by predicted scores.
+    Inference is a single dot-product per document.
     """
 
     __slots__ = ("n_iterations", "learning_rate", "weights")
@@ -1549,14 +1813,14 @@ class LambdaMART:
             w_current = np.asarray(self.weights, dtype=np.float64)
             for xi_np, yi in zip(X_np, y):
                 scores = xi_np @ w_current
-                baseline_ndcg += _ndcg(scores)
+                baseline_ndcg += _ndcg_at_order(yi, scores)
             for dim in range(n_features):
                 for step in (-self.learning_rate, self.learning_rate):
                     w_arr[dim] = self.weights[dim] + step
                     ndcg_sum = 0.0
                     for xi_np, yi in zip(X_np, y):
                         scores = xi_np @ w_arr
-                        ndcg_sum += _ndcg(scores)
+                        ndcg_sum += _ndcg_at_order(yi, scores)
                     improvement = ndcg_sum - baseline_ndcg
                     if improvement > best_delta:
                         best_delta = improvement
@@ -1573,7 +1837,7 @@ class LambdaMART:
             return [0.0] * len(X)
         w_arr = np.asarray(self.weights, dtype=np.float64)
         X_arr = np.asarray(X, dtype=np.float64)
-        return X_arr.dot(w_arr).tolist()
+        return [float(x) for x in X_arr.dot(w_arr).tolist()]
 
     def rank(
         self, doc_features: list[tuple[int, list[float]]]
@@ -1614,7 +1878,7 @@ class QueryPerformancePredictor:
     def avg_idf(self, query_tokens: list[str]) -> float:
         """Average IDF of query tokens; lower = harder query."""
         values = []
-        N = self.index.N
+        N = self.index.num_docs
         freqs = self._batch_doc_freq(set(query_tokens))
         for token, df in freqs.items():
             if df:
@@ -1623,7 +1887,7 @@ class QueryPerformancePredictor:
 
     def max_idf(self, query_tokens: list[str]) -> float:
         values = []
-        N = self.index.N
+        N = self.index.num_docs
         freqs = self._batch_doc_freq(set(query_tokens))
         for token, df in freqs.items():
             if df:
@@ -1631,8 +1895,9 @@ class QueryPerformancePredictor:
         return max(values) if values else 0.0
 
     def query_scope(self, query_tokens: list[str]) -> float:
-        """Fraction of documents containing at least one query token."""
-        if self.index.N == 0:
+        """Fraction of active documents containing at least one query token."""
+        num_docs = self.index.num_docs
+        if num_docs == 0:
             return 0.0
         all_docs = []
         for t in set(query_tokens):
@@ -1643,7 +1908,7 @@ class QueryPerformancePredictor:
             return 0.0
         concat = np.concatenate(all_docs)
         unique = np.unique(concat)
-        return len(unique) / self.index.N
+        return len(unique) / num_docs
 
     def is_hard_query(self, query_tokens: list[str], avg_idf_threshold: float = 2.0) -> bool:
         """Heuristic: query is "hard" if avg IDF is below threshold."""
@@ -1871,7 +2136,7 @@ def metaphone(word: str) -> str:
             i += 1
 
     # Remove duplicate adjacent letters
-    final = []
+    final: list[str] = []
     for c in result:
         for sub in c:
             if not final or sub != final[-1]:
@@ -1884,9 +2149,75 @@ def metaphone(word: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _ends_cvc(word: str) -> bool:
+    """Check if word ends with consonant-vowel-consonant (with special cases)."""
+    if len(word) < 3:
+        return False
+    a, b, c = word[-3], word[-2], word[-1]
+    if c in "wxy":
+        return False
+    vowels = "aeiou"
+    return a not in vowels and b in vowels and c not in vowels
+
+
+_PORTER_STEP2: tuple[tuple[str, str], ...] = tuple(
+    sorted(
+        [
+            ("ational", "ate"),
+            ("tional", "tion"),
+            ("enci", "ence"),
+            ("anci", "ance"),
+            ("izer", "ize"),
+            ("abli", "able"),
+            ("alli", "al"),
+            ("entli", "ent"),
+            ("eli", "e"),
+            ("ousli", "ous"),
+            ("ization", "ize"),
+            ("ation", "ate"),
+            ("ator", "ate"),
+            ("alism", "al"),
+            ("iveness", "ive"),
+            ("fulness", "ful"),
+            ("ousness", "ous"),
+            ("aliti", "al"),
+            ("iviti", "ive"),
+            ("biliti", "ble"),
+        ],
+        key=lambda item: -len(item[0]),
+    )
+)
+
+_PORTER_STEP3: tuple[tuple[str, str], ...] = tuple(
+    sorted(
+        [
+            ("icate", "ic"),
+            ("ative", ""),
+            ("alize", "al"),
+            ("iciti", "ic"),
+            ("ical", "ic"),
+            ("ful", ""),
+            ("ness", ""),
+        ],
+        key=lambda item: -len(item[0]),
+    )
+)
+
+_PORTER_STEP4: tuple[str, ...] = tuple(
+    sorted(
+        [
+            "al", "ance", "ence", "er", "ic", "able", "ible", "ant",
+            "ement", "ment", "ent", "ion", "ou", "ism", "ate", "iti",
+            "ous", "ive", "ize",
+        ],
+        key=lambda s: -len(s),
+    )
+)
+
+
 @functools.lru_cache(maxsize=_SIMILARITY_CACHE_MAXSIZE)
 def porter_stem(word: str) -> str:
-    """Simplified Porter Stemmer for English words."""
+    """Porter Stemmer for English words."""
     word = word.lower()
     if len(word) <= 2:
         return word
@@ -1894,24 +2225,23 @@ def porter_stem(word: str) -> str:
     def _is_vowel(ch: str, prev: str = "") -> bool:
         if ch in "aeiou":
             return True
-        return ch == "y" and prev not in "aeiou"
+        return ch == "y" and prev != "" and prev not in "aeiou"
 
     def _measure(stem: str) -> int:
         n = len(stem)
         if n == 0:
             return 0
-        # Replace y at start with vowel marker
-        seq = []
+        seq: list[str] = []
         for i, ch in enumerate(stem):
             prev = stem[i - 1] if i > 0 else ""
             seq.append("V" if _is_vowel(ch, prev) else "C")
-        # Count VC transitions
+        # Count VC transitions: [C](VC)^m[V]
         m = 0
-        prev = seq[0]
+        prev_kind = seq[0]
         for s in seq[1:]:
-            if prev == "C" and s == "V":
+            if prev_kind == "V" and s == "C":
                 m += 1
-            prev = s
+            prev_kind = s
         return m
 
     def _ends_with(stem: str, suffix: str) -> bool:
@@ -1970,65 +2300,30 @@ def porter_stem(word: str) -> str:
         if any(_is_vowel(c, stem[i - 1] if i > 0 else "") for i, c in enumerate(stem)):
             word = stem + "i"
 
-    # Step 2
-    step2_map = {
-        "ational": "ate",
-        "tional": "tion",
-        "enci": "ence",
-        "anci": "ance",
-        "izer": "ize",
-        "abli": "able",
-        "alli": "al",
-        "entli": "ent",
-        "eli": "e",
-        "ousli": "ous",
-        "ization": "ize",
-        "ation": "ate",
-        "ator": "ate",
-        "alism": "al",
-        "iveness": "ive",
-        "fulness": "ful",
-        "ousness": "ous",
-        "aliti": "al",
-        "iviti": "ive",
-        "biliti": "ble",
-    }
-    for suffix, repl in step2_map.items():
+    # Step 2 (longest suffix first)
+    for suffix, repl in _PORTER_STEP2:
         if _ends_with(word, suffix):
             stem = word[: -len(suffix)]
             if _measure(stem) > 0:
                 word = stem + repl
             break
 
-    # Step 3
-    step3_map = {
-        "icate": "ic",
-        "ative": "",
-        "alize": "al",
-        "iciti": "ic",
-        "ical": "ic",
-        "ful": "",
-        "ness": "",
-    }
-    for suffix, repl in step3_map.items():
+    # Step 3 (longest suffix first)
+    for suffix, repl in _PORTER_STEP3:
         if _ends_with(word, suffix):
             stem = word[: -len(suffix)]
             if _measure(stem) > 0:
                 word = stem + repl
             break
 
-    # Step 4
-    step4_suffixes = [
-        "al", "ance", "ence", "er", "ic", "able", "ible", "ant",
-        "ement", "ment", "ent", "ion", "ou", "ism", "ate", "iti",
-        "ous", "ive", "ize",
-    ]
-    for suffix in step4_suffixes:
+    # Step 4 (longest suffix first)
+    for suffix in _PORTER_STEP4:
         if _ends_with(word, suffix):
-            if suffix == "ion" and len(word) > 3 and word[-4] in "st":
-                stem = word[:-3]
-                if _measure(stem) > 1:
-                    word = stem
+            if suffix == "ion":
+                if len(word) > 3 and word[-4] in "st":
+                    stem = word[:-3]
+                    if _measure(stem) > 1:
+                        word = stem
                 break
             stem = word[: -len(suffix)]
             if _measure(stem) > 1:
@@ -2055,37 +2350,47 @@ def porter_stem(word: str) -> str:
     return word
 
 
-def _ends_cvc(word: str) -> bool:
-    """Check if word ends with consonant-vowel-consonant (with special cases)."""
-    if len(word) < 3:
-        return False
-    a, b, c = word[-3], word[-2], word[-1]
-    if c in "wxy":
-        return False
-    vowels = "aeiou"
-    return a not in vowels and b in vowels and c not in vowels
-
-
 # ---------------------------------------------------------------------------
 # MinHash – near-duplicate detection via shingling
 # ---------------------------------------------------------------------------
 
 
+_MINHASH_PRIME = (1 << 31) - 1  # Mersenne prime 2^31 - 1
+
+
 class MinHash:
-    """MinHash signature for Jaccard similarity estimation."""
+    """Deterministic MinHash signature for Jaccard similarity estimation."""
 
     __slots__ = ("num_perm", "signature")
-    _SEEDS_CACHE: dict[int, np.ndarray] = {}
+    _PERM_CACHE: dict[int, tuple[NDArray[np.uint64], NDArray[np.uint64]]] = {}
 
     def __init__(self, text: str = "", num_perm: int = 128, k: int = 3) -> None:
         self.num_perm = num_perm
         self.signature = self._compute(text, k)
 
     @classmethod
-    def _get_seeds(cls, n: int) -> np.ndarray:
-        if n not in cls._SEEDS_CACHE:
-            cls._SEEDS_CACHE[n] = np.array([hash(i) & 0xFFFFFFFF for i in range(n)], dtype=np.uint32)
-        return cls._SEEDS_CACHE[n]
+    def _get_permutations(cls, n: int) -> tuple[NDArray[np.uint64], NDArray[np.uint64]]:
+        cached = cls._PERM_CACHE.get(n)
+        if cached is None:
+            a = np.fromiter(
+                (
+                    (xxhash.xxh32(f"a:{i}".encode("ascii")).intdigest() % (_MINHASH_PRIME - 1)) + 1
+                    for i in range(n)
+                ),
+                dtype=np.uint64,
+                count=n,
+            )
+            b = np.fromiter(
+                (
+                    xxhash.xxh32(f"b:{i}".encode("ascii")).intdigest() % _MINHASH_PRIME
+                    for i in range(n)
+                ),
+                dtype=np.uint64,
+                count=n,
+            )
+            cached = (a, b)
+            cls._PERM_CACHE[n] = cached
+        return cached
 
     @staticmethod
     def _shingles(text: str, k: int) -> set[str]:
@@ -2100,13 +2405,14 @@ class MinHash:
         if not shingles:
             return [0] * self.num_perm
         shingle_hashes = np.fromiter(
-            (hash(s) & 0xFFFFFFFF for s in shingles),
-            dtype=np.uint32,
+            (xxhash.xxh32(s.encode("utf-8")).intdigest() for s in shingles),
+            dtype=np.uint64,
             count=len(shingles),
         )
-        seeds = self._get_seeds(self.num_perm)
-        # Broadcast XOR: (num_perm, 1) ^ (len(shingles),) -> (num_perm, len(shingles))
-        sig = np.min(shingle_hashes ^ seeds[:, None], axis=1).tolist()
+        a, b = self._get_permutations(self.num_perm)
+        # Universal linear permutation: (a * h + b) % prime
+        permuted = (a[:, None] * shingle_hashes[None, :] + b[:, None]) % _MINHASH_PRIME
+        sig: list[int] = np.min(permuted, axis=1).astype(np.int64).tolist()
         return sig
 
     def jaccard(self, other: MinHash) -> float:
@@ -2230,7 +2536,7 @@ class RankSVM:
             return [0.0] * len(X)
         w_arr = np.asarray(self.weights, dtype=np.float64)
         X_arr = np.asarray(X, dtype=np.float64)
-        return X_arr.dot(w_arr).tolist()
+        return [float(x) for x in X_arr.dot(w_arr).tolist()]
 
     def rank(self, doc_features: list[tuple[int, list[float]]]) -> list[tuple[int, float]]:
         ids, feats = zip(*doc_features) if doc_features else ([], [])
@@ -2370,15 +2676,18 @@ class RocchioExpander:
             return query_tokens
         rel_docs = {doc_id for doc_id, _ in results}
         non_rel = non_rel_docs or set()
-        # Build centroid vectors via forward index
+        # Build centroid vectors via forward index (mapped via _doc_id_to_idx for sparse IDs)
         term_scores: dict[str, float] = {}
+        id_map = self.index._doc_id_to_idx
         for doc_id in rel_docs:
-            if doc_id < len(self.index._doc_term_freqs):
-                for term, tf in self.index._doc_term_freqs[doc_id].items():
+            idx = id_map.get(doc_id)
+            if idx is not None and idx < len(self.index._doc_term_freqs):
+                for term, tf in self.index._doc_term_freqs[idx].items():
                     term_scores[term] = term_scores.get(term, 0.0) + self.beta * tf / max(len(rel_docs), 1)
         for doc_id in non_rel:
-            if doc_id < len(self.index._doc_term_freqs):
-                for term, tf in self.index._doc_term_freqs[doc_id].items():
+            idx = id_map.get(doc_id)
+            if idx is not None and idx < len(self.index._doc_term_freqs):
+                for term, tf in self.index._doc_term_freqs[idx].items():
                     term_scores[term] = term_scores.get(term, 0.0) - self.gamma * tf / max(len(non_rel), 1)
         # Original query component
         expanded: dict[str, float] = {}
@@ -2446,10 +2755,10 @@ class RankBoost:
             for dim in range(n_features):
                 vals = np.unique(X_arr[:, dim])
                 if len(vals) <= 1:
-                    thresholds = [0.0]
+                    thresholds: list[float] = [0.0]
                 else:
-                    thresholds = (vals[:-1] + vals[1:]) / 2.0
-                for thresh in thresholds.tolist():
+                    thresholds = [float(x) for x in ((vals[:-1] + vals[1:]) / 2.0).tolist()]
+                for thresh in thresholds:
                     for direction in (1.0, -1.0):
                         if direction == 1.0:
                             wrong = (X_arr[pair_i, dim] < thresh) | (X_arr[pair_j, dim] >= thresh)

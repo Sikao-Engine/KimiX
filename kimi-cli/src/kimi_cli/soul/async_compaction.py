@@ -1,0 +1,354 @@
+"""Asynchronous background compaction manager (MiniMax Code §3.5).
+
+Launches a non-blocking background compaction task once context usage crosses
+the soft threshold (``L_soft = 0.6 * L_max`` by default, well ahead of the hard
+limit), then exposes the completed summary for atomic swap-in at the next turn
+boundary without losing turns appended while the summarization call ran.
+
+Key invariants:
+- Never mutates the live ``Context`` from the background task.
+- Captures a frozen prefix snapshot and verifies its content fingerprint before
+  swapping so concurrent ``/clear``, manual ``/compact``, or rewind operations
+  safely invalidate any stale summary.
+- Preserves all tail messages appended after the snapshot verbatim.
+- Respects balanced tool-call/result boundaries via ``SimpleCompaction``.
+- Failure-isolated: background errors are logged and recorded on the manager
+  without propagating unhandled asyncio task exceptions.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
+
+import xxhash
+
+from kimi_cli.soul.compaction import (
+    Compaction,
+    CompactionOptions,
+    CompactionResult,
+    compute_summary_token_cap,
+)
+from kimi_cli.soul.compaction_ledger import CompactionLedger
+from kimi_cli.soul.jsonl_search import extract_text_from_content
+from kimi_cli.utils.logging import logger
+from kimi_cli.utils.tokens import count_message_tokens
+from kosong.chat_provider import TokenUsage
+from kosong.message import Message
+from kosong.tooling import Tool
+
+if TYPE_CHECKING:
+    from kimi_cli.llm import LLM
+    from kimi_cli.session_state import TodoItemState
+    from kimi_cli.soul.llm_request_recorder import LLMRequestRecorder
+
+AsyncCompactionState = Literal["idle", "running", "ready"]
+
+
+def fingerprint_history_prefix(messages: Sequence[Message]) -> str:
+    """Fast deterministic fingerprint over a message sequence prefix."""
+    hasher = xxhash.xxh64()
+    hasher.update(str(len(messages)).encode("ascii"))
+    for msg in messages:
+        hasher.update(b"\x00")
+        hasher.update((msg.role or "").encode("utf-8", errors="ignore"))
+        hasher.update(b"\x01")
+        if msg.tool_call_id:
+            hasher.update(msg.tool_call_id.encode("utf-8", errors="ignore"))
+        hasher.update(b"\x02")
+        if msg.tool_calls:
+            for tc in msg.tool_calls:
+                hasher.update((tc.id or "").encode("utf-8", errors="ignore"))
+                hasher.update(b":")
+                hasher.update((tc.function.name or "").encode("utf-8", errors="ignore"))
+                hasher.update(b";")
+        hasher.update(b"\x03")
+        text = extract_text_from_content(msg.content)
+        hasher.update(text.encode("utf-8", errors="ignore"))
+    return hasher.hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class PendingAsyncCompaction:
+    """Completed background compaction ready for turn-boundary swap-in."""
+
+    compaction_id: str
+    snapshot_len: int
+    snapshot_fingerprint: str
+    compacted_messages: tuple[Message, ...]
+    shadowed_tokens: int
+    summary_tokens: int
+    usage: TokenUsage | None
+    created_at: float
+
+
+class AsyncCompactionManager:
+    """Manage non-blocking background compaction and turn-boundary swap-in."""
+
+    def __init__(
+        self,
+        compaction: Compaction,
+        *,
+        enabled: bool = True,
+        soft_trigger_ratio: float = 0.6,
+        hard_summary_token_cap: int = 25_000,
+    ) -> None:
+        self._compaction = compaction
+        self._enabled = enabled
+        self._soft_trigger_ratio = soft_trigger_ratio
+        self._hard_summary_token_cap = hard_summary_token_cap
+        self._task: asyncio.Task[PendingAsyncCompaction | None] | None = None
+        self._pending: PendingAsyncCompaction | None = None
+        self._last_error: str | None = None
+        self._last_started_len: int = 0
+        self._generation: int = 0
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def state(self) -> AsyncCompactionState:
+        if self._pending is not None:
+            return "ready"
+        if self._task is not None and not self._task.done():
+            return "running"
+        return "idle"
+
+    @property
+    def is_running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    @property
+    def has_ready(self) -> bool:
+        return self._pending is not None
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    def soft_threshold(self, max_context_size: int) -> int:
+        return max(1, int(max_context_size * self._soft_trigger_ratio))
+
+    def should_start(self, token_count: int, max_context_size: int, history_len: int) -> bool:
+        if not self._enabled or max_context_size <= 0 or history_len < 3:
+            return False
+        if self._pending is not None or self.is_running:
+            return False
+        # Avoid spinning repeatedly on the exact same history length after a no-op/failure.
+        if self._last_started_len > 0 and history_len <= self._last_started_len:
+            return False
+        return token_count >= self.soft_threshold(max_context_size)
+
+    def maybe_start(
+        self,
+        *,
+        history: Sequence[Message],
+        token_count: int,
+        llm: LLM,
+        options: CompactionOptions | None = None,
+        aligned_system_prompt: str | None = None,
+        aligned_tools: Sequence[Tool] | None = None,
+        todos_loader: Callable[[], Sequence[TodoItemState]] | None = None,
+        todos_stack_loader: Callable[[], Sequence[str]] | None = None,
+        constraints_loader: Callable[[], str | None] | None = None,
+        ledger: CompactionLedger | None = None,
+        recorder: LLMRequestRecorder | None = None,
+        custom_instruction: str = "",
+    ) -> bool:
+        """Start background compaction if soft threshold is crossed and idle.
+
+        Returns ``True`` if a background compaction task was launched.
+        """
+        if not self.should_start(token_count, llm.max_context_size, len(history)):
+            return False
+
+        snapshot = list(history)
+        snapshot_len = len(snapshot)
+        snapshot_fp = fingerprint_history_prefix(snapshot)
+        self._last_started_len = snapshot_len
+        self._last_error = None
+        generation = self._generation
+
+        base_opts = options if options is not None else CompactionOptions()
+        summary_cap = (
+            base_opts.max_summary_tokens
+            if base_opts.max_summary_tokens is not None
+            else compute_summary_token_cap(
+                llm.max_context_size,
+                soft_trigger_ratio=self._soft_trigger_ratio,
+                hard_cap=self._hard_summary_token_cap,
+            )
+        )
+        effective_opts = CompactionOptions(
+            avoid_cascade=base_opts.avoid_cascade,
+            mode=base_opts.mode,
+            todos_max_items=base_opts.todos_max_items,
+            preserve_depth_override=base_opts.preserve_depth_override,
+            max_summary_tokens=summary_cap,
+        )
+
+        async def _worker() -> PendingAsyncCompaction | None:
+            try:
+                kwargs: dict[str, Any] = {
+                    "custom_instruction": custom_instruction,
+                    "options": effective_opts,
+                }
+                # Pass optional kwargs supported by SimpleCompaction.
+                if aligned_system_prompt is not None:
+                    kwargs["aligned_system_prompt"] = aligned_system_prompt
+                    kwargs["aligned_tools"] = list(aligned_tools or [])
+                if todos_loader is not None:
+                    kwargs["todos_loader"] = todos_loader
+                if todos_stack_loader is not None:
+                    kwargs["todos_stack_loader"] = todos_stack_loader
+                if constraints_loader is not None:
+                    kwargs["constraints_loader"] = constraints_loader
+                if ledger is not None:
+                    kwargs["ledger"] = ledger
+                if recorder is not None:
+                    kwargs["recorder"] = recorder
+                kwargs["trigger"] = "auto"
+
+                try:
+                    result: CompactionResult = await self._compaction.compact(
+                        snapshot,
+                        llm,
+                        **kwargs,
+                    )
+                except TypeError:
+                    # Fallback for minimal Compaction Protocol implementations in tests.
+                    result = await self._compaction.compact(
+                        snapshot,
+                        llm,
+                        custom_instruction=custom_instruction,
+                        options=effective_opts,
+                    )
+
+                if generation != self._generation:
+                    return None
+                if not result.compaction_id and result.shadowed_tokens == 0:
+                    # No-op compaction (e.g. summary didn't shrink or too short).
+                    return None
+
+                summary_tokens = (
+                    result.usage.output
+                    if result.usage is not None
+                    else count_message_tokens(result.messages[:1])
+                )
+                pending = PendingAsyncCompaction(
+                    compaction_id=result.compaction_id or f"async_{int(time.time() * 1000)}",
+                    snapshot_len=snapshot_len,
+                    snapshot_fingerprint=snapshot_fp,
+                    compacted_messages=tuple(result.messages),
+                    shadowed_tokens=result.shadowed_tokens,
+                    summary_tokens=summary_tokens,
+                    usage=result.usage,
+                    created_at=time.time(),
+                )
+                self._pending = pending
+                logger.info(
+                    "Async compaction ready (id={cid}, snapshot_len={slen}, "
+                    "shadowed={shadowed}, summary={summary})",
+                    cid=pending.compaction_id,
+                    slen=snapshot_len,
+                    shadowed=pending.shadowed_tokens,
+                    summary=pending.summary_tokens,
+                )
+                return pending
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — background task must never crash loop
+                self._last_error = f"{type(exc).__name__}: {exc}"
+                logger.warning(
+                    "Background async compaction failed: {err}",
+                    err=self._last_error,
+                )
+                return None
+
+        self._task = asyncio.create_task(_worker(), name="kimix-async-compaction")
+        return True
+
+    async def await_ready(self, *, timeout: float | None = None) -> PendingAsyncCompaction | None:
+        """Await an in-flight background compaction (used if hard limit is hit)."""
+        if self._pending is not None:
+            return self._pending
+        task = self._task
+        if task is None:
+            return None
+        try:
+            if timeout is not None:
+                await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+            else:
+                await task
+        except (TimeoutError, asyncio.CancelledError):
+            return None
+        except Exception:  # noqa: BLE001
+            return None
+        return self._pending
+
+    def consume_if_compatible(
+        self,
+        live_history: Sequence[Message],
+    ) -> tuple[list[Message], PendingAsyncCompaction] | None:
+        """Swap in a ready summary if *live_history* still starts with the summarized prefix.
+
+        Returns ``(merged_messages, pending)`` on success, where ``merged_messages``
+        is ``[*pending.compacted_messages, *live_history[pending.snapshot_len:]]``,
+        preserving every turn appended while compaction ran in the background.
+        Returns ``None`` if no summary is ready or if the prefix was invalidated.
+        """
+        pending = self._pending
+        if pending is None:
+            return None
+        self._pending = None
+        self._task = None
+
+        if len(live_history) < pending.snapshot_len:
+            logger.debug(
+                "Discarding stale async compaction {cid}: live history shrank ({live} < {snap})",
+                cid=pending.compaction_id,
+                live=len(live_history),
+                snap=pending.snapshot_len,
+            )
+            return None
+
+        live_fp = fingerprint_history_prefix(live_history[: pending.snapshot_len])
+        if live_fp != pending.snapshot_fingerprint:
+            logger.debug(
+                "Discarding stale async compaction {cid}: covered prefix fingerprint changed",
+                cid=pending.compaction_id,
+            )
+            return None
+
+        tail = list(live_history[pending.snapshot_len :])
+        merged = [*pending.compacted_messages, *tail]
+        self._last_started_len = 0
+        return merged, pending
+
+    async def cancel(self) -> None:
+        """Cancel any in-flight task and drop any ready summary."""
+        self._generation += 1
+        self._pending = None
+        self._last_started_len = 0
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+
+    def reset_watermark(self) -> None:
+        """Reset last-started history length after a manual/sync compaction or clear."""
+        self._generation += 1
+        self._pending = None
+        self._last_started_len = 0
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()

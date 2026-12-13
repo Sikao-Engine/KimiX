@@ -27,8 +27,83 @@ from kimi_cli.soul.message import system
 from kimi_cli.soul.stream_filter import _EmptyPartFilteredChatProvider
 from kimi_cli.soul.tool_pairing import balanced_cut_indices, nearest_balanced_cut_before
 from kimi_cli.utils.logging import logger
-from kimi_cli.utils.tokens import count_message_tokens
+from kimi_cli.utils.tokens import count_message_tokens, count_tokens
 from kimi_cli.wire.types import ContentPart, TextPart, ThinkPart
+
+DEFAULT_SOFT_COMPACTION_RATIO = 0.6
+DEFAULT_HARD_SUMMARY_TOKEN_CAP = 25_000
+
+
+def compute_summary_token_cap(
+    max_context_size: int,
+    *,
+    soft_trigger_ratio: float = DEFAULT_SOFT_COMPACTION_RATIO,
+    hard_cap: int = DEFAULT_HARD_SUMMARY_TOKEN_CAP,
+) -> int:
+    """Compute bounded compaction summary token cap: ``min(0.2 * L_soft, 25_000)``."""
+    ratio = (
+        float(soft_trigger_ratio)
+        if isinstance(soft_trigger_ratio, (int, float))
+        and not isinstance(soft_trigger_ratio, bool)
+        else DEFAULT_SOFT_COMPACTION_RATIO
+    )
+    cap = (
+        int(hard_cap)
+        if isinstance(hard_cap, int) and not isinstance(hard_cap, bool)
+        else DEFAULT_HARD_SUMMARY_TOKEN_CAP
+    )
+    if not isinstance(max_context_size, int) or max_context_size <= 0:
+        return cap
+    l_soft = max(1, int(max_context_size * ratio))
+    return max(512, min(int(0.2 * l_soft), cap))
+
+
+def _truncate_summary_parts(
+    parts: list[ContentPart],
+    max_tokens: int,
+) -> list[ContentPart]:
+    """Deterministically bound compaction summary text parts to *max_tokens*."""
+    if max_tokens <= 0:
+        return parts
+    total = sum(count_tokens(p.text) for p in parts if isinstance(p, TextPart))
+    if total <= max_tokens:
+        return parts
+
+    marker = "\n\n[Summary truncated to stay within compaction token budget]"
+    marker_tokens = count_tokens(marker)
+    remaining_budget = max(16, max_tokens - marker_tokens)
+
+    bounded: list[ContentPart] = []
+    used = 0
+    truncated = False
+    for part in parts:
+        if not isinstance(part, TextPart):
+            bounded.append(part)
+            continue
+        if truncated:
+            continue
+        part_tokens = count_tokens(part.text)
+        if used + part_tokens <= remaining_budget:
+            bounded.append(part)
+            used += part_tokens
+        else:
+            avail_tokens = max(0, remaining_budget - used)
+            if avail_tokens > 0 and part.text:
+                # Binary-search exact character cut so count_tokens <= avail_tokens
+                lo, hi = 0, len(part.text)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if count_tokens(part.text[:mid]) <= avail_tokens:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                clipped = part.text[:lo].rstrip()
+                if clipped:
+                    bounded.append(TextPart(text=clipped))
+            truncated = True
+    if truncated:
+        bounded.append(TextPart(text=marker))
+    return bounded
 
 
 class CompactMode(str, Enum):
@@ -76,6 +151,9 @@ class CompactionOptions:
     preserve_depth_override: int | None = None
     """Override the preserve depth for this compaction (bypasses adaptive/normal
     depth). None uses the configured depth."""
+    max_summary_tokens: int | None = None
+    """Upper bound on compaction summary output tokens. When ``None``, defaults
+    to ``min(0.2 * L_soft, 25_000)`` derived from ``llm.max_context_size``."""
 
 
 class SurfaceChangedError(Exception):
@@ -422,6 +500,12 @@ class SimpleCompaction:
         if self.decision_section_enabled:
             prompt_text += _DECISION_SECTION_GUIDANCE
 
+        if options.max_summary_tokens is not None and options.max_summary_tokens > 0:
+            prompt_text += (
+                "\n\n**Summary Length Budget:**\n"
+                f"Keep your summary concise and strictly within ~{options.max_summary_tokens:,} tokens."
+            )
+
         if custom_instruction:
             prompt_text += (
                 "\n\n**User's Custom Compaction Instruction:**\n"
@@ -454,6 +538,7 @@ class SimpleCompaction:
         recorder: LLMRequestRecorder | None = None,
         todos_loader: Callable[[], Sequence[TodoItemState]] | None = None,
         todos_stack_loader: Callable[[], Sequence[str]] | None = None,
+        constraints_loader: Callable[[], str | None] | None = None,
         aligned_system_prompt: str | None = None,
         aligned_tools: Sequence[Tool] | None = None,
         ledger: CompactionLedger | None = None,
@@ -499,8 +584,13 @@ class SimpleCompaction:
             to_compact = _legacy_reconstruct_to_compact(messages, to_preserve)
         shadowed_tokens = count_message_tokens(to_compact)
 
-        # Call kosong.generate/step to get the compacted context
-        # TODO: set max completion tokens
+        # Call kosong.generate/step to get the compacted context with a bounded
+        # summary output budget: min(0.2 * L_soft, 25_000) unless explicitly set.
+        summary_cap = (
+            options.max_summary_tokens
+            if options.max_summary_tokens is not None
+            else compute_summary_token_cap(getattr(llm, "max_context_size", 0))
+        )
         if prepare_result.cascade_depth >= 3 and not options.avoid_cascade:
             logger.debug(
                 "Compacting context with cascade prompt (depth={depth})...",
@@ -541,7 +631,17 @@ class SimpleCompaction:
         # defense as the main agent step (see kimi_cli.soul.stream_filter).
         # Without it, a single empty delta splits the summary into fragments
         # or drops content entirely.
-        filtered_provider = _EmptyPartFilteredChatProvider(llm.chat_provider)
+        base_provider = llm.chat_provider
+        if (
+            summary_cap > 0
+            and type(base_provider).__module__.startswith("kosong.")
+            and callable(getattr(base_provider, "with_generation_kwargs", None))
+        ):
+            try:
+                base_provider = base_provider.with_generation_kwargs(max_tokens=summary_cap)
+            except Exception:  # noqa: BLE001 — fallback to post-generation cap
+                base_provider = llm.chat_provider
+        filtered_provider = _EmptyPartFilteredChatProvider(base_provider)
         try:
             if (
                 aligned_system_prompt is not None
@@ -662,10 +762,23 @@ class SimpleCompaction:
             ]
             compacted_msg = result.message
 
-            # drop thinking parts if any
-            content.extend(
+            # drop thinking parts if any and enforce deterministic summary cap
+            summary_parts: list[ContentPart] = [
                 part for part in compacted_msg.content if not isinstance(part, ThinkPart)
-            )
+            ]
+            if summary_cap > 0:
+                summary_parts = _truncate_summary_parts(summary_parts, summary_cap)
+            content.extend(summary_parts)
+
+            # Live working-state constraint ledger re-injection (plain TextPart,
+            # NEVER <system-reminder>, so strip_system_reminders cannot drop it).
+            if constraints_loader is not None:
+                try:
+                    constraints_block = constraints_loader()
+                except Exception:  # noqa: BLE001 — failure-isolated
+                    constraints_block = None
+                if constraints_block:
+                    content.append(TextPart(text="\n\n" + constraints_block))
 
             # Hermes-style re-injection: deterministically append the active
             # (unfinished) todo list so the plan survives context compression.

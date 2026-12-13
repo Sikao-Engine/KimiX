@@ -183,6 +183,9 @@ async def cmd_clear(soul: KimiSoul, args: str):
     """Clear the context"""
     logger.info("Running `/clear`")
     await soul.context.clear()
+    on_cleared = getattr(soul, "on_context_cleared", None)
+    if callable(on_cleared):
+        on_cleared()
     await soul.context.write_system_prompt(soul.agent.get_system_prompt())
     wire_send(TextPart(text="The context has been cleared."))
     snap = soul.status

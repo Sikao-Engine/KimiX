@@ -19,6 +19,12 @@ from kimi_cli.tools.automation import (
     json_text,
     screenshot_path,
 )
+from kimi_cli.tools.computer_use.diff import (
+    ElementSnapshot,
+    compute_semantic_diff,
+    render_compact_elements,
+    snapshot_from_ui_elements,
+)
 from kimi_cli.tools.computer_use.windows import (
     ActionResult,
     CaptureMode,
@@ -30,6 +36,8 @@ from kosong.tooling import CallableTool2, ToolOk, ToolReturnValue
 
 ComputerAction = Literal[
     "capture",
+    "zoom",
+    "batch",
     "click",
     "double_click",
     "right_click",
@@ -45,8 +53,22 @@ ComputerAction = Literal[
     "focus_app",
 ]
 
+BatchStepAction = Literal[
+    "click",
+    "double_click",
+    "right_click",
+    "middle_click",
+    "scroll",
+    "type",
+    "key",
+    "set_value",
+    "wait",
+    "focus_app",
+]
+
 _MUTATING_ACTIONS = frozenset(
     {
+        "batch",
         "click",
         "double_click",
         "right_click",
@@ -65,6 +87,26 @@ _CLICK_ACTIONS: dict[str, tuple[Literal["left", "right", "middle"], int]] = {
     "right_click": ("right", 1),
     "middle_click": ("middle", 1),
 }
+
+
+class ComputerBatchStep(BaseModel):
+    """One atomic step inside ``computer_use(action='batch')``."""
+
+    action: BatchStepAction = Field(description="Step desktop action.")
+    element: int | None = Field(default=None, ge=1)
+    coordinate: tuple[int, int] | None = None
+    direction: Literal["up", "down", "left", "right"] | None = None
+    amount: int = Field(default=3, ge=1, le=50)
+    value: str | None = None
+    text: str | None = None
+    keys: str | None = None
+    seconds: float = Field(default=0.5, ge=0, le=30)
+    delivery_mode: Literal["background", "foreground"] = "background"
+    modifiers: list[Literal["ctrl", "shift", "alt", "win"]] = Field(default_factory=list)
+    app: str | None = None
+    pid: int | None = Field(default=None, ge=1)
+    window_id: int | None = Field(default=None, ge=1)
+    raise_window: bool = False
 
 
 class Params(BaseModel):
@@ -144,9 +186,41 @@ class Params(BaseModel):
     capture_after_mode: CaptureMode = Field(
         default="som", description="Capture mode used when capture_after=true."
     )
+    diff_after: bool = Field(
+        default=True,
+        description=(
+            "When a prior window capture exists and capture_after=false, automatically "
+            "re-capture accessibility state and return a compact semantic diff with a fresh snapshot_id."
+        ),
+    )
+    steps: list[ComputerBatchStep] | None = Field(
+        default=None,
+        description="For action='batch': ordered list of 1..20 GUI actions to run sequentially.",
+    )
+    region: tuple[int, int, int, int] | None = Field(
+        default=None,
+        description="For action='zoom': [x, y, width, height] crop rectangle in current capture coords.",
+    )
+    zoom_padding: int = Field(
+        default=40,
+        ge=0,
+        le=400,
+        description="For action='zoom' with element: pixel padding around the element bounds.",
+    )
+    zoom_scale: float = Field(
+        default=2.0,
+        ge=1.25,
+        le=4.0,
+        description="For action='zoom': enlargement factor (1.25..4.0).",
+    )
 
     @model_validator(mode="after")
     def validate_action_arguments(self) -> Params:
+        if self.action == "batch":
+            if not self.steps or len(self.steps) > 20:
+                raise ValueError("batch requires between 1 and 20 steps.")
+        if self.action == "zoom" and self.region is None and self.element is None:
+            raise ValueError("zoom requires either region=[x, y, width, height] or element.")
         if self.action in _CLICK_ACTIONS and self.element is None and self.coordinate is None:
             raise ValueError(f"{self.action} requires element or coordinate.")
         if self.action == "drag":
@@ -226,6 +300,43 @@ class ComputerUse(CallableTool2[Params]):
         self._last_window_list_activity = 0
         self._last_app_list: list[dict[str, Any]] | None = None
         self._last_app_list_activity = 0
+        self._last_capture_window_id: int | None = None
+        self._last_capture_elements: list[ElementSnapshot] | None = None
+
+    def _record_capture_baseline(self, capture: CaptureResult) -> None:
+        if capture.window_id > 0:
+            self._last_capture_window_id = capture.window_id
+            self._last_capture_elements = snapshot_from_ui_elements(capture.elements)
+        else:
+            self._last_capture_window_id = None
+            self._last_capture_elements = None
+
+    def _semantic_diff_follow_up(self) -> dict[str, Any] | None:
+        """Take a fast UIA-only re-capture of the sticky window and compute a semantic diff."""
+        prev_win = self._last_capture_window_id
+        prev_elems = self._last_capture_elements
+        if prev_win is None or prev_elems is None:
+            return None
+        try:
+            fresh = self._backend.capture_current("ax")
+        except Exception:
+            return None
+        curr_elems = snapshot_from_ui_elements(fresh.elements)
+        same_window = fresh.window_id == prev_win and fresh.window_id > 0
+        self._record_capture_baseline(fresh)
+        if same_window:
+            diff = compute_semantic_diff(prev_elems, curr_elems)
+            return {
+                "snapshot_id": fresh.snapshot_id,
+                "window_id": fresh.window_id,
+                "semantic_diff": diff.as_dict(),
+            }
+        return {
+            "snapshot_id": fresh.snapshot_id,
+            "window_id": fresh.window_id,
+            "window_changed": True,
+            "elements_compact": render_compact_elements(curr_elems),
+        }
 
     def _include_images(self) -> bool:
         llm = self._runtime.llm
@@ -233,6 +344,23 @@ class ComputerUse(CallableTool2[Params]):
 
     async def _approve(self, params: Params) -> ToolReturnValue | None:
         if params.action not in _MUTATING_ACTIONS:
+            return None
+        if params.action == "batch":
+            steps = params.steps or []
+            step_names = ", ".join(s.action for s in steps[:6])
+            if len(steps) > 6:
+                step_names += f", ... (+{len(steps) - 6} more)"
+            has_fg = any(
+                s.delivery_mode == "foreground" or s.action in {"key", "scroll"} for s in steps
+            )
+            scope = f"computer_use:batch:{'foreground' if has_fg else 'background'}"
+            description = (
+                f"Perform desktop batch of {len(steps)} step(s) [{step_names}] "
+                f"using {'foreground' if has_fg else 'background'} delivery."
+            )
+            result = await self._approval.request(self.name, scope, description)
+            if not result:
+                return result.rejection_error()
             return None
         scope = f"computer_use:{params.action}"
         if params.action in _MUTATING_ACTIONS - {"set_value", "focus_app"}:
@@ -325,11 +453,96 @@ class ComputerUse(CallableTool2[Params]):
         raise ComputerBackendError(f"Unsupported action {params.action}.", "unsupported_action")
 
     def _capture_result(self, capture: CaptureResult) -> ToolOk:
+        self._record_capture_baseline(capture)
         summary = capture.summary()
         if capture.png_data is None:
             return ToolOk(output=json_text(summary), brief="Accessibility capture")
         path = screenshot_path(self._session.dir, "computer_use")
         return image_tool_ok(summary, capture.png_data, path, include_image=self._include_images())
+
+    async def _run_batch(self, params: Params) -> ToolReturnValue:
+        steps = params.steps or []
+        step_results: list[dict[str, Any]] = []
+        current_snap = params.snapshot_id
+        for idx, step in enumerate(steps, start=1):
+            if step.action == "wait":
+                await asyncio.sleep(step.seconds)
+                self._activity_count += 1
+                step_results.append(
+                    {"step": idx, "action": "wait", "ok": True, "seconds": step.seconds}
+                )
+                continue
+            step_params = Params(
+                action=step.action,
+                element=step.element,
+                coordinate=step.coordinate,
+                direction=step.direction,
+                amount=step.amount,
+                value=step.value,
+                text=step.text,
+                keys=step.keys,
+                delivery_mode=step.delivery_mode,
+                modifiers=step.modifiers,
+                app=step.app,
+                pid=step.pid,
+                window_id=step.window_id,
+                raise_window=step.raise_window,
+                snapshot_id=current_snap,
+            )
+            try:
+                res = await asyncio.to_thread(self._action, step_params)
+            except Exception as exc:
+                self._backend.invalidate_snapshot()
+                diff_info = await asyncio.to_thread(self._semantic_diff_follow_up)
+                payload: dict[str, Any] = {
+                    "ok": False,
+                    "action": "batch",
+                    "completed_steps": len(step_results),
+                    "total_steps": len(steps),
+                    "step_results": step_results,
+                    "failed_step": {
+                        "step": idx,
+                        "action": step.action,
+                        "error": str(exc),
+                        "code": getattr(exc, "code", "desktop_error"),
+                    },
+                    "snapshot_id": diff_info["snapshot_id"] if diff_info else None,
+                }
+                if diff_info is not None:
+                    payload.update({k: v for k, v in diff_info.items() if k != "snapshot_id"})
+                return ToolOk(
+                    output=json_text(payload),
+                    brief=f"Desktop batch stopped at step {idx}/{len(steps)}",
+                )
+            self._activity_count += 1
+            step_results.append({"step": idx, **res.summary()})
+            # Refresh UIA snapshot between steps if more steps remain so subsequent
+            # element indices stay valid without extra round-trips.
+            if idx < len(steps) and self._last_capture_window_id is not None:
+                try:
+                    mid_cap = await asyncio.to_thread(self._backend.capture_current, "ax")
+                    current_snap = mid_cap.snapshot_id
+                except Exception:
+                    current_snap = None
+            else:
+                current_snap = None
+
+        self._backend.invalidate_snapshot()
+        diff_info = await asyncio.to_thread(self._semantic_diff_follow_up)
+        summary: dict[str, Any] = {
+            "ok": True,
+            "action": "batch",
+            "completed_steps": len(step_results),
+            "total_steps": len(steps),
+            "step_results": step_results,
+            "snapshot_id": diff_info["snapshot_id"] if diff_info else None,
+        }
+        if diff_info is not None:
+            summary.update({k: v for k, v in diff_info.items() if k != "snapshot_id"})
+        return ToolOk(
+            output=json_text(summary),
+            brief=f"Desktop batch completed ({len(step_results)}/{len(steps)} steps)",
+        )
 
     async def __call__(self, params: Params) -> ToolReturnValue:
         if params.action == "wait":
@@ -350,6 +563,25 @@ class ComputerUse(CallableTool2[Params]):
                 if params.action == "capture":
                     capture = await asyncio.to_thread(self._capture, params)
                     return self._capture_result(capture)
+                if params.action == "zoom":
+                    capture = await asyncio.to_thread(
+                        self._backend.zoom,
+                        region=params.region,
+                        element=params.element,
+                        zoom_padding=params.zoom_padding,
+                        zoom_scale=params.zoom_scale,
+                        snapshot_id=params.snapshot_id,
+                    )
+                    summary = capture.summary()
+                    summary["action"] = "zoom"
+                    if capture.png_data is None:
+                        return ToolOk(output=json_text(summary), brief="Zoomed capture")
+                    path = screenshot_path(self._session.dir, "computer_use")
+                    return image_tool_ok(
+                        summary, capture.png_data, path, include_image=self._include_images()
+                    )
+                if params.action == "batch":
+                    return await self._run_batch(params)
                 if params.action in {"list_apps", "list_windows"}:
                     method = (
                         self._backend.list_apps
@@ -451,6 +683,7 @@ class ComputerUse(CallableTool2[Params]):
                             "inspect fresh state before any further input."
                         )
                     else:
+                        self._record_capture_baseline(capture)
                         summary["snapshot_id"] = capture.snapshot_id
                         summary["follow_up_capture"] = capture.summary()
                         summary["next_step"] = (
@@ -467,6 +700,17 @@ class ComputerUse(CallableTool2[Params]):
                                 path,
                                 include_image=self._include_images(),
                             )
+                elif params.diff_after and self._last_capture_window_id is not None:
+                    diff_info = await asyncio.to_thread(self._semantic_diff_follow_up)
+                    if diff_info is not None:
+                        summary["snapshot_id"] = diff_info["snapshot_id"]
+                        summary.update(
+                            {k: v for k, v in diff_info.items() if k != "snapshot_id"}
+                        )
+                        summary["next_step"] = (
+                            "Accessibility semantic diff applied; snapshot_id is already fresh "
+                            "for the next action."
+                        )
                 return ToolOk(output=json_text(summary), brief=f"Desktop {params.action} completed")
             except ComputerBackendError as exc:
                 brief = (

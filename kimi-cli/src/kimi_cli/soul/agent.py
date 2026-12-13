@@ -106,6 +106,18 @@ class Runtime:
     skips only its own tag, so a subagent still receives its parent's messages
     while never reading its own back.  See ``kimi_cli.tools.broadcast.hub``.
     """
+    skill_usage_store: Any = None
+    """Exponentially decayed skill usage store shared across sessions."""
+    constraint_ledger: Any = None
+    """Live working-state constraint ledger shared with dispatched subagents."""
+    history_index: Any = None
+    """Attached HistoryIndex for on-demand archived turn recall."""
+    memory_store: Any = None
+    """Cross-session APSW persistent memory store."""
+    on_recall_ref: Callable[[str], None] | None = None
+    """Callback invoked when `recall(prune_ref=...)` restores an elided output."""
+    on_skills_changed: Callable[[str], None] | None = None
+    """Callback invoked when dynamic skill discovery detects mid-session changes."""
 
     def __post_init__(self) -> None:
         if self.subagent_store is None:
@@ -147,7 +159,37 @@ class Runtime:
         skills = await discover_skills_from_roots(scoped_roots)
         skills_by_name = index_skills(skills)
         logger.info("Discovered {count} skill(s)", count=len(skills))
-        skills_formatted = format_skills_for_prompt(skills)
+        from kimi_cli.skill.usage import SkillUsageStore
+        from kimi_cli.soul.constraint_ledger import ConstraintLedger
+
+        skill_usage_store = SkillUsageStore.default()
+        lc = config.loop_control
+        max_ctx_for_skills = llm.max_context_size if llm is not None else None
+        skill_budget = (
+            min(int(max_ctx_for_skills * lc.skill_catalog_max_ratio), lc.skill_catalog_max_tokens)
+            if max_ctx_for_skills
+            else lc.skill_catalog_max_tokens
+        )
+        try:
+            skills_formatted = format_skills_for_prompt(
+                skills,
+                max_context_size=max_ctx_for_skills,
+                max_budget_tokens=max(128, skill_budget),
+                max_description_chars=lc.skill_description_max_chars,
+                usage_scores=skill_usage_store.scores(),
+            )
+        except TypeError:
+            # Backward-compatible fallback for tests monkeypatching
+            # ``format_skills_for_prompt`` with a 1-argument stub.
+            skills_formatted = format_skills_for_prompt(skills)
+        constraint_ledger = ConstraintLedger.for_session(
+            session.dir,
+            enabled=lc.constraint_ledger_enabled,
+        )
+        try:
+            setattr(session, "constraint_ledger", constraint_ledger)
+        except Exception:  # noqa: BLE001 — non-critical attribute attachment
+            pass
         # Restore additional directories from session state, pruning stale entries
         additional_dirs: list[KaosPath] = []
         pruned = False
@@ -223,6 +265,8 @@ class Runtime:
             approval_runtime=ApprovalRuntime(),
             root_wire_hub=RootWireHub(),
             role="root",
+            skill_usage_store=skill_usage_store,
+            constraint_ledger=constraint_ledger,
         )
 
     def copy_for_subagent(
@@ -257,6 +301,9 @@ class Runtime:
             subagent_type=subagent_type,
             role="subagent",
             read_only=self.read_only,
+            skill_usage_store=self.skill_usage_store,
+            constraint_ledger=self.constraint_ledger,
+            memory_store=self.memory_store,
         )
 
 
@@ -409,7 +456,7 @@ async def load_agent(
                 name=plugin_tool.name,
             )
             continue
-        toolset.add(plugin_tool)
+        toolset.add(plugin_tool, source="plugin")
 
     if mcp_configs:
         validated_mcp_configs: list[MCPConfig] = []

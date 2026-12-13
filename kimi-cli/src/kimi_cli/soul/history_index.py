@@ -68,6 +68,9 @@ def _replay_history(path: Path) -> tuple[InvertedSearchIndex, int]:
             "timestamp": float(timestamp),
             "is_compacted": bool(compacted),
         }
+        prune_ref = record.get("prune_ref")
+        if isinstance(prune_ref, str) and prune_ref:
+            turn["prune_ref"] = prune_ref
         try:
             engine.add_turn(turn)
         except ValueError as exc:
@@ -235,6 +238,65 @@ class HistoryIndex:
                 self._engine.add_turn(turn)
             self._doc_id_counter = next_id
 
+    def index_elided(self, records: Sequence[Any]) -> int:
+        """Index Tier-B elided records with deduplication by ``prune_ref``.
+
+        Accepts objects with ``(ref, role, original_text)`` attributes (such as
+        ``ElidedRecord``) or ``(ref, role, text)`` tuples. Returns the number
+        of newly indexed records.
+        """
+        with self._lock:
+            self._ensure_loaded_locked()
+            now = time.time()
+            turns: list[dict[str, Any]] = []
+            seen_refs: set[str] = set()
+            next_id = self._doc_id_counter
+            for rec in records:
+                if isinstance(rec, tuple) and len(rec) >= 3:
+                    ref, role, text = rec[0], rec[1], rec[2]
+                else:
+                    ref = getattr(rec, "ref", None)
+                    role = getattr(rec, "role", "tool")
+                    text = getattr(rec, "original_text", "")
+                if not isinstance(ref, str) or not ref:
+                    continue
+                if ref in seen_refs or self._engine.has_prune_ref(ref):
+                    continue
+                if role not in _INDEXED_ROLES or not isinstance(text, str) or not text.strip():
+                    continue
+                seen_refs.add(ref)
+                turns.append(
+                    {
+                        "turn_id": next_id,
+                        "role": role,
+                        "text": text,
+                        "timestamp": now,
+                        "is_compacted": False,
+                        "prune_ref": ref,
+                    }
+                )
+                next_id += 1
+            if not turns:
+                return 0
+            if self._appender is not None:
+                self._appender.append_many(turns)
+            for turn in turns:
+                self._engine.add_turn(turn)
+            self._doc_id_counter = next_id
+            return len(turns)
+
+    def get_by_prune_ref(self, prune_ref: str) -> dict[str, Any] | None:
+        """O(1) lookup of an elided turn by its ``prune_ref``."""
+        with self._lock:
+            self._ensure_loaded_locked()
+            return self._engine.get_by_prune_ref(prune_ref)
+
+    def get_turn(self, turn_id: int) -> dict[str, Any] | None:
+        """O(1) lookup of an archived turn by its ``turn_id``."""
+        with self._lock:
+            self._ensure_loaded_locked()
+            return self._engine.get_turn(turn_id)
+
     def mark_compacted(self) -> None:
         """Append a boundary marking all currently active turns compacted."""
         with self._lock:
@@ -246,10 +308,29 @@ class HistoryIndex:
                 self._appender.append({"role": "_compacted", "through_turn_id": through})
             self._engine.mark_compacted(through)
 
-    def search(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
+    def search(
+        self,
+        query: str,
+        top_k: int = 3,
+        *,
+        allow_or_fallback: bool = True,
+        compacted_only: bool = False,
+    ) -> list[dict[str, Any]]:
         with self._lock:
             self._ensure_loaded_locked()
-            return self._engine.search(query, top_k)
+            if not compacted_only:
+                return self._engine.search(
+                    query,
+                    top_k,
+                    allow_or_fallback=allow_or_fallback,
+                )
+            # Filter to compacted turns while still honoring top_k.
+            all_hits = self._engine.search(
+                query,
+                max(top_k, self._engine.turn_count),
+                allow_or_fallback=allow_or_fallback,
+            )
+            return [h for h in all_hits if h.get("is_compacted")][:top_k]
 
     def save(self) -> None:
         """Flush/fsync only; turns have already been appended incrementally."""

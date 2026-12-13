@@ -486,6 +486,58 @@ Default is 3."""
     """When true, apply pruning to subagent sessions as well.
     Default is true."""
 
+    # ── MiniMax Code Efficiency Settings (§3.2–§3.6) ─────────────────────
+    # Feature 1: Tool Search & Extension Schema Deferral
+    tool_search_deferral_enabled: bool = Field(default=True)
+    """When true, defer MCP/plugin/external tool schemas when extension count
+    or schema tokens exceed the deferral thresholds, exposing `tool_search`
+    and `mcp_invoke` instead."""
+    tool_search_deferral_min_tools: int = Field(default=64, ge=1)
+    """Extension tool count threshold above which schemas are deferred."""
+    tool_search_deferral_max_schema_tokens: int = Field(default=27_500, ge=512)
+    """Hard schema token cap triggering extension deferral."""
+    tool_search_deferral_max_schema_ratio: float = Field(default=0.15, ge=0.01, le=0.5)
+    """Window-relative schema token ratio triggering extension deferral."""
+    tool_search_catalog_max_tokens: int = Field(default=2_000, ge=200)
+    """Token cap for the compact `<deferred-tools-catalog>` prompt block."""
+
+    # Feature 2: Python PTC Mode
+    ptc_enabled: bool = Field(default=True)
+    """When true, allow `python(mode='ptc')` programmatic tool calling."""
+    ptc_max_calls: int = Field(default=64, ge=1, le=512)
+    """Maximum tool subcalls per single Python PTC script execution."""
+    ptc_strict_sandbox: bool = Field(default=False)
+    """When true, enforce AST sandbox validation on Python PTC scripts."""
+
+    # Feature 3: Prefix-Cache Freeze & Skill Catalog Budgeting
+    prefix_freeze_enabled: bool = Field(default=True)
+    """When true, freeze `(system_prompt, tool_schemas)` within each cache
+    window and deliver mid-window tool/skill mutations as trailing notices."""
+    skill_catalog_max_tokens: int = Field(default=5_000, ge=128)
+    """Hard token cap for the rendered skill catalog in the system prompt."""
+    skill_catalog_max_ratio: float = Field(default=0.02, ge=0.005, le=0.2)
+    """Window-relative token ratio cap for the rendered skill catalog."""
+    skill_description_max_chars: int = Field(default=1_024, ge=64)
+    """Character cap per skill frontmatter description in the prompt catalog."""
+
+    # Feature 4: Asynchronous Compaction & Live Constraint Ledger
+    async_compaction_enabled: bool = Field(default=True)
+    """When true, start non-blocking background compaction at `async_compaction_soft_ratio`
+    and swap the completed summary in at the next turn boundary."""
+    async_compaction_soft_ratio: float = Field(default=0.6, ge=0.3, le=0.9)
+    """Context usage ratio (`L_soft`) that triggers background async compaction."""
+    compaction_max_summary_tokens: int = Field(default=25_000, ge=512)
+    """Hard upper bound on compaction summary tokens (`min(0.2 * L_soft, cap)`)."""
+    constraint_ledger_enabled: bool = Field(default=True)
+    """When true, maintain a live working-state constraint ledger that survives
+    compaction and is injected into dispatched subagents."""
+    constraint_ledger_max_tokens: int = Field(default=500, ge=64, le=2_000)
+    """Token cap for the injected active constraints block."""
+
+    # Feature 5: Cross-Session Memory Extraction
+    memory_extraction_enabled: bool = Field(default=True)
+    """When true, extract durable cross-session notes during PostCompact and SessionEnd."""
+
     @model_validator(mode="after")
     def validate_prune_ratios(self) -> Self:
         """Enforce: prune_target_ratio <= prune_trigger_ratio < compaction_trigger_ratio."""

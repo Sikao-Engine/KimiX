@@ -1,0 +1,8 @@
+{
+  "agent": {
+    "extend": "default",
+    "tools": [
+      "kimi_cli.tools.browser_use:browser_use"
+    ]
+  }
+}

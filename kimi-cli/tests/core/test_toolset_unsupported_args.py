@@ -232,7 +232,8 @@ async def test_extra_allow_model_is_exempt() -> None:
 
 async def test_callable_tool_without_params_model_is_exempt() -> None:
     """Old-style CallableTool (jsonschema **kwargs contract) — local schema is
-    not authoritative, so unknown keys must not be reported."""
+    not authoritative, so unknown keys must not be reported, and handle() must
+    not crash with AttributeError on missing `.params`."""
     ts = _make_toolset(
         WireExternalTool(
             name="ext",
@@ -243,10 +244,10 @@ async def test_callable_tool_without_params_model_is_exempt() -> None:
 
     tr = await _run(ts, _call("ext", {"value": "v", "mystery": 1}))
 
-    # Without a wire the tool cannot complete; the failure shape is a
-    # pre-existing handle() gap for old-style tools (no ``params`` attribute),
-    # but whichever error comes back must NOT carry our warning.
+    # Without an active wire, WireExternalTool returns a clean wire error
+    # (NOT AttributeError for missing `.params`), and must NOT carry our warning.
     assert tr.return_value.is_error is True
+    assert "has no attribute 'params'" not in tr.return_value.message
     output = tr.return_value.output
     assert isinstance(output, str)
     assert "<system-warning>" not in output

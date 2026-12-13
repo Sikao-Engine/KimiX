@@ -1,3 +1,5 @@
+import math
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Union, get_args, get_origin
 
@@ -97,6 +99,158 @@ def repair_tool_arguments(
         if parsed is not None:
             repaired[key] = parsed
     return repaired
+
+
+def _schema_allowed_types(schema: dict[str, Any]) -> set[str]:
+    """Return the set of JSON Schema primitive/container types accepted by *schema*."""
+    allowed: set[str] = set()
+    t = schema.get("type")
+    if isinstance(t, str):
+        allowed.add(t)
+    elif isinstance(t, list):
+        for item in t:
+            if isinstance(item, str):
+                allowed.add(item)
+    for combiner in ("anyOf", "oneOf"):
+        branches = schema.get(combiner)
+        if isinstance(branches, list):
+            for branch in branches:
+                if isinstance(branch, dict):
+                    allowed.update(_schema_allowed_types(branch))
+    return allowed
+
+
+def _coerce_lossless_int(value: str) -> tuple[bool, int]:
+    """Coerce *value* to ``int`` iff round-trip ``str(int(s)) == s`` holds."""
+    stripped = value.strip()
+    if not stripped:
+        return False, 0
+    try:
+        parsed = int(stripped)
+    except ValueError:
+        return False, 0
+    if str(parsed) != stripped:
+        return False, 0
+    return True, parsed
+
+
+def _coerce_lossless_number(value: str) -> tuple[bool, int | float]:
+    """Coerce *value* to ``int | float`` iff finite and lossless."""
+    stripped = value.strip()
+    if not stripped:
+        return False, 0.0
+    ok_int, iv = _coerce_lossless_int(stripped)
+    if ok_int:
+        return True, iv
+    try:
+        dec = Decimal(stripped)
+    except InvalidOperation:
+        return False, 0.0
+    if not dec.is_finite():
+        return False, 0.0
+    try:
+        fv = float(stripped)
+    except ValueError:
+        return False, 0.0
+    if not math.isfinite(fv):
+        return False, 0.0
+    try:
+        if Decimal(str(fv)) != dec:
+            return False, 0.0
+    except InvalidOperation:
+        return False, 0.0
+    return True, fv
+
+
+def _coerce_json_schema_value(schema: dict[str, Any], value: Any) -> Any:
+    """Losslessly coerce *value* against a JSON Schema node."""
+    if not isinstance(schema, dict):
+        return value
+
+    allowed = _schema_allowed_types(schema)
+
+    if isinstance(value, str):
+        # Never coerce if plain strings are accepted by the schema.
+        if "string" in allowed:
+            return value
+
+        if "boolean" in allowed:
+            lowered = value.strip().lower()
+            if lowered == "true":
+                return True
+            if lowered == "false":
+                return False
+
+        if "integer" in allowed:
+            ok, iv = _coerce_lossless_int(value)
+            if ok:
+                return iv
+
+        if "number" in allowed:
+            ok, nv = _coerce_lossless_number(value)
+            if ok:
+                return nv
+
+        if "null" in allowed and value.strip().lower() == "null":
+            return None
+
+        if "array" in allowed or "object" in allowed:
+            parsed = repair_json_string(value)
+            if ("array" in allowed and isinstance(parsed, list)) or (
+                "object" in allowed and isinstance(parsed, dict)
+            ):
+                value = parsed
+            else:
+                return value
+        else:
+            return value
+
+    if isinstance(value, dict):
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            out = dict(value)
+            for k, v in list(out.items()):
+                prop_schema = props.get(k)
+                if isinstance(prop_schema, dict):
+                    out[k] = _coerce_json_schema_value(prop_schema, v)
+            return out
+        return value
+
+    if isinstance(value, list):
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            return [_coerce_json_schema_value(item_schema, item) for item in value]
+        return value
+
+    return value
+
+
+def repair_json_schema_arguments(
+    parameters: dict[str, Any] | None, arguments: Any
+) -> dict[str, Any]:
+    """Repair and losslessly coerce tool arguments using a JSON Schema dict.
+
+    Used for legacy ``CallableTool`` implementations (``MCPTool``,
+    ``PluginTool``, ``WireExternalTool``) that expose ``.parameters`` instead
+    of a Pydantic ``.params`` model. Lossy coercions (e.g. ``"12.5"`` for an
+    ``integer``, ``"01"`` with leading zeros, or ``"yes"`` for a ``boolean``)
+    are intentionally rejected so downstream JSON Schema validation returns an
+    informative error.
+    """
+    if arguments is None:
+        return {}
+    if isinstance(arguments, str):
+        parsed = repair_json_string(arguments)
+        if isinstance(parsed, dict):
+            arguments = parsed
+        else:
+            return {}
+    if not isinstance(arguments, dict):
+        return {}
+    if not isinstance(parameters, dict):
+        return dict(arguments)
+    coerced = _coerce_json_schema_value(parameters, arguments)
+    return coerced if isinstance(coerced, dict) else dict(arguments)
 
 
 class _KeepPlaceholderUndefined(Undefined):

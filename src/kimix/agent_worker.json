@@ -23,6 +23,8 @@
       "kimi_cli.tools.browser_use:browser_use",
       "kimi_cli.tools.context:compact",
       "kimi_cli.tools.skill:skill",
+      "kimi_cli.tools.recall:recall",
+      "kimi_cli.tools.recall:memory",
       "kimi_cli.tools.research:research"
     ],
     "disabled_tools": [

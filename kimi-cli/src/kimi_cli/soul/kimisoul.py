@@ -61,6 +61,7 @@ from kimi_cli.soul.compaction import (
     SimpleCompaction,
     SurfaceChangedError,
     adaptive_preserve_depth,
+    compute_summary_token_cap,
     estimate_text_tokens,
 )
 from kimi_cli.soul.context_budget import (
@@ -83,8 +84,11 @@ from kimi_cli.soul.context_overflow import (
     OverflowRecoveryState,
     is_context_overflow_error,
 )
+from kimi_cli.soul.async_compaction import AsyncCompactionManager
+from kimi_cli.soul.constraint_ledger import ConstraintLedger
 from kimi_cli.soul.context_pruning import ContextPruner
 from kimi_cli.soul.context import Context
+from kimi_cli.soul.prefix_freeze import PrefixFreezeWindow
 from kimi_cli.soul.verification_gate import VerificationGate
 from kimi_cli.soul.error_log import (
     PHASE_OVERFLOW_RECOVERY_FAILED,
@@ -612,6 +616,24 @@ auto path is eventually suppressed instead of repeating the same call.
 """
 
 
+class _FrozenToolsetView:
+    """Thin Toolset proxy exposing frozen tool declarations while delegating dispatch."""
+
+    def __init__(self, inner: Any, frozen_tools: list[Any]) -> None:
+        self._inner = inner
+        self._frozen_tools = frozen_tools
+
+    @property
+    def tools(self) -> list[Any]:
+        return self._frozen_tools
+
+    def handle(self, tool_call: Any) -> Any:
+        return self._inner.handle(tool_call)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 class KimiSoul:
     """The soul of Kimi Code CLI."""
 
@@ -657,6 +679,7 @@ class KimiSoul:
             # Root lifecycle operations close this retained JSONL handle before
             # moving or deleting the session directory on Windows.
             agent.runtime.session._history_index = self._history_index
+        self._runtime.history_index = self._history_index
 
         # Wire context appends into the history indexer
         def _on_append(msgs: Sequence[Message]) -> None:
@@ -767,6 +790,41 @@ class KimiSoul:
             cache_loss_penalty=self._loop_control.prune_cache_loss_penalty,
         )
         self._recently_restored_refs: set[str] = set()
+        self._runtime.on_recall_ref = self._recently_restored_refs.add
+
+        # Live working-state constraint ledger (survives compaction, shared with subagents)
+        existing_constraint_ledger = getattr(self._runtime, "constraint_ledger", None)
+        if isinstance(existing_constraint_ledger, ConstraintLedger):
+            self._constraint_ledger = existing_constraint_ledger
+        else:
+            self._constraint_ledger = ConstraintLedger.for_session(
+                agent.runtime.session.dir,
+                enabled=self._loop_control.constraint_ledger_enabled,
+            )
+            self._runtime.constraint_ledger = self._constraint_ledger
+            if is_root_context:
+                with suppress(Exception):
+                    setattr(agent.runtime.session, "constraint_ledger", self._constraint_ledger)
+
+        # Asynchronous background compaction manager (MiniMax Code §3.5)
+        self._async_compaction = AsyncCompactionManager(
+            self._compaction,
+            enabled=self._loop_control.async_compaction_enabled,
+            soft_trigger_ratio=self._loop_control.async_compaction_soft_ratio,
+            hard_summary_token_cap=self._loop_control.compaction_max_summary_tokens,
+        )
+
+        # KV-cache prefix freeze window (MiniMax Code §3.4)
+        self._prefix_freeze = PrefixFreezeWindow(
+            enabled=self._loop_control.prefix_freeze_enabled,
+        )
+        if isinstance(self._agent.toolset, KimiToolset):
+            self._agent.toolset.add_mutation_callback(self._prefix_freeze.record_tool_mutation)
+        self._runtime.on_skills_changed = self._prefix_freeze.record_skill_change
+
+        # Lazy cross-session memory extractor (initialized on first PostCompact/SessionEnd)
+        self._memory_extractor: Any = None
+        self._memory_store_owned: bool = False
 
         # Cross-process broadcast bus (``broadcast`` tool).  Every agent process
         # in this work directory shares ``.kimix_cache/_broadcast.db``;
@@ -1060,8 +1118,152 @@ class KimiSoul:
 
     @property
     def pruner(self) -> ContextPruner:
-        """The context pruner for smart history removal."""
+        """The context pruner for this soul."""
         return self._pruner
+
+    @property
+    def prefix_freeze(self) -> PrefixFreezeWindow:
+        """The KV-cache prefix freeze window for this soul."""
+        return self._prefix_freeze
+
+    @property
+    def async_compaction(self) -> AsyncCompactionManager:
+        """The asynchronous background compaction manager for this soul."""
+        return self._async_compaction
+
+    @property
+    def constraint_ledger(self) -> ConstraintLedger:
+        """The live working-state constraint ledger for this soul."""
+        return self._constraint_ledger
+
+    @property
+    def history_index(self) -> Any:
+        """The append-only BM25 history index for this soul."""
+        return self._history_index
+
+    def on_context_cleared(self) -> None:
+        """Reset prefix-freeze, async compaction, and restored refs after ``/clear``."""
+        self._prefix_freeze.reset(reason="clear")
+        self._async_compaction.reset_watermark()
+        self._recently_restored_refs.clear()
+
+    def _render_constraints_for_compaction(self) -> str | None:
+        ledger = getattr(self, "_constraint_ledger", None)
+        if ledger is None or not self._loop_control.constraint_ledger_enabled:
+            return None
+        rendered = ledger.render_for_prompt(
+            max_tokens=self._loop_control.constraint_ledger_max_tokens
+        )
+        return rendered or None
+
+    def _apply_extension_deferral_if_needed(self) -> None:
+        if not self._loop_control.tool_search_deferral_enabled:
+            return
+        if not isinstance(self._agent.toolset, KimiToolset):
+            return
+        max_ctx = self._runtime.llm.max_context_size if self._runtime.llm else 128_000
+        self._agent.toolset.apply_extension_deferral(
+            max_context_size=max_ctx,
+            enabled=self._loop_control.tool_search_deferral_enabled,
+            count_threshold=self._loop_control.tool_search_deferral_min_tools,
+            token_cap=self._loop_control.tool_search_deferral_max_schema_tokens,
+            window_ratio=self._loop_control.tool_search_deferral_max_schema_ratio,
+        )
+
+    def _build_live_system_prompt(self) -> str:
+        prompt = self._agent.get_system_prompt()
+        if isinstance(self._agent.toolset, KimiToolset) and self._agent.toolset.deferred_tools:
+            if "<deferred-tools-catalog>" not in prompt:
+                catalog = self._agent.toolset.render_deferred_catalog(
+                    max_tokens=self._loop_control.tool_search_catalog_max_tokens
+                )
+                if catalog:
+                    prompt = f"{prompt}\n\n{catalog}"
+        return prompt
+
+    def _get_memory_extractor(self) -> Any:
+        if not self._loop_control.memory_extraction_enabled:
+            return None
+        existing_extractor = getattr(self, "_memory_extractor", None)
+        if existing_extractor is not None:
+            return existing_extractor
+        try:
+            from kimi_cli.memory.extractor import MemoryExtractor
+            from kimi_cli.memory.store import MemoryStore, normalize_project_key
+
+            store = getattr(self._runtime, "memory_store", None)
+            if store is None:
+                store = MemoryStore()
+                self._runtime.memory_store = store
+                self._memory_store_owned = True
+            proj_key = normalize_project_key(str(self._runtime.session.work_dir))
+            self._memory_extractor = MemoryExtractor(
+                store,
+                project_key=proj_key,
+                session_id=self._runtime.session.id,
+            )
+            return self._memory_extractor
+        except Exception as exc:  # noqa: BLE001 — failure-isolated
+            logger.warning("Failed to initialize cross-session memory extractor: {err}", err=exc)
+            return None
+
+    def _schedule_memory_extraction(self, messages: Sequence[Message]) -> None:
+        extractor = self._get_memory_extractor()
+        if extractor is None or not messages:
+            return
+        with suppress(Exception):
+            extractor.schedule_background_extraction(messages)
+
+    async def extract_session_memories(self) -> int:
+        """Extract durable cross-session memories from current session history (SessionEnd)."""
+        if not self._loop_control.memory_extraction_enabled:
+            return 0
+        extractor = self._get_memory_extractor()
+        if extractor is None:
+            return 0
+        try:
+            items = await asyncio.to_thread(
+                extractor.extract_from_messages, list(self._context.history)
+            )
+            await extractor.flush(timeout=2.0)
+            return len(items)
+        except Exception as exc:  # noqa: BLE001 — never block shutdown
+            logger.warning("SessionEnd memory extraction failed: {err}", err=exc)
+            return 0
+
+    async def _apply_ready_async_compaction(self) -> bool:
+        """Atomically swap in a completed background compaction if compatible."""
+        live_history = list(self._context.history)
+        swapped = self._async_compaction.consume_if_compatible(live_history)
+        if swapped is None:
+            return False
+        merged_messages, pending = swapped
+        pre_compact_snapshot = live_history[: pending.snapshot_len]
+
+        self._history_index.mark_compacted()
+        self._history_index.save()
+        self._pruner.reset_cooldown()
+
+        await self._context.clear()
+        system_prompt_text = self._agent.get_system_prompt()
+        await self._context.write_system_prompt(system_prompt_text)
+        await self._context.append_message(merged_messages)
+
+        estimated_token_count = self._estimate_context_tokens(system_prompt_text)
+        await self._context.update_token_count(estimated_token_count)
+
+        # Deliberate cache-window reset boundary after compaction swap
+        self._prefix_freeze.reset(reason="async_compaction")
+        self._schedule_memory_extraction(pre_compact_snapshot)
+
+        logger.info(
+            "Swapped async compaction {cid}: {before} -> {after} messages (~{tokens} tokens)",
+            cid=pending.compaction_id,
+            before=len(live_history),
+            after=len(merged_messages),
+            tokens=estimated_token_count,
+        )
+        return True
 
     @property
     def current_step_no(self) -> int:
@@ -1519,9 +1721,21 @@ class KimiSoul:
             raise LLMNotSupported(self._runtime.llm, list(missing_caps))
 
         self._current_turn_id = uuid.uuid4().hex
-        self._current_turn_id = uuid.uuid4().hex
         self._current_turn_user_text = user_message.extract_text(" ").strip()
         self._last_tool_calls = []
+
+        # Turn-boundary swap-in of completed background async compaction
+        if self._async_compaction.has_ready:
+            await self._apply_ready_async_compaction()
+
+        # Live constraint ledger: conservatively capture explicit user constraints/corrections
+        if self._loop_control.constraint_ledger_enabled and self._current_turn_user_text:
+            with suppress(Exception):
+                self._constraint_ledger.extract_from_user_message(
+                    self._current_turn_user_text,
+                    source_turn=len(self._context.history),
+                )
+
         await self._context.append_message(user_message)
         logger.debug("Appended user message to context")
         return await self._agent_loop()
@@ -1583,11 +1797,12 @@ class KimiSoul:
                     wire_send(StatusUpdate(mcp_status=self._mcp_status_snapshot()))
                     wire_send(MCPLoadingEnd())
 
-        # ── 1b. Request-trace bookkeeping ─────────────────────────────────────
+        # ── 1b. Request-trace bookkeeping & extension deferral ────────────────
         # Restore dedup cursors from the existing wire.jsonl (resumed sessions),
         # then drain any MCP discoveries parked by background connect tasks.
         await self._ensure_recorder_restored()
         self._drain_mcp_discoveries()
+        self._apply_extension_deferral_if_needed()
 
         # ═══════════════════════════════════════════════════════════════════════
         # 2. STEP LOOP
@@ -1611,6 +1826,10 @@ class KimiSoul:
 
             try:
                 # ── 2c. Context Compaction ──────────────────────────────────────
+                # Swap any completed background async compaction before checking limits.
+                if self._async_compaction.has_ready:
+                    await self._apply_ready_async_compaction()
+
                 # ``compaction_threshold`` is usage-independent (output reserve +
                 # free-space floors vs. the policy ratio), so it is computed once per
                 # step and reused for the pruning comparison and the progress check.
@@ -1656,26 +1875,65 @@ class KimiSoul:
                             overhead=overhead,
                         )
                 if _should_compact and self._auto_compaction_allowed(step_no):
-                    logger.info(
-                        "Context too long ({tokens} >= {limit} tokens), compacting...",
-                        tokens=tokens_now,
-                        limit=compaction_limit,
-                    )
-                    try:
-                        await self.compact_context(options=self._auto_compaction_options())
-                    except Exception as compact_err:
-                        logger.error(
-                            "Context compaction failed at step {step_no}: {error_type}: {error}",
-                            step_no=step_no,
-                            error_type=type(compact_err).__name__,
-                            error=compact_err,
+                    # If an async compaction is already running, wait briefly for it
+                    # and swap it in rather than starting a redundant LLM call.
+                    swapped_async = False
+                    if self._async_compaction.is_running:
+                        await self._async_compaction.await_ready(timeout=15.0)
+                        swapped_async = await self._apply_ready_async_compaction()
+                    if not swapped_async:
+                        logger.info(
+                            "Context too long ({tokens} >= {limit} tokens), compacting...",
+                            tokens=tokens_now,
+                            limit=compaction_limit,
                         )
-                        raise
-                    self._record_auto_compaction(
-                        step_no,
-                        tokens_now,
-                        self._context.token_count_with_pending,
-                        compaction_limit,
+                        try:
+                            await self.compact_context(options=self._auto_compaction_options())
+                        except Exception as compact_err:
+                            logger.error(
+                                "Context compaction failed at step {step_no}: {error_type}: {error}",
+                                step_no=step_no,
+                                error_type=type(compact_err).__name__,
+                                error=compact_err,
+                            )
+                            raise
+                        self._record_auto_compaction(
+                            step_no,
+                            tokens_now,
+                            self._context.token_count_with_pending,
+                            compaction_limit,
+                        )
+                elif (
+                    not _should_compact
+                    and llm is not None
+                    and self._loop_control.async_compaction_enabled
+                ):
+                    # Non-blocking background compaction once soft threshold L_soft is crossed.
+                    aligned_prompt = (
+                        self._build_live_system_prompt()
+                        if isinstance(self._agent.toolset, KimiToolset)
+                        else None
+                    )
+                    aligned_tools = (
+                        list(self._agent.toolset.sorted_tools)
+                        if isinstance(self._agent.toolset, KimiToolset)
+                        else None
+                    )
+                    self._async_compaction.maybe_start(
+                        history=self._context.history,
+                        token_count=tokens_now,
+                        llm=llm,
+                        options=self._auto_compaction_options(),
+                        aligned_system_prompt=aligned_prompt,
+                        aligned_tools=aligned_tools,
+                        todos_loader=(
+                            self._load_todo_states_for_reminder
+                            if self._loop_control.todo_compact_injection_enabled
+                            else None
+                        ),
+                        constraints_loader=self._render_constraints_for_compaction,
+                        ledger=self._compaction_ledger,
+                        recorder=self._llm_request_recorder,
                     )
                 elif _should_compact:
                     # Suppressed: repeated compaction without progress costs a full LLM
@@ -2093,6 +2351,7 @@ class KimiSoul:
                 model=model_name,
                 current_turn_index=_current_turn_start_index(history_for_llm),
                 min_cache_prefix_depth=self._cache_depth_floor(len(history_for_llm)),
+                protected_refs=self._recently_restored_refs or None,
             )
             if prune_result.earliest_removed_index is not None:
                 cache_loss = count_message_tokens(
@@ -2107,27 +2366,26 @@ class KimiSoul:
                     cache_loss=cache_loss,
                     tier_b=len(prune_result.elided),
                 )
-                # Feed Tier B elided records into HistoryIndex for retrieval
+                # Feed Tier B elided records into HistoryIndex with deduplication & prune_ref
                 if prune_result.elided:
-                    elided_messages = []
-                    for rec in prune_result.elided:
-                        # Reconstruct a Message from the elided record
-                        msg = Message(
-                            role=rec.role,
-                            content=[TextPart(text=rec.original_text)],
-                        )
-                        elided_messages.append(msg)
-                    self._history_index.index_messages(elided_messages)
-                    self._history_index.save()
-                # Track restored refs to avoid re-pruning restored content
-                for rec in prune_result.elided:
-                    self._recently_restored_refs.add(rec.ref)
+                    indexed_count = self._history_index.index_elided(prune_result.elided)
+                    if indexed_count > 0:
+                        self._history_index.save()
                 history_for_llm = prune_result.messages
 
         # ═══════════════════════════════════════════════════════════════════════
         # 2e.4. HISTORY NORMALIZATION
         # ═══════════════════════════════════════════════════════════════════════
         effective_history = normalize_history(history_for_llm)
+
+        # Inject any pending mid-window prefix-change notices at the tail so the
+        # KV-cached prefix stays byte-stable while the model sees tool/skill updates.
+        pending_prefix_notice = self._prefix_freeze.format_pending_notices()
+        if pending_prefix_notice:
+            effective_history = [
+                *effective_history,
+                Message(role="user", content=[TextPart(text=pending_prefix_notice)]),
+            ]
 
         # ═══════════════════════════════════════════════════════════════════════
         # 2e.4.0. PROVIDER-SAFETY: NEVER END THE REQUEST ON A MODEL TURN
@@ -2155,12 +2413,26 @@ class KimiSoul:
             if isinstance(self._agent.toolset, KimiToolset):
                 self._agent.toolset.begin_step(self._last_tool_calls)
             # ── 2e.4.2. kosong.step ───────────────────────────────────────────
-            system_prompt = self._agent.get_system_prompt()
+            live_system_prompt = self._build_live_system_prompt()
+            live_tools = (
+                self._agent.toolset.sorted_tools
+                if isinstance(self._agent.toolset, KimiToolset)
+                else list(self._agent.toolset.tools)
+            )
+            system_prompt, frozen_tools = self._prefix_freeze.get_frozen(
+                live_system_prompt,
+                live_tools,
+            )
+            step_toolset: Any = (
+                _FrozenToolsetView(self._agent.toolset, frozen_tools)
+                if self._prefix_freeze.enabled
+                else self._agent.toolset
+            )
             self._drain_mcp_discoveries()
             self._llm_request_recorder.record(
                 chat_provider,
                 system_prompt,
-                self._agent.toolset.tools,
+                frozen_tools,
                 effective_history,
                 kind="loop",
                 turn_step=self._current_step_no,
@@ -2179,7 +2451,7 @@ class KimiSoul:
             return await kosong.step(
                 filtered_provider,
                 system_prompt,
-                self._agent.toolset,
+                step_toolset,
                 effective_history,
                 on_message_part=_make_empty_part_filtering_callback(wire_send),
                 on_tool_result=wire_send,
@@ -2589,9 +2861,15 @@ class KimiSoul:
         trigger: Literal["auto", "manual", "overflow"] = (
             trigger_override if trigger_override is not None else ("manual" if manual else "auto")
         )
+        # Cancel any in-flight background compaction before sync compaction runs.
+        async_compaction = getattr(self, "_async_compaction", None)
+        if async_compaction is not None:
+            async_compaction.reset_watermark()
+
         # Merge the caller's options (Phase 4 overflow passes
         # ``preserve_depth_override``) with the session defaults.
         base_options = options if options is not None else CompactionOptions()
+        max_ctx_for_cap = self._runtime.llm.max_context_size if self._runtime.llm else 128_000
         compaction_options = CompactionOptions(
             avoid_cascade=base_options.avoid_cascade,
             mode=base_options.mode,
@@ -2601,6 +2879,15 @@ class KimiSoul:
                 else self._loop_control.todo_compact_injection_max_items
             ),
             preserve_depth_override=base_options.preserve_depth_override,
+            max_summary_tokens=(
+                base_options.max_summary_tokens
+                if base_options.max_summary_tokens is not None
+                else compute_summary_token_cap(
+                    max_ctx_for_cap,
+                    soft_trigger_ratio=self._loop_control.async_compaction_soft_ratio,
+                    hard_cap=self._loop_control.compaction_max_summary_tokens,
+                )
+            ),
         )
 
         async def _run_compaction_once() -> CompactionResult:
@@ -2615,8 +2902,8 @@ class KimiSoul:
             aligned_kwargs: dict[str, Any] = {}
             if isinstance(self._agent.toolset, KimiToolset):
                 aligned_kwargs = {
-                    "aligned_system_prompt": self._agent.get_system_prompt(),
-                    "aligned_tools": list(self._agent.toolset.tools),
+                    "aligned_system_prompt": self._build_live_system_prompt(),
+                    "aligned_tools": list(self._agent.toolset.sorted_tools),
                 }
             return await self._compaction.compact(
                 self._context.history,
@@ -2629,6 +2916,7 @@ class KimiSoul:
                     if self._loop_control.todo_compact_injection_enabled
                     else None
                 ),
+                constraints_loader=self._render_constraints_for_compaction,
                 ledger=self._compaction_ledger,
                 trigger=trigger,
                 **aligned_kwargs,
@@ -2747,6 +3035,7 @@ class KimiSoul:
             else:
                 compact_export_path = None
 
+            pre_compact_history = list(self._context.history)
             self._pruner.reset_cooldown()
             await self._context.clear()
             # cache-05: render the compacting prompt (deterministic — the same
@@ -2758,6 +3047,10 @@ class KimiSoul:
                 is_compacting=True, compact_export_path=compact_export_path
             )
             self._agent.system_prompt_cached = system_prompt_text
+            # Deliberate KV-cache prefix window reset at compaction boundary
+            prefix_freeze = getattr(self, "_prefix_freeze", None)
+            if prefix_freeze is not None:
+                prefix_freeze.reset(reason="compaction")
             await self._context.write_system_prompt(system_prompt_text)
             await self._context.append_message(compaction_result.messages)
 
@@ -2824,6 +3117,7 @@ class KimiSoul:
             )
         )
         _hook_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        self._schedule_memory_extraction(pre_compact_history)
 
     @staticmethod
     def _sync_cleanup(
@@ -2861,6 +3155,23 @@ class KimiSoul:
 
     async def close(self) -> None:
         """Persist state and delete rotated compaction export files/context before process exit."""
+        # Stop background async compaction and flush/close cross-session memory cleanly.
+        async_compaction = getattr(self, "_async_compaction", None)
+        if async_compaction is not None:
+            with suppress(Exception):
+                await async_compaction.cancel()
+        mem_extractor = getattr(self, "_memory_extractor", None)
+        if mem_extractor is not None:
+            with suppress(Exception):
+                await mem_extractor.flush(timeout=1.5)
+        if getattr(self, "_memory_store_owned", False):
+            store = getattr(self._runtime, "memory_store", None)
+            if store is not None:
+                with suppress(Exception):
+                    store.close()
+                self._runtime.memory_store = None
+            self._memory_store_owned = False
+
         # Stop the broadcast poller and release the shared bus connection first:
         # nothing else in the teardown path may wait on a database handle.
         with suppress(Exception):

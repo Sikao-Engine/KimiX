@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISDIR
@@ -355,50 +355,146 @@ define a skill with the same name.
 
 
 _SKILL_TOOL_HINT = "Use the `skill` tool with a skill name to read its full SKILL.md document."
+DEFAULT_SKILL_CATALOG_MAX_TOKENS = 5_000
+DEFAULT_SKILL_CATALOG_RATIO = 0.02
+DEFAULT_SKILL_DESCRIPTION_MAX_CHARS = 1_024
 
 
-def format_skills_for_prompt(skills: Iterable[Skill]) -> str:
+def compute_skill_catalog_budget(
+    max_context_size: int | None = None,
+    *,
+    ratio: float = DEFAULT_SKILL_CATALOG_RATIO,
+    hard_cap: int = DEFAULT_SKILL_CATALOG_MAX_TOKENS,
+) -> int:
+    """Compute skill catalog prompt token budget: ``min(2% window, 5_000)``."""
+    if max_context_size is None or max_context_size <= 0:
+        return hard_cap
+    return max(128, min(int(max_context_size * ratio), hard_cap))
+
+
+def _cap_skill_description(description: str, max_chars: int) -> str:
+    if max_chars <= 0 or len(description) <= max_chars:
+        return description
+    return description[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def format_skills_for_prompt(
+    skills: Iterable[Skill],
+    *,
+    max_context_size: int | None = None,
+    max_budget_tokens: int | None = None,
+    max_description_chars: int = DEFAULT_SKILL_DESCRIPTION_MAX_CHARS,
+    usage_scores: Mapping[str, float] | None = None,
+) -> str:
     """Render *skills* grouped by scope for injection into the system prompt.
 
-    Only the name and description of each skill are emitted — file paths are
-    deliberately omitted. The model fetches a skill's full document on demand
-    via the ``skill`` tool, so the prompt stays short and path-agnostic.
-
-    Output layout::
-
-        ### Project
-        - <name>
-          - Description: <description>
-
-        ### User
-        - ...
-
-        Use the `skill` tool with a skill name to read its full SKILL.md document.
-
-    A trailing hint line telling the model how to load a skill's full document
-    is appended once at the end of the whole block (never per scope).
-    Empty scope groups are omitted. The model uses these headings to distinguish
-    user-scope and project-scope skills when responding to prompts like
-    "the skill in my project".
+    Enforces MiniMax Code §3.4 prompt-budget discipline:
+    - Each skill's description is capped at *max_description_chars* (default 1,024).
+    - Total catalog tokens are bounded by *max_budget_tokens* or
+      ``min(2% * max_context_size, 5_000)``.
+    - Within each scope, higher decayed *usage_scores* rank ahead of unused
+      skills (alphabetical tie-breaker).
+    - Overflow skills degrade gracefully to name-only entries so every skill
+      remains discoverable via the ``skill`` tool without blowing the budget.
     """
+    from kimi_cli.utils.tokens import count_tokens
+
+    skill_list = list(skills)
+    if not skill_list:
+        return "No skills found."
+
+    budget = (
+        max(64, max_budget_tokens)
+        if max_budget_tokens is not None
+        else compute_skill_catalog_budget(max_context_size)
+    )
+
+    def _usage(skill: Skill) -> float:
+        if not usage_scores:
+            return 0.0
+        return float(usage_scores.get(normalize_skill_name(skill.name), 0.0))
+
     grouped: dict[SkillScope, list[Skill]] = {s: [] for s, _ in _SCOPE_HEADINGS}
-    for skill in skills:
+    for skill in skill_list:
         grouped.setdefault(skill.scope, []).append(skill)
 
-    sections: list[str] = []
-    for scope, heading in _SCOPE_HEADINGS:
-        bucket = grouped.get(scope) or []
-        if not bucket:
-            continue
-        lines = [f"### {heading}"]
-        for skill in sorted(bucket, key=lambda s: s.name):
-            lines.append(f"- {skill.name}")
-            lines.append(f"  - Description: {skill.description}")
-        sections.append("\n".join(lines))
+    # Sort each bucket: highest decayed usage first, alphabetical tie-breaker.
+    for bucket in grouped.values():
+        bucket.sort(key=lambda s: (-_usage(s), s.name))
 
-    if not sections:
-        return "No skills found."
-    return "\n\n".join(sections) + "\n\n" + _SKILL_TOOL_HINT
+    def _render(full_names: set[str], name_only_names: set[str], omitted_count: int = 0) -> str:
+        sections: list[str] = []
+        for scope, heading in _SCOPE_HEADINGS:
+            bucket = grouped.get(scope) or []
+            if not bucket:
+                continue
+            lines = [f"### {heading}"]
+            emitted_any = False
+            overflow_names: list[str] = []
+            for skill in bucket:
+                norm_name = normalize_skill_name(skill.name)
+                if norm_name in full_names:
+                    emitted_any = True
+                    lines.append(f"- {skill.name}")
+                    desc = _cap_skill_description(skill.description, max_description_chars)
+                    lines.append(f"  - Description: {desc}")
+                elif norm_name in name_only_names:
+                    emitted_any = True
+                    overflow_names.append(skill.name)
+            if overflow_names:
+                lines.append(f"- Additional (name-only): {', '.join(overflow_names)}")
+            if emitted_any:
+                sections.append("\n".join(lines))
+        if not sections and omitted_count > 0:
+            sections.append(f"({omitted_count} skill(s) available; call `skill(name=\"\")` to browse)")
+        elif omitted_count > 0:
+            sections.append(f"(+{omitted_count} more skill(s) omitted due to budget)")
+        if not sections:
+            return "No skills found."
+        return "\n\n".join(sections) + "\n\n" + _SKILL_TOOL_HINT
+
+    # Fast path: try rendering all skills with capped descriptions first.
+    all_names = {normalize_skill_name(s.name) for s in skill_list}
+    full_render = _render(all_names, set())
+    if count_tokens(full_render) <= budget:
+        return full_render
+
+    # Budget exceeded: prioritize by (scope order, -usage, name).
+    scope_rank = {scope: idx for idx, (scope, _) in enumerate(_SCOPE_HEADINGS)}
+    prioritized = sorted(
+        skill_list,
+        key=lambda s: (scope_rank.get(s.scope, 99), -_usage(s), s.name),
+    )
+
+    # Start with all skills as name-only, then promote highest-priority skills
+    # to full description while strictly within *budget*.
+    full_set: set[str] = set()
+    name_only_set: set[str] = {normalize_skill_name(s.name) for s in prioritized}
+
+    # First ensure even the all-name-only baseline fits inside budget; drop
+    # lowest-priority names into an omitted count if hundreds of skills exist.
+    omitted = 0
+    if count_tokens(_render(full_set, name_only_set, omitted)) > budget:
+        for skill in reversed(prioritized):
+            norm_name = normalize_skill_name(skill.name)
+            if norm_name in name_only_set:
+                name_only_set.remove(norm_name)
+                omitted += 1
+                if count_tokens(_render(full_set, name_only_set, omitted)) <= budget:
+                    break
+
+    for skill in prioritized:
+        norm_name = normalize_skill_name(skill.name)
+        if norm_name not in name_only_set:
+            continue
+        full_set.add(norm_name)
+        name_only_set.remove(norm_name)
+        candidate = _render(full_set, name_only_set, omitted)
+        if count_tokens(candidate) > budget:
+            full_set.remove(norm_name)
+            name_only_set.add(norm_name)
+
+    return _render(full_set, name_only_set, omitted)
 
 
 class Skill(BaseModel):

@@ -11,7 +11,7 @@ from typing import Any, Literal
 import regex as re
 lazy from playwright.async_api import Error as PlaywrightError
 lazy from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from kimi_cli import logger
 from kimi_cli.session import Session
@@ -48,6 +48,7 @@ BrowserAction = Literal[
     "upload",
     "extract",
     "evaluate",
+    "run_script",
     "screenshot",
     "new_tab",
     "switch_tab",
@@ -71,6 +72,7 @@ _MUTATING_ACTIONS = frozenset(
         "select",
         "upload",
         "evaluate",
+        "run_script",
         "new_tab",
         "close_tab",
         "scroll",
@@ -98,8 +100,28 @@ class Params(BaseModel):
         default=None, description="Playwright CSS/text/xpath selector; alternative to element."
     )
     element: int | None = Field(
-        default=None, ge=1, description="1-based element index from the latest snapshot."
+        default=None,
+        ge=1,
+        description="1-based element index or compact short ref (e.g. 1 or 'e1') from the latest snapshot.",
     )
+    snapshot_format: Literal["compact", "json"] = Field(
+        default="compact",
+        description=(
+            "For snapshot: 'compact' returns 1-line-per-element text with e1 refs and inline "
+            "href/expanded state (default, ~80% smaller); 'json' returns legacy JSON with bounds."
+        ),
+    )
+
+    @field_validator("element", mode="before")
+    @classmethod
+    def _parse_element_ref(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if len(stripped) >= 2 and stripped[0] in ("e", "E") and stripped[1:].isdigit():
+                return int(stripped[1:])
+            if stripped.isdigit():
+                return int(stripped)
+        return value
     x: int | None = Field(
         default=None, ge=0, le=100_000, description="Viewport X for a coordinate click."
     )
@@ -230,8 +252,8 @@ class Params(BaseModel):
             raise ValueError("press requires key.")
         if self.action == "press" and self.element is not None and self.selector is not None:
             raise ValueError("press accepts at most one of element or selector.")
-        if self.action == "evaluate" and not self.script:
-            raise ValueError("evaluate requires script.")
+        if self.action in {"evaluate", "run_script"} and not self.script:
+            raise ValueError(f"{self.action} requires script.")
         if self.action == "switch_tab" and self.tab is None:
             raise ValueError("switch_tab requires tab.")
         if self.action == "scroll" and self.direction is None:
@@ -400,7 +422,10 @@ class BrowserUse(CallableTool2[Params]):
                 state, params.url, params.wait_until or "domcontentloaded"
             ), None
         if action == "snapshot":
-            return await manager.snapshot(state), None
+            try:
+                return await manager.snapshot(state, snapshot_format=params.snapshot_format), None
+            except TypeError:
+                return await manager.snapshot(state), None
         if action == "click":
             modifiers = [
                 {"ctrl": "Control", "shift": "Shift", "alt": "Alt", "meta": "Meta"}[item]
@@ -499,6 +524,14 @@ class BrowserUse(CallableTool2[Params]):
         if action == "evaluate":
             assert params.script is not None
             return await manager.evaluate(state, params.script, params.argument), None
+        if action == "run_script":
+            assert params.script is not None
+            return (
+                await manager.run_script(
+                    state, params.script, params.argument, timeout=params.timeout
+                ),
+                None,
+            )
         if action == "screenshot":
             summary, data = await manager.screenshot(
                 state, params.full_page, params.element, params.selector, params.snapshot_id
@@ -615,7 +648,16 @@ class BrowserUse(CallableTool2[Params]):
                 if image is not None:
                     path = screenshot_path(self._session.dir, "browser_use", params.session)
                     return image_tool_ok(summary, image, path, include_image=self._include_images())
+                if params.action == "snapshot" and isinstance(summary.get("compact_text"), str):
+                    return ToolOk(
+                        output=summary["compact_text"],
+                        brief=f"Browser snapshot ({summary.get('element_count', 0)}/{summary.get('element_total', 0)} elements)",
+                    )
                 return ToolOk(output=json_text(summary), brief=f"Browser {params.action} completed")
+            except BrowserPolicyError as exc:
+                return automation_error(
+                    str(exc), "Browser policy refused", code=exc.code, retryable=False
+                )
             except BrowserBackendError as exc:
                 return automation_error(
                     str(exc), "Browser action refused", code=exc.code, retryable=exc.retryable

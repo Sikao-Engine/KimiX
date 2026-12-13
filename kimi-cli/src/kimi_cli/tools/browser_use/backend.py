@@ -73,6 +73,19 @@ _SNAPSHOT_SCRIPT = r"""({selector, limit}) => {
             const id = element.id ? String(element.id).slice(0, 200) : '';
             const testid = element.getAttribute('data-testid');
             const disabled = Boolean(element.disabled);
+            const rawHref = (tag === 'a' || element.getAttribute('role') === 'link')
+                ? element.getAttribute('href')
+                : null;
+            const expandedAttr = element.getAttribute('aria-expanded');
+            const expanded = expandedAttr === 'true'
+                ? true
+                : (expandedAttr === 'false' ? false : null);
+            const selectedAttr = element.getAttribute('aria-selected');
+            const selected = selectedAttr === 'true'
+                ? true
+                : (selectedAttr === 'false' ? false : (typeof element.selected === 'boolean' ? element.selected : null));
+            const required = Boolean(element.required || element.getAttribute('aria-required') === 'true');
+            const readonly = Boolean(element.readOnly || element.getAttribute('aria-readonly') === 'true');
             const details = {
                 tag,
                 role: element.getAttribute('role') || inputType || tag,
@@ -88,6 +101,11 @@ _SNAPSHOT_SCRIPT = r"""({selector, limit}) => {
                     Math.round(box.width), Math.round(box.height),
                 ],
             };
+            if (rawHref) details.href = String(rawHref).slice(0, 240);
+            if (expanded !== null) details.expanded = expanded;
+            if (selected !== null) details.selected = selected;
+            if (required) details.required = true;
+            if (readonly) details.readonly = true;
             if (id) details.id = id;
             if (testid) details.data_testid = String(testid).slice(0, 200);
             if (disabled) details.disabled = true;
@@ -247,6 +265,7 @@ class BrowserSession:
     page: Page
     snapshot_id: str = ""
     elements: list[ElementHandle] = field(default_factory=list)
+    element_bounds: list[list[int] | None] = field(default_factory=list)
     last_used: float = field(default_factory=time.monotonic)
     borrowed_context: bool = False
     """The context belongs to an attached browser, so closing it is not ours to do."""
@@ -493,6 +512,77 @@ async def _document_state(page: Page, timeout_ms: int) -> tuple[str, str]:
         if time.monotonic() >= deadline:
             return (url, title) if settled else (url_for_output(page.url), title)
         await asyncio.sleep(_TITLE_POLL_INTERVAL_S)
+
+
+def _normalize_compact_role(detail: dict[str, Any]) -> str:
+    tag = str(detail.get("tag") or "").lower()
+    role = str(detail.get("role") or tag or "element").lower()
+    if tag == "a" and role == "a":
+        return "link"
+    if tag == "textarea" or (tag == "input" and role in ("text", "email", "search", "url", "tel", "password", "number")):
+        return "textbox"
+    if tag == "select":
+        return "combobox"
+    return role
+
+
+def render_compact_snapshot(
+    *,
+    elements: list[dict[str, Any]],
+    url: str,
+    title: str,
+    tab: int,
+    tab_count: int,
+    element_total: int,
+    snapshot_id: str,
+    console: list[dict[str, Any]] | None = None,
+    network_failures: list[dict[str, Any]] | None = None,
+) -> str:
+    """Render a compact 1-line-per-element browser snapshot with ``e1`` short refs."""
+    shown = len(elements)
+    omitted = max(0, element_total - shown)
+    omitted_note = f", {omitted} omitted" if omitted > 0 else ""
+    header = (
+        f"[tab {tab}/{tab_count}] {title} — {url} "
+        f"(showing {shown}/{element_total}{omitted_note}; snapshot_id={snapshot_id})"
+    )
+    lines: list[str] = [header]
+    for item in elements:
+        idx = int(item.get("element", 0))
+        role = _normalize_compact_role(item)
+        label = str(item.get("label") or "").replace("\n", " ").strip()
+        if len(label) > 120:
+            label = label[:117] + "..."
+        attrs: list[str] = []
+        if item.get("checked") is True:
+            attrs.append("checked")
+        elif item.get("checked") is False and role in ("checkbox", "radio", "switch"):
+            attrs.append("unchecked")
+        href = item.get("href")
+        if isinstance(href, str) and href:
+            attrs.append(f"href={href}")
+        val = item.get("value")
+        if isinstance(val, str) and val != "" and role not in ("checkbox", "radio", "button", "submit"):
+            clipped_val = val if len(val) <= 80 else val[:77] + "..."
+            attrs.append(f'value="{clipped_val}"')
+        if "expanded" in item and item["expanded"] is not None:
+            attrs.append(f"expanded={'true' if item['expanded'] else 'false'}")
+        if item.get("selected") is True:
+            attrs.append("selected")
+        if item.get("required") is True:
+            attrs.append("required")
+        if item.get("readonly") is True:
+            attrs.append("readonly")
+        if item.get("disabled") is True:
+            attrs.append("disabled")
+        label_part = f' "{label}"' if label else ""
+        attr_part = f" [{', '.join(attrs)}]" if attrs else ""
+        lines.append(f"e{idx} {role}{label_part}{attr_part}")
+    if console:
+        lines.append(f"[console: {len(console)} recent message(s)]")
+    if network_failures:
+        lines.append(f"[network_failures: {len(network_failures)} recent failure(s)]")
+    return "\n".join(lines)
 
 
 class BrowserManager:
@@ -909,7 +999,12 @@ class BrowserManager:
             result["network_failures"] = list(state.network_failures)
         return result
 
-    async def snapshot(self, state: BrowserSession) -> dict[str, Any]:
+    async def snapshot(
+        self,
+        state: BrowserSession,
+        *,
+        snapshot_format: Literal["compact", "json"] = "json",
+    ) -> dict[str, Any]:
         await self._clear_snapshot(state)
         # Discover metadata, bounds, and handles with a constant number of CDP
         # calls rather than three sequential calls for every element.
@@ -928,7 +1023,7 @@ class BrowserManager:
             node_properties = await nodes.get_properties()
             temporary.extend(handle for key, handle in node_properties.items() if not key.isdigit())
             kept = cast(
-                list[ElementHandle],
+                "list[ElementHandle]",
                 [
                     handle
                     for key, handle in sorted(
@@ -938,7 +1033,7 @@ class BrowserManager:
                     if key.isdigit()
                 ],
             )
-            details = cast(list[dict[str, Any]], await items.json_value())
+            details = cast("list[dict[str, Any]]", await items.json_value())
             total_count = int(await total.json_value())
             if len(details) != len(kept):
                 raise BrowserBackendError(
@@ -955,16 +1050,40 @@ class BrowserManager:
             )
 
         state.elements = kept
+        state.element_bounds = [d.get("bounds") for d in details]
         state.snapshot_id = uuid.uuid4().hex
         result = await self.info(state)
+        elements_list = [
+            {"element": index, **detail} for index, detail in enumerate(details, start=1)
+        ]
+        truncated = total_count > self.config.max_elements
+        if snapshot_format == "compact":
+            compact_text = render_compact_snapshot(
+                elements=elements_list,
+                url=str(result.get("url", "")),
+                title=str(result.get("title", "")),
+                tab=int(result.get("tab", 1)),
+                tab_count=int(result.get("tab_count", 1)),
+                element_total=total_count,
+                snapshot_id=state.snapshot_id,
+                console=result.get("console"),
+                network_failures=result.get("network_failures"),
+            )
+            result.update(
+                {
+                    "compact_text": compact_text,
+                    "element_count": len(kept),
+                    "element_total": total_count,
+                    "truncated": truncated,
+                }
+            )
+            return result
         result.update(
             {
-                "elements": [
-                    {"element": index, **detail} for index, detail in enumerate(details, start=1)
-                ],
+                "elements": elements_list,
                 "element_count": len(kept),
                 "element_total": total_count,
-                "truncated": total_count > self.config.max_elements,
+                "truncated": truncated,
                 "coordinate_system": "Bounds are CSS pixels relative to the page viewport.",
             }
         )
@@ -1310,6 +1429,36 @@ class BrowserManager:
         # No verdict: `evaluate` is not input, so "verify before repeating input"
         # was noise (reported as a defect by a live corpus run and its judge twice).
         return result
+
+    async def run_script(
+        self,
+        state: BrowserSession,
+        script: str,
+        argument: Any = None,
+        *,
+        timeout: float = 45.0,
+    ) -> dict[str, Any]:
+        from kimi_cli.tools.browser_use.script_runner import (
+            BrowserScriptError,
+            run_browser_script,
+        )
+
+        try:
+            payload = await run_browser_script(
+                state.page,
+                script,
+                args=argument,
+                timeout=timeout,
+                allowed_origins=self.config.allowed_origins,
+                blocked_origins=self.config.blocked_origins,
+                default_timeout_ms=self.config.timeout_ms,
+            )
+        except BrowserScriptError as exc:
+            raise BrowserBackendError(str(exc), exc.code, retryable=False) from exc
+        await self._clear_snapshot(state)
+        info = await self.info(state)
+        info.update(payload)
+        return info
 
     async def screenshot(
         self,

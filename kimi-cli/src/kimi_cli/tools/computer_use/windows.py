@@ -106,10 +106,15 @@ class UIElement:
     pid: int
     window_id: int
     control: Any = field(repr=False)
+    value: str | None = None
+    checked: bool | None = None
+    selected: bool | None = None
+    expanded: bool | None = None
+    enabled: bool = True
 
     def as_dict(self, origin: tuple[int, int]) -> dict[str, Any]:
         x, y, width, height = self.bounds
-        return {
+        out: dict[str, Any] = {
             "element": self.index,
             "role": self.role,
             "label": self.label[:160],
@@ -117,6 +122,17 @@ class UIElement:
             "pid": self.pid,
             "window_id": self.window_id,
         }
+        if self.value is not None and self.value != "":
+            out["value"] = self.value[:160]
+        if self.checked is not None:
+            out["checked"] = self.checked
+        if self.selected is not None:
+            out["selected"] = self.selected
+        if self.expanded is not None:
+            out["expanded"] = self.expanded
+        if not self.enabled:
+            out["enabled"] = False
+        return out
 
 
 @dataclass(slots=True)
@@ -135,6 +151,7 @@ class CaptureResult:
     truncated: bool = False
     requested_mode: CaptureMode | None = None
     warnings: list[str] = field(default_factory=list)
+    zoom_info: dict[str, Any] | None = None
 
     def summary(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -153,6 +170,13 @@ class CaptureResult:
             "elements": [element.as_dict(self.origin) for element in self.elements[:100]],
             "truncated": self.truncated or len(self.elements) > 100,
         }
+        if self.zoom_info is not None:
+            result["zoom"] = dict(self.zoom_info)
+            result["coordinate_system"] = (
+                f"Coordinates are pixels in the zoomed image (scale={self.zoom_info['scale']}, "
+                f"crop_origin=[{self.zoom_info['crop_x']}, {self.zoom_info['crop_y']}]); "
+                "actions automatically remap them back to window/screen coordinates."
+            )
         if self.requested_mode is not None and self.requested_mode != self.mode:
             result["requested_mode"] = self.requested_mode
             result["degraded"] = True
@@ -217,6 +241,8 @@ class WindowsComputerBackend:
         self._capture_size = (0, 0)
         self._elements: list[UIElement] = []
         self._snapshot_id = ""
+        self._last_raw_image: Image.Image | None = None
+        self._zoom_transform: tuple[int, int, float] | None = None
 
     @staticmethod
     def _desktop() -> Any:
@@ -403,6 +429,42 @@ class WindowsComputerBackend:
             value = WindowsComputerBackend._read_value(control) or ""
         return " ".join(value.split())[:500]
 
+    @staticmethod
+    def _probe_uia_state(
+        control: Any, role: str
+    ) -> tuple[str | None, bool | None, bool | None, bool | None, bool]:
+        """Safely probe lightweight UIA state patterns (zero crash risk)."""
+        value: str | None = None
+        if role in {"Edit", "ComboBox", "Document", "Slider", "Spinner"}:
+            value = WindowsComputerBackend._read_value(control)
+        checked: bool | None = None
+        if role in {"CheckBox", "RadioButton", "MenuItem"}:
+            try:
+                state = control.iface_toggle.CurrentToggleState
+                checked = bool(state == 1)
+            except Exception:
+                checked = None
+        selected: bool | None = None
+        if role in {"ListItem", "TabItem", "TreeItem", "RadioButton", "DataItem"}:
+            try:
+                selected = bool(control.iface_selection_item.CurrentIsSelected)
+            except Exception:
+                selected = None
+        expanded: bool | None = None
+        if role in {"ComboBox", "TreeItem", "MenuItem", "SplitButton"}:
+            try:
+                exp_state = control.iface_expand_collapse.CurrentExpandCollapseState
+                if exp_state in (0, 1):
+                    expanded = bool(exp_state == 1)
+            except Exception:
+                expanded = None
+        enabled = True
+        try:
+            enabled = bool(control.is_enabled())
+        except Exception:
+            enabled = True
+        return value, checked, selected, expanded, enabled
+
     def _collect_elements(self, window: Any) -> tuple[list[UIElement], bool]:
         pid = int(window.process_id())
         window_id = self._window_id(window)
@@ -419,6 +481,7 @@ class WindowsComputerBackend:
                 if len(elements) >= self.max_elements:
                     truncated = True
                     break
+                value, checked, selected, expanded, enabled = self._probe_uia_state(control, role)
                 elements.append(
                     UIElement(
                         index=len(elements) + 1,
@@ -428,6 +491,11 @@ class WindowsComputerBackend:
                         pid=pid,
                         window_id=window_id,
                         control=control,
+                        value=value,
+                        checked=checked,
+                        selected=selected,
+                        expanded=expanded,
+                        enabled=enabled,
                     )
                 )
             except Exception:
@@ -482,6 +550,8 @@ class WindowsComputerBackend:
             self._elements = []
             self._capture_origin = origin
             self._capture_size = image.size
+            self._last_raw_image = image.copy()
+            self._zoom_transform = None
             self._snapshot_id = uuid.uuid4().hex
             return CaptureResult(
                 snapshot_id=self._snapshot_id,
@@ -522,14 +592,17 @@ class WindowsComputerBackend:
                 if mode == "vision":
                     elements, truncated = self._collect_elements(window)
                 mode = "ax"
-            if image is not None and mode == "som":
-                self._draw_overlay(image, elements, (rect[0], rect[1]))
+            if image is not None:
+                self._last_raw_image = image.copy()
+                if mode == "som":
+                    self._draw_overlay(image, elements, (rect[0], rect[1]))
         self._target = window
         self._elements = elements
         self._capture_origin = (rect[0], rect[1])
         self._capture_size = (
             image.size if image is not None else (rect[2] - rect[0], rect[3] - rect[1])
         )
+        self._zoom_transform = None
         self._snapshot_id = uuid.uuid4().hex
         current_pid = int(window.process_id())
         return CaptureResult(
@@ -565,6 +638,111 @@ class WindowsComputerBackend:
         self._snapshot_id = ""
         self._capture_origin = (0, 0)
         self._capture_size = (0, 0)
+        self._zoom_transform = None
+
+    def zoom(
+        self,
+        *,
+        region: tuple[int, int, int, int] | None = None,
+        element: int | None = None,
+        zoom_padding: int = 40,
+        zoom_scale: float = 2.0,
+        snapshot_id: str | None = None,
+    ) -> CaptureResult:
+        """Crop and enlarge a region of the current capture, keeping window-level element indices."""
+        self._validate_snapshot_id(snapshot_id)
+        base_img = getattr(self, "_last_raw_image", None)
+        if base_img is None:
+            # Grab fresh image of sticky target if none is cached
+            if self._target is None:
+                raise ComputerBackendError(
+                    "Capture a target window before calling zoom.", "snapshot_required"
+                )
+            rect = self._rectangle(self._target)
+            try:
+                base_img = ImageGrab.grab(bbox=rect, all_screens=True)
+            except OSError as exc:
+                raise ComputerBackendError(
+                    f"Image capture unavailable for zoom: {exc}", "screen_capture_unavailable"
+                ) from exc
+            self._last_raw_image = base_img.copy()
+            self._capture_origin = (rect[0], rect[1])
+
+        img_w, img_h = base_img.size
+        ox, oy = self._capture_origin
+        if element is not None:
+            el = self._element(element, snapshot_id)
+            ex, ey, ew, eh = el.bounds
+            rx = max(0, (ex - ox) - zoom_padding)
+            ry = max(0, (ey - oy) - zoom_padding)
+            rw = min(img_w - rx, ew + 2 * zoom_padding)
+            rh = min(img_h - ry, eh + 2 * zoom_padding)
+        elif region is not None:
+            rx, ry, rw, rh = region
+            rx = max(0, min(rx, img_w - 1))
+            ry = max(0, min(ry, img_h - 1))
+            rw = max(1, min(rw, img_w - rx))
+            rh = max(1, min(rh, img_h - ry))
+        else:
+            raise ComputerBackendError(
+                "zoom requires either region=[x, y, width, height] or element.",
+                "invalid_zoom_target",
+                preserve_snapshot=True,
+            )
+
+        scale = max(1.25, min(float(zoom_scale), 4.0))
+        cropped = base_img.crop((rx, ry, rx + rw, ry + rh))
+        out_w = max(1, round(rw * scale))
+        out_h = max(1, round(rh * scale))
+        enlarged = cropped.resize((out_w, out_h), Image.Resampling.LANCZOS)
+
+        # Overlay Set-of-Marks labels for intersecting elements, preserving window-level indices
+        intersecting: list[UIElement] = []
+        draw = ImageDraw.Draw(enlarged)
+        for el in self._elements:
+            ex, ey, ew, eh = el.bounds
+            rel_x = ex - ox
+            rel_y = ey - oy
+            if rel_x + ew <= rx or rel_x >= rx + rw or rel_y + eh <= ry or rel_y >= ry + rh:
+                continue
+            intersecting.append(el)
+            zx1 = max(0, round((rel_x - rx) * scale))
+            zy1 = max(0, round((rel_y - ry) * scale))
+            zx2 = min(out_w - 1, round((rel_x + ew - rx) * scale))
+            zy2 = min(out_h - 1, round((rel_y + eh - ry) * scale))
+            draw.rectangle((zx1, zy1, zx2, zy2), outline=(255, 40, 40), width=2)
+            label = str(el.index)
+            text_box = draw.textbbox((zx1, max(0, zy1 - 14)), label, stroke_width=1)
+            draw.rectangle(text_box, fill=(160, 0, 0))
+            draw.text((zx1, max(0, zy1 - 14)), label, fill=(255, 255, 0))
+
+        self._zoom_transform = (rx, ry, scale)
+        self._capture_size = (out_w, out_h)
+        self._snapshot_id = uuid.uuid4().hex
+        current_pid = int(self._target.process_id()) if self._target is not None else 0
+        window_id = self._window_id(self._target) if self._target is not None else 0
+        title = self._title(self._target) if self._target is not None else "Zoomed region"
+        app_name = self._process_name(current_pid) if current_pid else "screen"
+        return CaptureResult(
+            snapshot_id=self._snapshot_id,
+            mode="som",
+            width=out_w,
+            height=out_h,
+            app=app_name or title,
+            window_title=title,
+            window_id=window_id,
+            pid=current_pid,
+            origin=self._capture_origin,
+            png_data=self._png(enlarged),
+            elements=intersecting,
+            zoom_info={
+                "crop_x": rx,
+                "crop_y": ry,
+                "crop_width": rw,
+                "crop_height": rh,
+                "scale": scale,
+            },
+        )
 
     def _validate_snapshot_id(self, snapshot_id: str | None) -> None:
         if snapshot_id is not None and snapshot_id != self._snapshot_id:
@@ -615,6 +793,13 @@ class WindowsComputerBackend:
                 f"Coordinate {coordinate} is outside the last {self._capture_size[0]}x"
                 f"{self._capture_size[1]} capture.",
                 "coordinate_out_of_bounds",
+            )
+        zoom_tf = getattr(self, "_zoom_transform", None)
+        if zoom_tf is not None:
+            crop_x, crop_y, scale = zoom_tf
+            return (
+                self._capture_origin[0] + crop_x + round(x / scale),
+                self._capture_origin[1] + crop_y + round(y / scale),
             )
         return (self._capture_origin[0] + x, self._capture_origin[1] + y)
 
@@ -1050,6 +1235,7 @@ class WindowsComputerBackend:
         self._target = window
         self._elements = []
         self._snapshot_id = ""
+        self._zoom_transform = None
         if raise_window:
             self._foreground_target(desktop_prechecked=True)
         return ActionResult(

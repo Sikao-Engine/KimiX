@@ -190,10 +190,11 @@ def _protect_tool_pair_indices(
 def _compute_protected_indices(
     history: Sequence[Message],
     *,
-    stable_prefix_messages: int,
-    recent_messages_protected: int,
+    stable_prefix_messages: int = 4,
+    recent_messages_protected: int = 6,
     current_turn_index: int | None = None,
     min_cache_prefix_depth: int | None = None,
+    protected_refs: set[str] | frozenset[str] | None = None,
 ) -> set[int]:
     """Compute the set of protected indices that must never be pruned.
 
@@ -236,6 +237,20 @@ def _compute_protected_indices(
     if current_turn_index is not None:
         for i in range(current_turn_index, n):
             protected.add(i)
+
+    # Restored-ref protection: never immediately re-prune messages carrying
+    # content restored via recall(prune_ref=...) or matching a protected ref.
+    if protected_refs:
+        for i, msg in enumerate(history):
+            if i in protected:
+                continue
+            if msg.tool_call_id and msg.tool_call_id in protected_refs:
+                protected.add(i)
+                continue
+            text = _join_text_parts(msg.content)
+            if text and any(ref in text for ref in protected_refs):
+                protected.add(i)
+        protected = _protect_tool_pair_indices(history, protected)
 
     return protected
 
@@ -756,6 +771,7 @@ class ContextPruner:
         max_context_size: int = 128_000,
         current_turn_index: int | None = None,
         min_cache_prefix_depth: int | None = None,
+        protected_refs: set[str] | frozenset[str] | None = None,
         model: str | None = None,
     ) -> PruningResult:
         """Run a prune pass on *history*.
@@ -831,6 +847,7 @@ class ContextPruner:
                 recent_messages_protected=self._recent_messages_protected,
                 current_turn_index=current_turn_index,
                 min_cache_prefix_depth=min_cache_prefix_depth,
+                protected_refs=protected_refs,
             )
             excluded = set(protected)
             if self._substantive_enabled:
@@ -859,6 +876,7 @@ class ContextPruner:
             max_context_size=max_context_size,
             current_turn_index=current_turn_index,
             min_cache_prefix_depth=min_cache_prefix_depth,
+            protected_refs=protected_refs,
             model=model,
         )
 
@@ -880,6 +898,7 @@ class ContextPruner:
         max_context_size: int = 128_000,
         current_turn_index: int | None = None,
         min_cache_prefix_depth: int | None = None,
+        protected_refs: set[str] | frozenset[str] | None = None,
         model: str | None = None,
     ) -> PruningResult:
         """Pure-Python Tier A/B prune implementation.
@@ -913,6 +932,7 @@ class ContextPruner:
             recent_messages_protected=self._recent_messages_protected,
             current_turn_index=current_turn_index,
             min_cache_prefix_depth=min_cache_prefix_depth,
+            protected_refs=protected_refs,
         )
 
         # Collect candidates
@@ -1021,10 +1041,10 @@ class ContextPruner:
                 self._ref_counter += 1
 
                 stub_text = (
-                    f"<system>[context-elided: {kind} — content elided. "
+                    f"<system>[context-elided: {kind} — content elided (ref={ref}). "
                     f"~{savings} tokens freed. "
-                    f"The original is archived in the conversation history "
-                    f"and can resurface automatically.]</system>"
+                    f"Original is archived in conversation history; "
+                    f"use `recall(prune_ref='{ref}')` to restore it.]</system>"
                 )
 
                 elided_records.append(

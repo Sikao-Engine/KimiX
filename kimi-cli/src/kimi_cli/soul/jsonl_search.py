@@ -17,13 +17,15 @@ _BM25_B = 0.75
 # word alternative stop before CJK, matching the original per-character state
 # machine without executing a Python loop for every corpus character.
 _CJK_CHAR_CLASS = (
-    r"\u3400-\u4DBF"
-    r"\u4E00-\u9FFF"
+    r"\u1100-\u11FF"
     r"\u3000-\u303F"
     r"\u3040-\u309F"
     r"\u30A0-\u30FF"
+    r"\u3400-\u4DBF"
+    r"\u4E00-\u9FFF"
     r"\uAC00-\uD7AF"
-    r"\U00020000-\U0002A6DF"
+    r"\uF900-\uFAFF"
+    r"\U00020000-\U0002EBEF"
 )
 _TOKEN_RUN_RE = re.compile(
     rf"(?V1)(?P<cjk>[{_CJK_CHAR_CLASS}]+)"
@@ -71,11 +73,13 @@ def is_cjk(char: str) -> bool:
     return (
         0x4E00 <= cp <= 0x9FFF
         or 0x3400 <= cp <= 0x4DBF
-        or 0x20000 <= cp <= 0x2A6DF
+        or 0x20000 <= cp <= 0x2EBEF
+        or 0xF900 <= cp <= 0xFAFF
         or 0x3000 <= cp <= 0x303F
         or 0x3040 <= cp <= 0x309F
         or 0x30A0 <= cp <= 0x30FF
         or 0xAC00 <= cp <= 0xD7AF
+        or 0x1100 <= cp <= 0x11FF
     )
 
 
@@ -136,6 +140,7 @@ class InvertedSearchIndex:
         self._doc_lengths: dict[int, int] = {}
         self._total_length = 0
         self._turns_by_id: dict[int, dict[str, Any]] = {}
+        self._turn_id_by_prune_ref: dict[str, int] = {}
         # Literal fallback scans need normalized corpus text.  Build this cache
         # lazily so BM25-only users do not pay its memory cost, then maintain it
         # incrementally as new turns arrive.
@@ -152,6 +157,20 @@ class InvertedSearchIndex:
     def turn_count(self) -> int:
         return len(self._turns_by_id)
 
+    def get_turn(self, turn_id: int) -> dict[str, Any] | None:
+        turn = self._turns_by_id.get(turn_id)
+        return dict(turn) if turn is not None else None
+
+    def has_prune_ref(self, prune_ref: str) -> bool:
+        return prune_ref in self._turn_id_by_prune_ref
+
+    def get_by_prune_ref(self, prune_ref: str) -> dict[str, Any] | None:
+        turn_id = self._turn_id_by_prune_ref.get(prune_ref)
+        if turn_id is None:
+            return None
+        turn = self._turns_by_id.get(turn_id)
+        return dict(turn) if turn is not None else None
+
     def add_turn(self, turn: dict[str, Any]) -> None:
         turn_id = int(turn["turn_id"])
         if turn_id in self._turns_by_id:
@@ -162,6 +181,9 @@ class InvertedSearchIndex:
         counts = Counter(tokenize(text))
         stored = dict(turn)
         self._turns_by_id[turn_id] = stored
+        prune_ref = stored.get("prune_ref")
+        if isinstance(prune_ref, str) and prune_ref:
+            self._turn_id_by_prune_ref[prune_ref] = turn_id
         if self._normalized_texts is not None:
             self._normalized_texts[turn_id] = normalize_text(text)
         self._doc_lengths[turn_id] = sum(counts.values())
@@ -175,7 +197,14 @@ class InvertedSearchIndex:
             if turn_id <= through_turn_id:
                 turn["is_compacted"] = True
 
-    def search(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
+    def search(
+        self,
+        query: str,
+        top_k: int = 3,
+        *,
+        allow_or_fallback: bool = True,
+        min_match_ratio: float = 0.5,
+    ) -> list[dict[str, Any]]:
         self.search_calls += 1
         if top_k <= 0 or not isinstance(query, str) or not query.strip():
             return []
@@ -185,25 +214,51 @@ class InvertedSearchIndex:
             return self._substring_search(normalized, top_k)
 
         unique_tokens = list(dict.fromkeys(tokens))
+        # Step 1: exact AND intersection first for high precision.
         candidates: set[int] | None = None
+        all_tokens_present = True
         for token in unique_tokens:
             posting = self._postings.get(token)
             if not posting:
-                return []
+                all_tokens_present = False
+                candidates = set()
+                break
             ids = set(posting)
             candidates = ids if candidates is None else candidates & ids
             if not candidates:
-                return []
+                break
+
+        used_or_fallback = False
+        matched_counts: dict[int, int] = {}
         if not candidates:
+            # Step 2: fractional-OR fallback for multi-term natural-language queries
+            # when strict AND finds no documents.
+            if not allow_or_fallback or len(unique_tokens) <= 1:
+                return []
+            min_required = max(1, math.ceil(len(unique_tokens) * min_match_ratio))
+            for token in unique_tokens:
+                posting = self._postings.get(token)
+                if not posting:
+                    continue
+                for tid in posting:
+                    matched_counts[tid] = matched_counts.get(tid, 0) + 1
+            candidates = {tid for tid, cnt in matched_counts.items() if cnt >= min_required}
+            if not candidates:
+                return []
+            used_or_fallback = True
+        elif not all_tokens_present:
             return []
 
         document_count = len(self._turns_by_id)
         average_length = self._total_length / document_count if document_count else 0.0
+        n_query_tokens = len(unique_tokens)
         heap: list[tuple[tuple[float, int, int], int, float]] = []
         for turn_id in candidates:
             score = 0.0
             for token in unique_tokens:
-                posting = self._postings[token]
+                posting = self._postings.get(token)
+                if not posting:
+                    continue
                 frequency = posting.get(turn_id, 0)
                 if frequency == 0:
                     continue
@@ -216,6 +271,9 @@ class InvertedSearchIndex:
                 denominator = frequency + _BM25_K1 * (1.0 - _BM25_B + _BM25_B * length_ratio)
                 if denominator:
                     score += inverse_document_frequency * frequency * (_BM25_K1 + 1.0) / denominator
+            if used_or_fallback and n_query_tokens > 0:
+                coverage = matched_counts.get(turn_id, 1) / n_query_tokens
+                score *= coverage
             item = (_heap_key(score, turn_id), turn_id, score)
             if len(heap) < top_k:
                 heapq.heappush(heap, item)

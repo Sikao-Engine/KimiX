@@ -59,6 +59,7 @@ class SkillTool(CallableTool2[Params]):
 
     def __init__(self, runtime: Runtime) -> None:
         super().__init__()
+        self._runtime = runtime
         self._skills: dict[str, Skill] = runtime.skills
         # Lightweight runtimes used by embedders may only provide the startup
         # snapshot. Full CLI runtimes also provide a loader for dynamic discovery.
@@ -70,17 +71,51 @@ class SkillTool(CallableTool2[Params]):
     async def _refresh_skills(self) -> None:
         if self._skill_roots_loader is None:
             return
+        prev_names = set(self._skills.keys())
         roots = await self._skill_roots_loader()
         skills = await self._discovery_cache.discover(roots)
+        new_index = index_skills(skills)
         # Preserve the dictionary identity: subagent runtimes share this index.
         self._skills.clear()
-        self._skills.update(index_skills(skills))
+        self._skills.update(new_index)
+        new_names = set(self._skills.keys())
+        if new_names != prev_names:
+            on_change = getattr(self._runtime, "on_skills_changed", None)
+            if callable(on_change):
+                added = sorted(new_names - prev_names)
+                removed = sorted(prev_names - new_names)
+                parts: list[str] = []
+                if added:
+                    parts.append(f"added: {', '.join(added)}")
+                if removed:
+                    parts.append(f"removed: {', '.join(removed)}")
+                try:
+                    on_change("; ".join(parts))
+                except Exception:  # noqa: BLE001 — failure-isolated
+                    pass
+
+    def _record_skill_usage(self, skill_name: str) -> None:
+        store = getattr(self._runtime, "skill_usage_store", None)
+        if store is None:
+            return
+        try:
+            store.record_use(skill_name)
+        except Exception:  # noqa: BLE001 — usage tracking must never break skill load
+            pass
 
     async def __call__(self, params: Params) -> ToolReturnValue:
         await self._refresh_skills()
         if not params.name.strip():
+            usage_store = getattr(self._runtime, "skill_usage_store", None)
+            usage_scores = usage_store.scores() if usage_store is not None else None
+            llm = getattr(self._runtime, "llm", None)
+            max_ctx = getattr(llm, "max_context_size", None) if llm is not None else None
             return ToolOk(
-                output=format_skills_for_prompt(self._skills.values()),
+                output=format_skills_for_prompt(
+                    self._skills.values(),
+                    max_context_size=max_ctx,
+                    usage_scores=usage_scores,
+                ),
                 brief="Listed available skills",
             )
         skill = self._skills.get(normalize_skill_name(params.name))
@@ -100,6 +135,7 @@ class SkillTool(CallableTool2[Params]):
         except OSError:
             stat = None
         if stat is not None and stat.st_size > _MAX_SKILL_MD_BYTES:
+            self._record_skill_usage(skill.name)
             return ToolOk(
                 output=(
                     f'The skill document is too long '
@@ -122,6 +158,7 @@ class SkillTool(CallableTool2[Params]):
                 ),
                 brief="Skill document unreadable",
             )
+        self._record_skill_usage(skill.name)
         return ToolOk(
             output=f"Skill file path: {path}\n\n{content}",
             brief=f"Loaded skill: {skill.name} ({path})",

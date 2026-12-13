@@ -51,7 +51,7 @@ from kimi_cli.native_loader import get_compat as _native_get_compat
 from kimi_cli.tools import RETIRED_TODO_TOOL_NAMES
 from kimi_cli.safety_check import sanitize_for_tokenizer
 from kimi_cli.tools import SkipThisTool, resolve_tool_class
-from kimi_cli.tools.utils import repair_tool_arguments
+from kimi_cli.tools.utils import repair_json_schema_arguments, repair_tool_arguments
 from kimi_cli.wire.types import (
     AudioURLPart,
     ContentPart,
@@ -1320,6 +1320,22 @@ def _make_unsupported_args_warning(
     )
 
 
+ToolSource = Literal["builtin", "plugin", "mcp", "wire_external"]
+
+_MCP_SEGMENT_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def _sanitize_mcp_segment(value: str, fallback: str = "item") -> str:
+    """Sanitize an MCP server or tool name segment to ``[A-Za-z0-9_-]``."""
+    cleaned = _MCP_SEGMENT_RE.sub("_", value.strip()).strip("_")
+    return cleaned or fallback
+
+
+def format_mcp_tool_name(server_name: str, tool_name: str) -> str:
+    """Build deterministic namespaced MCP tool name ``mcp__<server>__<tool>``."""
+    return f"mcp__{_sanitize_mcp_segment(server_name, 'server')}__{_sanitize_mcp_segment(tool_name, 'tool')}"
+
+
 @dataclass(frozen=True, slots=True)
 class PendingMCPDiscovery:
     """A verbatim MCP ``tools/list`` discovery parked until a wire is available."""
@@ -1340,7 +1356,16 @@ class KimiToolset:
         self._context_token_provider = context_token_provider
 
         self._tool_dict: dict[str, ToolType] = {}
+        self._tool_sources: dict[str, ToolSource] = {}
+        self._tool_server: dict[str, str] = {}
+        self._mcp_bare_aliases: dict[str, list[str]] = {}
         self._hidden_tools: set[str] = set()
+        self._deferred_tools: set[str] = set()
+        self._tool_search_index_cache: Any = None
+        self._tool_search_version: int = 0
+        self._tool_search_cached_version: int = -1
+        self._auto_registered_search_tools: set[str] = set()
+        self._mutation_callbacks: list[Callable[[str, str, str], None]] = []
         self._mcp_servers: dict[str, MCPServerInfo] = {}
         self._pending_mcp_discoveries: list[PendingMCPDiscovery] = []
         self._mcp_loading_task: asyncio.Task[None] | None = None
@@ -1491,19 +1516,100 @@ class KimiToolset:
             return None
         return _display_dump_path(path)
 
-    def add(self, tool: ToolType) -> None:
+    def add_mutation_callback(self, callback: Callable[[str, str, str], None]) -> None:
+        """Register a listener invoked as ``callback(kind, tool_name, detail)`` on mutations."""
+        if callback not in self._mutation_callbacks:
+            self._mutation_callbacks.append(callback)
+
+    def remove_mutation_callback(self, callback: Callable[[str, str, str], None]) -> None:
+        """Unregister a previously registered mutation listener."""
+        with contextlib.suppress(ValueError):
+            self._mutation_callbacks.remove(callback)
+
+    def _notify_mutation(self, kind: str, tool_name: str, detail: str = "") -> None:
+        self._tool_search_version += 1
+        for cb in list(self._mutation_callbacks):
+            try:
+                cb(kind, tool_name, detail)
+            except Exception:
+                logger.debug("Toolset mutation callback failed", exc_info=True)
+
+    @staticmethod
+    def _infer_tool_source(tool: ToolType) -> ToolSource:
+        if isinstance(tool, MCPTool):
+            return "mcp"
+        if isinstance(tool, WireExternalTool):
+            return "wire_external"
+        if type(tool).__name__ == "PluginTool":
+            return "plugin"
+        return "builtin"
+
+    def add(
+        self,
+        tool: ToolType,
+        *,
+        source: ToolSource | None = None,
+        server_name: str | None = None,
+    ) -> None:
+        resolved_source = source or self._infer_tool_source(tool)
         self._tool_dict[tool.name] = tool
+        self._tool_sources[tool.name] = resolved_source
+        if server_name is not None:
+            self._tool_server[tool.name] = server_name
+        elif isinstance(tool, MCPTool):
+            self._tool_server[tool.name] = tool.server_name
+        elif resolved_source == "plugin":
+            plugin_dir = getattr(tool, "_plugin_dir", None)
+            if isinstance(plugin_dir, Path):
+                self._tool_server[tool.name] = f"plugin:{plugin_dir.name}"
+            else:
+                self._tool_server[tool.name] = "plugin"
+        if isinstance(tool, MCPTool):
+            bare = tool.raw_tool_name
+            aliases = self._mcp_bare_aliases.setdefault(bare, [])
+            if tool.name not in aliases:
+                aliases.append(tool.name)
+        self._notify_mutation("tool_added", tool.name, resolved_source)
+
+    @property
+    def tool_sources(self) -> dict[str, ToolSource]:
+        return dict(self._tool_sources)
+
+    @property
+    def tool_servers(self) -> dict[str, str]:
+        return dict(self._tool_server)
+
+    def get_tool_source(self, tool_name: str) -> ToolSource:
+        return self._tool_sources.get(tool_name, "builtin")
+
+    def get_tool_server(self, tool_name: str) -> str | None:
+        return self._tool_server.get(tool_name)
+
+    def resolve_mcp_alias(self, name: str) -> str | None:
+        """Resolve an unambiguous bare MCP tool name to its registered namespaced name."""
+        if name in self._tool_dict:
+            return name
+        aliases = self._mcp_bare_aliases.get(name)
+        if aliases and len(aliases) == 1 and aliases[0] in self._tool_dict:
+            return aliases[0]
+        return None
 
     def hide(self, tool_name: str) -> bool:
         """Hide a tool from the LLM tool list. Returns True if the tool exists."""
         if tool_name in self._tool_dict:
+            was_hidden = tool_name in self._hidden_tools
             self._hidden_tools.add(tool_name)
+            if not was_hidden:
+                self._notify_mutation("tool_hidden", tool_name)
             return True
         return False
 
     def unhide(self, tool_name: str) -> None:
         """Restore a hidden tool to the LLM tool list."""
+        was_hidden = tool_name in self._hidden_tools
         self._hidden_tools.discard(tool_name)
+        if was_hidden and tool_name in self._tool_dict:
+            self._notify_mutation("tool_unhidden", tool_name)
 
     @overload
     def find(self, tool_name_or_type: str) -> ToolType | None: ...
@@ -1511,18 +1617,143 @@ class KimiToolset:
     def find[T: ToolType](self, tool_name_or_type: type[T]) -> T | None: ...
     def find(self, tool_name_or_type: str | type[ToolType]) -> ToolType | None:
         if isinstance(tool_name_or_type, str):
-            return self._tool_dict.get(tool_name_or_type)
+            tool = self._tool_dict.get(tool_name_or_type)
+            if tool is not None:
+                return tool
+            resolved = self.resolve_mcp_alias(tool_name_or_type)
+            return self._tool_dict.get(resolved) if resolved is not None else None
         else:
             for tool in self._tool_dict.values():
                 if isinstance(tool, tool_name_or_type):
                     return tool
         return None
 
+    def all_registered_tools(self) -> list[ToolType]:
+        """Return all registered tool instances (including hidden and deferred)."""
+        return list(self._tool_dict.values())
+
+    def is_hidden(self, tool_name: str) -> bool:
+        return tool_name in self._hidden_tools
+
+    def is_deferred(self, tool_name: str) -> bool:
+        return tool_name in self._deferred_tools
+
+    @property
+    def deferred_tools(self) -> frozenset[str]:
+        return frozenset(self._deferred_tools)
+
     @property
     def tools(self) -> list[Tool]:
         return [
-            tool.base for tool in self._tool_dict.values() if tool.name not in self._hidden_tools
+            tool.base
+            for tool in self._tool_dict.values()
+            if tool.name not in self._hidden_tools and tool.name not in self._deferred_tools
         ]
+
+    @property
+    def sorted_tools(self) -> list[Tool]:
+        """Deterministically sorted inline tool declarations for prefix-cache stability."""
+        return sorted(self.tools, key=lambda t: t.name)
+
+    def extension_tools(self) -> list[ToolType]:
+        """Return non-hidden extension tools (``mcp`` and ``plugin``)."""
+        return [
+            tool
+            for tool in self._tool_dict.values()
+            if tool.name not in self._hidden_tools
+            and self._tool_sources.get(tool.name) in ("mcp", "plugin")
+        ]
+
+    def should_defer_extensions(
+        self,
+        max_context_size: int = 128_000,
+        *,
+        count_threshold: int = 64,
+        token_cap: int = 27_500,
+        window_ratio: float = 0.15,
+        force: bool = False,
+    ) -> bool:
+        """Return True if extension (MCP/plugin) tool schemas should be deferred."""
+        ext = self.extension_tools()
+        if not ext:
+            return False
+        if force:
+            return True
+        if len(ext) > count_threshold:
+            return True
+        from kimi_cli.utils.tokens import count_tool_tokens
+
+        token_limit = min(token_cap, int(window_ratio * max(max_context_size, 1)))
+        return count_tool_tokens([t.base for t in ext]) > token_limit
+
+    def apply_extension_deferral(
+        self,
+        max_context_size: int = 128_000,
+        *,
+        enabled: bool = True,
+        count_threshold: int = 64,
+        token_cap: int = 27_500,
+        window_ratio: float = 0.15,
+        force: bool = False,
+    ) -> bool:
+        """Apply or clear extension schema deferral and manage ``tool_search``/``mcp_invoke``."""
+        should_defer = enabled and self.should_defer_extensions(
+            max_context_size,
+            count_threshold=count_threshold,
+            token_cap=token_cap,
+            window_ratio=window_ratio,
+            force=force,
+        )
+        if should_defer:
+            ext_names = {t.name for t in self.extension_tools()}
+            self._deferred_tools = ext_names
+            from kimi_cli.tools.tool_search import MCPInvokeTool, ToolSearchTool
+
+            for name, cls in (("tool_search", ToolSearchTool), ("mcp_invoke", MCPInvokeTool)):
+                if name not in self._tool_dict:
+                    self.add(cls(self), source="builtin")
+                    self._auto_registered_search_tools.add(name)
+                else:
+                    self.unhide(name)
+            self._tool_search_version += 1
+            return True
+
+        if self._deferred_tools:
+            self._deferred_tools.clear()
+            for name in list(self._auto_registered_search_tools):
+                self.hide(name)
+            self._tool_search_version += 1
+        return False
+
+    def render_deferred_catalog(self, *, max_tokens: int = 2_000) -> str:
+        """Render a compact ≤*max_tokens* server-grouped catalog of deferred tools."""
+        if not self._deferred_tools:
+            return ""
+        from kimi_cli.tools.tool_search.index import render_deferred_catalog
+
+        deferred = [
+            self._tool_dict[name]
+            for name in sorted(self._deferred_tools)
+            if name in self._tool_dict and name not in self._hidden_tools
+        ]
+        return render_deferred_catalog(
+            deferred,
+            self._tool_server,
+            self._tool_sources,
+            max_tokens=max_tokens,
+        )
+
+    def get_tool_search_index(self) -> Any:
+        """Return cached BM25 ``ToolSearchIndex`` for searchable extension tools."""
+        from kimi_cli.tools.tool_search.index import ToolSearchIndex
+
+        if (
+            self._tool_search_index_cache is None
+            or self._tool_search_cached_version != self._tool_search_version
+        ):
+            self._tool_search_index_cache = ToolSearchIndex.from_toolset(self)
+            self._tool_search_cached_version = self._tool_search_version
+        return self._tool_search_index_cache
 
     def begin_step(
         self,
@@ -1640,7 +1871,50 @@ class KimiToolset:
             self._force_stop_reason = reason
             self._force_stop_key = call_key
 
+    async def handle_direct(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        call_id: str | None = None,
+        bypass_step_dedup: bool = True,
+        check_hidden: bool = True,
+    ) -> ToolReturnValue:
+        """Invoke a registered tool directly through the full ``handle()`` pipeline.
+
+        Used by ``mcp_invoke`` and Python PTC so deferred/programmatic calls run
+        through the exact same argument repair, read-only guard, PreToolUse/PostToolUse
+        hooks, approval checks, and output sanitization/truncation as normal tool calls.
+        """
+        resolved = self.resolve_mcp_alias(tool_name) or tool_name
+        if check_hidden and resolved in self._hidden_tools:
+            return ToolError(
+                output="",
+                message=f"Tool `{resolved}` is currently unavailable (hidden/removed mid-session).",
+                brief="Tool unavailable",
+            )
+        parent_call = current_tool_call.get()
+        synthetic_id = call_id or (
+            f"{parent_call.id}:direct:{self._turn_total_calls + 1}"
+            if parent_call is not None
+            else f"direct:{self._turn_total_calls + 1}"
+        )
+        encoded_args = orjson.dumps(arguments if isinstance(arguments, dict) else {}).decode("utf-8")
+        tc = ToolCall(
+            id=synthetic_id,
+            function=ToolCall.FunctionBody(name=resolved, arguments=encoded_args),
+        )
+        res = self._handle_impl(tc, bypass_step_dedup=bypass_step_dedup)
+        if isinstance(res, asyncio.Task):
+            res = await res
+        return res.return_value
+
     def handle(self, tool_call: ToolCall) -> HandleResult:
+        return self._handle_impl(tool_call, bypass_step_dedup=False)
+
+    def _handle_impl(
+        self, tool_call: ToolCall, *, bypass_step_dedup: bool = False
+    ) -> HandleResult:
         token = current_tool_call.set(tool_call)
         try:
             tool_name = tool_call.function.name
@@ -1665,49 +1939,55 @@ class KimiToolset:
                 arguments = {}
 
             if tool_name not in self._tool_dict:
-                # Step 1: Collect candidates from cached redirect map + fuzzy matching.
-                candidates = _collect_candidates(
-                    tool_name, self._tool_dict.keys(), _PLATFORM_REDIRECTS_NORM
-                )
-
-                # Step 2: Try argument-based disambiguation.
-                arg_resolution = None
-                if arguments and candidates:
-                    arg_resolution = resolve_tool_by_arguments(
-                        tool_name, arguments, candidates, self._tool_dict
-                    )
-
-                if arg_resolution is not None:
-                    # High-confidence resolution from argument fit.
-                    resolution = arg_resolution
+                # Step 0: Resolve unambiguous bare MCP alias (backward compatibility
+                # with mcp__<server>__<tool> namespacing when no builtin conflicts).
+                alias_target = self.resolve_mcp_alias(tool_name)
+                if alias_target is not None:
+                    tool_name = alias_target
                 else:
-                    # Fall back to name-only resolution (redirects + fuzzy).
-                    resolution = resolve_tool_name(
-                        tool_name,
-                        self._tool_dict.keys(),
-                        auto_correct_cutoff=_AUTO_CORRECT_CUTOFF,
-                        redirects=_PLATFORM_REDIRECTS_NORM,
+                    # Step 1: Collect candidates from cached redirect map + fuzzy matching.
+                    candidates = _collect_candidates(
+                        tool_name, self._tool_dict.keys(), _PLATFORM_REDIRECTS_NORM
                     )
 
-                if resolution.name is None:
-                    # No close enough match — return suggestions error.
-                    return ToolResult(
-                        tool_call_id=tool_call.id,
-                        return_value=ToolNotFoundError(tool_name, resolution.suggestions),
-                    )
-                if resolution.corrected:
-                    logger.info(
-                        "Auto-corrected tool name: {original} -> {target}",
-                        original=tool_name,
-                        target=resolution.name,
-                    )
-                    warning_text = (
-                        f"\n\n<system-warning>\n"
-                        f"Tool `{tool_name}` was not found. "
-                        f"Auto-corrected to `{resolution.name}`.\n"
-                        f"</system-warning>"
-                    )
-                tool_name = resolution.name
+                    # Step 2: Try argument-based disambiguation.
+                    arg_resolution = None
+                    if arguments and candidates:
+                        arg_resolution = resolve_tool_by_arguments(
+                            tool_name, arguments, candidates, self._tool_dict
+                        )
+
+                    if arg_resolution is not None:
+                        # High-confidence resolution from argument fit.
+                        resolution = arg_resolution
+                    else:
+                        # Fall back to name-only resolution (redirects + fuzzy).
+                        resolution = resolve_tool_name(
+                            tool_name,
+                            self._tool_dict.keys(),
+                            auto_correct_cutoff=_AUTO_CORRECT_CUTOFF,
+                            redirects=_PLATFORM_REDIRECTS_NORM,
+                        )
+
+                    if resolution.name is None:
+                        # No close enough match — return suggestions error.
+                        return ToolResult(
+                            tool_call_id=tool_call.id,
+                            return_value=ToolNotFoundError(tool_name, resolution.suggestions),
+                        )
+                    if resolution.corrected:
+                        logger.info(
+                            "Auto-corrected tool name: {original} -> {target}",
+                            original=tool_name,
+                            target=resolution.name,
+                        )
+                        warning_text = (
+                            f"\n\n<system-warning>\n"
+                            f"Tool `{tool_name}` was not found. "
+                            f"Auto-corrected to `{resolution.name}`.\n"
+                            f"</system-warning>"
+                        )
+                    tool_name = resolution.name
 
             canonical_args = _canonical_tool_arguments(arguments)
             call_key = (tool_name, canonical_args)
@@ -1715,7 +1995,7 @@ class KimiToolset:
             self._turn_total_calls += 1
 
             # Same-step dedup: wait for the original task and copy its result.
-            if call_key in self._current_step_tasks:
+            if not bypass_step_dedup and call_key in self._current_step_tasks:
                 original_task = self._current_step_tasks[call_key]
 
                 async def _await_dup() -> ToolResult:
@@ -1858,7 +2138,12 @@ class KimiToolset:
                 # --- Execute tool ---
                 t0 = time.monotonic()
                 try:
-                    repaired_arguments = repair_tool_arguments(tool.params, arguments)
+                    if isinstance(tool, CallableTool2):
+                        repaired_arguments = repair_tool_arguments(tool.params, arguments)
+                    else:
+                        repaired_arguments = repair_json_schema_arguments(
+                            tool.parameters, arguments
+                        )
                     if isinstance(repaired_arguments, dict):
                         repaired_arguments = _repair_todo_arguments(
                             tool_name, repaired_arguments
@@ -2108,7 +2393,8 @@ class KimiToolset:
 
                 task = asyncio.create_task(_wrap_with_text(task, append_text))
 
-            self._current_step_tasks[call_key] = task
+            if not bypass_step_dedup:
+                self._current_step_tasks[call_key] = task
             return task
         finally:
             current_tool_call.reset(token)
@@ -2316,8 +2602,11 @@ class KimiToolset:
         args: list[Any] = []
         if "__init__" in tool_cls.__dict__:
             # the tool class overrides the `__init__` of base class
+            dep_localns = {
+                cls.__name__: cls for cls in dependencies if isinstance(cls, type)
+            }
             try:
-                type_hints = typing.get_type_hints(tool_cls.__init__)
+                type_hints = typing.get_type_hints(tool_cls.__init__, localns=dep_localns)
             except Exception:
                 type_hints = {}
             for param in inspect.signature(tool_cls).parameters.values():
@@ -2326,6 +2615,14 @@ class KimiToolset:
                     break
                 # all positional parameters should be dependencies to be injected
                 annotation = type_hints.get(param.name, param.annotation)
+                if isinstance(annotation, str):
+                    # Resolve stringified annotations (e.g. "KimiToolset | None")
+                    # individually so an unrelated missing TYPE_CHECKING type
+                    # on another parameter never prevents resolving this one.
+                    parts = [p.strip() for p in annotation.split("|")]
+                    non_none_parts = [p for p in parts if p and p != "None"]
+                    if len(non_none_parts) == 1 and non_none_parts[0] in dep_localns:
+                        annotation = dep_localns[non_none_parts[0]]
                 if annotation not in dependencies:
                     # Handle Optional[X] / X | None
                     origin = typing.get_origin(annotation)
@@ -2335,6 +2632,9 @@ class KimiToolset:
                         if len(non_none) == 1:
                             annotation = non_none[0]
                 if annotation not in dependencies:
+                    if param.default is not inspect.Parameter.empty:
+                        args.append(param.default)
+                        continue
                     raise ValueError(f"Tool dependency not found: {param.annotation}")
                 args.append(dependencies[annotation])
         return tool_cls(*args)
@@ -2385,9 +2685,9 @@ class KimiToolset:
 
         async def _connect_server(
             server_name: str, server_info: MCPServerInfo
-        ) -> tuple[str, Exception | None]:
+        ) -> tuple[str, list[LLMToolSchema], list[MCPTool[Any]], Exception | None]:
             if server_info.status != "pending":
-                return server_name, None
+                return server_name, [], [], None
 
             server_info.status = "connecting"
             try:
@@ -2395,24 +2695,27 @@ class KimiToolset:
                 client = server_info.client.inner
                 async with client:
                     tools = await client.list_tools()
-                    # Capture the verbatim tools/list result for the request trace.
+                    # Capture the verbatim tools/list result for the request trace,
+                    # sorted deterministically by tool name.
+                    sorted_mcp_tools = sorted(tools, key=lambda t: t.name)
                     discovered_schemas = [
                         LLMToolSchema(
                             name=tool.name,
                             description=tool.description or "",
                             parameters=dict(tool.inputSchema),
                         )
-                        for tool in tools
+                        for tool in sorted_mcp_tools
                     ]
-                    for tool in tools:
-                        server_info.tools.append(
-                            MCPTool(server_name, tool, server_info.client, runtime=runtime)
-                        )
+                    built_tools = [
+                        MCPTool(server_name, tool, server_info.client, runtime=runtime)
+                        for tool in sorted_mcp_tools
+                    ]
+                    built_tools.sort(key=lambda t: t.name)
 
                     # Best-effort resource/prompt discovery
                     try:
                         resources = await MCPResourceManager.list_resources(client)
-                        server_info.resources = tuple(str(r.uri) for r in resources[0])
+                        server_info.resources = tuple(sorted(str(r.uri) for r in resources[0]))
                     except Exception as exc:
                         logger.debug(
                             "MCP server '{server_name}' does not expose resources: {error}",
@@ -2422,7 +2725,7 @@ class KimiToolset:
 
                     try:
                         prompts = await MCPPromptManager.list_prompts(client)
-                        server_info.prompts = tuple(p.name for p in prompts)
+                        server_info.prompts = tuple(sorted(p.name for p in prompts))
                     except Exception as exc:
                         logger.debug(
                             "MCP server '{server_name}' does not expose prompts: {error}",
@@ -2430,21 +2733,51 @@ class KimiToolset:
                             error=exc,
                         )
 
+                server_info.status = "connected"
+                logger.info("Connected MCP server: {server_name}", server_name=server_name)
+                return server_name, discovered_schemas, built_tools, None
+            except Exception as e:
+                logger.error(
+                    "Failed to connect MCP server: {server_name}, error: {error}",
+                    server_name=server_name,
+                    error=e,
+                )
+                server_info.status = "failed"
+                return server_name, [], [], e
+
+        async def _connect():
+            _toast_mcp("connecting to mcp servers...")
+            tasks = [
+                asyncio.create_task(_connect_server(server_name, server_info))
+                for server_name, server_info in sorted(self._mcp_servers.items())
+                if server_info.status == "pending"
+            ]
+            results = await asyncio.gather(*tasks) if tasks else []
+            failed_servers: dict[str, Exception] = {}
+
+            # Register tools deterministically by (server_name, tool.name) AFTER
+            # all concurrent server connections complete, avoiding completion-order
+            # nondeterminism that would invalidate KV-cache tool prefixes.
+            for server_name, discovered_schemas, built_tools, error in sorted(
+                results, key=lambda r: r[0]
+            ):
+                if error is not None:
+                    failed_servers[server_name] = error
+                    continue
+                if not built_tools and not discovered_schemas:
+                    continue
+                server_info = self._mcp_servers[server_name]
                 enabled_names: list[str] = []
                 collisions: list[str] = []
-                for tool in server_info.tools:
+                registered_tools: list[MCPTool[Any]] = []
+                for tool in sorted(built_tools, key=lambda t: t.name):
                     if tool.name in self._tool_dict:
-                        # Name clash with an already-registered tool: skip it
-                        # (previously an implicit overwrite; now explicit).
                         collisions.append(tool.name)
                         continue
-                    self.add(tool)
+                    self.add(tool, source="mcp", server_name=server_name)
                     enabled_names.append(tool.name)
-                server_info.tools = [
-                    tool for tool in server_info.tools if tool.name not in collisions
-                ]
-                # Park the discovery: MCP connect may run in a background task
-                # where no wire is active. The soul drains this at loop start.
+                    registered_tools.append(tool)
+                server_info.tools = registered_tools
                 self._pending_mcp_discoveries.append(
                     PendingMCPDiscovery(
                         server_name=server_name,
@@ -2453,28 +2786,6 @@ class KimiToolset:
                         collisions=collisions,
                     )
                 )
-
-                server_info.status = "connected"
-                logger.info("Connected MCP server: {server_name}", server_name=server_name)
-                return server_name, None
-            except Exception as e:
-                logger.error(
-                    "Failed to connect MCP server: {server_name}, error: {error}",
-                    server_name=server_name,
-                    error=e,
-                )
-                server_info.status = "failed"
-                return server_name, e
-
-        async def _connect():
-            _toast_mcp("connecting to mcp servers...")
-            tasks = [
-                asyncio.create_task(_connect_server(server_name, server_info))
-                for server_name, server_info in self._mcp_servers.items()
-                if server_info.status == "pending"
-            ]
-            results = await asyncio.gather(*tasks) if tasks else []
-            failed_servers = {name: error for name, error in results if error is not None}
 
             for mcp_config in mcp_configs:
                 # Skip empty MCP configs (no servers defined)
@@ -2580,25 +2891,37 @@ class MCPTool(CallableTool):
         client: MCPClient,
         *,
         runtime: Runtime,
+        namespaced_name: str | None = None,
         **kwargs: Any,
     ):
+        resolved_name = namespaced_name or format_mcp_tool_name(server_name, mcp_tool.name)
         super().__init__(
-            name=mcp_tool.name,
+            name=resolved_name,
             description=(
-                f"This is an MCP (Model Context Protocol) tool from MCP server `{server_name}`.\n\n"
+                f"This is an MCP (Model Context Protocol) tool `{mcp_tool.name}` from MCP server `{server_name}`.\n\n"
                 f"{mcp_tool.description or 'No description provided.'}"
             ),
             parameters=mcp_tool.inputSchema,
             **kwargs,
         )
+        self._server_name = server_name
+        self._raw_tool_name = mcp_tool.name
         self._mcp_tool = mcp_tool
         self._client = client
         self._runtime = runtime
         self._timeout = timedelta(milliseconds=runtime.config.mcp.client.tool_call_timeout_ms)
-        self._action_name = f"mcp:{mcp_tool.name}"
+        self._action_name = f"mcp:{server_name}:{mcp_tool.name}"
+
+    @property
+    def server_name(self) -> str:
+        return self._server_name
+
+    @property
+    def raw_tool_name(self) -> str:
+        return self._raw_tool_name
 
     async def __call__(self, *args: Any, **kwargs: Any) -> ToolReturnValue:
-        description = f"Call MCP tool `{self._mcp_tool.name}`."
+        description = f"Call MCP tool `{self._mcp_tool.name}` on server `{self.server_name}`."
         result = await self._runtime.approval.request(self.name, self._action_name, description)
         if not result:
             return result.rejection_error()

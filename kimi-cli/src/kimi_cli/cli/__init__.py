@@ -486,6 +486,12 @@ def kimi(
             await instance.run_wire_stdio()
             exit_code = ExitCode.SUCCESS
         finally:
+            # --- SessionEnd cross-session memory extraction ---
+            with contextlib.suppress(Exception):
+                extract_fn = getattr(instance.soul, "extract_session_memories", None)
+                if callable(extract_fn):
+                    await asyncio.wait_for(extract_fn(), timeout=4)
+
             # --- SessionEnd hook ---
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(
