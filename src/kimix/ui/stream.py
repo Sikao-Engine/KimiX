@@ -223,6 +223,40 @@ def print_transition_usage(session: Session | None, message_type: MessageType | 
 _print_transition_usage = print_transition_usage
 
 
+def thinking_stream_enabled(session: Any, override: bool | None = None) -> bool:
+    """Whether reasoning may be printed as the ``[Think]`` block for *session*.
+
+    ``show_thinking_stream`` is the single reasoning-display switch, so when it
+    is off the raw block — text *and* its ``[Think]`` banner — must never reach
+    the terminal: the collapsed ``thinking...`` indicator
+    (:class:`kimix.utils.prompting._ThinkingIndicator`) is the only reasoning
+    display in that mode.  The banner used to leak through the
+    ``print_agent_json`` path for *encrypted* reasoning parts
+    (``think=""``, ``encrypted=...``: Anthropic thinking signatures, OpenAI
+    ``encrypted_content``), which the indicator deliberately passes through
+    instead of absorbing — the terminal then showed a bare ``[Think]`` line
+    with no reasoning behind it while streaming was disabled.
+
+    ``override`` is the prompt API's argument: when it is a bool it wins over
+    every session-derived value, which is how a caller that drives *another*
+    agent's session (``subagent``, plan mode) makes the child follow the
+    reasoning display of the session that spawned it.
+
+    Resolution lives in :func:`kimix.utils.prompting._resolve_show_thinking_stream`
+    (override → live ``Config`` → ``custom_config`` → schema default) so this
+    gate and the indicator can never answer differently.  Imported lazily
+    because :mod:`kimix.utils.prompting` imports this module.
+    """
+    if isinstance(override, bool):
+        return override
+    try:
+        from kimix.utils.prompting import _resolve_show_thinking_stream
+    except Exception:  # pragma: no cover - degraded install: keep old behaviour
+        _reasoning_debug_log("show_thinking_stream unresolved; streaming reasoning")
+        return True
+    return _resolve_show_thinking_stream(session)
+
+
 def _format_display_blocks(display: list[Any]) -> str | None:
     """Format display blocks into a colored terminal string.
 
@@ -1512,6 +1546,13 @@ def _handle_compaction_begin(_wire_msg: Any, _output_function: Callable[[str, Me
 
 
 def _handle_think_part(wire_msg: ThinkPart, output_function: Callable[[str, MessageType], Any] | None, _session: Session, format_output: bool = False) -> None:
+    """Print one reasoning block (``[Think]`` banner, then the raw text).
+
+    Only reached while the reasoning display is *on*: :func:`print_agent_json`
+    suppresses every ``ThinkPart`` — banner and text — when the effective
+    ``show_thinking_stream`` is off (see :func:`thinking_stream_enabled`), so
+    this printer can never re-introduce the ``[Think]`` symbol in that mode.
+    """
     think_content = wire_msg.think
     _reasoning_debug_log(
         f"print_agent_json received ThinkPart ({len(think_content)} chars, "
@@ -1591,10 +1632,20 @@ async def print_agent_json(
     session: Session,
     output_function: Callable[[str, MessageType], Any] | None = None,
     format_output: bool = False,
+    *,
+    show_thinking_stream: bool | None = None,
 ) -> None:
     """Pretty-print a streaming wire message from an agent session.
 
     Awaitable; the internal handlers are synchronous (printing is sync I/O).
+
+    ``show_thinking_stream`` is the reasoning-display switch (see
+    :func:`thinking_stream_enabled`).  When it resolves to ``False`` a
+    ``ThinkPart`` is *not* printed — no ``[Think]`` banner, no reasoning text —
+    because the collapsed ``thinking...`` indicator owns that display; the part
+    is still handed to ``output_function`` so programmatic consumers (SSE
+    feeds, CoT extraction) keep receiving every reasoning chunk.  ``None``
+    (the default) resolves the setting from *session*.
 
     Every tool call is printed via the incremental stream printer: the
     ``⚡ Name`` header appears as soon as the ``ToolCall`` arrives, long
@@ -1627,6 +1678,23 @@ async def print_agent_json(
         # before this message's own output.
         _flush_tool_call_part_output(session, output_function)
     print_transition_usage(session, _message_transition_type(wire_msg))
+    if isinstance(wire_msg, ThinkPart):
+        if _quiet:
+            _reasoning_debug_log("ThinkPart NOT printed because _quiet is set")
+            return
+        if not thinking_stream_enabled(session, show_thinking_stream):
+            # Collapsed reasoning display: nothing of the block reaches the
+            # terminal (the ``[Think]`` banner included) — the ``thinking...``
+            # indicator printed it already.  ``output_function`` stays
+            # wire-exact: the display switch never hides reasoning from data
+            # consumers.
+            _reasoning_debug_log(
+                "ThinkPart NOT printed because show_thinking_stream is off "
+                f"({len(wire_msg.think)} chars, encrypted={wire_msg.encrypted is not None})"
+            )
+            if output_function:
+                output_function(wire_msg.think, MessageType.Thinking)
+            return
     if isinstance(wire_msg, (ToolCall, ToolCallPart)):
         _handle_tool_call(wire_msg, output_function, session, format_output)
         return

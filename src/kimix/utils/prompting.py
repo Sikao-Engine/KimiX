@@ -829,7 +829,17 @@ async def _run_prompt_attempts(
                         break
                 if indicator.absorb(message):
                     continue
-                await print_agent_json(message, session, output_function, format_output=format_output)
+                # The resolved switch travels with the message: the indicator
+                # owns collapsed reasoning, so the print path must not re-derive
+                # the setting from this session when a caller overrode it (a
+                # sub-agent run, ``prompt_async(show_thinking_stream=...)``).
+                await print_agent_json(
+                    message,
+                    session,
+                    output_function,
+                    format_output=format_output,
+                    show_thinking_stream=effective_show_thinking_stream,
+                )
         except LoopDetectedError:
             indicator.finish()
             base._stream.colorful_print_word(
@@ -1435,7 +1445,15 @@ async def _run_planner_turn(
         async for message in planner_session.prompt(prompt_text):
             if indicator.absorb(message):
                 continue
-            await print_agent_json(message, planner_session, None, True)
+            # Resolved from the *owner* session above: the planner's own fresh
+            # config says nothing about the user's reasoning-display preference.
+            await print_agent_json(
+                message,
+                planner_session,
+                None,
+                True,
+                show_thinking_stream=effective_show_thinking_stream,
+            )
     finally:
         indicator.finish()
         # The planner stream is rendered with ``format_output=True``, which

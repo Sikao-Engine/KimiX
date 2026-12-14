@@ -352,7 +352,12 @@ from kimix.base import print_agent_json
 # - ApprovalRequest: auto-resolves to "approve"
 # - StepBegin, StepInterrupted, CompactionEnd: silently skipped
 # - CompactionBegin: prints "Compacting..." info message
-# - ThinkPart: prints thinking content in cyan (suppressed if _quiet)
+# - ThinkPart: prints thinking content in cyan (suppressed if _quiet, and
+#   never printed at all — `[Think]` banner included — while the effective
+#   `show_thinking_stream` is off: encrypted parts such as Anthropic thinking
+#   signatures / OpenAI `encrypted_content` included. Pass
+#   `show_thinking_stream=True/False` to override the session setting.
+#   `output_function` still receives every chunk either way.
 # - TextPart: prints text chunks directly
 # - ToolCall, ToolCallPart: prints "⚡ <name>" header (name resolved against the
 #   session's live toolset — future-compatible, no hardcoded tool list), then

@@ -44,25 +44,35 @@ class FakeSession:
         context_usage: float = 0.125,
         context_tokens: int = 1024,
         tool_names: tuple[str, ...] | None = _DEFAULT_TOOL_NAMES,
+        show_thinking_stream: bool = True,
     ) -> None:
         self.status = FakeStatus(context_usage=context_usage, context_tokens=context_tokens)
         self.cancelled = False
         self._cancel_event = None
         self._tmp_data = {}
+        # The live reasoning-display switch, resolved by
+        # kimix.ui.stream.thinking_stream_enabled out of
+        # session._cli.soul.agent.runtime.config — the same chain the prompt
+        # loop reads.  Defaults to True: these tests exercise the *streamed*
+        # reasoning display ("[Think] ..."), while collapsed reasoning is
+        # covered by the explicit show_thinking_stream=False tests.
+        self._cli = SimpleNamespace(
+            soul=SimpleNamespace(
+                agent=SimpleNamespace(
+                    runtime=SimpleNamespace(
+                        config=SimpleNamespace(show_thinking_stream=show_thinking_stream)
+                    ),
+                )
+            )
+        )
         if tool_names is not None:
             # Stub the session._cli.soul.agent.toolset.tools chain used by
             # kimix.ui.stream._session_tool_names for display-name resolution.
             # ``find`` is stubbed too: kimix.utils.prompting looks up the
             # todo_list tool instance via toolset.find("todo_list").
-            self._cli = SimpleNamespace(
-                soul=SimpleNamespace(
-                    agent=SimpleNamespace(
-                        toolset=SimpleNamespace(
-                            tools=[SimpleNamespace(name=n) for n in tool_names],
-                            find=lambda *a, **k: None,
-                        )
-                    )
-                )
+            self._cli.soul.agent.toolset = SimpleNamespace(
+                tools=[SimpleNamespace(name=n) for n in tool_names],
+                find=lambda *a, **k: None,
             )
 
     async def prompt(self, _prompt: str, *, merge_wire_messages: bool = False) -> Any:
@@ -191,10 +201,19 @@ def test_prompt_async_passes_session_to_print_agent_json(monkeypatch: Any) -> No
     import asyncio
 
     calls: list[tuple[object, object, object]] = []
-    session = FakeSession()
+    session = FakeSession(show_thinking_stream=False)
 
-    async def fake_print_agent_json(wire_msg: object, passed_session: object, output_function: object, format_output: bool = False) -> None:
-        calls.append((wire_msg, passed_session, output_function, format_output))
+    async def fake_print_agent_json(
+        wire_msg: object,
+        passed_session: object,
+        output_function: object,
+        format_output: bool = False,
+        *,
+        show_thinking_stream: bool | None = None,
+    ) -> None:
+        calls.append(
+            (wire_msg, passed_session, output_function, format_output, show_thinking_stream)
+        )
 
     monkeypatch.setattr(prompt_mod, "print_agent_json", fake_print_agent_json)
     monkeypatch.setattr(prompt_mod.base._stream, "colorful_print_word", lambda *args, **kwargs: None)
@@ -208,6 +227,9 @@ def test_prompt_async_passes_session_to_print_agent_json(monkeypatch: Any) -> No
     assert calls[0][1] is session
     assert calls[0][2] is None
     assert calls[0][3] is False
+    # The loop resolves ``show_thinking_stream`` once and forwards it, so the
+    # print path can never re-derive (or contradict) the collapsed display.
+    assert calls[0][4] is False
 
 
 async def test_print_agent_json_format_output_buffers_text_until_mode_change(monkeypatch: Any) -> None:
@@ -1681,3 +1703,77 @@ async def test_print_agent_json_think_part_emits_reasoning_debug(monkeypatch: An
     assert "[reasoning-debug]" in err
     assert "ThinkPart" in err
     assert "8 chars" in err
+
+
+async def test_print_agent_json_never_prints_think_banner_when_streaming_is_off(
+    monkeypatch: Any,
+) -> None:
+    """``show_thinking_stream = false``: no ``[Think]`` banner, no reasoning text."""
+    chunks = _capture_base_stream(monkeypatch)
+    session = FakeSession(show_thinking_stream=False)
+    received: list[tuple[str, object]] = []
+
+    def output_function(text: str, msg_type: object) -> None:
+        received.append((text, msg_type))
+
+    await base.print_agent_json(
+        ThinkPart(think="secret chain of thought"),
+        session,
+        output_function=output_function,
+    )
+    await base.print_agent_json(TextPart(text="answer"), session)
+
+    plain = _plain(chunks)
+    assert "[Think]" not in plain
+    assert "secret chain of thought" not in plain
+    assert "answer" in plain
+    # Display-only switch: data consumers still receive every reasoning chunk.
+    from kimix.ui.printing import MessageType
+
+    assert [t for t, ty in received if ty == MessageType.Thinking] == [
+        "secret chain of thought"
+    ]
+
+
+async def test_print_agent_json_never_prints_think_banner_for_encrypted_reasoning(
+    monkeypatch: Any,
+) -> None:
+    """Encrypted reasoning (``think=""``, opaque signature) prints no banner.
+
+    Anthropic thinking signatures and OpenAI ``encrypted_content`` arrive as
+    encrypted ``ThinkPart``s, which the collapsed ``thinking...`` indicator
+    passes through instead of absorbing — they used to reach the printer and
+    emit a bare ``[Think]`` line while streaming was disabled.
+    """
+    chunks = _capture_base_stream(monkeypatch)
+    session = FakeSession(show_thinking_stream=False)
+
+    await base.print_agent_json(ThinkPart(think="", encrypted="opaque-signature"), session)
+    await base.print_agent_json(TextPart(text="answer"), session)
+
+    plain = _plain(chunks)
+    assert "[Think]" not in plain
+    assert "opaque-signature" not in plain
+    assert plain.strip() == "answer"
+
+
+async def test_print_agent_json_show_thinking_stream_argument_wins(monkeypatch: Any) -> None:
+    """An explicit switch overrides the session, in both directions."""
+    chunks = _capture_base_stream(monkeypatch)
+
+    await base.print_agent_json(
+        ThinkPart(think="forced visible"),
+        FakeSession(show_thinking_stream=False),
+        show_thinking_stream=True,
+    )
+    assert "[Think] forced visible" in _plain(chunks)
+
+    chunks.clear()
+    await base.print_agent_json(
+        ThinkPart(think="forced hidden"),
+        FakeSession(show_thinking_stream=True),
+        show_thinking_stream=False,
+    )
+    plain = _plain(chunks)
+    assert "[Think]" not in plain
+    assert "forced hidden" not in plain

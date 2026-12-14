@@ -19,9 +19,10 @@ from typing import Any
 import pytest
 from kimi_cli.config import Config
 from kimi_cli.utils.tokens import count_tokens
-from kimi_cli.wire.types import StatusUpdate
+from kimi_cli.wire.types import StatusUpdate, ToolCall, ToolResult
 from kosong.chat_provider import TokenUsage
 from kosong.message import TextPart, ThinkPart
+from kosong.tooling import ToolReturnValue
 
 import kimix.base as base
 import kimix.ui.printing as printing_mod
@@ -176,6 +177,37 @@ def test_resolve_defaults_to_off_for_unknown_sessions() -> None:
 # ---------------------------------------------------------------------------
 # ``show_thinking_stream`` as a prompt API argument
 # ---------------------------------------------------------------------------
+
+
+def test_printer_gate_reads_the_same_setting_as_the_indicator() -> None:
+    """``stream.thinking_stream_enabled`` is the print side of the switch.
+
+    The indicator decides whether reasoning is collapsed; the printer gate must
+    answer identically — same sources, same precedence — or a ``[Think]``
+    banner could slip out while the collapsed display is active.
+    """
+    assert stream_mod.thinking_stream_enabled(
+        FakeSession([], show_thinking_stream=True)
+    ) is True
+    assert stream_mod.thinking_stream_enabled(
+        FakeSession([], show_thinking_stream=False)
+    ) is False
+    # Same precedence as the indicator: prompt argument → config → default.
+    assert (
+        stream_mod.thinking_stream_enabled(
+            FakeSession([], show_thinking_stream=False), True
+        )
+        is True
+    )
+    assert (
+        stream_mod.thinking_stream_enabled(
+            FakeSession([], show_thinking_stream=True), False
+        )
+        is False
+    )
+    # Unknown sessions resolve to the schema default (collapsed).
+    assert stream_mod.thinking_stream_enabled(None) is False
+    assert stream_mod.thinking_stream_enabled(SimpleNamespace()) is False
 
 
 def test_resolve_prefers_the_prompt_api_argument() -> None:
@@ -691,6 +723,88 @@ async def test_prompt_argument_collapses_over_a_streaming_session(monkeypatch: A
     assert f" {count_tokens(reasoning):,} tokens, " in plain
     assert " tps\n" in plain
     assert "answer" in plain
+
+
+@pytest.mark.asyncio
+async def test_prompt_collapses_encrypted_reasoning_parts(monkeypatch: Any) -> None:
+    """Encrypted reasoning must not print a bare ``[Think]`` banner either.
+
+    Anthropic thinking signatures and OpenAI ``encrypted_content`` arrive as
+    ``ThinkPart(think="", encrypted=...)``.  The collapsed indicator passes
+    them through (there is no reasoning text to absorb), so they used to reach
+    the printer and print an empty ``[Think]`` line on every step even though
+    ``show_thinking_stream`` was off.
+    """
+    chunks = _capture_stream(monkeypatch)
+    received: list[tuple[str, MessageType]] = []
+
+    def output_function(text: str, msg_type: MessageType) -> None:
+        received.append((text, msg_type))
+
+    session = FakeSession(
+        [
+            ThinkPart(think="", encrypted="opaque-signature"),
+            ThinkPart(think="visible reasoning"),
+            TextPart(text="answer"),
+        ],
+        show_thinking_stream=False,
+    )
+
+    await _run_attempts(session, output_function=output_function)
+
+    plain = _plain(chunks)
+    assert "[Think]" not in plain
+    assert "visible reasoning" not in plain
+    assert "visible reasoning" in [
+        text for text, msg_type in received if msg_type == MessageType.Thinking
+    ]
+    assert plain.count("thinking...") == 1
+    assert "answer" in plain
+
+
+@pytest.mark.asyncio
+async def test_prompt_prints_no_think_banner_in_a_collapsed_turn(monkeypatch: Any) -> None:
+    """No message of a collapsed turn may print the ``[Think]`` symbol."""
+    chunks = _capture_stream(monkeypatch)
+    tool_call = ToolCall(
+        id="call-1",
+        function=ToolCall.FunctionBody(name="bash", arguments='{"command": "ls"}'),
+    )
+    session = FakeSession(
+        [
+            ThinkPart(think="step one reasoning"),
+            tool_call,
+            ToolResult(
+                tool_call_id="call-1",
+                return_value=ToolReturnValue(is_error=False, message="ok", output="", display=[]),
+            ),
+            ThinkPart(think="step two reasoning", encrypted="opaque-signature"),
+            TextPart(text="done"),
+        ],
+        show_thinking_stream=False,
+    )
+
+    await _run_attempts(session)
+
+    plain = _plain(chunks)
+    assert "[Think]" not in plain
+    assert "step one reasoning" not in plain
+    assert "step two reasoning" not in plain
+    assert "done" in plain
+
+
+@pytest.mark.asyncio
+async def test_prompt_prints_the_think_banner_when_streaming_is_on(monkeypatch: Any) -> None:
+    """The banner is only suppressed while the switch is off."""
+    chunks = _capture_stream(monkeypatch)
+    session = FakeSession(
+        [ThinkPart(think="visible thought"), TextPart(text="answer")],
+        show_thinking_stream=True,
+    )
+
+    await _run_attempts(session)
+
+    assert "[Think] visible thought" in _plain(chunks)
 
 
 @pytest.mark.asyncio
