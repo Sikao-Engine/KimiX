@@ -437,7 +437,7 @@ class SubAgentParams(BaseModel):
     prompt: str = Field(
         validation_alias=AliasChoices("prompt", "task"),
         description=(
-            "The complete, self-contained task for one subagent. Inline text, "
+            "The complete, self-contained task for the subagent. Inline text, "
             "or @path to read the task from a file. Only one prompt is allowed "
             "per tool call; use separate calls to delegate multiple tasks. "
             + accepts_alias_text("prompt", "task", word=False)
@@ -683,22 +683,18 @@ def _parent_show_thinking_stream(session: Any, config: Config | None) -> bool | 
 class Agent(CallableTool2):
     name: str = "subagent"
     description: str = (
-        "Delegate a self-contained task to a subagent (a separate agent in its "
-        "own context) to offload focused, independent work — research, a scoped "
-        "implementation, an analysis — without consuming this conversation's "
-        "context. The result is written to `.kimix_cache/temp_<session_id>.md` "
-        "and only that path is returned, so read the file for the details; the "
-        "run does not see this conversation, so give it a complete standalone "
-        "prompt. Each tool call creates or resumes exactly one subagent; to "
-        "delegate multiple tasks, make separate tool calls. Every run blocks "
-        "until its result is written to `.kimix_cache/temp_<session_id>.md`, "
-        "and only that path is returned. One session id is driven by one run at "
-        "a time. A session kept open with `close_session: false` stays resumable "
-        "via subagent(session_id='<id>', ...). Sub-agents belong to the "
-        "session that spawned them: closing or clearing that session closes "
-        "them all and deletes their scratch dirs, so ids work only while the "
-        "parent session lives."
-    )
+                       "Delegate a self-contained task to a subagent (a separate agent with its "
+                       "own context) — research, a scoped implementation, an analysis — without "
+                       "consuming this conversation's context. Every run blocks and returns only "
+                       "the path `.kimix_cache/temp_<session_id>.md`, so read that file for the "
+                       "result; the run never sees this conversation, so pass a complete "
+                       "standalone prompt. One call drives exactly one subagent: to delegate "
+                       "several tasks, make separate tool calls, one run per session id at a "
+                       "time. `close_session: false` keeps the session resumable via "
+                       "subagent(session_id='<id>'). Sub-agents belong to the session that "
+                       "spawned them: closing or clearing it closes them all and deletes their "
+                       "scratch dirs, so ids work only while the parent lives."
+                       )
     params: type[SubAgentParams] = SubAgentParams
 
     def __init__(self, session: Session, config: Config | None = None):

@@ -57,13 +57,14 @@ class Broadcast(CallableTool2):
 
     name: str = "broadcast"
     description: str = (
-        "Publish a message to the other agent sessions running in this work directory. "
-        "The text is stored in the shared `.kimix_cache/_broadcast.db` bus. Sibling sessions "
-        "of this process (other agent sessions, subagents) receive it right away, and agents "
-        "in other processes on their next poll (about a second), each as an out-of-band "
-        "steer message in its own context. Use it to share findings, claim files, or hand "
-        "work to a sibling agent. Your own session does not re-read what you published."
-    )
+                       "Publish a message to the other agent sessions running in this work "
+                       "directory, stored in the shared `.kimix_cache/_broadcast.db` bus. Sibling "
+                       "sessions (agents, subagents) receive it at once; agents in other "
+                       "processes at their next poll (about a second), each as an out-of-band "
+                       "steer message in its own context. Use it to share findings, claim files, "
+                       "or hand work to a sibling. Your own session does not re-read what you "
+                       "published."
+                       )
     params: type[BroadcastParams] = BroadcastParams
 
     def __init__(self, runtime: Runtime):

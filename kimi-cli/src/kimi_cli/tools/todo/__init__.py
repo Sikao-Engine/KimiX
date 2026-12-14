@@ -39,26 +39,28 @@ from kosong.tooling import (
 )
 
 _TODOLIST_DESCRIPTION = (
-    "Read or write the todo plan — one tool, one item shape.\n\n"
-    "Item: `{title, status?, notes?, children?}` + edit keys `parent`, `rename_to`, "
-    "`complete`. `title` is the only required key (one short imperative line) and the "
-    "item's identity; `notes` is optional detail.\n\n"
-    "Dispatch:\n"
-    "- `todos` omitted → read the current tree.\n"
-    "- mode='merge' (default) → upsert each item: an existing title patches it in place "
-    "(omitted fields keep their value), an unknown title creates it. `parent` / "
-    "top-level `scope` pick the sub-tree ('' = root).\n"
-    "- mode='replace' → the list IS the whole tree (children included); needs all "
-    "existing todos done unless force=True.\n"
-    "- mode='clear' → empty the tree (all-done guard unless force=True).\n\n"
-    "A near-duplicate title (differs only in numbering, punctuation, case or word "
-    "order) is the same task, not a new one — on_conflict='error' (default) refuses the "
-    "call and names the existing title plus the exact payload to send; "
-    "'reuse' patches it; 'append' adds a second.\n\n"
-    "Invariants: exactly one in_progress (auto_fix demotes earlier ones, keeping the "
-    "last); done items never move back to pending/in_progress unless force; done items "
-    "dropped by replace/clear are archived."
-)
+                        "Read or write the todo plan: one tool, one item shape.\n"
+                        "\n"
+                        "Item: `{title, status?, notes?, children?}` plus edit keys `parent`, "
+                        "`rename_to`, `complete`. `title` is required (one short imperative line) "
+                        "and is the item's identity.\n"
+                        "\n"
+                        "Dispatch:\n"
+                        "- `todos` omitted → read the tree.\n"
+                        "- mode='merge' (default) → upsert: a known title patches in place, a new "
+                        "title is created; `parent` or `scope` picks the sub-tree ('' = root).\n"
+                        "- mode='replace' → the list IS the whole tree (children included); needs "
+                        "every existing item done unless force.\n"
+                        "- mode='clear' → empty the tree (same all-done guard).\n"
+                        "\n"
+                        "A near-duplicate title (numbering, punctuation, case, word order) is the "
+                        "same task: on_conflict='error' (default) refuses and names the existing "
+                        "title; 'reuse' patches it; 'append' adds a second.\n"
+                        "\n"
+                        "Invariants: exactly one in_progress (auto_fix demotes earlier ones, "
+                        "keeping the last); done items never reopen unless force; items dropped "
+                        "by replace/clear are archived."
+                        )
 
 def _truncate_prompt(text: str, max_len: int = 200) -> str:
     """Truncate long text, keeping head and tail.
