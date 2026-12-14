@@ -1379,6 +1379,10 @@ class KimiToolset:
         self._tool_search_index_cache: Any = None
         self._tool_search_version: int = 0
         self._tool_search_cached_version: int = -1
+        # In-flight off-loop index build shared by concurrent ``tool_search``
+        # calls (see ``aget_tool_search_index``).
+        self._tool_search_index_pending: asyncio.Task[Any] | None = None
+        self._tool_search_pending_version: int | None = None
         self._auto_registered_search_tools: set[str] = set()
         self._mutation_callbacks: list[Callable[[str, str, str], None]] = []
         self._mcp_servers: dict[str, MCPServerInfo] = {}
@@ -1896,7 +1900,21 @@ class KimiToolset:
         )
 
     def get_tool_search_index(self) -> Any:
-        """Return cached BM25 ``ToolSearchIndex`` for searchable extension tools."""
+        """Return cached BM25 ``ToolSearchIndex`` for searchable extension tools.
+
+        .. warning::
+           Building the index is *blocking*: it imports ``kimix.retrieval``
+           (pulling in ``numpy``) and tokenizes every registered extension tool.
+           Called from coroutine code — i.e. from a ``tool_search`` invocation —
+           that work runs **inside the event loop** and freezes the whole
+           process: the in-flight LLM stream stops being read, so every SSE
+           event the backend already sent sits in the socket buffer while the
+           CLI appears to "hang after a tool call".
+
+           Use :meth:`aget_tool_search_index` from async code instead; it
+           builds the index off-loop. This sync accessor is kept for tests and
+           genuinely synchronous callers.
+        """
         from kimi_cli.tools.tool_search.index import ToolSearchIndex
 
         if (
@@ -1906,6 +1924,67 @@ class KimiToolset:
             self._tool_search_index_cache = ToolSearchIndex.from_toolset(self)
             self._tool_search_cached_version = self._tool_search_version
         return self._tool_search_index_cache
+
+    async def aget_tool_search_index(self) -> Any:
+        """Async variant of :meth:`get_tool_search_index` (never blocks the loop).
+
+        Two hazards make the naive inline build unacceptable from coroutine
+        code, and both are handled here:
+
+        1. **Event-loop starvation.** Importing ``kimix.retrieval`` (numpy,
+           OpenBLAS) plus tokenizing the whole tool table takes real CPU time.
+           Run inline it freezes the loop, so an already-arriving LLM stream is
+           not drained — the CLI looks "stuck after a tool call".
+        2. **Off-thread import deadlock.** Importing numpy for the *first* time
+           from a worker thread wedges on Windows (observed: the thread parks in
+           ``importlib`` ``create_module`` inside the CLR/DLL loader lock and
+           never returns, while the loop waits on the future forever). The very
+           same import on the main thread takes ~50 ms.
+
+        So the import is warmed on the *main* thread first, and only the pure
+        CPU tokenization work is dispatched to a worker thread. Concurrent
+        callers share a single build.
+        """
+        from kimi_cli.tools.tool_search.index import ToolSearchIndex, warm_retrieval_import
+
+        version = self._tool_search_version
+        if (
+            self._tool_search_index_cache is not None
+            and self._tool_search_cached_version == version
+        ):
+            return self._tool_search_index_cache
+
+        pending = self._tool_search_index_pending
+        if (
+            pending is not None
+            and not pending.done()
+            and self._tool_search_pending_version == version
+        ):
+            return await asyncio.shield(pending)
+
+        async def _build() -> Any:
+            # (a) Main-thread warmup: import the heavy modules here, where the
+            #     import is known-safe, instead of racing the DLL loader lock
+            #     from a worker thread.
+            warm_retrieval_import()
+            # (b) Only the CPU-bound tokenization goes off-loop; by now the
+            #     modules are in ``sys.modules`` so the worker does no importing.
+            index = await asyncio.to_thread(ToolSearchIndex.from_toolset, self)
+            self._tool_search_index_cache = index
+            self._tool_search_cached_version = version
+            return index
+
+        task = asyncio.ensure_future(_build())
+        self._tool_search_index_pending = task
+        self._tool_search_pending_version = version
+        try:
+            # Shield so a cancelled ``tool_search`` does not abort the build
+            # other callers may already be awaiting.
+            return await asyncio.shield(task)
+        finally:
+            if self._tool_search_index_pending is task:
+                self._tool_search_index_pending = None
+                self._tool_search_pending_version = None
 
     def begin_step(
         self,

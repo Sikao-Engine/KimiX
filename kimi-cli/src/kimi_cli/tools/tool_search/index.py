@@ -53,6 +53,32 @@ def _tokenize_fallback(text: str) -> list[str]:
     return tokens
 
 
+_RETRIEVAL_WARM = False
+
+
+def warm_retrieval_import() -> bool:
+    """Import ``kimix.retrieval`` (numpy/OpenBLAS) on the *calling* thread.
+
+    Must be called from the **main thread** before any worker thread touches
+    ``kimix.retrieval``: a first-time numpy import from a worker thread can
+    deadlock on Windows inside the DLL loader lock (the thread parks in
+    ``importlib`` ``create_module`` forever), whereas the same import on the
+    main thread takes ~50 ms.
+
+    Returns ``True`` when the accelerated modules are importable; ``False``
+    leaves ``ToolSearchIndex`` on its pure-Python BM25 fallback. Never raises.
+    """
+    global _RETRIEVAL_WARM
+    if _RETRIEVAL_WARM:
+        return True
+    try:
+        import kimix.retrieval  # noqa: F401
+    except Exception:
+        return False
+    _RETRIEVAL_WARM = True
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class ToolSearchEntry:
     name: str

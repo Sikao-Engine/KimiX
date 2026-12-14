@@ -147,7 +147,12 @@ class ToolSearchTool(CallableTool2[ToolSearchParams]):
         return True
 
     async def __call__(self, params: ToolSearchParams) -> ToolReturnValue:
-        index = self._toolset.get_tool_search_index()
+        # Build/read the BM25 index OFF the event loop: constructing it imports
+        # ``kimix.retrieval`` (hence numpy) and tokenizes every extension tool.
+        # Doing that inline froze the loop for tens of seconds on a cold first
+        # ``tool_search`` — the LLM stream stopped being drained and the CLI
+        # looked stuck right after the tool call.
+        index = await self._toolset.aget_tool_search_index()
 
         if params.exact_name:
             entry = index.get_exact(params.exact_name.strip())

@@ -579,6 +579,14 @@ def kimi(
         await _post_run(last_session, exit_code)
         return None, exit_code
 
+    # Warm the optional ``kimix.retrieval`` stack (numpy/OpenBLAS) on the main
+    # thread *before* the event loop starts. Its first import is slow (tens of
+    # ms of DLL mapping) and, when it happens later from inside ``tool_search``,
+    # it stalls the loop — the LLM stream stops being drained and the session
+    # appears to freeze right after a tool call. Doing it here is free (it
+    # overlaps interpreter startup) and makes every later import a cache hit.
+    _warm_retrieval_stack()
+
     try:
         _, exit_code = asyncio.run(_reload_loop(session_id))
     except (typer.BadParameter, typer.Exit):
@@ -610,6 +618,28 @@ def kimi(
         raise typer.Exit(code=1) from exc
     if exit_code != ExitCode.SUCCESS:
         raise typer.Exit(code=exit_code)
+
+
+def _warm_retrieval_stack() -> None:
+    """Pre-import the optional BM25/numpy stack behind ``tool_search``.
+
+    ``tool_search`` builds a BM25 index over the extension tool table. The
+    accelerated path imports ``kimix.retrieval`` (numpy + OpenBLAS). If that
+    import is deferred until the first ``tool_search`` call it runs *inside the
+    event loop*: the mapping work blocks the loop, the already-arriving LLM
+    stream is not drained, and the session looks frozen right after a tool
+    call (observed: tens of seconds of dead air, then the stream resumes).
+
+    Importing it here — on the main thread, before ``asyncio.run`` — turns the
+    later import inside ``tool_search`` into a ``sys.modules`` cache hit.
+    Failures are non-fatal: ``ToolSearchIndex`` falls back to pure-Python BM25.
+    """
+    try:
+        from kimi_cli.tools.tool_search.index import warm_retrieval_import
+
+        warm_retrieval_import()
+    except Exception:  # pragma: no cover - warmup must never break startup
+        logger.debug("kimix.retrieval warmup unavailable; using pure-Python BM25")
 
 
 @cli.command()
