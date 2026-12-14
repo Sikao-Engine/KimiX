@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic import BaseModel, Field
 
@@ -134,6 +134,7 @@ class ResearchParams(BaseModel):
 
 class Research(CallableTool2):
     name: str = "research"
+    first_class: ClassVar[bool] = False
     description: str = "Use for deep research, in-depth investigation, or any other read-only task."
     params: type[ResearchParams] = ResearchParams
 

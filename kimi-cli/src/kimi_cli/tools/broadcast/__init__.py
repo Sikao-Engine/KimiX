@@ -17,6 +17,7 @@ its own publish back.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import ClassVar
 
 import anyio
 from pydantic import BaseModel, Field
@@ -56,6 +57,7 @@ class Broadcast(CallableTool2):
     """Publish one message on the work directory's shared broadcast bus."""
 
     name: str = "broadcast"
+    first_class: ClassVar[bool] = False
     description: str = (
                        "Publish a message to the other agent sessions running in this work "
                        "directory, stored in the shared `.kimix_cache/_broadcast.db` bus. Sibling "

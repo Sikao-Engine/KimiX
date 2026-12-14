@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import orjson
@@ -57,12 +58,52 @@ def _format_entry(entry: ToolSearchEntry, score: float | None = None) -> dict[st
         "name": entry.name,
         "server": entry.server,
         "source": entry.source,
+        "tier": "second_class" if entry.second_class else "deferred",
         "description": entry.description,
         "parameters": entry.parameters,
     }
     if score is not None:
         payload["score"] = score
     return payload
+
+
+_MAX_NAMED_SECOND_CLASS = 12
+
+
+def build_tool_search_description(
+    second_class_names: Sequence[str],
+    *,
+    include_mcp_hint: bool = False,
+) -> str:
+    """Compose the model-facing ``tool_search`` description from the live toolset.
+
+    This is the *always-present* discovery channel for second-class tools: the
+    names come from the same set that drives the withholding, so the mention
+    exists exactly when it is true, and it reaches every host/path that sends a
+    tool list (main loop, ``btw`` side questions, subagents, wire/SDK/MCP hosts) —
+    even the ones that never render ``<deferred-tools-catalog>``.
+    """
+    description = (
+        "Search withheld tool schemas by keyword `query`, server/plugin namespace, or "
+        "`exact_name` to inspect their full JSON schema before calling them."
+    )
+    names = [name for name in second_class_names if name]
+    if names:
+        shown = names[:_MAX_NAMED_SECOND_CLASS]
+        listed = ", ".join(f"`{name}`" for name in shown)
+        if len(names) > len(shown):
+            listed += (
+                f" … and {len(names) - len(shown)} more "
+                "(an empty `query` lists everything)"
+            )
+        description += (
+            f" Second-class tools are withheld from your tool list until you search for "
+            f"them: {listed}. Calling one of them before `tool_search` is rejected — "
+            "search first, then call it directly by name."
+        )
+    if include_mcp_hint:
+        description += " Deferred MCP/plugin tools are executed via `mcp_invoke`."
+    return description
 
 
 class ToolSearchTool(CallableTool2[ToolSearchParams]):
@@ -76,6 +117,34 @@ class ToolSearchTool(CallableTool2[ToolSearchParams]):
     def __init__(self, toolset: KimiToolset) -> None:
         super().__init__()
         self._toolset = toolset
+        # Build the description from the tools already loaded: the very first
+        # schema sent to the model must already name them.
+        self.refresh_description(
+            second_class=sorted(toolset.second_class_tools),
+            include_mcp_hint=toolset.find("mcp_invoke") is not None,
+        )
+
+    def refresh_description(
+        self,
+        *,
+        second_class: Sequence[str],
+        include_mcp_hint: bool,
+    ) -> bool:
+        """Rebuild the description from the live second-class set.
+
+        Returns ``True`` when it changed.  The rendered ``_base`` schema (what
+        ``tools``/``sorted_tools``/``LLMToolsSnapshot`` serialise) is updated too,
+        so the next prefix-freeze window sends the new text.
+        """
+        description = build_tool_search_description(
+            second_class,
+            include_mcp_hint=include_mcp_hint,
+        )
+        if description == self.description:
+            return False
+        self.description = description
+        self._base = self._base.model_copy(update={"description": description})
+        return True
 
     async def __call__(self, params: ToolSearchParams) -> ToolReturnValue:
         index = self._toolset.get_tool_search_index()
@@ -91,13 +160,13 @@ class ToolSearchTool(CallableTool2[ToolSearchParams]):
                     ),
                     brief="Tool not found",
                 )
-            payload = {
-                "mode": "exact",
-                "total_matches": 1,
-                "tools": [_format_entry(entry)],
-            }
-            return ToolOk(
-                output=orjson.dumps(payload, option=orjson.OPT_INDENT_2).decode("utf-8"),
+            return self._ok(
+                payload={
+                    "mode": "exact",
+                    "total_matches": 1,
+                    "tools": [_format_entry(entry)],
+                },
+                entries=[entry],
                 brief=f"Found schema for {entry.name}",
             )
 
@@ -105,16 +174,16 @@ class ToolSearchTool(CallableTool2[ToolSearchParams]):
             entries, total = index.list_server(
                 params.server, page=params.page, page_size=params.page_size
             )
-            payload = {
-                "mode": "server",
-                "server": params.server,
-                "page": params.page,
-                "page_size": params.page_size,
-                "total_matches": total,
-                "tools": [_format_entry(e) for e in entries],
-            }
-            return ToolOk(
-                output=orjson.dumps(payload, option=orjson.OPT_INDENT_2).decode("utf-8"),
+            return self._ok(
+                payload={
+                    "mode": "server",
+                    "server": params.server,
+                    "page": params.page,
+                    "page_size": params.page_size,
+                    "total_matches": total,
+                    "tools": [_format_entry(e) for e in entries],
+                },
+                entries=entries,
                 brief=f"Listed {len(entries)}/{total} tools for {params.server}",
             )
 
@@ -124,18 +193,39 @@ class ToolSearchTool(CallableTool2[ToolSearchParams]):
             page=params.page,
             page_size=params.page_size,
         )
-        payload = {
-            "mode": "search",
-            "query": params.query,
-            "server": params.server,
-            "page": params.page,
-            "page_size": params.page_size,
-            "total_matches": total,
-            "tools": [_format_entry(h.entry, score=h.score) for h in hits],
-        }
+        return self._ok(
+            payload={
+                "mode": "search",
+                "query": params.query,
+                "server": params.server,
+                "page": params.page,
+                "page_size": params.page_size,
+                "total_matches": total,
+                "tools": [_format_entry(h.entry, score=h.score) for h in hits],
+            },
+            entries=[h.entry for h in hits],
+            brief=f"Found {len(hits)}/{total} matching tools",
+        )
+
+    def _ok(
+        self,
+        *,
+        payload: dict[str, Any],
+        entries: Sequence[ToolSearchEntry],
+        brief: str,
+    ) -> ToolOk:
+        """Return a search page and open the gate for the second-class tools it lists."""
+        activated = self._toolset.activate([entry.name for entry in entries])
+        if activated:
+            payload["activated"] = activated
+            payload["next"] = (
+                f"Call `{activated[0]}` directly with the parameters above; "
+                "no further tool_search needed."
+            )
+            brief = f"{brief} (activated: {len(activated)})"
         return ToolOk(
             output=orjson.dumps(payload, option=orjson.OPT_INDENT_2).decode("utf-8"),
-            brief=f"Found {len(hits)}/{total} matching tools",
+            brief=brief,
         )
 
 
@@ -181,6 +271,16 @@ class MCPInvokeTool(CallableTool2[MCPInvokeParams]):
                 message=f"Tool `{resolved}` is currently unavailable (hidden/removed mid-session).",
                 brief="Tool unavailable",
             )
+        if self._toolset.is_second_class(resolved):
+            return ToolError(
+                output="",
+                message=(
+                    f"`{resolved}` is a second-class tool: call `tool_search` first, then "
+                    f"call `{resolved}` directly. `mcp_invoke` is only for deferred "
+                    "MCP/plugin tools."
+                ),
+                brief="Call tool_search first",
+            )
         return await self._toolset.handle_direct(
             resolved,
             params.arguments,
@@ -196,4 +296,5 @@ __all__ = [
     "ToolSearchIndex",
     "ToolSearchParams",
     "ToolSearchTool",
+    "build_tool_search_description",
 ]

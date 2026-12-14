@@ -161,6 +161,29 @@ def write_shell_agent_file(tmp_path: Path) -> Path:
     return agent_path
 
 
+def write_second_class_agent_file(
+    tmp_path: Path,
+    *,
+    second_class_tools: list[str],
+    first_class_tools: tuple[str, ...] = ("kimi_cli.tools.file:read",),
+) -> Path:
+    """Agent file: the given first-class tools + the given second-class tool entries.
+
+    ``extend: default`` replaces the tools list, so this materializes exactly the
+    requested set — the cheap way to test second-class withholding without the
+    whole worker manifest.
+    """
+    import yaml
+
+    tools = list(first_class_tools) + list(second_class_tools)
+    agent_path = tmp_path / "agent_second_class.yaml"
+    agent_path.write_text(
+        yaml.safe_dump({"version": 1, "agent": {"extend": "default", "tools": tools}}),
+        encoding="utf-8",
+    )
+    return agent_path
+
+
 def build_shell_tool_call(tool_call_id: str, command: str) -> str:
     payload = {
         "id": tool_call_id,

@@ -1191,6 +1191,11 @@ class KimiSoul:
         self._prefix_freeze.reset(reason="clear")
         self._async_compaction.reset_watermark()
         self._recently_restored_refs.clear()
+        # `/clear` drops the `tool_search` results from the context, so a
+        # second-class tool must be discovered again before it can be called.
+        toolset = getattr(self._agent, "toolset", None)
+        if isinstance(toolset, KimiToolset):
+            toolset.reset_activation()
 
     def _render_constraints_for_compaction(self) -> str | None:
         ledger = getattr(self, "_constraint_ledger", None)

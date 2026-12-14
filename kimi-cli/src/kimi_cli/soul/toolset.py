@@ -1325,6 +1325,16 @@ ToolSource = Literal["builtin", "plugin", "mcp", "wire_external"]
 _MCP_SEGMENT_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
+def is_first_class_tool(tool: ToolType) -> bool:
+    """Return the tool's `first_class` declaration (default ``True``).
+
+    A tool that declares ``first_class = False`` is *second class*: its schema is
+    withheld from the initial tool list and only becomes directly callable after
+    a ``tool_search`` result mentioned it.
+    """
+    return bool(getattr(tool, "first_class", True))
+
+
 def _sanitize_mcp_segment(value: str, fallback: str = "item") -> str:
     """Sanitize an MCP server or tool name segment to ``[A-Za-z0-9_-]``."""
     cleaned = _MCP_SEGMENT_RE.sub("_", value.strip()).strip("_")
@@ -1361,6 +1371,11 @@ class KimiToolset:
         self._mcp_bare_aliases: dict[str, list[str]] = {}
         self._hidden_tools: set[str] = set()
         self._deferred_tools: set[str] = set()
+        # Tools registered with ``first_class = False`` (flag-driven, permanent).
+        self._second_class_tools: set[str] = set()
+        # Second-class tools a ``tool_search`` result already revealed (gate opens).
+        self._activated_tools: set[str] = set()
+        self._syncing_search_tools: bool = False
         self._tool_search_index_cache: Any = None
         self._tool_search_version: int = 0
         self._tool_search_cached_version: int = -1
@@ -1569,7 +1584,19 @@ class KimiToolset:
             aliases = self._mcp_bare_aliases.setdefault(bare, [])
             if tool.name not in aliases:
                 aliases.append(tool.name)
+        second_class = not is_first_class_tool(tool)
+        if second_class:
+            self._second_class_tools.add(tool.name)
+        else:
+            self._second_class_tools.discard(tool.name)
+            self._activated_tools.discard(tool.name)
         self._notify_mutation("tool_added", tool.name, resolved_source)
+        if second_class:
+            # Registering a second-class tool makes it discoverable, so the
+            # ``tool_search`` pointer must exist.  Only this branch syncs, which
+            # keeps ``add()`` O(1) for the hundreds of MCP tools loaded in the
+            # background.
+            self._sync_search_tool_registration()
 
     @property
     def tool_sources(self) -> dict[str, ToolSource]:
@@ -1611,6 +1638,114 @@ class KimiToolset:
         if was_hidden and tool_name in self._tool_dict:
             self._notify_mutation("tool_unhidden", tool_name)
 
+    # ── second-class (deferred builtin) tools ────────────────────────────────
+
+    def is_second_class(self, tool_name: str) -> bool:
+        """Whether *tool_name* was registered with ``first_class = False``."""
+        return tool_name in self._second_class_tools
+
+    @property
+    def second_class_tools(self) -> frozenset[str]:
+        """Names of the registered second-class tools (flag-driven, permanent)."""
+        return frozenset(self._second_class_tools)
+
+    def is_activated(self, tool_name: str) -> bool:
+        """Whether a ``tool_search`` result already revealed *tool_name*."""
+        return tool_name in self._activated_tools
+
+    @property
+    def activated_tools(self) -> frozenset[str]:
+        """Names of the second-class tools revealed by ``tool_search`` this window."""
+        return frozenset(self._activated_tools)
+
+    def activate(self, tool_names: Iterable[str]) -> list[str]:
+        """Open the call gate for *tool_names*; return the newly activated ones.
+
+        Unknown, hidden, first-class and already-active names are ignored: only
+        registered, visible second-class tools can be activated, so a hidden tool
+        stays both unindexed and uncallable.
+        """
+        newly: list[str] = []
+        for raw_name in tool_names:
+            name = self.resolve_mcp_alias(raw_name) or raw_name
+            if name not in self._second_class_tools:
+                continue
+            if name in self._hidden_tools or name not in self._tool_dict:
+                continue
+            if name in self._activated_tools:
+                continue
+            self._activated_tools.add(name)
+            newly.append(name)
+        return newly
+
+    def reset_activation(self) -> None:
+        """Forget every activation (``/clear`` drops the search results too)."""
+        self._activated_tools.clear()
+
+    def _sync_search_tool_registration(self) -> None:
+        """Keep ``tool_search`` registered/visible *iff* something is searchable.
+
+        Toolset-driven by construction: it looks only at the loaded tools, never at
+        an agent manifest file and never at a prompt unit.  ``tool_search`` is
+        needed when a second-class tool is loaded *or* when extension deferral
+        withheld MCP/plugin schemas.  The tool's own description is refreshed from
+        the live second-class set, which is the only channel guaranteed to reach
+        every host (including the ones that render no
+        ``<deferred-tools-catalog>``).
+        """
+        if self._syncing_search_tools:
+            return
+        self._syncing_search_tools = True
+        try:
+            needs = bool(self._second_class_tools) or bool(self._deferred_tools)
+            existing = self._tool_dict.get("tool_search")
+            if needs and existing is None:
+                # Local import: ``kimi_cli.tools.tool_search`` imports this module.
+                from kimi_cli.tools.tool_search import ToolSearchTool
+
+                existing = ToolSearchTool(self)
+                self.add(existing, source="builtin")
+                self._auto_registered_search_tools.add("tool_search")
+            if existing is not None:
+                if needs:
+                    self.unhide("tool_search")
+                elif "tool_search" in self._auto_registered_search_tools:
+                    self.hide("tool_search")
+                refresh = getattr(existing, "refresh_description", None)
+                if callable(refresh):
+                    changed = bool(
+                        refresh(
+                            second_class=sorted(self._second_class_tools),
+                            include_mcp_hint=self.find("mcp_invoke") is not None,
+                        )
+                    )
+                    if changed:
+                        # The index caches the rendered tool descriptions.
+                        self._tool_search_version += 1
+        finally:
+            self._syncing_search_tools = False
+
+    def _second_class_rejection(self, tool_name: str) -> ToolError | None:
+        """Return the pre-``tool_search`` rejection for a second-class tool, if any.
+
+        ``None`` means the call may proceed (first class, or already activated).
+        """
+        if tool_name not in self._second_class_tools:
+            return None
+        if tool_name in self._activated_tools:
+            return None
+        return ToolError(
+            output="",
+            message=(
+                f"Tool `{tool_name}` is a second-class tool and is not loaded in this "
+                "session yet; no tool logic was executed. Call `tool_search` first — e.g. "
+                f'`tool_search({{"exact_name": "{tool_name}"}})` or '
+                f'`tool_search({{"query": "{tool_name}"}})` — then call `{tool_name}` '
+                "with the schema it returns."
+            ),
+            brief="Call tool_search first",
+        )
+
     @overload
     def find(self, tool_name_or_type: str) -> ToolType | None: ...
     @overload
@@ -1629,25 +1764,36 @@ class KimiToolset:
         return None
 
     def all_registered_tools(self) -> list[ToolType]:
-        """Return all registered tool instances (including hidden and deferred)."""
+        """Return all registered tool instances.
+
+        Ignores both flags: hidden tools and deferred/second-class tools are
+        included, because name resolution, indexing and display still need them.
+        """
         return list(self._tool_dict.values())
 
     def is_hidden(self, tool_name: str) -> bool:
         return tool_name in self._hidden_tools
 
     def is_deferred(self, tool_name: str) -> bool:
-        return tool_name in self._deferred_tools
+        """Whether *tool_name* is withheld from the initial tool list.
+
+        Union of threshold-driven extension deferral and flag-driven second-class
+        withholding, so every consumer (index, catalog, PTC, prefix freeze) needs
+        only this one predicate.
+        """
+        return tool_name in self._deferred_tools or tool_name in self._second_class_tools
 
     @property
     def deferred_tools(self) -> frozenset[str]:
-        return frozenset(self._deferred_tools)
+        """Extension-deferred ∪ second-class tool names."""
+        return frozenset(self._deferred_tools | self._second_class_tools)
 
     @property
     def tools(self) -> list[Tool]:
         return [
             tool.base
             for tool in self._tool_dict.values()
-            if tool.name not in self._hidden_tools and tool.name not in self._deferred_tools
+            if tool.name not in self._hidden_tools and not self.is_deferred(tool.name)
         ]
 
     @property
@@ -1715,25 +1861,30 @@ class KimiToolset:
                     self._auto_registered_search_tools.add(name)
                 else:
                     self.unhide(name)
+            # Whoever survives determines whether `tool_search` must stay visible.
+            self._sync_search_tool_registration()
             self._tool_search_version += 1
             return True
 
         if self._deferred_tools:
             self._deferred_tools.clear()
-            for name in list(self._auto_registered_search_tools):
-                self.hide(name)
+            # `tool_search` may still be needed by second-class tools, so hide
+            # only the tool that has no other reason to exist.
+            if "mcp_invoke" in self._auto_registered_search_tools:
+                self.hide("mcp_invoke")
+            self._sync_search_tool_registration()
             self._tool_search_version += 1
         return False
 
     def render_deferred_catalog(self, *, max_tokens: int = 2_000) -> str:
         """Render a compact ≤*max_tokens* server-grouped catalog of deferred tools."""
-        if not self._deferred_tools:
+        if not self.deferred_tools:
             return ""
         from kimi_cli.tools.tool_search.index import render_deferred_catalog
 
         deferred = [
             self._tool_dict[name]
-            for name in sorted(self._deferred_tools)
+            for name in sorted(self.deferred_tools)
             if name in self._tool_dict and name not in self._hidden_tools
         ]
         return render_deferred_catalog(
@@ -1741,6 +1892,7 @@ class KimiToolset:
             self._tool_server,
             self._tool_sources,
             max_tokens=max_tokens,
+            second_class=self._second_class_tools,
         )
 
     def get_tool_search_index(self) -> Any:
@@ -1879,12 +2031,18 @@ class KimiToolset:
         call_id: str | None = None,
         bypass_step_dedup: bool = True,
         check_hidden: bool = True,
+        enforce_second_class: bool = True,
     ) -> ToolReturnValue:
         """Invoke a registered tool directly through the full ``handle()`` pipeline.
 
         Used by ``mcp_invoke`` and Python PTC so deferred/programmatic calls run
         through the exact same argument repair, read-only guard, PreToolUse/PostToolUse
         hooks, approval checks, and output sanitization/truncation as normal tool calls.
+
+        This is the *programmatic* path, so the second-class gate applies by default:
+        a second-class tool stays uncallable here until ``tool_search`` activated it.
+        Hosts that resolve such a tool through their own discovery channel can opt out
+        with ``enforce_second_class=False``.
         """
         resolved = self.resolve_mcp_alias(tool_name) or tool_name
         if check_hidden and resolved in self._hidden_tools:
@@ -1904,7 +2062,11 @@ class KimiToolset:
             id=synthetic_id,
             function=ToolCall.FunctionBody(name=resolved, arguments=encoded_args),
         )
-        res = self._handle_impl(tc, bypass_step_dedup=bypass_step_dedup)
+        res = self._handle_impl(
+            tc,
+            bypass_step_dedup=bypass_step_dedup,
+            enforce_second_class=enforce_second_class,
+        )
         if isinstance(res, asyncio.Task):
             res = await res
         return res.return_value
@@ -1913,7 +2075,11 @@ class KimiToolset:
         return self._handle_impl(tool_call, bypass_step_dedup=False)
 
     def _handle_impl(
-        self, tool_call: ToolCall, *, bypass_step_dedup: bool = False
+        self,
+        tool_call: ToolCall,
+        *,
+        bypass_step_dedup: bool = False,
+        enforce_second_class: bool = True,
     ) -> HandleResult:
         token = current_tool_call.set(tool_call)
         try:
@@ -1988,6 +2154,20 @@ class KimiToolset:
                             f"</system-warning>"
                         )
                     tool_name = resolution.name
+
+            # ── Second-class gate ─────────────────────────────────────────────
+            # Runs right after name resolution and before argument canonicalization,
+            # dedup bookkeeping, the read-only guard, PreToolUse and approval, so a
+            # call to a second-class tool that was never revealed by `tool_search`
+            # executes *no tool logic at all* — it just learns to search first.
+            if enforce_second_class:
+                rejection = self._second_class_rejection(tool_name)
+                if rejection is not None:
+                    logger.info(
+                        "Rejected early call to second-class tool {tool_name}",
+                        tool_name=tool_name,
+                    )
+                    return ToolResult(tool_call_id=tool_call.id, return_value=rejection)
 
             canonical_args = _canonical_tool_arguments(arguments)
             call_key = (tool_name, canonical_args)
@@ -2538,6 +2718,10 @@ class KimiToolset:
         logger.info("Loaded tools: {good_tools}", good_tools=good_tools)
         if bad_tools:
             raise InvalidToolError(f"Invalid tools: {bad_tools}")
+        # Init-time registration point: `add()` only syncs on each second-class
+        # addition, so this guarantees the `tool_search` description reflects the
+        # *complete* second-class set loaded from the manifest.
+        self._sync_search_tool_registration()
 
     @staticmethod
     def _start_windows_shell_probes(

@@ -94,7 +94,8 @@ def _load_provider(path: Path) -> dict[str, Any]:
 
 def _research_prompt(work_dir: Path, timeout: int) -> str:
     return (
-        "Call the `research` tool exactly once and nothing else.\n"
+        "First call `tool_search` with `exact_name=\"research\"`, then call the `research`\n"
+        "tool exactly once and nothing else.\n"
         "Use this query for it (verbatim):\n"
         "---\n"
         f"Read the file `{SOURCE_NAME}` in the working directory.\n"
@@ -179,6 +180,21 @@ def _verify(
     )
     if not research_calls:
         return
+
+    # 1b. `research` is a second-class tool: it is withheld from the initial tool
+    #     list, so the model must have discovered it through `tool_search` first.
+    search_positions = [
+        index for index, inv in enumerate(invocations) if inv.tool_name == "tool_search"
+    ]
+    research_position = next(
+        index for index, inv in enumerate(invocations) if inv is research_calls[-1]
+    )
+    search_before = [pos for pos in search_positions if pos < research_position]
+    checks.check(
+        "parent called `tool_search` before `research`",
+        bool(search_before),
+        f"tool_search at {search_positions}, research at {research_position}",
+    )
 
     call = research_calls[-1]
     payload = call.output or call.message or ""

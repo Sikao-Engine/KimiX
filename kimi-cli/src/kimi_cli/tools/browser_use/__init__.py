@@ -6,7 +6,7 @@ import asyncio
 import os
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import regex as re
 lazy from playwright.async_api import Error as PlaywrightError
@@ -270,6 +270,7 @@ class Params(BaseModel):
 
 class BrowserUse(CallableTool2[Params]):
     name: str = "browser_use"
+    first_class: ClassVar[bool] = False
     description: str = (
                        "Automate web pages in persistent named Chromium sessions "
                        "(Playwright/CDP). snapshot returns numbered DOM elements to "

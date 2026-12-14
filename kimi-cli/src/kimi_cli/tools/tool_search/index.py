@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any
 
 import regex as re
 
+from kosong.tooling import normalize_tool_name
+
 from kimi_cli.utils.tokens import count_tokens
 
 if TYPE_CHECKING:
@@ -60,6 +62,7 @@ class ToolSearchEntry:
     description: str
     parameters: dict[str, Any]
     deferred: bool
+    second_class: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +168,7 @@ class ToolSearchIndex:
                     description=base.description or "",
                     parameters=dict(base.parameters) if isinstance(base.parameters, dict) else {},
                     deferred=is_deferred,
+                    second_class=toolset.is_second_class(name),
                 )
             )
         return cls(entries)
@@ -176,6 +180,12 @@ class ToolSearchIndex:
         matches = self._by_raw_name.get(name)
         if matches and len(matches) == 1:
             return matches[0]
+        # The model capitalizes or re-separates names (`Broadcast`, `List_Agents`);
+        # fold case and separators so `exact_name` still resolves.
+        normalized = normalize_tool_name(name)
+        folded = [entry for entry in self._entries if normalize_tool_name(entry.name) == normalized]
+        if len(folded) == 1:
+            return folded[0]
         return None
 
     def list_server(
@@ -286,13 +296,31 @@ def render_deferred_catalog(
     tool_sources: dict[str, str],
     *,
     max_tokens: int = 2_000,
+    second_class: frozenset[str] | set[str] | None = None,
 ) -> str:
-    """Render a deterministic, server-grouped catalog of deferred tools within *max_tokens*."""
+    """Render a deterministic, server-grouped catalog of deferred tools within *max_tokens*.
+
+    Two tiers are distinguished:
+
+    * **builtin second-class tools** (``first_class = False``) — rendered as a
+      *count only*.  Their names already live verbatim in the ``tool_search``
+      description, which is the always-present discovery channel; repeating them
+      here would only burn tokens.
+    * **mcp/plugin extension groups** — rendered with sample names, because that
+      list scales to dozens of servers and cannot fit in one tool description.
+    """
     if not tools or max_tokens <= 0:
         return ""
 
+    second_class_names = set(second_class or ())
     groups: dict[str, list[str]] = {}
+    builtin_second_class = 0
+    has_extension = False
     for tool in tools:
+        if tool.name in second_class_names:
+            builtin_second_class += 1
+            continue
+        has_extension = True
         group = tool_servers.get(tool.name) or tool_sources.get(tool.name) or "extensions"
         groups.setdefault(group, []).append(tool.name)
 
@@ -300,12 +328,23 @@ def render_deferred_catalog(
         (group, sorted(names)) for group, names in sorted(groups.items(), key=lambda kv: kv[0])
     ]
 
-    header = (
-        "<deferred-tools-catalog>\n"
-        "The extension tools below are deferred to reduce prompt overhead. "
-        "Call `tool_search` (by query, server, or exact_name) to inspect schemas, "
-        "then call `mcp_invoke` to execute them.\n"
-    )
+    header_lines = [
+        "<deferred-tools-catalog>",
+        "These tools are registered but withheld from the initial tool list to save context.",
+    ]
+    if builtin_second_class:
+        noun = "tool" if builtin_second_class == 1 else "tools"
+        header_lines.append(
+            f"- builtin ({builtin_second_class} second-class {noun}) — names are in the "
+            "`tool_search` description; search for one, then call it directly by name. "
+            "Calling it before `tool_search` is rejected."
+        )
+    if has_extension:
+        header_lines.append(
+            "- mcp/plugin groups (named below) — inspect schemas with `tool_search`, then "
+            "execute via `mcp_invoke`."
+        )
+    header = "\n".join(header_lines) + "\n"
     footer = "</deferred-tools-catalog>"
 
     def _format_with_sample(sample_cap: int, max_groups: int | None = None) -> str:

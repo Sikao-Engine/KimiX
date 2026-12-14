@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -254,6 +254,7 @@ class Params(BaseModel):
 
 class ComputerUse(CallableTool2[Params]):
     name: str = "computer_use"
+    first_class: ClassVar[bool] = False
     description: str = (
                        "Control the Windows desktop with screenshots, UI Automation elements, "
                        "mouse and keyboard. Start with capture(mode='som') and prefer a fresh "

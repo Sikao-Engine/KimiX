@@ -45,6 +45,7 @@ This session is read-only: directly refuse command execution, file changes, or i
 Report concise, evidence-based findings with file paths or URLs; summarize large sources and note omissions.
 ''',
     'sp_browser_use_items': '''\
+`browser_use` is a second-class tool: call `tool_search` with `exact_name="browser_use"` once, then call `browser_use` directly.
 Only `browser_use`: refuse other requests (commands, files, code, plans, todos) without attempting them.
 snapshot first for element refs; every mutation invalidates them, so re-snapshot or use a selector next.
 Evidence only: quote page title, URL, and visible text; never invent content.
@@ -70,6 +71,7 @@ Never claim success from inspection alone; state incomplete items precisely.
 You are a weaker model than the supervisor: when uncertain about a requirement, decision, or assumption, call `ask` with a self-contained question; do not guess.
 ''',
     'sp_swarm_leader_items': '''\
+`workflow` is a second-class tool: call `tool_search` with `exact_name="workflow"` once, then call `workflow` directly.
 Split into independent homogeneous sub-tasks.
 Call `workflow` with description, subagent_type (coder/explore/plan), prompt_template containing {{item}}, items list.
 Dispatch and summarize only. If not parallelizable, explain why and stop.

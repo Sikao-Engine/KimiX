@@ -133,8 +133,16 @@ class PTCBridgeServer:
 
     def _allowed_tool_names(self) -> list[str]:
         names: list[str] = []
+        # A frozenset on a real `KimiToolset`; empty for test doubles/hosts.
+        second_class_tools = getattr(self._toolset, "second_class_tools", frozenset())
+        if not isinstance(second_class_tools, frozenset | set):
+            second_class_tools = frozenset()
         for tool in sorted(self._toolset.all_registered_tools(), key=lambda t: t.name):
             if tool.name == "python" or self._toolset.is_hidden(tool.name):
+                continue
+            # A second-class tool is not callable until `tool_search` revealed it,
+            # so it must not be advertised in the PTC bridge either.
+            if tool.name in second_class_tools:
                 continue
             if self._allowlist is not None and tool.name not in self._allowlist:
                 continue

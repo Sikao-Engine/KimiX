@@ -140,6 +140,38 @@ return ToolError(
 )
 ```
 
+## Second-Class (Deferred) Tools
+
+A tool whose schema is large but rarely needed declares itself second class:
+
+```python
+from typing import ClassVar
+
+class Research(CallableTool2):
+    name: str = "research"
+    description: str = "Deep research over the workspace."
+    params: type[ResearchParams] = ResearchParams
+    first_class: ClassVar[bool] = False
+```
+
+Semantics (see `kimi_cli/soul/toolset.py`):
+
+| Aspect | Behaviour |
+|---|---|
+| Initial tool list | withheld: absent from `tools` / `sorted_tools` / `LLMToolsSnapshot`, independent of `tool_search_deferral_*` |
+| `all_registered_tools()` | still includes it (name resolution, index, display) |
+| Registration of `tool_search` | automatic, toolset-driven, only while ≥1 second-class tool is loaded; no manifest or config change |
+| Discovery hint | the generated `tool_search` **description** names the tools (capped at 12 + "… and N more"), so hosts that render no `<deferred-tools-catalog>` (e.g. `btw`, SDK/MCP) still learn them |
+| Description/schema | never model-visible outside a `tool_search` result: absent from the tool list, from the catalog block (count only), from prefix-freeze notices, from the PTC bridge listing and from the MCP host tool table |
+| Direct call before `tool_search` | rejected, `brief="Call tool_search first"`, no hooks/approval/tool logic |
+| After `tool_search` | activated: callable directly, also via `handle_direct()` / Python PTC |
+| `mcp_invoke` | refuses second-class targets (use `tool_search`, then call it directly) |
+| `/clear` | activation reset — the tool must be discovered again |
+| Extension deferral cleared | `tool_search` stays registered while a second-class tool exists |
+
+`first_class` is a `ClassVar` on purpose: it is a loader hint and must never appear in the
+serialized schema. Overriding it per instance (`self.first_class = False`) is supported.
+
 ## Best Practices
 
 1. **Always use type hints** - Both for Params fields and __call__ return type

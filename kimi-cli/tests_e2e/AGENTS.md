@@ -74,5 +74,20 @@
 - W-41 Cancel without active turn: returns `-32000`.
 - W-42 LLM errors: unsupported model `-32002` and service error `-32003`.
 
+**Second-class (deferred) builtin tools** — `tests_e2e/test_wire_second_class_tools.py`
+- W-43 Withheld schemas: an agent whose manifest lists a `first_class = False` tool sends a
+  `LLMToolsSnapshot` without that tool, but with `tool_search` — whose *description* names it
+  (the discovery channel is the tool schema, never a prompt unit).
+- W-44 Early call rejected: calling a second-class tool before `tool_search` returns an error
+  whose brief is `Call tool_search first`, and no tool logic runs (`output` empty).
+- W-45 Activation: `tool_search(exact_name=...)` returns `activated: [name]` /
+  `tier: second_class`, and the same tool is callable in the next step.
+- W-46 No second-class tool: `tool_search`/`mcp_invoke` are absent from the snapshot (0 tokens).
+- W-47 Sole capability: an agent whose only tool is second class still gets `tool_search` and
+  learns the name from its description (mirrors `agent_browser_use.json`).
+- W-48 MCP bypass: `mcp_invoke` refuses a second-class target with the `tool_search` hint
+  (covered at unit level by `tests/core/test_second_class_tools.py`).
+
 ## Real LLM Placeholders
 - W-10/W-12/W-30/W-33 require a real provider; everything else uses `_scripted_echo`.
+- W-43…W-47 (second-class tools) use `_scripted_echo` (mock provider), never a live provider.

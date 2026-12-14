@@ -429,13 +429,18 @@ _TOOL_NAME_REDIRECTS_NORM: dict[str, str] = {
 def _session_tool_names(session: Session) -> tuple[str, ...]:
     """Names of the tools registered in the session's live toolset.
 
+    Uses ``all_registered_tools()`` rather than ``tools`` so second-class
+    (withheld) tools are still canonicalized in the display: they are callable
+    but no longer part of the inline tool list.
     Returns an empty tuple when the toolset is not reachable (tests,
     custom session implementations); name resolution then falls back to
     the redirect table only.
     """
     try:
         toolset = session._cli.soul.agent.toolset  # type: ignore[attr-defined]
-        return tuple(tool.name for tool in toolset.tools)
+        registered = getattr(toolset, "all_registered_tools", None)
+        tools = registered() if callable(registered) else toolset.tools
+        return tuple(tool.name for tool in tools)
     except AttributeError:
         return ()
 

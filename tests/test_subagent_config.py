@@ -115,33 +115,43 @@ def test_agent_remembers_the_parent_config() -> None:
 
 
 @pytest.mark.parametrize(
-    ("enabled", "expected_names"),
-    [
-        (False, set()),
-        (True, {"subagent", "list_agents", "interrupt_agent"}),
-    ],
+ ("enabled", "expected_names"),
+ [
+ (False, set()),
+ # `list_agents` is second class: its schema is withheld from the initial tool
+ # list and it is reachable through the auto-registered `tool_search` instead.
+ (True, {"subagent", "interrupt_agent", "tool_search"}),
+ ],
 )
 def test_tool_loader_applies_subagent_config(
-    enabled: bool,
-    expected_names: set[str],
+ enabled: bool,
+ expected_names: set[str],
 ) -> None:
-    from kimi_cli.session import Session
-    from kimi_cli.soul.toolset import KimiToolset
+ from kimi_cli.session import Session
+ from kimi_cli.soul.toolset import KimiToolset
 
-    toolset = KimiToolset()
-    toolset.load_tools(
-        [
-            "kimi_cli.tools.subagent:subagent",
-            "kimi_cli.tools.subagent:list_agents",
-            "kimi_cli.tools.subagent:interrupt_agent",
-        ],
-        {
-            Session: _tool_session({"subagent": enabled}),
-            Config: Config(),
-        },
-    )
-
-    assert {tool.name for tool in toolset.tools} == expected_names
+ toolset = KimiToolset()
+ toolset.load_tools(
+ [
+ "kimi_cli.tools.subagent:subagent",
+ "kimi_cli.tools.subagent:list_agents",
+ "kimi_cli.tools.subagent:interrupt_agent",
+ ],
+ {
+ Session: _tool_session({"subagent": enabled}),
+ Config: Config(),
+ },
+ )
+ assert {tool.name for tool in toolset.tools} == expected_names
+ if enabled:
+  assert toolset.is_second_class("list_agents")
+  assert "list_agents" not in {tool.name for tool in toolset.tools}
+  assert toolset.find("tool_search") is not None
+ else:
+  # `list_agents` never registered -> nothing is second class, so no
+  # `tool_search` is auto-registered either.
+  assert not toolset.is_second_class("list_agents")
+  assert toolset.find("tool_search") is None
 
 
 class _CommandSession:

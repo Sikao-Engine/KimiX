@@ -55,6 +55,15 @@ def _validate_parameters_schema(schema_json: bytes) -> None:
 class Tool(BaseModel):
     """The definition of a tool that can be recognized by the model."""
 
+    first_class: ClassVar[bool] = True
+    """Whether this tool schema is sent in the initial tool list (first class) or
+    withheld and discoverable through `tool_search` (second class).
+
+    Declared as a ``ClassVar`` on purpose: it is a loader hint, so it must never
+    become a pydantic field, appear in ``model_fields``/``model_dump()``, or be
+    serialized into the wire/prompt tool schema.
+    """
+
     name: str
     """The name of the tool."""
 
@@ -2540,6 +2549,19 @@ class CallableTool2[Params: BaseModel](ABC):
     """The Pydantic model type of the tool parameters."""
     field_aliases: ClassVar[dict[str, str]] = _COMMON_FIELD_ALIASES
     """Aliases used when repairing dict keys to match this tool's parameter schema."""
+    first_class: ClassVar[bool] = True
+    """Whether this tool schema is sent in the initial tool list (first class) or
+    withheld and discoverable through `tool_search` (second class).
+
+    ``CallableTool2`` is not a ``Tool`` subclass (it holds ``_base``), so the flag
+    is declared here as well to cover every tool family with one switch.  Kept as
+    a ``ClassVar`` so it never leaks into the generated schema.
+    """
+
+    @property
+    def is_first_class(self) -> bool:
+        """Whether this tool is first class (default ``True``)."""
+        return bool(getattr(self, "first_class", True))
 
     def __init__(
         self,

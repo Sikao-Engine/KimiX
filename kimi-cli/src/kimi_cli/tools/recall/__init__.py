@@ -12,7 +12,7 @@ Exposes two lightweight tools:
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field
 
@@ -70,6 +70,7 @@ class RecallParams(BaseModel):
 
 class RecallTool(CallableTool2[RecallParams]):
     name: str = "recall"
+    first_class: ClassVar[bool] = False
     description: str = (
         "Search archived/compacted conversation history on demand or restore an "
         "elided tool output by its `prune_ref` (e.g. `prune_3`). Use this after "
@@ -249,6 +250,7 @@ class MemoryParams(BaseModel):
 
 class MemoryTool(CallableTool2[MemoryParams]):
     name: str = "memory"
+    first_class: ClassVar[bool] = False
     description: str = (
         "Read or write durable cross-session memories (user preferences, project "
         "conventions, architectural decisions, verified solutions) persisted in "

@@ -6,7 +6,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import orjson
 from pydantic import AliasChoices, BaseModel, Field
@@ -1284,6 +1284,7 @@ class AgentListParams(BaseModel):
 
 class AgentList(CallableTool2):
     name: str = "list_agents"
+    first_class: ClassVar[bool] = False
     description: str = (
         "List the subagents of this session that are still open, by durable id "
         "and label. A subagent is listed while it runs and stays listed after a "

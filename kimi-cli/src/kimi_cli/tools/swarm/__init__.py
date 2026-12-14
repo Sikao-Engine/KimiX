@@ -9,7 +9,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import ClassVar, Literal
 
 from kimi_cli.session import Session
 from kimi_cli.tools import SkipThisTool
@@ -185,6 +185,7 @@ class _RateLimiter:
 
 class AgentSwarm(CallableTool2):
     name: str = "workflow"
+    first_class: ClassVar[bool] = False
     description: str = (
         "Run a JavaScript workflow script that orchestrates subagents at scale. "
         "Use for work that fans out across many independent pieces (file audits, "

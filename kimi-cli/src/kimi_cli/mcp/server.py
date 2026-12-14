@@ -117,11 +117,21 @@ class MCPKimixServer:
 
         # Use the internal callable-tool registry so we can invoke tools directly.
         hidden_tools = getattr(toolset, "_hidden_tools", set())
+        # `second_class_tools` is a frozenset on a real `KimiToolset`; a test
+        # double or an exotic host has none, so it exposes everything.
+        second_class_tools = getattr(toolset, "second_class_tools", frozenset())
+        if not isinstance(second_class_tools, frozenset | set):
+            second_class_tools = frozenset()
         for tool in getattr(toolset, "_tool_dict", {}).values():
             base = getattr(tool, "base", None)
             if base is None:
                 continue
             if base.name in hidden_tools:
+                continue
+            # Second-class tools are withheld from every model-facing surface:
+            # exposing them here would publish the description *and* let an MCP
+            # client call them without going through `tool_search`.
+            if base.name in second_class_tools:
                 continue
             self._add_tool(tool)
 
