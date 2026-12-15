@@ -3,8 +3,9 @@
 Only the supervisor workflow's implementation session receives this tool. The
 workflow (``kimix.utils.supervisor``) injects a :class:`SupervisorAskBridge`
 into that session's ``custom_data`` when the session is created; a session
-without a bridge raises :class:`SkipThisTool`, so the ordinary sub-agents that
-share ``agent_subagent.json`` never see the tool at all.
+without a bridge raises :class:`SkipThisTool`, so every other session sharing
+the manifests that register ``ask`` (``agent_worker.json`` and
+``agent_subagent.json``) never sees the tool at all.
 
 The bridge owns **one** worker thread dedicated to the *default* (supervisor)
 session. The workflow submits the review-stage context compaction first and
@@ -224,9 +225,8 @@ class Ask(CallableTool2[AskParams]):
         super().__init__()
         bridge = session.custom_data.get(BRIDGE_CUSTOM_DATA_KEY)
         if bridge is None:
-            # Ordinary sub-agents share agent_subagent.json with the Student:
-            # only a session the supervisor workflow injected a bridge into
-            # gets the tool.
+            # The worker and sub-agent manifests both register `ask`, but only
+            # a session the supervisor workflow injected a bridge into gets it.
             raise SkipThisTool()
         self._bridge: SupervisorAskBridge = bridge
 

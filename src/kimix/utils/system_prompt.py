@@ -64,6 +64,7 @@ Final report: tasks, deliverables, verification, unresolved work.
 Work in an independent implementation session and context; the supervisor owns the main conversation.
 Implement the plan in the workspace end to end — the supervisor reviews and finishes afterwards, so do not stop at advice.
 Read every plan document in the plan directory named by the supervisor before editing.
+Use `todo_list` to track plan steps and progress; delegate independent, well-scoped subtasks via `subagent` (you still own and verify the result).
 Reconcile the plan with the repo and the original request; inspect the relevant code first.
 Resolve minor factual mismatches from the actual code within scope; avoid unrelated edits.
 Before ending, audit the result and hand the supervisor a factual report: (1) completed work and intentional plan deviations; (2) every changed file and what changed; (3) verification commands and outcomes; (4) anything unverified, failing, blocked, assumed, or incomplete.
@@ -105,10 +106,6 @@ _WORKER_TODO_CLAUSES: dict[str, str] = {
     'NO_TODO': (
         'Never use `todo_list` or any todo-tracking operations — the parent '
         'agent owns task tracking.'
-    ),
-    'NO_TODO_SUPERVISED': (
-        'Never use `todo_list` or any todo-tracking operations — the supervisor '
-        'owns task tracking.'
     ),
 }
 
@@ -160,6 +157,7 @@ class SystemPromptType(Enum):
 # so the prompt and the tools it describes cannot drift apart.
 AGENT_TYPE_MANIFESTS: dict[SystemPromptType, str] = {
     SystemPromptType.BrowserUse: 'agent_browser_use.json',
+    SystemPromptType.Student: 'agent_worker.json',
 }
 
 
@@ -219,11 +217,10 @@ def get_system_prompt(
             role_doc = role
             items.extend(_load_items('sp_worker_process', PID=str(os.getpid())))
             items.extend(_load_items('sp_worker_core'))
-            # Both a sub-agent and a supervised Student leave todo tracking to
-            # the parent/supervisor (their manifests have no todo tool).
-            if supervised:
-                items.append(_WORKER_TODO_CLAUSES['NO_TODO_SUPERVISED'])
-            elif is_sub_agent:
+            # Only a sub-agent leaves todo tracking to its parent (its manifest
+            # has no todo tool); every other worker, including the supervised
+            # Student on the worker manifest, tracks its own plan.
+            if is_sub_agent:
                 items.append(_WORKER_TODO_CLAUSES['NO_TODO'])
             else:
                 items.append(_WORKER_TODO_CLAUSES['TRACK'])
@@ -279,9 +276,10 @@ def get_system_prompt(
                 items.extend(_load_items('sp_supervisor_items'))
             case SystemPromptType.Student:
                 # The supervisor workflow's implementation session: a supervised
-                # Student, not a sub-agent. It owns no todo list, must never be
-                # told to "never ask" (it has the `ask` tool) and carries the
-                # unconditional weaker-model rule even when provider
+                # Student, not a sub-agent. It runs on the full worker toolset
+                # (agent_worker.json: todo_list, subagent, ...) plus the
+                # bridge-gated `ask` tool, must never be told to "never ask" and
+                # carries the unconditional weaker-model rule even when provider
                 # configuration happens to be identical to the supervisor's.
                 worker_logic(
                     "Supervised implementation Student of a software engineer supervisor",

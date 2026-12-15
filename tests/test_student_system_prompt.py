@@ -2,16 +2,17 @@
 
 The supervisor workflow's second step is a *supervised Student*, not a
 sub-agent: ``kimix.utils.supervisor`` creates its session with
-``SystemPromptType.Student`` and the shared ``agent_subagent.json`` manifest.
+``SystemPromptType.Student`` and the full worker manifest
+(``agent_worker.json``).
 These tests pin the prompt contract:
 
 - it names the supervised implementation role and carries the generic
   implementation/handoff instructions migrated out of the old turn prompt;
 - it tells the weaker model to call ``ask`` when uncertain — unconditionally,
   even when the provider is identical to the supervisor's;
-- it keeps the worker conventions (PID, AGENTS.md, skills) and the no-todo rule,
-  while staying free of the contradictory Sub-Agent, Trivial and ``Yolo: never
-  ask`` clauses.
+- it keeps the worker conventions (PID, AGENTS.md, skills) and lets the Student
+  track its own ``todo_list`` and delegate through ``subagent``, while staying
+  free of the contradictory Sub-Agent, Trivial and ``Yolo: never ask`` clauses.
 """
 
 from __future__ import annotations
@@ -89,11 +90,22 @@ class TestStudentImplementationInstructions:
     ):
         assert marker in _student_prompt(tmp_path)
 
-    def test_keeps_the_no_todo_rule(self, tmp_path: Path):
+    def test_tracks_its_own_todo_list(self, tmp_path: Path):
         prompt = _student_prompt(tmp_path)
-        assert "Never use `todo_list`" in prompt
-        assert "the supervisor owns task tracking" in prompt
-        assert "Track with todo_* tools." not in prompt
+        assert "Track with todo_* tools." in prompt
+        assert "Never use `todo_list`" not in prompt
+        assert "the supervisor owns task tracking" not in prompt
+
+    def test_tells_student_it_may_delegate_via_subagent(self, tmp_path: Path):
+        prompt = _student_prompt(tmp_path)
+        assert "`todo_list` to track plan steps" in prompt
+        assert "`subagent`" in prompt
+        assert "you still own and verify the result" in prompt
+
+    def test_pins_the_worker_manifest(self):
+        from kimix.utils.system_prompt import AGENT_TYPE_MANIFESTS
+
+        assert AGENT_TYPE_MANIFESTS[SystemPromptType.Student] == "agent_worker.json"
 
 
 class TestStudentAskGuidance:

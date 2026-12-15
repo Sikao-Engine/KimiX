@@ -375,13 +375,16 @@ def _create_implementation_session(
     work_dir: Path,
     bridge: SupervisorAskBridge | None = None,
 ) -> Any:
-    """Mirror the subagent tool's provider, manifest, and session-local role config.
+    """Create the workflow-owned Student session on the full worker manifest.
 
     The second step is a *supervised Student* (``SystemPromptType.Student``), not
-    a sub-agent. ``bridge`` is the runtime-only supervisor-operation bridge for
-    the default session; it must be injected here, at session construction, so
-    the ``ask`` tool is visible while the initial toolset is built (passing it
-    later would be too late — the tool would already have been skipped).
+    a sub-agent: it runs ``agent_worker.json`` so it can track its own plan with
+    ``todo_list`` and delegate independent subtasks through ``subagent``. Provider
+    resolution mirrors the subagent tool. ``bridge`` is the runtime-only
+    supervisor-operation bridge for the default session; it must be injected here,
+    at session construction, so the ``ask`` tool is visible while the initial
+    toolset is built (passing it later would be too late — the tool would already
+    have been skipped).
     """
     import kimix.base as base
     from kimix.utils import create_session
@@ -409,7 +412,7 @@ def _create_implementation_session(
         session = create_session(
             session_id=session_id,
             work_dir=KaosPath(str(work_dir)),
-            agent_file=base._default_agent_file_dir / "agent_subagent.json",
+            agent_file=base._default_agent_file_dir / "agent_worker.json",
             agent_type=SystemPromptType.Student,
             provider_dict=provider,
             chat_provider=chat_provider,
@@ -424,9 +427,11 @@ def _create_implementation_session(
         )
         child_config = session.get_custom_config()
         if child_config is not None:
-            # Internal recursion/lifecycle safeguard only; the displayed role is
-            # the Student prompt, not the sub-agent one.
-            child_config["is_sub_agent"] = True
+            # `is_sub_agent` is the recursion guard that blocks the `subagent`
+            # tool. The Student is allowed to delegate independent subtasks like
+            # any other worker; explicitly clearing the flag also repairs a
+            # resumed session recorded by an older workflow version.
+            child_config["is_sub_agent"] = False
         return session
     except BaseException:
         if session is None:
@@ -461,7 +466,8 @@ def _destroy_implementation_session(
 ) -> None:
     """Close and delete a workflow-owned worker, releasing live references.
 
-    ``close_session`` untracks the SDK instance and releases tools, providers,
+    ``close_session`` untracks the SDK instance, runs session close hooks
+    (closing any sub-agents the Student spawned), and releases tools, providers,
     and retained storage handles. This direct creation path never enters the
     subagent tool's session registries, so there are no tool-owned entries to
     unregister. Unlike that tool's continuable sessions, this worker's directory

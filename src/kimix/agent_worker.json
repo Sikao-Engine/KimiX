@@ -25,7 +25,8 @@
       "kimi_cli.tools.skill:skill",
       "kimi_cli.tools.recall:recall",
       "kimi_cli.tools.recall:memory",
-      "kimi_cli.tools.research:research"
+      "kimi_cli.tools.research:research",
+      "kimi_cli.tools.ask:ask"
     ],
     "disabled_tools": [
       "kimi_cli.tools.subagent:interrupt_agent",

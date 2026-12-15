@@ -351,7 +351,7 @@ def test_supervisor_rejects_unsafe_names(name: str) -> None:
         supervisor.validate_supervisor_name(name)
 
 
-def test_implementation_session_matches_subagent_configuration(
+def test_implementation_session_uses_the_worker_manifest(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, default_session: Any
 ) -> None:
     captured: dict[str, Any] = {}
@@ -373,8 +373,9 @@ def test_implementation_session_matches_subagent_configuration(
 
     assert result is child
     assert captured["session_id"] == "spvs_config_implementation"
-    assert captured["agent_file"] == base._default_agent_file_dir / "agent_subagent.json"
-    # The second step is a supervised Student, not a generic sub-agent.
+    assert captured["agent_file"] == base._default_agent_file_dir / "agent_worker.json"
+    # The second step is a supervised Student on the full worker toolset, not a
+    # generic sub-agent (so it has todo_list and subagent).
     assert captured["agent_type"] is SystemPromptType.Student
     assert captured["provider_dict"] is sub_provider
     assert captured["resume"] is True
@@ -383,7 +384,9 @@ def test_implementation_session_matches_subagent_configuration(
     # The bridge must exist while the toolset is built, otherwise `ask` is
     # skipped for this session forever.
     assert captured["custom_data"] == {"supervisor_ask_bridge": bridge}
-    assert child_config["is_sub_agent"] is True
+    # `is_sub_agent` is the recursion guard that blocks the `subagent` tool;
+    # the Student must not carry it (and a resumed session is repaired).
+    assert child_config["is_sub_agent"] is False
 
 
 def test_destroy_implementation_session_untracks_closes_deletes_and_releases(
@@ -899,9 +902,10 @@ def test_student_ask_tool_reaches_the_supervisor_while_compaction_runs(
 def test_real_student_session_exposes_ask_only_with_a_bridge(tmp_path: Path) -> None:
     """End-to-end visibility: the real loader, the real manifest, the real gate.
 
-    Two throw-away sessions are created from the shared ``agent_subagent.json``
+    Two throw-away sessions are created from the Student's ``agent_worker.json``
     manifest with an offline provider; only the one whose creation-time
-    ``custom_data`` carries the workflow bridge gets the ``ask`` tool.
+    ``custom_data`` carries the workflow bridge gets the ``ask`` tool, while
+    both expose the worker tools.
     """
     from kaos.path import KaosPath
     from kimi_cli.tools.ask import SupervisorAskBridge
@@ -919,7 +923,7 @@ def test_real_student_session_exposes_ask_only_with_a_bridge(tmp_path: Path) -> 
         return utils.create_session(
             session_id=session_id,
             work_dir=KaosPath(str(tmp_path)),
-            agent_file=base._default_agent_file_dir / "agent_subagent.json",
+            agent_file=base._default_agent_file_dir / "agent_worker.json",
             agent_type=SystemPromptType.Student,
             provider_dict=dict(provider),
             resume=False,
@@ -928,14 +932,20 @@ def test_real_student_session_exposes_ask_only_with_a_bridge(tmp_path: Path) -> 
 
     plain = _create("spvs_visibility_plain", None)
     try:
-        assert plain._cli.soul.agent.toolset.find("ask") is None
+        toolset = plain._cli.soul.agent.toolset
+        assert toolset.find("ask") is None
+        assert toolset.find("todo_list") is not None
+        assert toolset.find("subagent") is not None
     finally:
         utils.close_session(plain)
 
     bridge = SupervisorAskBridge(SimpleNamespace(name="supervisor"))
     session = _create("spvs_visibility_bridge", bridge)
     try:
-        assert session._cli.soul.agent.toolset.find("ask") is not None
+        toolset = session._cli.soul.agent.toolset
+        assert toolset.find("ask") is not None
+        assert toolset.find("todo_list") is not None
+        assert toolset.find("subagent") is not None
     finally:
         utils.close_session(session)
         bridge.close()

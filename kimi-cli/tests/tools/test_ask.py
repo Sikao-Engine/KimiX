@@ -1,10 +1,11 @@
 """Tests for the supervisor-workflow ``ask`` tool and its bridge.
 
 ``ask`` is enabled only by a session-local ``SupervisorAskBridge`` injected into
-``Session.custom_data`` by ``kimix.utils.supervisor``. The ordinary sub-agents
-that share ``agent_subagent.json`` must therefore never see it, and the bridge's
-single worker thread is what serializes context compaction and questions on the
-supervisor session.
+``Session.custom_data`` by ``kimix.utils.supervisor``. Other sessions loading the
+manifests that register it (``agent_worker.json`` for the Student, and
+``agent_subagent.json`` for sub-agents) must therefore never see it, and the
+bridge's single worker thread is what serializes context compaction and
+questions on the supervisor session.
 """
 
 from __future__ import annotations
@@ -89,13 +90,15 @@ class TestVisibility:
         assert list(schema["properties"]) == ["prompt"]
         assert schema["properties"]["prompt"]["description"]
 
-    def test_agent_subagent_manifest_registers_ask(self):
-        manifest = _repo_root() / "src" / "kimix" / "agent_subagent.json"
-        entries = json.loads(manifest.read_text(encoding="utf-8"))["agent"]["tools"]
+    @pytest.mark.parametrize(
+        "manifest_name", ["agent_worker.json", "agent_subagent.json"]
+    )
+    def test_student_manifests_register_ask(self, manifest_name: str):
+        manifest = _repo_root() / "src" / "kimix" / manifest_name
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        entries = data["agent"]["tools"]
         assert "kimi_cli.tools.ask:ask" in entries
-        disabled = json.loads(manifest.read_text(encoding="utf-8"))["agent"].get(
-            "disabled_tools", []
-        )
+        disabled = data["agent"].get("disabled_tools", [])
         # Hidden by SkipThisTool, never by a manifest exclusion.
         assert "kimi_cli.tools.ask:ask" not in disabled
 
