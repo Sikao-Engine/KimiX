@@ -181,6 +181,52 @@ async def test_foreground_researcher_sub_provider_wins_and_chat_provider_inherit
     assert calls[0]["chat_provider"] is tool._session.custom_config["chat_provider"]
 
 
+async def test_foreground_researcher_falls_back_to_sub_agent_provider(tmp_path, monkeypatch):
+    """No ``researcher`` entry -> the child borrows the ``sub_agent`` provider."""
+    parent_provider = {
+        "type": "openai",
+        "model": "big-model",
+        "url": "https://llm.example.com/v1",
+    }
+    tool = _make_tool(tmp_path, config={"provider_dict": parent_provider})
+    calls = _patch_create_session(monkeypatch)
+    _record_closed(monkeypatch)
+    _patch_prompt(monkeypatch, text="ok")
+    sub_agent = dict(parent_provider, role="sub_agent", model="small-model")
+    monkeypatch.setattr(
+        kimix_base,
+        "get_default_sub_provider",
+        lambda role: sub_agent if role == "sub_agent" else None,
+    )
+
+    result = await tool(ResearchParams(query="deep dive"))
+
+    assert not result.is_error
+    assert calls[0]["provider_dict"] is sub_agent
+    assert calls[0]["weaker_provider"] is True
+
+
+async def test_foreground_researcher_falls_back_to_main_when_no_sub_agent(tmp_path, monkeypatch):
+    """Neither ``researcher`` nor ``sub_agent`` -> the main default provider."""
+    main_provider = {
+        "type": "openai",
+        "model": "main-model",
+        "url": "https://llm.example.com/v1",
+    }
+    monkeypatch.setattr(kimix_base, "_default_provider", main_provider)
+    monkeypatch.setattr(kimix_base, "_default_sub_providers", [])
+    tool = _make_tool(tmp_path)
+    calls = _patch_create_session(monkeypatch)
+    _record_closed(monkeypatch)
+    _patch_prompt(monkeypatch, text="ok")
+
+    result = await tool(ResearchParams(query="deep dive"))
+
+    assert not result.is_error
+    assert calls[0]["provider_dict"] is main_provider
+    assert calls[0]["weaker_provider"] is False
+
+
 async def test_foreground_researcher_provider_marks_child_weaker(tmp_path, monkeypatch):
     """A researcher sub-provider naming another model marks the child weaker.
 

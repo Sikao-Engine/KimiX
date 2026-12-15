@@ -175,12 +175,13 @@ class Research(CallableTool2):
     async def _create_child_session(self) -> tuple[Any, str, list[str]]:
         """Create the fresh, anonymous, read-only researcher child session.
 
-        Mirrors the ``subagent`` provider fallback: a ``researcher``-role
-        sub-provider wins, then the parent's ``provider_dict``, then
-        ``base._default_provider``.  The manifest comes from the phase-1
-        role mapping (``_ROLE_DEFAULT_AGENT_FILES['researcher']``), the
-        system prompt is ``SystemPromptType.Reader``, and the child inherits
-        the parent's work dir and ``chat_provider``.
+        Provider resolution follows ``resolve_role_provider``: a ``researcher``
+        sub-provider wins, then the ``sub_agent`` sub-provider, then the
+        parent's ``provider_dict`` (falling back to ``base._default_provider``).
+        The manifest comes from the phase-1 role mapping
+        (``_ROLE_DEFAULT_AGENT_FILES['researcher']``), the system prompt is
+        ``SystemPromptType.Reader``, and the child inherits the parent's work
+        dir and ``chat_provider``.
 
         The child is created in *cache-only write* mode and handed the ledger
         list itself, so the artifacts it writes outlive the child's teardown
@@ -188,15 +189,13 @@ class Research(CallableTool2):
         """
         import kimix.base as base
         from kimix.utils import _create_session_async
-        from kimix.utils.config import _ROLE_DEFAULT_AGENT_FILES
+        from kimix.utils.config import _ROLE_DEFAULT_AGENT_FILES, resolve_role_provider
         from kimix.utils.system_prompt import SystemPromptType
 
         custom_config = getattr(self._session, "custom_config", None) or {}
         chat_provider = custom_config.get("chat_provider")
-        provider = custom_config.get(
-            "provider_dict", base._default_provider
-        )
-        provider = base.get_default_sub_provider("researcher") or provider
+        parent_provider = custom_config.get("provider_dict") or base._default_provider
+        provider = resolve_role_provider("researcher", parent_provider)
         agent_file = base._default_agent_file_dir / _ROLE_DEFAULT_AGENT_FILES.get(
             "researcher", "agent_readonly.json"
         )

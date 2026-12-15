@@ -56,7 +56,7 @@ The `model` field can be either `kimi-for-coding` or `kimi-for-coding-highspeed`
 |------|---------|
 | `sub_agent` | `Agent` tool, long-output summarization |
 | `planner` | `/plan` command (`prompt_plan_async`) |
-| `researcher` | `research` tool's read-only child agent |
+| `researcher` | `research` tool's read-only child agent (falls back to `sub_agent`, then the main provider, when omitted) |
 | `backup` | Automatic failover in `_run_single_prompt` when the primary provider exhausts retries |
 
 If `role` is omitted, it defaults to `sub_agent`.
@@ -189,8 +189,9 @@ You can also mix both fields; entries are merged into one normalized list.
 
 1. At startup, `kimix` loads the main provider from the config file.
 2. It pops `sub_provider` and `sub_providers`, normalizes them, and stores the list via `set_default_sub_providers()`.
-3. When a component needs an auxiliary provider, it calls `get_default_sub_provider("<role>")`.
+3. When a component needs an auxiliary provider, it calls `get_default_sub_provider("<role>")` (or `resolve_role_provider("<role>")` for roles with fallbacks).
    - If a matching role is found, that provider is used.
+   - For `researcher`, a missing role falls back to the `sub_agent` sub-provider first.
    - Otherwise it falls back to the main provider.
 
 ---

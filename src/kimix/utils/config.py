@@ -53,6 +53,15 @@ _ROLE_DEFAULT_AGENT_FILES: dict[str, str] = {
 }
 
 
+# Role fallback order for child-session provider lookup: when a role has no
+# dedicated sub-provider, it borrows the next role's sub-provider before
+# falling back to the main default provider. The ``researcher`` role backs the
+# read-only ``research`` tool; without its own entry it shares ``sub_agent``.
+_ROLE_PROVIDER_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "researcher": ("sub_agent",),
+}
+
+
 # Keys that identify a specific provider entry and must never be inherited
 # from the top-level config into sub-providers.
 _SUB_PROVIDER_NO_INHERIT_KEYS: frozenset[str] = frozenset({"model", "model_name", "name", "role"})
@@ -258,25 +267,53 @@ def is_different_provider(a: Any, b: Any) -> bool:
     return provider_identity(a) != provider_identity(b)
 
 
+def resolve_role_provider(
+    role: str = "sub_agent",
+    main_provider: Any = None,
+) -> dict[str, Any] | None:
+    """Resolve the provider for *role*, following role fallbacks to the main provider.
+
+    Lookup order:
+      1. The first sub-provider matching *role*.
+      2. Sub-providers for any fallback roles in ``_ROLE_PROVIDER_FALLBACKS``
+         (``researcher`` falls back to ``sub_agent`` when not configured).
+      3. ``main_provider`` when provided, otherwise ``base._default_provider``.
+
+    Returns ``None`` when no sub-provider matches and no main provider dict is
+    available.
+    """
+    for candidate in (role, *_ROLE_PROVIDER_FALLBACKS.get(role, ())):
+        sub_provider = base.get_default_sub_provider(candidate)
+        if isinstance(sub_provider, dict):
+            return sub_provider
+    main = main_provider if main_provider is not None else base._default_provider
+    return main if isinstance(main, dict) else None
+
+
 def sub_provider_differs(role: str = "sub_agent", main_provider: Any = None) -> bool:
-    """True when the sub-provider for *role* runs a different LLM than the main agent.
+    """True when the provider resolved for *role* runs a different LLM than the main agent.
+
+    Role fallbacks apply (``researcher`` -> ``sub_agent`` -> main provider), so
+    a research child inheriting a cheaper ``sub_agent`` provider is still
+    reported as running on a different model.
 
     Args:
-        role: Sub-provider role to look up (default: the sub-agent role).
+        role: Sub-provider role to resolve (default: the sub-agent role).
         main_provider: The main agent's provider entry; defaults to the
             process-wide one (``base._default_provider``).
 
     Returns:
-        ``False`` when the role has no sub-provider or when either side is
-        unknown -- "no comparison possible" is not evidence of a weaker model.
+        ``False`` when no sub-provider matched (the role resolves to the main
+        provider itself) or when either side is unknown -- "no comparison
+        possible" is not evidence of a weaker model.
     """
-    sub_provider = base.get_default_sub_provider(role)
-    if not isinstance(sub_provider, dict):
-        return False
     main = main_provider if main_provider is not None else base._default_provider
     if not isinstance(main, dict):
         return False
-    return is_different_provider(sub_provider, main)
+    resolved = resolve_role_provider(role, main)
+    if not isinstance(resolved, dict):
+        return False
+    return is_different_provider(resolved, main)
 
 
 def get_backup_providers() -> list[dict[str, Any]]:

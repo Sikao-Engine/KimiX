@@ -31,7 +31,7 @@ Add an entry with `"role": "researcher"` to the main provider's `sub_providers` 
 
 Relative linked files are resolved from the directory containing the main config, then from its parent directories. An absolute path is also accepted. See [`research.json`](research.json) for a complete inline example.
 
-If no `researcher` sub-provider is configured, the tool uses the parent session's provider. Configuring the role explicitly allows research to use a cheaper or faster model without changing the main, sub-agent, or planner providers.
+If no `researcher` sub-provider is configured, the tool falls back to the `sub_agent` sub-provider; if neither is configured, it uses the parent session's provider (or the main default provider). Configuring the role explicitly allows research to use a cheaper or faster model without changing the main, sub-agent, or planner providers.
 
 ## Call the tool
 

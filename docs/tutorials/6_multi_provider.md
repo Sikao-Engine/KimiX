@@ -56,7 +56,7 @@ Kimix 现在支持将不同 Agent 角色路由到不同的 LLM Provider。你不
 |------|--------|
 | `sub_agent` | `Agent` 工具、超长输出总结 |
 | `planner` | `/plan` 命令 (`prompt_plan_async`) |
-| `researcher` | `research` 工具的只读子代理 |
+| `researcher` | `research` 工具的只读子代理（未配置时依次回退到 `sub_agent`、主 Provider） |
 | `backup` | 主 Provider 重试耗尽后，`_run_single_prompt` 中的自动故障转移 |
 
 如果省略 `role`，默认值为 `sub_agent`。
@@ -189,8 +189,9 @@ workspace/
 
 1. 启动时，`kimix` 从配置文件加载主 Provider。
 2. 它取出 `sub_provider` 和 `sub_providers`，进行规范化，然后通过 `set_default_sub_providers()` 保存列表。
-3. 当某个组件需要辅助 Provider 时，调用 `get_default_sub_provider("<role>")`。
+3. 当某个组件需要辅助 Provider 时，调用 `get_default_sub_provider("<role>")`（带角色回退的组件调用 `resolve_role_provider("<role>")`）。
    - 如果找到匹配角色，则使用该 Provider。
+   - 对于 `researcher`，未配置匹配角色时先回退到 `sub_agent` 子 Provider。
    - 否则回退到主 Provider。
 
 ---

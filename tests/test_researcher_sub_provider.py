@@ -131,3 +131,76 @@ class TestResearcherNormalization:
         assert captured, "set_default_sub_providers was not called"
         roles = [p.get("role", "sub_agent") for p in captured[0]]
         assert roles == ["researcher"]
+
+
+class TestResolveRoleProvider:
+    def test_researcher_wins_over_sub_agent(self, monkeypatch) -> None:
+        main = _provider("main-model")
+        sub = _provider("sub-model", role="sub_agent")
+        researcher = _provider("research-model", role="researcher")
+        monkeypatch.setattr(base, "_default_provider", main)
+        monkeypatch.setattr(base, "_default_sub_providers", [sub, researcher])
+
+        assert config_mod.resolve_role_provider("researcher") is researcher
+
+    def test_researcher_falls_back_to_sub_agent(self, monkeypatch) -> None:
+        main = _provider("main-model")
+        sub = _provider("sub-model", role="sub_agent")
+        monkeypatch.setattr(base, "_default_provider", main)
+        monkeypatch.setattr(base, "_default_sub_providers", [sub])
+
+        assert config_mod.resolve_role_provider("researcher") is sub
+        # Other roles without a fallback rule still go straight to main.
+        assert config_mod.resolve_role_provider("planner") is main
+
+    def test_researcher_falls_back_to_main_default_provider(self, monkeypatch) -> None:
+        main = _provider("main-model")
+        monkeypatch.setattr(base, "_default_provider", main)
+        monkeypatch.setattr(base, "_default_sub_providers", [])
+
+        assert config_mod.resolve_role_provider("researcher") is main
+
+    def test_researcher_falls_back_to_explicit_main_provider(self, monkeypatch) -> None:
+        session_provider = _provider("session-model")
+        monkeypatch.setattr(base, "_default_provider", _provider("global-model"))
+        monkeypatch.setattr(base, "_default_sub_providers", [])
+
+        assert config_mod.resolve_role_provider("researcher", session_provider) is session_provider
+
+    def test_researcher_fallback_skips_non_dict_sub_provider(self, monkeypatch) -> None:
+        main = _provider("main-model")
+        sub = _provider("sub-model", role="sub_agent")
+        monkeypatch.setattr(base, "_default_provider", main)
+        monkeypatch.setattr(base, "_default_sub_providers", [sub])
+        monkeypatch.setattr(
+            base,
+            "get_default_sub_provider",
+            lambda role: "broken" if role == "researcher" else sub,
+        )
+
+        assert config_mod.resolve_role_provider("researcher") is sub
+
+    def test_returns_none_when_nothing_configured(self, monkeypatch) -> None:
+        monkeypatch.setattr(base, "_default_provider", None)
+        monkeypatch.setattr(base, "_default_sub_providers", [])
+
+        assert config_mod.resolve_role_provider("researcher") is None
+
+
+class TestResearcherFallbackWeakerDetection:
+    def test_sub_agent_fallback_marks_researcher_as_different(self, monkeypatch) -> None:
+        main = _provider("main-model")
+        sub = _provider("cheap-sub-model", role="sub_agent")
+        monkeypatch.setattr(base, "_default_provider", main)
+        monkeypatch.setattr(base, "_default_sub_providers", [sub])
+
+        assert config_mod.sub_provider_differs("researcher") is True
+        assert config_mod.sub_provider_differs("researcher", main) is True
+
+    def test_main_fallback_is_not_marked_different(self, monkeypatch) -> None:
+        main = _provider("main-model")
+        monkeypatch.setattr(base, "_default_provider", main)
+        monkeypatch.setattr(base, "_default_sub_providers", [])
+
+        assert config_mod.sub_provider_differs("researcher") is False
+        assert config_mod.sub_provider_differs("researcher", dict(main)) is False
