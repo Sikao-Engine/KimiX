@@ -137,6 +137,9 @@ kimix --config=<path>
 | `--manually-cot` | Enable manual CoT (may use multiple sessions) |
 | `-s`, `--skill-dir` | Custom skill directory (repeatable) |
 | `--config` | JSON config path. Searches: cwd parents, package parents, `PATH` |
+| `--sub_agent` | JSON config path for the `sub_agent` sub-provider (same lookup as `--config`; overrides the `sub_agent` entry in `--config`, inherits missing provider fields from the main config) |
+| `--planner` | JSON config path for the `planner` sub-provider (same lookup and inheritance rules as `--sub_agent`) |
+| `--researcher` | JSON config path for the `researcher` sub-provider (same lookup and inheritance rules as `--sub_agent`) |
 | `--connect[=PID]` | Forward stdin to another running Kimix CLI instead of starting a new agent |
 
 > **Auto-loading skill directories**: On startup, Kimix also reads `.kimix/skill.json` in the current directory. If it contains a `skill_dir` field (string or array of strings) and the directories exist, they are automatically appended to the default skill search paths.

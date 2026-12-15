@@ -176,6 +176,10 @@ def run_gui(args: Any) -> None:
     if config:
         be_cmd.append(f'--config={config}')
         print(config)
+    for role_flag in ("sub_agent", "planner", "researcher"):
+        role_config = getattr(args, role_flag, None)
+        if role_config:
+            be_cmd.append(f'--{role_flag}={role_config}')
     print_info(f"[gui] Starting backend: {' '.join(be_cmd)}")
     be_proc = subprocess.Popen(
         be_cmd,

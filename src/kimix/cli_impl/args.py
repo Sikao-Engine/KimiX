@@ -44,6 +44,39 @@ def _load_project_mcp_config() -> dict[str, Any]:
 
 
 
+# Role-specific sub-provider CLI flags (``--sub_agent=yy.json`` etc.).
+# Like ``--config``, these are extracted from leftover args rather than
+# registered on ``argparse``, so they work both before ``--flag=<value>`` and
+# after any subcommand without altering the golden ``--help`` output.
+_ROLE_CONFIG_FLAGS: dict[str, str] = {
+    "--sub_agent": "sub_agent",
+    "--sub-agent": "sub_agent",
+    "--planner": "planner",
+    "--researcher": "researcher",
+}
+
+
+def _extract_role_configs_from_remaining(args: argparse.Namespace, remaining: list[str]) -> None:
+    """Extract ``--sub_agent`` / ``--planner`` / ``--researcher`` from leftover args.
+
+    Supports both ``--flag=<value>`` and ``--flag <value>`` (same forms as
+    ``--config``). The last occurrence wins.
+    """
+    for dest in _ROLE_CONFIG_FLAGS.values():
+        if getattr(args, dest, None) is None:
+            setattr(args, dest, None)
+
+    for i, token in enumerate(remaining):
+        flag, eq, value = token.partition("=")
+        dest = _ROLE_CONFIG_FLAGS.get(flag)
+        if dest is None:
+            continue
+        if eq:
+            setattr(args, dest, value)
+        elif i + 1 < len(remaining):
+            setattr(args, dest, remaining[i + 1])
+
+
 def _extract_config_from_remaining(args: argparse.Namespace, remaining: list[str]) -> None:
     """Extract the config path from remaining (unparsed) args.
 
@@ -53,6 +86,8 @@ def _extract_config_from_remaining(args: argparse.Namespace, remaining: list[str
         ``--*.json`` token is treated as a config file path, e.g.
         ``kimix --qwen_flash.json``)
     """
+    _extract_role_configs_from_remaining(args, remaining)
+
     for i, token in enumerate(remaining):
         if token.startswith("--config="):
             args.config = token.split("=", 1)[1]
@@ -65,6 +100,8 @@ def _extract_config_from_remaining(args: argparse.Namespace, remaining: list[str
     # options are not silently misinterpreted.
     for token in remaining:
         if token.startswith("--") and token.lower().endswith(".json"):
+            if token.partition("=")[0] in _ROLE_CONFIG_FLAGS:
+                continue
             candidate = Path(token[2:])
             if not candidate.is_absolute():
                 candidate = Path.cwd() / candidate
@@ -126,6 +163,9 @@ def _maybe_run_default_config_init(args: argparse.Namespace) -> None:
             manually_cot=args.manually_cot,
             colorful_print=not args.no_color,
             clean=args.clean,
+            sub_agent=getattr(args, "sub_agent", None),
+            planner=getattr(args, "planner", None),
+            researcher=getattr(args, "researcher", None),
         )
 
 
@@ -259,8 +299,8 @@ def set_arg() -> tuple[str | None, argparse.Namespace]:
     if getattr(args, "profile_startup", False):
         startup_profile.enable()
 
-    # Extract --config from remaining args if not already set
-    # (handles the case where --config appears after the subcommand)
+    # Extract --config and role sub-provider flags from remaining args if not
+    # already set (handles the case where they appear after the subcommand)
     if getattr(args, "config", None) is None:
         _extract_config_from_remaining(args, remaining)
 
@@ -280,6 +320,9 @@ def set_arg() -> tuple[str | None, argparse.Namespace]:
             manually_cot=args.manually_cot,
             colorful_print=not args.no_color,
             clean=args.clean,
+            sub_agent=getattr(args, "sub_agent", None),
+            planner=getattr(args, "planner", None),
+            researcher=getattr(args, "researcher", None),
         )
 
     # If no provider config was loaded, run the interactive init flow (or fall

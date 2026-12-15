@@ -212,6 +212,9 @@ Kimix 通过 JSON 配置文件初始化 LLM Provider。若启动时未通过 `--
 | --manually-cot | 开启手动 CoT 模式（可能使用多个会话并消耗额外 token） |
 | -s, --skill-dir | 指定自定义的 skill 目录（可多次使用以指定多个目录） |
 | `--config` | 指定 JSON 格式的配置文件路径。若直接路径不存在，会依次在当前工作目录的各级父目录中递归查找、在 kimix 安装目录的各级父目录中递归查找，最后在系统 `PATH` 中查找同名文件（格式可参考 `docs/*.json` 示例） |
+| `--sub_agent` | 指定 `sub_agent` 子 Provider 的 JSON 配置文件路径（查找规则与 `--config` 相同；覆盖 `--config` 中同角色的 `sub_providers` 配置，缺失字段从主配置继承） |
+| `--planner` | 指定 `planner` 子 Provider 的 JSON 配置文件路径（查找与继承规则同 `--sub_agent`） |
+| `--researcher` | 指定 `researcher` 子 Provider 的 JSON 配置文件路径（查找与继承规则同 `--sub_agent`） |
 | `--connect[=PID]` | 将标准输入转发给另一个正在运行的 Kimix CLI，而不是启动新的 Agent |
 
 **示例：**

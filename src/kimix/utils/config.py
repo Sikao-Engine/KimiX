@@ -25,6 +25,15 @@ _REQUIRED_PROVIDER_KEYS: tuple[str, ...] = ("type", "max_context_size", "model",
 _BACKUP_ROLE: str = "backup"
 SUB_PROVIDER_ROLES: tuple[str, ...] = ("sub_agent", "planner", "researcher", _BACKUP_ROLE)
 
+# Role-specific sub-provider flags accepted on the CLI, e.g.
+# ``kimix --config=main.json --sub_agent=sub.json --planner=plan.json``.
+# Each flag behaves like a ``{"role": <role>, "json": <path>}`` entry in
+# ``sub_providers``, except that the file is looked up with
+# :func:`_resolve_config_file` (the same search order as ``--config``) and the
+# CLI entry has higher priority than any same-role ``sub_provider`` /
+# ``sub_providers`` entry from the main config.
+CLI_SUB_PROVIDER_ROLES: tuple[str, ...] = ("sub_agent", "planner", "researcher")
+
 
 # Priority for picking a sub_provider as the main provider when root lacks 'model'.
 # Earlier values in the tuple have higher priority.
@@ -634,10 +643,72 @@ def _load_and_set_provider(
     _pick_main_from_sub_providers(config_data, sub_provider, sub_providers)
     base.set_default_provider(config_data)
     print_debug(f"Provider model: {config_data.get('model', 'None')}")
+    # Always replace the sub-provider list so a config without sub-providers
+    # never inherits stale entries from a previously loaded config.
+    base.set_default_sub_providers(normalized_providers)
     if normalized_providers:
-        base.set_default_sub_providers(normalized_providers)
         roles = [p.get("role", "sub_agent") for p in normalized_providers]
         print_debug(f"Sub-provider roles loaded: {', '.join(roles)}")
+
+
+# ── CLI role-specific sub-provider overrides ───────────────────────────────
+
+
+def _load_cli_sub_provider(role: str, config_path: str | Path) -> dict[str, Any] | None:
+    """Load one CLI ``--<role>=<path.json>`` override as a sub-provider entry.
+
+    Follows the ``{"role": role, "json": path}`` sub-provider link design: the
+    referenced file contributes only its root-level provider fields (nested
+    ``sub_provider`` / ``sub_providers`` are ignored), its ``role`` is forced to
+    *role*, and missing keys are inherited from the main provider.
+
+    The path itself is resolved with :func:`_resolve_config_file` (the same
+    lookup order as ``--config``). Returns the normalized entry, or ``None``
+    when the file is unreadable or fails sub-provider validation.
+    """
+    from kimix.ui.printing import print_debug, print_error
+
+    resolved = _resolve_config_file(Path(config_path))
+    if resolved is None:
+        print_error(f"Config file not found: {str(config_path)}")
+        sys.exit(1)
+
+    linked = _read_json_file(resolved)
+    if not linked:
+        return None
+
+    print_debug(f"CLI --{role} config resolved: {str(config_path)} -> {str(resolved)}")
+    entry = _linked_config_to_entry(linked, {"role": role}, resolved)
+    _inherit_sub_provider_defaults(base._default_provider or {}, entry, None)
+    normalized = _normalize_sub_providers(entry, None)
+    return normalized[0] if normalized else None
+
+
+def _apply_cli_sub_provider_overrides(
+    overrides: dict[str, str | Path | None],
+) -> None:
+    """Register CLI ``--sub_agent`` / ``--planner`` / ``--researcher`` overrides.
+
+    Priority: CLI flags > ``sub_provider`` / ``sub_providers`` in ``--config``.
+    Each valid override removes every existing entry with the same role (from
+    either ``sub_provider`` or ``sub_providers``) and puts the CLI entry first,
+    leaving all other roles -- including every ``backup`` entry -- untouched.
+    """
+    from kimix.ui.printing import print_debug
+
+    for role in CLI_SUB_PROVIDER_ROLES:
+        config_path = overrides.get(role)
+        if config_path is None or not str(config_path).strip():
+            continue
+        entry = _load_cli_sub_provider(role, config_path)
+        if entry is None:
+            continue
+        remaining = [
+            p for p in base._default_sub_providers
+            if p.get("role", "sub_agent") != role
+        ]
+        base.set_default_sub_providers([entry, *remaining])
+        print_debug(f"Sub-provider role '{role}' set from CLI: {entry.get('model', 'None')}")
 
 
 # ── Public init() ──────────────────────────────────────────────────────────
@@ -653,6 +724,9 @@ def init(
     manually_cot: bool = False,
     colorful_print: bool = True,
     clean: bool = False,
+    sub_agent: str | Path | None = None,
+    planner: str | Path | None = None,
+    researcher: str | Path | None = None,
 ) -> None:
     """Initialize kimix global state. Must be called before ``prompt()`` in non-CLI scripts.
 
@@ -665,6 +739,9 @@ def init(
         manually_cot: Enable manually CoT mode.
         colorful_print: Enable ANSI-colorful output.
         clean: Delete session cache after quit.
+        sub_agent: JSON config path for the ``sub_agent`` role (overrides ``sub_provider``/``sub_providers``).
+        planner: JSON config path for the ``planner`` role (overrides ``sub_provider``/``sub_providers``).
+        researcher: JSON config path for the ``researcher`` role (overrides ``sub_provider``/``sub_providers``).
     """
     # Lazy imports to avoid circular dependencies:
     #   session.py imports _create_config from this module,
@@ -747,6 +824,11 @@ def init(
             config_data = _read_json_file(default_config_path)
             if config_data:
                 _load_and_set_provider(config_data, default_config_path)
+
+    # 6. CLI role-specific sub-provider overrides (--sub_agent / --planner / --researcher)
+    _apply_cli_sub_provider_overrides(
+        {"sub_agent": sub_agent, "planner": planner, "researcher": researcher}
+    )
 
 
 # ── Generic config construction from a provider dict ───────────────────────

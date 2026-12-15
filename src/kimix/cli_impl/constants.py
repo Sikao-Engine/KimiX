@@ -34,6 +34,9 @@ def _build_help_str() -> str:
   --manually-cot - Enable manually CoT mode
   -s, --skill-dir - Specify custom skill directory
   --config - Specify a JSON config file (see config_example.json for example)
+  --sub_agent - Specify a JSON config file for the sub_agent sub-provider
+  --planner - Specify a JSON config file for the planner sub-provider
+  --researcher - Specify a JSON config file for the researcher sub-provider
 
 Available commands:
   {colorful_text('/file:<path>', fg=Color.YELLOW)} - Load a file and execute its content line by line
