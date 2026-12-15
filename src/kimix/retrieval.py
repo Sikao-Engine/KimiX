@@ -114,6 +114,14 @@ class HybridWordCjkTokenizer:
     def tokenize(self, text: str) -> list[str]:
         if not text:
             return []
+        # Native acceleration: kimix_native.search.hybrid_tokenize.
+        if (
+            _native_use_native("SEARCH")
+            and _NATIVE_SEARCH is not None
+            and hasattr(_NATIVE_SEARCH, "hybrid_tokenize")
+        ):
+            return _NATIVE_SEARCH.hybrid_tokenize(
+                text, stem=self.stem, split_camel=self.split_camel)
         prepared = _CAMEL_SPLIT_RE.sub(" ", text) if self.split_camel else text
         norm = self.normalize(prepared)
         tokens: list[str] = []
@@ -2218,6 +2226,13 @@ _PORTER_STEP4: tuple[str, ...] = tuple(
 @functools.lru_cache(maxsize=_SIMILARITY_CACHE_MAXSIZE)
 def porter_stem(word: str) -> str:
     """Porter Stemmer for English words."""
+    # Native acceleration: kimix_native.search.porter_stem.
+    if (
+        _native_use_native("SEARCH")
+        and _NATIVE_SEARCH is not None
+        and hasattr(_NATIVE_SEARCH, "porter_stem")
+    ):
+        return _NATIVE_SEARCH.porter_stem(word)
     word = word.lower()
     if len(word) <= 2:
         return word

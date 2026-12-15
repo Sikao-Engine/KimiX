@@ -10,6 +10,17 @@ from typing import Any
 
 import regex as re
 
+try:  # native acceleration (optional; failure-tolerant for isolated envs)
+    from kimi_cli.native_loader import (
+        get_module as _native_get_module,
+        use_native as _native_use_native,
+    )
+except Exception:  # pragma: no cover
+    _native_get_module = lambda name: None
+    _native_use_native = lambda kernel: False
+
+_NATIVE_SEARCH = _native_get_module("search")
+
 _BM25_K1 = 1.2
 _BM25_B = 0.75
 
@@ -103,6 +114,11 @@ def _cjk_runs(text: str) -> list[str]:
 
 def tokenize(text: str) -> list[str]:
     """Tokenize alphanumeric/code words and contiguous CJK runs into bigrams."""
+    # Native acceleration: kimix_native.search.jsonl_tokenize.
+    if _native_use_native("SEARCH") and _NATIVE_SEARCH is not None:
+        native_tok = getattr(_NATIVE_SEARCH, "jsonl_tokenize", None)
+        if native_tok is not None:
+            return native_tok(text)
     tokens: list[str] = []
     for match in _TOKEN_RUN_RE.finditer(normalize_text(text)):
         run = match.group()
@@ -148,6 +164,11 @@ class InvertedSearchIndex:
         self.add_turn_calls = 0
         self.search_calls = 0
         self.fallback_search_calls = 0
+        self._native = None
+        if _native_use_native("SEARCH") and _NATIVE_SEARCH is not None:
+            native_cls = getattr(_NATIVE_SEARCH, "JsonlSearchIndex", None)
+            if native_cls is not None:
+                self._native = native_cls()
 
     @property
     def turns(self) -> list[dict[str, Any]]:
@@ -178,7 +199,10 @@ class InvertedSearchIndex:
         text = turn["text"]
         if not isinstance(text, str):
             raise TypeError("turn text must be a string")
-        counts = Counter(tokenize(text))
+        tokens = tokenize(text)
+        if self._native is not None and not self._native.add_document(turn_id, tokens):
+            raise ValueError(f"Duplicate active turn ID: {turn_id}")
+        counts = Counter(tokens) if self._native is None else None
         stored = dict(turn)
         self._turns_by_id[turn_id] = stored
         prune_ref = stored.get("prune_ref")
@@ -186,10 +210,11 @@ class InvertedSearchIndex:
             self._turn_id_by_prune_ref[prune_ref] = turn_id
         if self._normalized_texts is not None:
             self._normalized_texts[turn_id] = normalize_text(text)
-        self._doc_lengths[turn_id] = sum(counts.values())
-        self._total_length += self._doc_lengths[turn_id]
-        for token, frequency in counts.items():
-            self._postings.setdefault(token, {})[turn_id] = frequency
+        if self._native is None:
+            self._doc_lengths[turn_id] = sum(counts.values())
+            self._total_length += self._doc_lengths[turn_id]
+            for token, frequency in counts.items():
+                self._postings.setdefault(token, {})[turn_id] = frequency
         self.add_turn_calls += 1
 
     def mark_compacted(self, through_turn_id: int) -> None:
@@ -212,6 +237,16 @@ class InvertedSearchIndex:
         tokens = tokenize(normalized)
         if _needs_literal_fallback(normalized, tokens):
             return self._substring_search(normalized, top_k)
+
+        if _native_use_native("SEARCH") and self._native is not None:
+            unique_tokens = list(dict.fromkeys(tokens))
+            ranked = self._native.search(
+                unique_tokens, top_k, allow_or_fallback, min_match_ratio
+            )
+            return [
+                {**self._turns_by_id[turn_id], "score": score}
+                for turn_id, score in ranked
+            ]
 
         unique_tokens = list(dict.fromkeys(tokens))
         # Step 1: exact AND intersection first for high precision.

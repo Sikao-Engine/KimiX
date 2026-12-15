@@ -35,6 +35,17 @@ from kimi_cli.tools.browser_use.policy import (
     validate_cdp_url,
 )
 
+try:  # native acceleration (optional; failure-tolerant for isolated envs)
+    from kimi_cli.native_loader import (
+        get_module as _native_get_module,
+        use_native as _native_use_native,
+    )
+except Exception:  # pragma: no cover
+    _native_get_module = lambda name: None
+    _native_use_native = lambda kernel: False
+
+_NATIVE_TOOLS = _native_get_module("tools")
+
 WaitUntil = Literal["commit", "domcontentloaded", "load", "networkidle"]
 WaitState = Literal["attached", "detached", "hidden", "visible"]
 _INTERACTIVE_SELECTOR = (
@@ -539,6 +550,21 @@ def render_compact_snapshot(
     network_failures: list[dict[str, Any]] | None = None,
 ) -> str:
     """Render a compact 1-line-per-element browser snapshot with ``e1`` short refs."""
+    # Native acceleration: kimix_native.tools.render_compact_snapshot.
+    if _native_use_native("TOOLS") and _NATIVE_TOOLS is not None:
+        native_render = getattr(_NATIVE_TOOLS, "render_compact_snapshot", None)
+        if native_render is not None:
+            return native_render(
+                elements=elements,
+                url=url,
+                title=title,
+                tab=tab,
+                tab_count=tab_count,
+                element_total=element_total,
+                snapshot_id=snapshot_id,
+                console=console,
+                network_failures=network_failures,
+            )
     shown = len(elements)
     omitted = max(0, element_total - shown)
     omitted_note = f", {omitted} omitted" if omitted > 0 else ""

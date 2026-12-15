@@ -137,6 +137,9 @@ behavior-equivalence tests:
 | GLOB | `kimi_cli/tools/file/glob.py` gitignore parsing / single-source-dir matching | `glob.parse_gitignore` / `glob.is_ignored` | — |
 | DIFF | `kimi_cli/utils/diff.py` `format_unified_diff`/`_build_diff_blocks_sync` | `diff.unified_diff`/`diff_hunks` | — |
 | CODEC | `kimi_cli/wire/server.py` `_frame_jsonrpc` (JSON-RPC framing); `kimi_cli/wire/file.py` `_dump_line` (jsonl record) | `codec.JsonRpcFrameWriter`/`JsonlRecorder` | — |
+| SEARCH (hybrid tokenizer) | `src/kimix/retrieval.py` `HybridWordCjkTokenizer.tokenize` / `porter_stem` | `search.hybrid_tokenize` / `search.porter_stem` / `search.is_cjk_cp` | 120 KB mixed CJK/English **2.0x** |
+| SEARCH (JSONL search) | `kimi_cli/soul/jsonl_search.py` `tokenize` / `InvertedSearchIndex` | `search.jsonl_tokenize` / `search.JsonlSearchIndex` | 1 MB tokenize **3.3x**; 500-turn index **2.5x**; 200 queries **6.1x** |
+| TOOLS (browser snapshot) | `kimi_cli/tools/browser_use/backend.py` `render_compact_snapshot` | `tools.render_compact_snapshot` | 200-element snapshot **2.1x** |
 
 ### TOOLS micro-compression notes
 

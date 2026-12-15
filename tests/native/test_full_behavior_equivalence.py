@@ -466,6 +466,80 @@ BEHAVIOR_CASES: dict[str, list[tuple[str, tuple, dict]]] = {
     ],
 }
 
+# Block A/B/C additions: hybrid tokenizer + Porter stemmer, JSONL search
+# tokenizer/index, browser compact snapshot renderer.
+BEHAVIOR_CASES["search"] += (
+    [
+        ("is_cjk_cp", (cp,), {})
+        for cp in (0, 0x41, 0x1100, 0x3000, 0x3040, 0x4E00, 0x9FFF,
+                   0xAC00, 0x20000, 0x2EBF0, 0x31C0, 0x3200, 0x1F600)
+    ]
+    + [
+        ("porter_stem", (w,), {})
+        for w in ("caresses", "ponies", "relational", "conditional",
+                  "running", "tree", "a", "xy", "dying", "\u00c9COLE", "")
+    ]
+    + [
+        ("hybrid_tokenize", (t,), {})
+        for t in ("", "getUserProfile \u83b7\u53d6\u7528\u6237\u4fe1\u606f "
+                      "mcp__github__list_issues", "XMLHttpRequest",
+                  "get2HTTPResponse", "ABCdef", "Compile my_app 2.0",
+                  "\u65e5\u672c\u8a9e\u306e\u691c\u7d22", "e\u0301 \u00e9",
+                  "\ud800 lone surrogate")
+    ]
+    + [
+        ("hybrid_tokenize", (t,), {"stem": True, "split_camel": True})
+        for t in ("getUserProfile \u83b7\u53d6\u7528\u6237\u4fe1\u606f "
+                  "mcp__github__list_issues",
+                  "XMLHttpRequest", "relational")
+    ]
+    + [
+        ("jsonl_is_cjk_cp", (cp,), {})
+        for cp in (0, 0x41, 0x1100, 0x3000, 0x3040, 0x4E00, 0xAC00,
+                   0xF900, 0x20000, 0x31C0, 0x1F600)
+    ]
+    + [
+        ("jsonl_tokenize", (t,), {})
+        for t in ("", "Compile my_app 2.0", "\u5173\u4e8ePython\u5b89\u88c5",
+                  "\u65e5\u672c\u8a9e\u306e\u691c\u7d22", "a_b-c.d",
+                  "e\u0301 \u2460 \u216b \u00b2 \U00020000\U00020001x",
+                  "\ud800 lone surrogate")
+    ]
+)
+BEHAVIOR_CASES["tools"] += [
+    ("render_compact_snapshot", (), {
+        "elements": [
+            {"element": 1, "tag": "input", "role": "checkbox",
+             "label": "Select user37", "checked": True},
+            {"element": 2, "tag": "a", "role": "link", "label": "user37",
+             "href": "/users/37"},
+            {"element": 3, "tag": "input", "role": "email", "label": "Email",
+             "value": "a@b.com", "required": True},
+            {"element": 4, "tag": "button", "role": "button",
+             "label": "More options", "expanded": False},
+            {"element": 5, "tag": "button", "role": "button",
+             "label": "Submit", "disabled": True},
+        ],
+        "url": "https://example.com/users", "title": "Users", "tab": 1,
+        "tab_count": 2, "element_total": 138, "snapshot_id": "snap123",
+    }),
+    ("render_compact_snapshot", (), {
+        "elements": [], "url": "u", "title": "t", "tab": 1,
+        "tab_count": 1, "element_total": 10, "snapshot_id": "s",
+        "console": [{"text": "a"}], "network_failures": [{"status": 500}],
+    }),
+    ("render_compact_snapshot", (), {
+        "elements": [
+            {"element": "12", "tag": "textarea", "role": "text",
+             "label": " \u4e2d\u6587\u3000x ", "value": "v" * 81,
+             "expanded": True, "selected": True, "readonly": True},
+            {"element": 2, "tag": "p", "role": "text", "label": "\u4e2d" * 121},
+        ],
+        "url": "u", "title": "t", "tab": 2, "tab_count": 3,
+        "element_total": 5, "snapshot_id": "s",
+    }),
+]
+
 # ---------------------------------------------------------------------------
 # stateful scenarios
 # ---------------------------------------------------------------------------
@@ -675,6 +749,31 @@ def _scenario_export_markdown(mod, history, opts):
     return mod.build_export_markdown(history, opts)
 
 
+def _scenario_jsonl_search_index(mod):
+    idx = mod.JsonlSearchIndex()
+    res = []
+    texts = [
+        "python python python",
+        "python with a much longer explanation about packaging",
+        "\u5173\u4e8ePython\u5b89\u88c5\u548c\u914d\u7f6e",
+        "alpha beta",
+        "beta gamma",
+        "alpha gamma",
+    ]
+    for tid, text in enumerate(texts):
+        res.append(idx.add_document(tid, mod.jsonl_tokenize(text)))
+    res.append(idx.add_document(0, ["x"]))
+    res.append(idx.search(mod.jsonl_tokenize("python"), 3))
+    res.append(idx.search(mod.jsonl_tokenize("alpha beta gamma"), 3, True, 0.5))
+    res.append((
+        idx.doc_count(), idx.total_length(), idx.doc_length(0),
+        idx.doc_length(99), idx.has_document(2), idx.has_document(99),
+    ))
+    idx.reset()
+    res.append((idx.doc_count(), idx.total_length()))
+    return res
+
+
 SCENARIOS: dict[str, dict[str, object]] = {
     "stream": {
         "line_processor_default": lambda m: _scenario_line_processor(
@@ -717,6 +816,7 @@ SCENARIOS: dict[str, dict[str, object]] = {
     },
     "search": {
         "symmetric_delete_index": _scenario_symmetric_delete,
+        "jsonl_search_index": _scenario_jsonl_search_index,
     },
     "tools": {
         "export_markdown": lambda m: _scenario_export_markdown(

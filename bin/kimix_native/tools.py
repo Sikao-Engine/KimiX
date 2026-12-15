@@ -2083,3 +2083,121 @@ class _compat_OutputRing:
     def clear(self) -> None:
         self._text = ""
         self._truncated = False
+
+
+# ---------------------------------------------------------------------------
+# Browser compact snapshot renderer
+# (kimi_cli/tools/browser_use/backend.py::render_compact_snapshot)
+# ---------------------------------------------------------------------------
+
+
+def _compat_normalize_compact_role(detail: dict) -> str:
+    tag = str(detail.get("tag") or "").lower()
+    role = str(detail.get("role") or tag or "element").lower()
+    if tag == "a" and role == "a":
+        return "link"
+    if tag == "textarea" or (tag == "input" and role in ("text", "email", "search", "url", "tel", "password", "number")):
+        return "textbox"
+    if tag == "select":
+        return "combobox"
+    return role
+
+
+def _compat_render_compact_snapshot(
+    *,
+    elements: list,
+    url: str,
+    title: str,
+    tab: int,
+    tab_count: int,
+    element_total: int,
+    snapshot_id: str,
+    console=None,
+    network_failures=None,
+) -> str:
+    """Literal mirror of backend.py::render_compact_snapshot."""
+    shown = len(elements)
+    omitted = max(0, element_total - shown)
+    omitted_note = f", {omitted} omitted" if omitted > 0 else ""
+    header = (
+        f"[tab {tab}/{tab_count}] {title} — {url} "
+        f"(showing {shown}/{element_total}{omitted_note}; snapshot_id={snapshot_id})"
+    )
+    lines: list[str] = [header]
+    for item in elements:
+        idx = int(item.get("element", 0))
+        role = _compat_normalize_compact_role(item)
+        label = str(item.get("label") or "").replace("\n", " ").strip()
+        if len(label) > 120:
+            label = label[:117] + "..."
+        attrs: list[str] = []
+        if item.get("checked") is True:
+            attrs.append("checked")
+        elif item.get("checked") is False and role in ("checkbox", "radio", "switch"):
+            attrs.append("unchecked")
+        href = item.get("href")
+        if isinstance(href, str) and href:
+            attrs.append(f"href={href}")
+        val = item.get("value")
+        if isinstance(val, str) and val != "" and role not in ("checkbox", "radio", "button", "submit"):
+            clipped_val = val if len(val) <= 80 else val[:77] + "..."
+            attrs.append(f'value="{clipped_val}"')
+        if "expanded" in item and item["expanded"] is not None:
+            attrs.append(f"expanded={'true' if item['expanded'] else 'false'}")
+        if item.get("selected") is True:
+            attrs.append("selected")
+        if item.get("required") is True:
+            attrs.append("required")
+        if item.get("readonly") is True:
+            attrs.append("readonly")
+        if item.get("disabled") is True:
+            attrs.append("disabled")
+        label_part = f' "{label}"' if label else ""
+        attr_part = f" [{', '.join(attrs)}]" if attrs else ""
+        lines.append(f"e{idx} {role}{label_part}{attr_part}")
+    if console:
+        lines.append(f"[console: {len(console)} recent message(s)]")
+    if network_failures:
+        lines.append(f"[network_failures: {len(network_failures)} recent failure(s)]")
+    return "\n".join(lines)
+
+
+def render_compact_snapshot(
+    *,
+    elements,
+    url,
+    title,
+    tab,
+    tab_count,
+    element_total,
+    snapshot_id,
+    console=None,
+    network_failures=None,
+) -> str:
+    """Compact browser snapshot (native; `_compat` fallback)."""
+    fn = None
+    if use_native("TOOLS") and _native is not None:
+        fn = getattr(_native.tools, "render_compact_snapshot", None)
+    if fn is not None:
+        return str(fn(
+            elements=elements,
+            url=url,
+            title=title,
+            tab=tab,
+            tab_count=tab_count,
+            element_total=element_total,
+            snapshot_id=snapshot_id,
+            console=console,
+            network_failures=network_failures,
+        ))
+    return _compat_render_compact_snapshot(
+        elements=elements,
+        url=url,
+        title=title,
+        tab=tab,
+        tab_count=tab_count,
+        element_total=element_total,
+        snapshot_id=snapshot_id,
+        console=console,
+        network_failures=network_failures,
+    )
