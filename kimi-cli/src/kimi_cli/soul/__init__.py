@@ -7,8 +7,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from kosong.message import Message
-
 from kimi_cli.approval_runtime import (
     ApprovalSource,
     get_current_approval_source_or_none,
@@ -22,12 +20,11 @@ from kimi_cli.utils.logging import logger
 from kimi_cli.wire import Wire
 from kimi_cli.wire.file import WireFile
 from kimi_cli.wire.types import ContentPart, MCPStatusSnapshot, TextPart, WireMessage
-
-if TYPE_CHECKING:
-    from kimi_cli.llm import LLM, ModelCapability
-    from kimi_cli.soul.agent import Runtime
-    from kimi_cli.soul.kimisoul import KimiSoul
-    from kimi_cli.soul.slash import SlashCommandCall, SlashCommandInfo
+from kosong.message import Message
+lazy from kimi_cli.llm import LLM, ModelCapability
+lazy from kimi_cli.soul.agent import Runtime
+lazy from kimi_cli.soul.kimisoul import KimiSoul
+lazy from kimi_cli.soul.slash import SlashCommandCall, SlashCommandInfo
 
 
 class LLMNotSet(Exception):

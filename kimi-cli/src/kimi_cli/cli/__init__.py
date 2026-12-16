@@ -6,8 +6,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 
 import typer
 
-if TYPE_CHECKING:
-    from kimi_cli.session import Session
+lazy from kimi_cli.session import Session
 
 from ._lazy_group import LazySubcommandGroup
 
@@ -21,11 +20,11 @@ LLM friendly version: https://moonshotai.github.io/kimi-cli/llms.txt""",
     help="Kimi, your next CLI agent.",
 )
 
+
 class ExitCode:
     SUCCESS = 0
     FAILURE = 1
     RETRYABLE = 75  # EX_TEMPFAIL from sysexits.h
-
 
 
 def _strip_session_id_suffix(title: str, session_id: str) -> str:
@@ -269,7 +268,6 @@ def kimi(
     del version  # handled in the callback
 
     from kaos.path import KaosPath
-
     from kimi_cli.agentspec import DEFAULT_AGENT_FILE, OKABE_AGENT_FILE
     from kimi_cli.app import KimiCLI, enable_logging
     from kimi_cli.config import Config, load_config_from_string
@@ -589,7 +587,7 @@ def kimi(
 
     try:
         _, exit_code = asyncio.run(_reload_loop(session_id))
-    except (typer.BadParameter, typer.Exit):
+    except typer.BadParameter, typer.Exit:
         # Let Typer/Click format these errors (rich panel + correct exit code).
         raise
     except Exception as exc:
@@ -681,19 +679,25 @@ def login(
 
     login_fn: Callable[[Config], AsyncIterator[OAuthEvent]]
     if provider == "xai" and api_key is not None:
+
         async def _xai_api_key_login(config: Config) -> AsyncIterator[OAuthEvent]:
             async for event in register_xai_api_key(config, api_key):
                 yield event
+
         login_fn = _xai_api_key_login
     elif provider == "kimi":
+
         async def _kimi_login(config: Config) -> AsyncIterator[OAuthEvent]:
             async for event in login_kimi_code(config):
                 yield event
+
         login_fn = _kimi_login
     elif provider == "xai":
+
         async def _xai_oauth_login(config: Config) -> AsyncIterator[OAuthEvent]:
             async for event in login_xai(config):
                 yield event
+
         login_fn = _xai_oauth_login
     else:
         typer.echo(f"Unknown provider: {provider}. Supported: kimi, xai.", err=True)

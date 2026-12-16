@@ -33,7 +33,7 @@ import asyncio
 import contextlib
 import threading
 from collections.abc import Callable, Coroutine
-from typing import Any, TypeVar
+from typing import Any
 
 from kimi_cli.utils.subprocess_cleanup import close_loop_pipe_transports
 
@@ -44,7 +44,6 @@ __all__ = [
     "run_on_event_loop",
 ]
 
-_T = TypeVar("_T")
 
 # How long a Ctrl+C-interrupted task may take to unwind its cancellation
 # cascade (session cancel, transport teardown, ``finally`` cleanup) before
@@ -127,7 +126,7 @@ def get_process_event_loop() -> asyncio.AbstractEventLoop:
     return loop
 
 
-def run_on_event_loop(coro: Coroutine[Any, Any, _T]) -> _T:
+def run_on_event_loop[T](coro: Coroutine[Any, Any, T]) -> T:
     """Run *coro* to completion on this thread's process event loop.
 
     Unlike :func:`asyncio.run` the loop is **not** closed afterwards: the
@@ -165,7 +164,7 @@ def run_on_event_loop(coro: Coroutine[Any, Any, _T]) -> _T:
         raise
 
 
-def _finish_interrupted_task(loop: asyncio.AbstractEventLoop, task: asyncio.Future[_T]) -> None:
+def _finish_interrupted_task[T](loop: asyncio.AbstractEventLoop, task: asyncio.Future[T]) -> None:
     """Unwind the task a KeyboardInterrupt tore out of ``run_until_complete``.
 
     Two cases:
@@ -199,9 +198,9 @@ def _finish_interrupted_task(loop: asyncio.AbstractEventLoop, task: asyncio.Futu
             task.exception()
 
 
-def _run_in_worker_thread(coro: Coroutine[Any, Any, _T]) -> _T:
+def _run_in_worker_thread[T](coro: Coroutine[Any, Any, T]) -> T:
     """Legacy fallback: run *coro* on a private loop in a throw-away thread."""
-    result: list[_T] = []
+    result: list[T] = []
     failure: list[BaseException] = []
 
     def _target() -> None:
@@ -218,12 +217,12 @@ def _run_in_worker_thread(coro: Coroutine[Any, Any, _T]) -> _T:
     return result[0]
 
 
-async def run_in_daemon_thread(
-    func: Callable[..., _T],
+async def run_in_daemon_thread[T](
+    func: Callable[..., T],
     /,
     *args: Any,
     **kwargs: Any,
-) -> _T:
+) -> T:
     """Await the blocking *func* on a private **daemon** thread.
 
     ``asyncio.to_thread`` runs on the loop's default :class:`ThreadPoolExecutor`,
@@ -255,7 +254,7 @@ async def run_in_daemon_thread(
     Raises whatever *func* raised, in the awaiting task.
     """
     loop = asyncio.get_running_loop()
-    future: asyncio.Future[_T] = loop.create_future()
+    future: asyncio.Future[T] = loop.create_future()
 
     def _deliver(setter: Callable[[Any], None], value: Any) -> None:
         # Runs on the loop thread. The awaiting task may have been cancelled

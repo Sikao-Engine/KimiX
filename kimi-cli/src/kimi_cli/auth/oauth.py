@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 
 import orjson
 from pydantic import SecretStr
@@ -37,10 +37,7 @@ from kimi_cli.config import (
 from kimi_cli.constant import VERSION
 from kimi_cli.share import get_share_dir
 from kimi_cli.utils.logging import logger
-
-if TYPE_CHECKING:
-
-    from kimi_cli.soul.agent import Runtime
+lazy from kimi_cli.soul.agent import Runtime
 
 
 def __getattr__(name: str) -> Any:
@@ -416,7 +413,7 @@ def _load_from_file(key: str) -> OAuthToken | None:
         return None
     try:
         payload = orjson.loads(path.read_text(encoding="utf-8"))
-    except (orjson.JSONDecodeError, OSError):
+    except orjson.JSONDecodeError, OSError:
         return None
     if not isinstance(payload, dict):
         return None
@@ -592,7 +589,7 @@ async def refresh_token(refresh_token: str, *, max_retries: int = 3) -> OAuthTok
                 data: dict[str, Any]
                 try:
                     data = await response.json(content_type=None)
-                except (orjson.JSONDecodeError, aiohttp.ContentTypeError):
+                except orjson.JSONDecodeError, aiohttp.ContentTypeError:
                     data = {}
             if status in (401, 403):
                 raise OAuthUnauthorized(
@@ -689,7 +686,7 @@ async def refresh_xai_token(
                 data: dict[str, Any]
                 try:
                     data = await response.json(content_type=None)
-                except (orjson.JSONDecodeError, aiohttp.ContentTypeError):
+                except orjson.JSONDecodeError, aiohttp.ContentTypeError:
                     data = {}
             if status in (401, 403):
                 raise OAuthUnauthorized(
@@ -966,9 +963,7 @@ async def logout_kimi_code(config: Config) -> AsyncIterator[OAuthEvent]:
     return
 
 
-async def login_xai(
-    config: Config, *, open_browser: bool = True
-) -> AsyncIterator[OAuthEvent]:
+async def login_xai(config: Config, *, open_browser: bool = True) -> AsyncIterator[OAuthEvent]:
     """Perform xAI OAuth device-code login and update config for Grok access."""
     if not config.is_from_default_location:
         yield OAuthEvent(

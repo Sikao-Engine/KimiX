@@ -4,10 +4,6 @@ import asyncio
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
-
-from kosong.chat_provider import APIStatusError, ChatProviderError
-from kosong.tooling import ToolError, ToolOk, ToolReturnValue
 
 from kimi_cli.approval_runtime import (
     ApprovalSource,
@@ -33,9 +29,9 @@ from kimi_cli.wire.types import (
     SubagentEvent,
     ToolCallRequest,
 )
-
-if TYPE_CHECKING:
-    from kimi_cli.soul.agent import Runtime
+from kosong.chat_provider import APIStatusError, ChatProviderError
+from kosong.tooling import ToolError, ToolOk, ToolReturnValue
+lazy from kimi_cli.soul.agent import Runtime
 
 SUMMARY_MIN_LENGTH = 200
 SUMMARY_CONTINUATION_ATTEMPTS = 1

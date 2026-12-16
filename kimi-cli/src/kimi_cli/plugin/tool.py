@@ -5,11 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import orjson
-from kosong.tooling import CallableTool, ToolError, ToolOk
-from kosong.tooling.error import ToolRuntimeError
 from loguru import logger
 
 from kimi_cli.plugin import PluginToolSpec
@@ -17,10 +15,10 @@ from kimi_cli.tools.utils import ToolRejectedError
 from kimi_cli.utils.subprocess_cleanup import reap_process
 from kimi_cli.utils.subprocess_env import get_clean_env
 from kimi_cli.wire.types import ToolReturnValue
-
-if TYPE_CHECKING:
-    from kimi_cli.config import Config
-    from kimi_cli.soul.approval import Approval
+from kosong.tooling import CallableTool, ToolError, ToolOk
+from kosong.tooling.error import ToolRuntimeError
+lazy from kimi_cli.config import Config
+lazy from kimi_cli.soul.approval import Approval
 
 
 def _get_host_values(config: Config) -> dict[str, str]:
@@ -85,7 +83,7 @@ class PluginTool(CallableTool):
             if not await self._approval.request(self.name, f"plugin:{self.name}", description):
                 return ToolRejectedError()
 
-        params_json = orjson.dumps(kwargs).decode('utf-8')
+        params_json = orjson.dumps(kwargs).decode("utf-8")
 
         try:
             proc = await asyncio.create_subprocess_exec(

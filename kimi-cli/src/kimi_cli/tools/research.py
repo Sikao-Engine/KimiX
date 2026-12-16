@@ -32,7 +32,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import Any, ClassVar
+lazy import queue
 
 from pydantic import BaseModel, Field
 
@@ -58,9 +59,6 @@ from kimi_cli.tools.subagent import (
     _weaker_provider,
 )
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
-
-if TYPE_CHECKING:
-    import queue
 
 
 def _core_session(session: Any) -> Any:
@@ -109,7 +107,6 @@ def _append_written_files(text: str, written: list[str]) -> str:
         return text + "\n".join(lines)
     except Exception:
         return text
-
 
 
 class ResearchParams(BaseModel):
@@ -233,9 +230,7 @@ class Research(CallableTool2):
 
             with contextlib.suppress(BaseException):
                 await close_session_async(child)
-            raise RuntimeError(
-                "research child session could not be confined to cache-only writes"
-            )
+            raise RuntimeError("research child session could not be confined to cache-only writes")
         _register_child_session(_cli_session_id(self._session), child_id)
         return child, child_id, written
 

@@ -7,14 +7,15 @@ import logging
 import threading
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from kaos.path import KaosPath
 from kimi_cli.app import KimiCLI
 from kimi_cli.config import Config
 from kimi_cli.llm import LLM
 from kimi_cli.safety_check import sanitize_for_tokenizer
-from kimi_cli.session import KIMIX_CACHE_DIR_NAME, Session as CliSession
+from kimi_cli.session import KIMIX_CACHE_DIR_NAME
+from kimi_cli.session import Session as CliSession
 from kimi_cli.soul import SessionRestartRequired, StatusSnapshot
 from kimi_cli.soul.error_log import (
     PHASE_NON_RESTARTABLE,
@@ -97,9 +98,9 @@ def _record_restart_error(
         logger.exception("Failed to record session restart error snapshot")
         return None
 
-if TYPE_CHECKING:
-    from kimi_agent_sdk import MCPConfig
-    from kimi_agent_sdk._server_process import ServerProcess
+
+lazy from kimi_agent_sdk import MCPConfig
+lazy from kimi_agent_sdk._server_process import ServerProcess
 
 
 class ExportFormat(enum.Enum):
@@ -460,9 +461,7 @@ class Session:
         sessions_dir = _sdk_sessions_dir(work_dir)
         cli_session = await CliSession.find(work_dir, session_id, _sessions_dir=sessions_dir)
         if cli_session is None:
-            cli_session = await CliSession.create(
-                work_dir, session_id, _sessions_dir=sessions_dir
-            )
+            cli_session = await CliSession.create(work_dir, session_id, _sessions_dir=sessions_dir)
 
         # Preserve provider_dict/chat_provider overrides from the old session
         # (mirrors the logic in :meth:`rename`).
@@ -1043,8 +1042,8 @@ class Session:
 
         # Read max_restarts from LoopControl config if available
         loop_control = getattr(
-            getattr(getattr(self._cli, 'soul', None), '_loop_control', None),
-            'max_session_restarts',
+            getattr(getattr(self._cli, "soul", None), "_loop_control", None),
+            "max_session_restarts",
             None,
         )
         if loop_control is not None:
@@ -1167,14 +1166,14 @@ class Session:
     async def _delete_session_dir(self) -> None:
         """Best-effort removal of this session's directory.
 
-        ``CliSession.delete`` removes the tree with a single
-        ``shutil.rmtree(..., ignore_errors=True)``, which reports nothing when a
-        file inside is still held and silently leaves a half-deleted directory
-behind — on Windows that is exactly what an anti-virus scan or a tool that
-has not released a JSONL file does.
-Verify the result and fall back to the synchronous deleter, which closes
-retained JSONL handles and retries for a couple of seconds.  Never raises:
-callers are teardown paths.
+                ``CliSession.delete`` removes the tree with a single
+                ``shutil.rmtree(..., ignore_errors=True)``, which reports nothing when a
+                file inside is still held and silently leaves a half-deleted directory
+        behind — on Windows that is exactly what an anti-virus scan or a tool that
+        has not released a JSONL file does.
+        Verify the result and fall back to the synchronous deleter, which closes
+        retained JSONL handles and retries for a couple of seconds.  Never raises:
+        callers are teardown paths.
         """
         cli = getattr(self, "_cli", None)
         cli_session = getattr(cli, "session", None)
@@ -1295,11 +1294,11 @@ callers are teardown paths.
 def _build_shutdown_cleanup(session: Session) -> Any:
     """Build the process-shutdown callback for an anonymous session.
 
-    The closure intentionally keeps a strong reference to the session so the
-soul's JSONL storage stays alive (and can be closed synchronously)
-until the process-shutdown callback runs.
-    once the session has been renamed to a named session, and ``delete_sync``
-    tolerates a missing directory, so it is safe after a normal ``close()``.
+        The closure intentionally keeps a strong reference to the session so the
+    soul's JSONL storage stays alive (and can be closed synchronously)
+    until the process-shutdown callback runs.
+        once the session has been renamed to a named session, and ``delete_sync``
+        tolerates a missing directory, so it is safe after a normal ``close()``.
     """
 
     def _cleanup() -> None:

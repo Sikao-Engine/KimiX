@@ -7,27 +7,15 @@ code.
 
 from __future__ import annotations
 
-import asyncio
-import functools
 import io
 import os
-import regex as re
-import subprocess
 import sys
 import threading
-import time
 from collections import OrderedDict
-from dataclasses import dataclass
-from enum import Enum
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import Any, Callable
 
 import orjson
-from kosong.tooling import (
-    TOOL_NAME_REDIRECTS,
-    normalize_tool_name,
-    resolve_tool_name,
-)
+import regex as re
 from kimi_cli.wire.types import (
     ApprovalRequest,
     BackgroundTaskDisplayBlock,
@@ -47,24 +35,26 @@ from kimi_cli.wire.types import (
     ToolResult,
     UnknownDisplayBlock,
 )
+from kosong.tooling import (
+    TOOL_NAME_REDIRECTS,
+    normalize_tool_name,
+    resolve_tool_name,
+)
 
 from kimix.ui.printing import (
-    Color,
-    Color256,
+    _PRINT_LOCK,
     GRAY,
     GRAY_LIGHT,
+    Color,
+    Color256,
     MessageType,
-    PrintStream,
     StreamPrintState,
-    _PRINT_LOCK,
     _quiet,
     _stream,
     colorful_text,
-    print,
 )
+lazy from kimi_agent_sdk import Session
 
-if TYPE_CHECKING:
-    from kimi_agent_sdk import Session
 
 class _TextBufferTLS(threading.local):
     """Per-thread ``format_output`` text buffer.
@@ -146,7 +136,7 @@ def context_usage_known(session: Any) -> bool:
     try:
         tokens = int(getattr(status, "context_tokens", 0) or 0)
         usage = float(getattr(status, "context_usage", 0.0) or 0.0)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return False
     return tokens > 0 and usage >= 0.0
 
@@ -205,11 +195,11 @@ def print_transition_usage(session: Session | None, message_type: MessageType | 
         and message_type not in _INLINE_BLOCK_TYPES
         and context_usage_known(session)
     ):
-        split_str = '=' * 20
+        split_str = "=" * 20
         usage = percentage_and_token(session)
         left = f"{split_str} Context usage: {usage} "
         target_width = 80
-        right_split = '=' * max(target_width - len(left), 1)
+        right_split = "=" * max(target_width - len(left), 1)
         _stream.colorful_print_word(
             f"{left}{right_split}\n",
             fg=GRAY,
@@ -271,8 +261,7 @@ def _format_display_blocks(display: list[Any]) -> str | None:
             if block.text:
                 parts.append(colorful_text(block.text, fg=Color.BRIGHT_BLACK))
         elif isinstance(block, DiffDisplayBlock):
-            parts.append(colorful_text(
-                f"Diff: {block.path}", fg=Color.BRIGHT_YELLOW))
+            parts.append(colorful_text(f"Diff: {block.path}", fg=Color.BRIGHT_YELLOW))
             for line in block.old_text.splitlines():
                 parts.append(colorful_text(f"- {line}", fg=Color.BRIGHT_RED))
             for line in block.new_text.splitlines():
@@ -281,21 +270,19 @@ def _format_display_blocks(display: list[Any]) -> str | None:
             for item in block.items:
                 status = item.status.replace("_", " ").lower()
                 if status == "done":
-                    parts.append(colorful_text(
-                        f"- ~~{item.title}~~", fg=Color.BRIGHT_BLACK))
+                    parts.append(colorful_text(f"- ~~{item.title}~~", fg=Color.BRIGHT_BLACK))
                 elif status == "in progress":
-                    parts.append(colorful_text(
-                        f"- {item.title} \u2190", fg=Color.BRIGHT_YELLOW))
+                    parts.append(colorful_text(f"- {item.title} \u2190", fg=Color.BRIGHT_YELLOW))
                 else:
-                    parts.append(colorful_text(
-                        f"- {item.title}", fg=GRAY_LIGHT))
+                    parts.append(colorful_text(f"- {item.title}", fg=GRAY_LIGHT))
         elif isinstance(block, ShellDisplayBlock):
             # Command output is shown via the success/failure message
             pass
         elif isinstance(block, BackgroundTaskDisplayBlock):
             parts.append(
                 colorful_text(
-                    f"[{block.status}] {block.task_id}: {block.description}", fg=Color.BRIGHT_BLACK)
+                    f"[{block.status}] {block.task_id}: {block.description}", fg=Color.BRIGHT_BLACK
+                )
             )
         elif isinstance(block, UnknownDisplayBlock):
             parts.append(colorful_text(str(block.data), fg=Color.BRIGHT_BLACK))
@@ -339,9 +326,7 @@ _TOOL_CALL_PART_MIN_EMIT_BYTES = 4096
 _ORPHAN_TOOL_CALL_STREAMS: "_ToolCallStreams | None" = None
 
 
-def _tool_call_streams(
-    session: Session, *, create: bool = False
-) -> "_ToolCallStreams | None":
+def _tool_call_streams(session: Session, *, create: bool = False) -> "_ToolCallStreams | None":
     """Return the session's tool-call printing registry (optionally create it).
 
     The registry lives in ``session._tmp_data`` so it is cleared together with
@@ -406,8 +391,8 @@ _ARG_KEY_ALIASES: dict[str, str] = {
     "old_string": "old",
     "new_string": "new",
     "text": "content",
-      "source_code": "code",
-      "task": "prompt",
+    "source_code": "code",
+    "task": "prompt",
     "file_path": "path",
     "cmd": "command",
     "session": "session_id",
@@ -497,23 +482,27 @@ def _resolve_display_tool_name(name: str, session: Session) -> str:
     candidates = _session_tool_names(session)
     if not candidates:
         return _TOOL_NAME_REDIRECTS_NORM.get(normalize_tool_name(name), name)
-    resolution = resolve_tool_name(
-        name, candidates, redirects=_TOOL_NAME_REDIRECTS_NORM
-    )
+    resolution = resolve_tool_name(name, candidates, redirects=_TOOL_NAME_REDIRECTS_NORM)
     return resolution.name if resolution.name is not None else name
+
 
 # Tool-call argument keys whose (potentially very long) string values are
 # printed decoded, token by token, as they stream in from the LLM.
 # Aliases (e.g. old_string, new_string, text, source_code, task) are
 # canonicalized via _canonical_key() before lookup.
-_STREAM_ARG_KEYS = frozenset({
-    "content",       # WriteFile / write_plan
-    "code",          # Python
-    "prompt",        # Agent
-    "old", "new",    # EditFile / edit_plan edit items
-    "question", "context", "instruction",
-    "command",       # Run / Powershell / Bash
-})
+_STREAM_ARG_KEYS = frozenset(
+    {
+        "content",  # WriteFile / write_plan
+        "code",  # Python
+        "prompt",  # Agent
+        "old",
+        "new",  # EditFile / edit_plan edit items
+        "question",
+        "context",
+        "instruction",
+        "command",  # Run / Powershell / Bash
+    }
+)
 
 # Streamed argument keys (a subset of :data:`_STREAM_ARG_KEYS`) whose values
 # are printed *inline* after the tool header (space separator, no "key:\n"
@@ -525,9 +514,11 @@ _STREAM_ARG_KEYS = frozenset({
 #
 # All other (short) argument values are printed inline as `` key:value``
 # on the header line — see ``_ToolCallStreamPrinter._emit_compact``.
-_INLINE_ARG_KEYS = frozenset({
-    "command",       # Run / Powershell / Bash (alias "cmd" also covered)
-})
+_INLINE_ARG_KEYS = frozenset(
+    {
+        "command",  # Run / Powershell / Bash (alias "cmd" also covered)
+    }
+)
 
 # Foreground color for the "⚡ ToolName" header printed when a tool call
 # starts. All tool names use the same BRIGHT_MAGENTA color.
@@ -568,7 +559,7 @@ def format_tool_args(args: str | None) -> str | None:
         return ""
     try:
         parsed = orjson.loads(args)
-    except (orjson.JSONDecodeError, TypeError):
+    except orjson.JSONDecodeError, TypeError:
         return None
     if not isinstance(parsed, dict):
         return orjson.dumps(parsed).decode("utf-8")
@@ -617,8 +608,14 @@ class _ToolCallStreamPrinter:
     _DONE = 7
 
     _SIMPLE_ESCAPES = {
-        "n": "\n", "t": "\t", "r": "\r", '"': '"',
-        "\\": "\\", "/": "/", "b": "\b", "f": "\f",
+        "n": "\n",
+        "t": "\t",
+        "r": "\r",
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+        "b": "\b",
+        "f": "\f",
     }
 
     # Flush streamed output to the terminal at least every this many bytes.
@@ -682,8 +679,7 @@ class _ToolCallStreamPrinter:
         """
         sink = self._sink
         if sink is None:
-            _stream.colorful_print_word(
-                text, fg=fg, require_new_line=False, flush=flush)
+            _stream.colorful_print_word(text, fg=fg, require_new_line=False, flush=flush)
         else:
             sink.write(text, fg=fg, flush=flush)
 
@@ -769,7 +765,7 @@ class _ToolCallStreamPrinter:
                 return
         try:
             orjson.loads("".join(self._json_parts))
-        except (orjson.JSONDecodeError, TypeError, ValueError):
+        except orjson.JSONDecodeError, TypeError, ValueError:
             return
         self.finish()
 
@@ -800,7 +796,7 @@ class _ToolCallStreamPrinter:
             if state == self._IN_STRING or state == self._IN_KEY:
                 # Bulk-consume up to the next quote or escape introducer.
                 q = fragment.find('"', i)
-                b = fragment.find('\\', i)
+                b = fragment.find("\\", i)
                 if q == -1:
                     j = b if b != -1 else n
                 elif b == -1:
@@ -818,7 +814,7 @@ class _ToolCallStreamPrinter:
                     self._value_chars.append(fragment[i:j])
                     i = j
                     continue
-            elif fragment[i] in ' \t\r\n':
+            elif fragment[i] in " \t\r\n":
                 # Insignificant whitespace outside strings / bare values is
                 # ignored by every remaining state; skip without dispatch.
                 i += 1
@@ -837,10 +833,10 @@ class _ToolCallStreamPrinter:
             if ch == '"':
                 self._key_chars = []
                 self._state = self._IN_KEY
-            elif ch == '}':
+            elif ch == "}":
                 self._close_container()
         elif state == self._IN_KEY:
-            if ch == '\\':
+            if ch == "\\":
                 self._in_escape = True
                 self._escape_buf = "\\"
             elif ch == '"':
@@ -849,23 +845,23 @@ class _ToolCallStreamPrinter:
             else:
                 self._key_chars.append(ch)
         elif state == self._EXPECT_COLON:
-            if ch == ':':
+            if ch == ":":
                 self._state = self._EXPECT_VALUE
         elif state == self._EXPECT_VALUE:
             if ch == '"':
                 self._begin_string_value()
-            elif ch == '{':
-                self._stack.append('{')
+            elif ch == "{":
+                self._stack.append("{")
                 self._state = self._EXPECT_KEY
-            elif ch == '[':
-                self._stack.append('[')
-            elif ch == ']' or ch == '}':
+            elif ch == "[":
+                self._stack.append("[")
+            elif ch == "]" or ch == "}":
                 self._close_container()
-            elif ch not in ' \t\r\n':
+            elif ch not in " \t\r\n":
                 self._value_chars = [ch]
                 self._state = self._IN_BARE
         elif state == self._IN_STRING:
-            if ch == '\\':
+            if ch == "\\":
                 self._in_escape = True
                 self._escape_buf = "\\"
             elif ch == '"':
@@ -873,26 +869,26 @@ class _ToolCallStreamPrinter:
             else:
                 self._append_value_char(ch)
         elif state == self._IN_BARE:
-            if ch == ',':
+            if ch == ",":
                 self._end_bare_value()
                 self._after_comma()
-            elif ch == '}' or ch == ']':
+            elif ch == "}" or ch == "]":
                 self._end_bare_value()
                 self._close_container()
-            elif ch in ' \t\r\n':
+            elif ch in " \t\r\n":
                 self._end_bare_value()
             else:
                 self._value_chars.append(ch)
         elif state == self._AFTER_VALUE:
-            if ch == ',':
+            if ch == ",":
                 self._after_comma()
-            elif ch == '}' or ch == ']':
+            elif ch == "}" or ch == "]":
                 self._close_container()
 
     def _feed_escape_char(self, ch: str) -> None:
         self._escape_buf += ch
         buf = self._escape_buf
-        if len(buf) == 2 and buf[1] != 'u':
+        if len(buf) == 2 and buf[1] != "u":
             decoded = self._SIMPLE_ESCAPES.get(ch)
             self._reset_escape()
             if decoded is None:
@@ -944,8 +940,7 @@ class _ToolCallStreamPrinter:
         if hi is not None:
             self._pending_high_surrogate = None
             if 0xDC00 <= cp <= 0xDFFF:
-                self._append_value_char(
-                    chr(0x10000 + ((hi - 0xD800) << 10) + (cp - 0xDC00)))
+                self._append_value_char(chr(0x10000 + ((hi - 0xD800) << 10) + (cp - 0xDC00)))
                 return
             self._append_value_char("\ufffd")
         if 0xD800 <= cp <= 0xDBFF:
@@ -974,9 +969,7 @@ class _ToolCallStreamPrinter:
                 # Inline: print a space, no label — value follows on same line.
                 self._write(" ", fg=GRAY, flush=True)
             else:
-                self._write(
-                    f"{self._separator()}{self._current_key}:\n",
-                    fg=GRAY, flush=True)
+                self._write(f"{self._separator()}{self._current_key}:\n", fg=GRAY, flush=True)
 
     def _end_string_value(self) -> None:
         if self._string_streamed:
@@ -1010,8 +1003,7 @@ class _ToolCallStreamPrinter:
         if len(text) > _COMPACT_VALUE_MAX_LEN:
             text = text[:_COMPACT_VALUE_MAX_LEN] + "..."
         canonical_key = _canonical_key(self._current_key) if self._current_key else ""
-        segment = f" {canonical_key}:{text}" if canonical_key \
-            else f" {text}"
+        segment = f" {canonical_key}:{text}" if canonical_key else f" {text}"
         self._write(segment, fg=Color.BRIGHT_MAGENTA, flush=True)
 
     def _separator(self) -> str:
@@ -1037,7 +1029,7 @@ class _ToolCallStreamPrinter:
         self._write(chunk, fg=self._stream_color, flush=flush)
 
     def _after_comma(self) -> None:
-        if self._stack and self._stack[-1] == '{':
+        if self._stack and self._stack[-1] == "{":
             self._state = self._EXPECT_KEY
         elif self._stack:
             self._state = self._EXPECT_VALUE
@@ -1086,8 +1078,7 @@ class _ToolCallRecord:
         self.raw_name = tool_call.function.name
         self.display_name = display_name
         self.seq = seq
-        self.printer = _ToolCallStreamPrinter(
-            display_name, streams.session, sink=self)
+        self.printer = _ToolCallStreamPrinter(display_name, streams.session, sink=self)
         self.ever_printed = False
         self.printer_finished = False
         # Output that arrived while another call owned the terminal line:
@@ -1224,7 +1215,9 @@ class _ToolCallStreams:
             return [r for r in self._by_arrival() if r.pending_snapshot]
 
     # -------------------------------------------------------------- writing
-    def write(self, record: _ToolCallRecord, text: str, fg: Any = None, flush: bool = False) -> None:
+    def write(
+        self, record: _ToolCallRecord, text: str, fg: Any = None, flush: bool = False
+    ) -> None:
         """Print *text* on *record*'s line, buffering it when the line is taken."""
         with _PRINT_LOCK:
             if self._owner != record.tool_call_id:
@@ -1239,8 +1232,7 @@ class _ToolCallStreams:
                 if not self._claim_line(record):
                     record.deferred.append((text, fg, flush))
                     return
-            _stream.colorful_print_word(
-                text, fg=fg, require_new_line=False, flush=flush)
+            _stream.colorful_print_word(text, fg=fg, require_new_line=False, flush=flush)
 
     def close_line(self, record: _ToolCallRecord) -> None:
         """Mark *record*'s arguments as finished and release the line."""
@@ -1308,8 +1300,7 @@ class _ToolCallStreams:
         self._owner = record.tool_call_id
         deferred, record.deferred = record.deferred, []
         for text, fg, flush in deferred:
-            _stream.colorful_print_word(
-                text, fg=fg, require_new_line=False, flush=flush)
+            _stream.colorful_print_word(text, fg=fg, require_new_line=False, flush=flush)
 
     def _release_line(self) -> None:
         """Terminate the open line (no-op when none is open)."""
@@ -1432,8 +1423,7 @@ def _handle_tool_call(
         if args:
             record.printer.feed(args)
         if output_function:
-            output_function(
-                f"{name} {args or ''}", MessageType.ToolCalling)
+            output_function(f"{name} {args or ''}", MessageType.ToolCalling)
         return
     else:  # ToolCallPart
         # Route the fragment to *its own* call.  A wire ``ToolCallPart``
@@ -1453,12 +1443,8 @@ def _handle_tool_call(
                 # snapshot, so only emit at geometrically growing thresholds;
                 # the final snapshot is flushed by
                 # _flush_tool_call_part_output when the tool call ends.
-                payload = (
-                    f"{record.raw_name} {record.tool_call.function.arguments or ''}"
-                )
-                if len(payload) >= max(
-                    _TOOL_CALL_PART_MIN_EMIT_BYTES, record.emitted_len * 2
-                ):
+                payload = f"{record.raw_name} {record.tool_call.function.arguments or ''}"
+                if len(payload) >= max(_TOOL_CALL_PART_MIN_EMIT_BYTES, record.emitted_len * 2):
                     output_function(payload, MessageType.ToolCallingPart)
                     record.emitted_len = len(payload)
                     record.pending_snapshot = False
@@ -1472,17 +1458,22 @@ def _handle_tool_call(
                 part = wire_msg.arguments_part or ""
                 if part:
                     output_function(part, MessageType.ToolCallingPart)
-            _stream.print_word('', True)
+            _stream.print_word("", True)
         _stream._state = StreamPrintState.Other
 
 
-def _handle_tool_result(wire_msg: ToolResult, output_function: Callable[[str, MessageType], Any] | None, _session: Session, format_output: bool = False) -> None:
+def _handle_tool_result(
+    wire_msg: ToolResult,
+    output_function: Callable[[str, MessageType], Any] | None,
+    _session: Session,
+    format_output: bool = False,
+) -> None:
     rv = wire_msg.return_value
     display_text = _format_display_blocks(rv.display)
     _stream.print_word(display_text, require_new_line=True)
     result_text = _format_tool_result(wire_msg)
 
-    prefix = ("✗ " if rv.is_error else "✓ ")
+    prefix = "✗ " if rv.is_error else "✓ "
     # The result belongs to one specific call: look *that* record up instead of
     # touching whatever call happens to be latest, so a result arriving while a
     # parallel call is still streaming cannot corrupt the in-flight display.
@@ -1507,7 +1498,12 @@ def _handle_tool_result(wire_msg: ToolResult, output_function: Callable[[str, Me
             flush=True,
         )
         # Supplementary: show message detail in dim text if non-trivial
-        if result_text and result_text not in ("success", "failed", "[rtk] success", "[rtk] failed"):
+        if result_text and result_text not in (
+            "success",
+            "failed",
+            "[rtk] success",
+            "[rtk] failed",
+        ):
             _stream.colorful_print_word(
                 f"  {result_text}",
                 fg=Color.BRIGHT_BLACK,
@@ -1523,7 +1519,7 @@ def _handle_tool_result(wire_msg: ToolResult, output_function: Callable[[str, Me
             flush=True,
         )
     else:
-        _stream.print_word('', True, flush=True)
+        _stream.print_word("", True, flush=True)
 
     _stream._state = StreamPrintState.Other
     if output_function:
@@ -1532,20 +1528,41 @@ def _handle_tool_result(wire_msg: ToolResult, output_function: Callable[[str, Me
             output_function(formatted, MessageType.ToolResult)
 
 
-def _handle_approval_request(wire_msg: ApprovalRequest, _output_function: Callable[[str, MessageType], Any] | None, _session: Session, format_output: bool = False) -> None:
+def _handle_approval_request(
+    wire_msg: ApprovalRequest,
+    _output_function: Callable[[str, MessageType], Any] | None,
+    _session: Session,
+    format_output: bool = False,
+) -> None:
     wire_msg.resolve("approve")
 
 
-def _handle_noop(_wire_msg: Any, _output_function: Callable[[str, MessageType], Any] | None, _session: Session, format_output: bool = False) -> None:
+def _handle_noop(
+    _wire_msg: Any,
+    _output_function: Callable[[str, MessageType], Any] | None,
+    _session: Session,
+    format_output: bool = False,
+) -> None:
     pass
 
 
-def _handle_compaction_begin(_wire_msg: Any, _output_function: Callable[[str, MessageType], Any] | None, _session: Session, format_output: bool = False) -> None:
+def _handle_compaction_begin(
+    _wire_msg: Any,
+    _output_function: Callable[[str, MessageType], Any] | None,
+    _session: Session,
+    format_output: bool = False,
+) -> None:
     _stream.colorful_print_word(
-        "Compacting...", require_new_line=True, fg=Color.BRIGHT_MAGENTA, flush=True)
+        "Compacting...", require_new_line=True, fg=Color.BRIGHT_MAGENTA, flush=True
+    )
 
 
-def _handle_think_part(wire_msg: ThinkPart, output_function: Callable[[str, MessageType], Any] | None, _session: Session, format_output: bool = False) -> None:
+def _handle_think_part(
+    wire_msg: ThinkPart,
+    output_function: Callable[[str, MessageType], Any] | None,
+    _session: Session,
+    format_output: bool = False,
+) -> None:
     """Print one reasoning block (``[Think]`` banner, then the raw text).
 
     Only reached while the reasoning display is *on*: :func:`print_agent_json`
@@ -1564,16 +1581,23 @@ def _handle_think_part(wire_msg: ThinkPart, output_function: Callable[[str, Mess
             output_function(think_content, MessageType.Thinking)
         if _stream._state != StreamPrintState.Thinking:
             _stream.colorful_print_word(
-                f"[Think] {think_content}", fg=Color.BRIGHT_CYAN, require_new_line=True, flush=True)
+                f"[Think] {think_content}", fg=Color.BRIGHT_CYAN, require_new_line=True, flush=True
+            )
         else:
             _stream.colorful_print_word(
-                f"{think_content}", fg=Color.BRIGHT_CYAN, require_new_line=False, flush=True)
+                f"{think_content}", fg=Color.BRIGHT_CYAN, require_new_line=False, flush=True
+            )
         _stream._state = StreamPrintState.Thinking
     else:
         _reasoning_debug_log("ThinkPart NOT printed because _quiet is set")
 
 
-def _handle_text_part(wire_msg: TextPart, output_function: Callable[[str, MessageType], Any] | None, _session: Session, format_output: bool = False) -> None:
+def _handle_text_part(
+    wire_msg: TextPart,
+    output_function: Callable[[str, MessageType], Any] | None,
+    _session: Session,
+    format_output: bool = False,
+) -> None:
     chunk = wire_msg.text
     if output_function:
         output_function(chunk, MessageType.Text)
@@ -1583,17 +1607,22 @@ def _handle_text_part(wire_msg: TextPart, output_function: Callable[[str, Messag
             buf = _text_buffer_tls.buf = io.StringIO()
         buf.write(chunk)
     else:
-        _stream.print_word(
-            chunk, require_new_line=_stream._state != StreamPrintState.Text)
+        _stream.print_word(chunk, require_new_line=_stream._state != StreamPrintState.Text)
     _stream._state = StreamPrintState.Text
 
 
-
-def _handle_other(_wire_msg: Any, _output_function: Callable[[str, MessageType], Any] | None, _session: Session, format_output: bool = False) -> None:
+def _handle_other(
+    _wire_msg: Any,
+    _output_function: Callable[[str, MessageType], Any] | None,
+    _session: Session,
+    format_output: bool = False,
+) -> None:
     _stream._state = StreamPrintState.Other
 
 
-_PRINT_AGENT_JSON_DISPATCH: dict[type, Callable[[Any, Callable[[str, MessageType], Any] | None, Session, bool], None]] = {
+_PRINT_AGENT_JSON_DISPATCH: dict[
+    type, Callable[[Any, Callable[[str, MessageType], Any] | None, Session, bool], None]
+] = {
     ToolCall: _handle_tool_call,
     ToolCallPart: _handle_tool_call,
     ToolResult: _handle_tool_result,
@@ -1619,6 +1648,7 @@ def _flush_agent_json_text() -> None:
         _text_buffer_tls.buf = None
         if text:
             from kimix.cli_impl.utils import render_markdown
+
             _stream.print_word(render_markdown(text), require_new_line=True, flush=True)
 
 
@@ -1667,7 +1697,11 @@ async def print_agent_json(
     so the full decoded value is printed in one go by the same stream
     printer.
     """
-    if format_output and _stream._state == StreamPrintState.Text and not isinstance(wire_msg, TextPart):
+    if (
+        format_output
+        and _stream._state == StreamPrintState.Text
+        and not isinstance(wire_msg, TextPart)
+    ):
         _flush_agent_json_text()
         _stream._state = StreamPrintState.Other
     if not isinstance(wire_msg, (ToolCall, ToolCallPart)):
@@ -1703,8 +1737,6 @@ async def print_agent_json(
         handler(wire_msg, output_function, session, format_output)
     else:
         _handle_other(wire_msg, output_function, session, format_output)
-
-
 
 
 def percentage_str(num: float) -> str:

@@ -1,6 +1,5 @@
 """Bash tool that executes commands via the system bash executable."""
 
-
 import asyncio
 import contextlib
 import functools
@@ -10,19 +9,17 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 import orjson
 import regex as re
+from pydantic import BaseModel, Field, model_validator
+
 from kimi_cli.native_loader import (
     get_compat as _native_get_compat,
 )
 from kimi_cli.session import Session
 from kimi_cli.tools import SkipThisTool
-from kimi_cli.tools.display import ShellDisplayBlock
-from pydantic import BaseModel, Field, model_validator
-
-from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 from kimi_cli.tools.common import (
     ProcessTask,
     _append_elapsed,
@@ -40,6 +37,7 @@ from kimi_cli.tools.common import (
     _summarize_long_output_async,
     _token_filter_output,
 )
+from kimi_cli.tools.display import ShellDisplayBlock
 from kimi_cli.tools.file.bash.bash_fix import bash_compatibility_prelude
 from kimi_cli.tools.file.bash.output_enhance import (
     interpret_exit_code,
@@ -66,12 +64,13 @@ from kimi_cli.tools.prompt_common import (
 )
 from kimi_cli.utils.environment import (
     EXECUTABLE_PROBE_TIMEOUT_SECONDS,
-    is_windows_apps_stub as _is_windows_apps_stub,
     where_exe,
 )
-
-if TYPE_CHECKING:
-    from kimi_cli.tools.background.utils import BackgroundStream
+from kimi_cli.utils.environment import (
+    is_windows_apps_stub as _is_windows_apps_stub,
+)
+from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
+lazy from kimi_cli.tools.background.utils import BackgroundStream
 
 USE_SYSTEM_SHELL = True
 
@@ -124,9 +123,7 @@ def _encode_startup_script(script: str) -> str:
 
 def _payload_eval_command() -> str:
     """Return the constant ``bash -c`` string decoding the env-carried payload."""
-    return (
-        'eval "$(printf "%s" "$' + _PAYLOAD_ENV_VAR + '" | base64 -d | gzip -d)"'
-    )
+    return 'eval "$(printf "%s" "$' + _PAYLOAD_ENV_VAR + '" | base64 -d | gzip -d)"'
 
 
 def _bash_argv_env(script: str) -> tuple[list[str], dict[str, str]]:
@@ -151,6 +148,7 @@ def _bash_argv_env(script: str) -> tuple[list[str], dict[str, str]]:
         return ["-c", script], env
     env[_PAYLOAD_ENV_VAR] = _encode_startup_script(script)
     return ["-c", _payload_eval_command()], env
+
 
 # Default Windows shell policy: "Git Bash first, PowerShell as fallback".  The
 # Bash tool is enabled whenever a real bash (typically shipped with Git for
@@ -208,7 +206,7 @@ def _bash_runs(bash_path: str) -> bool:
             # indistinguishable from "no bash" (see the constant's docs).
             timeout=EXECUTABLE_PROBE_TIMEOUT_SECONDS,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError, subprocess.TimeoutExpired:
         return False
     return result.returncode == 0
 
@@ -239,7 +237,7 @@ def _git_exec_path(git_path: str) -> str | None:
             check=False,
             timeout=EXECUTABLE_PROBE_TIMEOUT_SECONDS,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError, subprocess.TimeoutExpired:
         return None
     if result.returncode != 0:
         return None
@@ -268,9 +266,7 @@ def _git_bash_candidates_from_exec_path(exec_path: str) -> list[Path]:
     install_root = _git_install_root_from_exec_path(normalized_exec_path)
     if install_root is not None:
         return [Path(ntpath.join(install_root, "bin", "bash.exe"))]
-    return [
-        Path(ntpath.normpath(ntpath.join(normalized_exec_path, "..", "..", "bin", "bash.exe")))
-    ]
+    return [Path(ntpath.normpath(ntpath.join(normalized_exec_path, "..", "..", "bin", "bash.exe")))]
 
 
 def _is_git_bash_install(bash_path: str) -> bool:
@@ -345,6 +341,7 @@ def _find_git_bash_windows() -> str | None:
          a real bash, so a machine without git reports "no bash" and
          PowerShell becomes the fallback shell).
     """
+
     def _usable(candidate: Path) -> bool:
         return candidate.exists() and _bash_runs(str(candidate))
 
@@ -456,9 +453,10 @@ def _configured_shell() -> str | None:
     """
     try:
         from kimix.base import _default_agent_file
+
         data = orjson.loads(_default_agent_file.read_text(encoding="utf-8"))
         shell = data.get("agent", {}).get("shell")
-    except (OSError, ValueError, AttributeError):
+    except OSError, ValueError, AttributeError:
         return None
     if not isinstance(shell, str):
         return None
@@ -545,8 +543,6 @@ def _process_unquoted(cmd: str) -> str:
     the absolute path ``/nul``).
     """
     return _shell._process_unquoted(cmd)
-
-
 
 
 def _ends_with_unescaped_backslash(text: str) -> bool:
@@ -692,8 +688,7 @@ class BashParams(BaseModel):
         alias="command",  # LLM can use "command" instead of "cmd"
         description=(
             "Bash command, session input, or path to an existing `.sh` script file "
-            "(executed via bash). "
-            + accepts_alias_text("cmd", "command", word=False)
+            "(executed via bash). " + accepts_alias_text("cmd", "command", word=False)
         ),
     )
     mode: Literal["execute", "send", "interactive"] = mode_field(
@@ -754,7 +749,9 @@ class Bash(CallableTool2[BashParams]):
         self._bash = bash
 
         # Pre-normalize forbidden commands once at init time for O(1) per-call lookup.
-        raw_forbidden = self._session.custom_config.get("config_json", {}).get("forbidden_commands", [])
+        raw_forbidden = self._session.custom_config.get("config_json", {}).get(
+            "forbidden_commands", []
+        )
         self._forbidden_keywords: list[str] = []
         seen: set[str] = set()
         for cmd in raw_forbidden:
@@ -907,6 +904,7 @@ class Bash(CallableTool2[BashParams]):
         # since the last command (e.g. via WinGet) are discoverable.
         if sys.platform == "win32":
             from kimix.utils.windows_env import refresh_env_from_registry
+
             refresh_env_from_registry()
 
         if params.mode == "interactive":
@@ -919,15 +917,11 @@ class Bash(CallableTool2[BashParams]):
                 rtk_cmd, rtk_rewritten = _maybe_rewrite_shell_command_with_rtk(
                     safe_cmd, True, exclude_read=True
                 )
-                startup_cmd = "\n".join(
-                    part for part in (bootstrap, rtk_cmd) if part
-                )
+                startup_cmd = "\n".join(part for part in (bootstrap, rtk_cmd) if part)
             else:
                 startup_cmd = bootstrap
             if startup_cmd:
-                forbidden = self._forbidden_error(
-                    startup_cmd, display_command=params.cmd
-                )
+                forbidden = self._forbidden_error(startup_cmd, display_command=params.cmd)
                 if forbidden is not None:
                     return forbidden
                 blocked = self._hardline_blocked(startup_cmd)
@@ -948,7 +942,9 @@ class Bash(CallableTool2[BashParams]):
             else:
                 startup_env = _bash_subprocess_env()
                 bash_args = ["-i"]
-            process_task = ProcessTask(self._bash, bash_args, None, startup_env, append_newline=True)
+            process_task = ProcessTask(
+                self._bash, bash_args, None, startup_env, append_newline=True
+            )
             task_id = await process_task.start(self._session, "bash")
             if process_task.stream is not None:
                 process_task.stream.format_output = functools.partial(
@@ -958,16 +954,23 @@ class Bash(CallableTool2[BashParams]):
                 )
             if params.wait_for_pattern is not None and process_task.stream is not None:
                 from kimi_cli.tools.background.utils import DEFAULT_INACTIVITY_TIMEOUT
+
                 inactivity_timeout = min(DEFAULT_INACTIVITY_TIMEOUT, float(params.timeout))
                 output, matched, elapsed = await process_task.stream.wait_for_output(
-                    timeout=params.timeout, pattern=pattern,
+                    timeout=params.timeout,
+                    pattern=pattern,
                     inactivity_timeout=inactivity_timeout,
                 )
                 alive = await process_task.thread_is_alive()
                 status = "running" if alive else "completed"
                 return await self._format_session_result(
-                    task_id, process_task.stream, params, output, status,
-                    wait_matched=matched, elapsed_seconds=elapsed,
+                    task_id,
+                    process_task.stream,
+                    params,
+                    output,
+                    status,
+                    wait_matched=matched,
+                    elapsed_seconds=elapsed,
                     message=(
                         f"Interactive Bash started. task_id: `{task_id}`. "
                         "Send input to it; job_output to read; 'exit' to close."
@@ -1021,16 +1024,23 @@ class Bash(CallableTool2[BashParams]):
         try:
             if params.wait_for_pattern is not None and process_task.stream is not None:
                 from kimi_cli.tools.background.utils import DEFAULT_INACTIVITY_TIMEOUT
+
                 inactivity_timeout = min(DEFAULT_INACTIVITY_TIMEOUT, float(params.timeout))
                 output, wait_matched, elapsed_seconds = await process_task.stream.wait_for_output(
-                    timeout=params.timeout, pattern=pattern,
+                    timeout=params.timeout,
+                    pattern=pattern,
                     inactivity_timeout=inactivity_timeout,
                 )
                 if await process_task.thread_is_alive():
                     if wait_matched:
                         return await self._format_session_result(
-                            task_id, process_task.stream, params, output, "running",
-                            wait_matched=wait_matched, elapsed_seconds=elapsed_seconds,
+                            task_id,
+                            process_task.stream,
+                            params,
+                            output,
+                            "running",
+                            wait_matched=wait_matched,
+                            elapsed_seconds=elapsed_seconds,
                             message=(
                                 f"Pattern matched; still running. task_id: `{task_id}`. "
                                 "Use `job_output` to read more output."
@@ -1044,12 +1054,14 @@ class Bash(CallableTool2[BashParams]):
                     guidance = foreground_background_guidance(params.cmd)
                     if guidance is not None:
                         return await self._format_session_result(
-                            task_id, process_task.stream, params, output, "running",
-                            wait_matched=wait_matched, elapsed_seconds=elapsed_seconds,
-                            message=(
-                                f"Running in background. task_id: `{task_id}`. "
-                                f"{guidance}"
-                            ),
+                            task_id,
+                            process_task.stream,
+                            params,
+                            output,
+                            "running",
+                            wait_matched=wait_matched,
+                            elapsed_seconds=elapsed_seconds,
+                            message=(f"Running in background. task_id: `{task_id}`. {guidance}"),
                             brief="Pattern matched",
                         )
                     return await self._stop_after_timeout(
@@ -1059,9 +1071,11 @@ class Bash(CallableTool2[BashParams]):
                         f"Command timed out after {params.timeout}s without matching pattern",
                     )
             else:
-                _completed, waited_seconds, _inactivity_timed_out = (
-                    await process_task.wait_with_monitor(params.timeout)
-                )
+                (
+                    _completed,
+                    waited_seconds,
+                    _inactivity_timed_out,
+                ) = await process_task.wait_with_monitor(params.timeout)
         except asyncio.CancelledError:
             # The tool call was cancelled (e.g. by a tool-level timeout or
             # shutdown). Stop the subprocess and return a tool error so the
@@ -1069,6 +1083,7 @@ class Bash(CallableTool2[BashParams]):
             with contextlib.suppress(asyncio.CancelledError):
                 await process_task.stop()
             from kimi_cli.tools.background.utils import remove_task_id
+
             remove_task_id(self._session, task_id)
             output = await process_task.stream.pop_output() if process_task.stream else ""
             output = await _maybe_export_output_async(output)
@@ -1121,6 +1136,7 @@ class Bash(CallableTool2[BashParams]):
             )
 
         from kimi_cli.tools.background.utils import remove_task_id
+
         remove_task_id(self._session, task_id)
 
         output = await process_task.stream.pop_output() if process_task.stream else ""
@@ -1253,7 +1269,7 @@ class Bash(CallableTool2[BashParams]):
                 timeout=2,
                 check=False,
             )
-        except (OSError, subprocess.SubprocessError):
+        except OSError, subprocess.SubprocessError:
             # Fail closed only while command-policy rules are active.
             return True
         if checked.returncode == 0:
@@ -1297,6 +1313,7 @@ class Bash(CallableTool2[BashParams]):
         """
         await process_task.stop()
         from kimi_cli.tools.background.utils import remove_task_id
+
         remove_task_id(self._session, task_id)
         output = await _maybe_export_output_async(output)
         if output:
@@ -1360,8 +1377,13 @@ class Bash(CallableTool2[BashParams]):
             )
             prefix = "[rtk] " if rtk_rewritten else ""
             return await self._format_session_result(
-                task_id, process_task.stream, params, output, status,
-                wait_matched=matched, elapsed_seconds=elapsed,
+                task_id,
+                process_task.stream,
+                params,
+                output,
+                status,
+                wait_matched=matched,
+                elapsed_seconds=elapsed,
                 message=f"{prefix}{action}. task_id: `{task_id}`.",
                 brief="Background task started",
                 rtk_rewritten=rtk_rewritten,
@@ -1391,8 +1413,7 @@ class Bash(CallableTool2[BashParams]):
             return ToolError(
                 output="",
                 message=(
-                    f"Task '{params.task_id}' not found. "
-                    f"Available tasks: [{', '.join(started)}]"
+                    f"Task '{params.task_id}' not found. Available tasks: [{', '.join(started)}]"
                 ),
                 brief=f"Task '{params.task_id}' not found",
             )
@@ -1449,17 +1470,28 @@ class Bash(CallableTool2[BashParams]):
             )
 
         from kimi_cli.tools.background.utils import DEFAULT_INACTIVITY_TIMEOUT
+
         inactivity_timeout = min(DEFAULT_INACTIVITY_TIMEOUT, float(params.timeout))
         output, matched, elapsed = await stream.wait_for_output(
-            timeout=params.timeout, pattern=pattern,
+            timeout=params.timeout,
+            pattern=pattern,
             inactivity_timeout=inactivity_timeout,
         )
         alive = await stream.thread_is_alive()
         status = "running" if alive else "completed"
         return await self._format_session_result(
-            task_id, stream, params, output, status,
-            wait_matched=matched, elapsed_seconds=elapsed,
-            message=(f"[rtk] Data sent to `{task_id}`. Status: {status}." if rtk_rewritten else f"Data sent to `{task_id}`. Status: {status}."),
+            task_id,
+            stream,
+            params,
+            output,
+            status,
+            wait_matched=matched,
+            elapsed_seconds=elapsed,
+            message=(
+                f"[rtk] Data sent to `{task_id}`. Status: {status}."
+                if rtk_rewritten
+                else f"Data sent to `{task_id}`. Status: {status}."
+            ),
             brief="Data sent and output retrieved",
             rtk_rewritten=rtk_rewritten,
         )
@@ -1531,14 +1563,16 @@ class Bash(CallableTool2[BashParams]):
             if real_exit_code is None and stream is not None:
                 real_exit_code = 0 if await stream.success() else None
         if exit_code_meaning is None and real_exit_code is not None:
-            exit_code_meaning = neutralize_tool_text(interpret_exit_code(params.cmd, real_exit_code))
+            exit_code_meaning = neutralize_tool_text(
+                interpret_exit_code(params.cmd, real_exit_code)
+            )
         failed = False
         if status == "completed" and stream is not None:
-            failed = not await stream.success() and not is_expected_exit(
-                params.cmd, real_exit_code
-            )
+            failed = not await stream.success() and not is_expected_exit(params.cmd, real_exit_code)
             if failed and failure_hint is None:
-                failure_hint = neutralize_tool_text(shell_failure_hint("bash", params.cmd, real_exit_code, output))
+                failure_hint = neutralize_tool_text(
+                    shell_failure_hint("bash", params.cmd, real_exit_code, output)
+                )
         block = _build_session_output_block(
             task_id=task_id,
             status=status,
@@ -1562,9 +1596,7 @@ class Bash(CallableTool2[BashParams]):
             spent_seconds = _subprocess_elapsed(stream, elapsed_seconds)
             message = _append_elapsed(message, spent_seconds)
         if failed:
-            failure_message = "failed" + (
-                f" Hint: {failure_hint}" if failure_hint else ""
-            )
+            failure_message = "failed" + (f" Hint: {failure_hint}" if failure_hint else "")
             cmd_suffix = _command_saved_message(params.cmd, ".sh", "bash")
             if cmd_suffix:
                 failure_message = f"{failure_message} {cmd_suffix}"
@@ -1612,7 +1644,10 @@ class Bash(CallableTool2[BashParams]):
                 msg = f"{msg} {suffix}"
         else:
             if not success:
-                msg = neutralize_tool_text(interpret_exit_code(params.cmd, exit_code)) or "expected non-zero exit"
+                msg = (
+                    neutralize_tool_text(interpret_exit_code(params.cmd, exit_code))
+                    or "expected non-zero exit"
+                )
             else:
                 msg = "[rtk] success" if rtk_rewritten else "success"
             if suffix:

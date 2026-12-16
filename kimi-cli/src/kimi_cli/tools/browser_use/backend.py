@@ -12,18 +12,16 @@ from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 
-if TYPE_CHECKING:
-    from playwright.async_api import (
-        Browser,
-        BrowserContext,
-        ElementHandle,
-        Page,
-        Playwright,
-    )
-
-lazy from playwright.async_api import async_playwright
+lazy from playwright.async_api import (
+    Browser,
+    BrowserContext,
+    ElementHandle,
+    Page,
+    Playwright,
+    async_playwright,
+)
 lazy from playwright.async_api import Error as PlaywrightError
 lazy from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
@@ -38,6 +36,8 @@ from kimi_cli.tools.browser_use.policy import (
 try:  # native acceleration (optional; failure-tolerant for isolated envs)
     from kimi_cli.native_loader import (
         get_module as _native_get_module,
+    )
+    from kimi_cli.native_loader import (
         use_native as _native_use_native,
     )
 except Exception:  # pragma: no cover
@@ -234,6 +234,7 @@ def _dev_shm_free_bytes(path: str = "/dev/shm") -> int | None:
     except OSError:
         return None
     return int(stats.f_bavail * stats.f_frsize)
+
 
 #: Substrings seen when Chromium rejects its sandbox (containers without user
 #: namespaces, hardened kernels).  Only used to retry once without the sandbox and
@@ -488,7 +489,7 @@ async def _sample_scroll(page: Page) -> dict[str, Any] | None:
         sample = await page.evaluate(
             "() => ({x: Math.round(window.scrollX), y: Math.round(window.scrollY)})"
         )
-    except (PlaywrightError, TypeError):
+    except PlaywrightError, TypeError:
         return None
     return sample if isinstance(sample, dict) else None
 
@@ -530,7 +531,9 @@ def _normalize_compact_role(detail: dict[str, Any]) -> str:
     role = str(detail.get("role") or tag or "element").lower()
     if tag == "a" and role == "a":
         return "link"
-    if tag == "textarea" or (tag == "input" and role in ("text", "email", "search", "url", "tel", "password", "number")):
+    if tag == "textarea" or (
+        tag == "input" and role in ("text", "email", "search", "url", "tel", "password", "number")
+    ):
         return "textbox"
     if tag == "select":
         return "combobox"
@@ -588,7 +591,11 @@ def render_compact_snapshot(
         if isinstance(href, str) and href:
             attrs.append(f"href={href}")
         val = item.get("value")
-        if isinstance(val, str) and val != "" and role not in ("checkbox", "radio", "button", "submit"):
+        if (
+            isinstance(val, str)
+            and val != ""
+            and role not in ("checkbox", "radio", "button", "submit")
+        ):
             clipped_val = val if len(val) <= 80 else val[:77] + "..."
             attrs.append(f'value="{clipped_val}"')
         if "expanded" in item and item["expanded"] is not None:
@@ -687,9 +694,7 @@ class BrowserManager:
         if not self.config.cdp_url:
             return None
         try:
-            return validate_cdp_url(
-                self.config.cdp_url, allow_remote=self.config.allow_remote_cdp
-            )
+            return validate_cdp_url(self.config.cdp_url, allow_remote=self.config.allow_remote_cdp)
         except BrowserPolicyError as exc:
             raise BrowserBackendError(str(exc), exc.code, retryable=False) from exc
 
@@ -784,8 +789,7 @@ class BrowserManager:
             return None, f"{error} | without sandbox: {_describe_failure(exc)}"
         self._sandbox_disabled = True
         logger.warning(
-            "The Chromium sandbox is unusable on this host; browser automation continues "
-            "without it"
+            "The Chromium sandbox is unusable on this host; browser automation continues without it"
         )
         return browser, ""
 
@@ -1379,8 +1383,10 @@ class BrowserManager:
             # came back null and the call looked like a successful extract with
             # no data (it cost a second, corrected call).  All-null across
             # every record means nothing resolved at all: say so.
-            if fields and records and all(
-                value is None for record in records for value in record.values()
+            if (
+                fields
+                and records
+                and all(value is None for record in records for value in record.values())
             ):
                 raise BrowserBackendError(
                     "extract with fields matched the record containers but every field "
@@ -1506,6 +1512,7 @@ class BrowserManager:
         summary = await self.info(state)
         summary["scope"] = "full_page" if full_page else "viewport"
         return summary, data
+
     async def new_tab(
         self, state: BrowserSession, url: str | None, wait_until: WaitUntil
     ) -> dict[str, Any]:

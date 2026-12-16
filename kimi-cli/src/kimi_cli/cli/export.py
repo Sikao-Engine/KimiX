@@ -8,19 +8,17 @@ import io
 import platform
 import time
 import zipfile
-import pendulum
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated
+from typing import Annotated
 
 import orjson
+import pendulum
 import typer
-from kaos.path import KaosPath
 
+from kaos.path import KaosPath
 from kimi_cli.wire.file import WireFileMetadata, parse_wire_file_line
 from kimi_cli.wire.types import TurnBegin
-
-if TYPE_CHECKING:
-    from kimi_cli.session import Session
+lazy from kimi_cli.session import Session
 
 # Include global log files whose last modification is within this window.
 _LOG_RETENTION_SECONDS = 2 * 24 * 60 * 60  # 2 days
@@ -207,7 +205,9 @@ def _build_manifest(session_id: str, session_dir: Path) -> dict[str, str | None]
 
         first_ts, last_ts = _session_time_range(session_dir)
         if first_ts is not None:
-            manifest["session_first_activity"] = pendulum.from_timestamp(first_ts, "UTC").isoformat()
+            manifest["session_first_activity"] = pendulum.from_timestamp(
+                first_ts, "UTC"
+            ).isoformat()
         if last_ts is not None:
             manifest["session_last_activity"] = pendulum.from_timestamp(last_ts, "UTC").isoformat()
     except Exception:
@@ -299,7 +299,9 @@ def export(
     # Create ZIP
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("manifest.json", orjson.dumps(manifest, option=orjson.OPT_INDENT_2).decode("utf-8"))
+        zf.writestr(
+            "manifest.json", orjson.dumps(manifest, option=orjson.OPT_INDENT_2).decode("utf-8")
+        )
         for file_path in files:
             with contextlib.suppress(OSError):
                 zf.write(file_path, arcname=str(file_path.relative_to(session_dir)))

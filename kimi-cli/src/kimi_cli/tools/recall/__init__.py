@@ -24,10 +24,8 @@ from kimi_cli.memory.store import (
 )
 from kimi_cli.soul.jsonl_search import make_snippet
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
-
-if TYPE_CHECKING:
-    from kimi_cli.soul.agent import Runtime
-    from kimi_cli.soul.history_index import HistoryIndex
+lazy from kimi_cli.soul.agent import Runtime
+lazy from kimi_cli.soul.history_index import HistoryIndex
 
 _MAX_RECALL_CHARS = 12_000
 

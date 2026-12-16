@@ -3,13 +3,17 @@ from __future__ import annotations
 import inspect
 import mimetypes
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from urllib.parse import urlparse
 
 import mcp.types
 from fastmcp import FastMCP
 from fastmcp.resources import FileResource, ResourceContent, ResourceResult
 from fastmcp.tools.function_tool import FunctionTool
+from starlette.middleware import Middleware
+from starlette.responses import PlainTextResponse
+
+from kimi_cli.mcp.sampling import MCPSamplingHandler
 from kosong.message import (
     AudioURLPart,
     ContentPart,
@@ -20,13 +24,7 @@ from kosong.message import (
     VideoURLPart,
 )
 from kosong.tooling import CallableTool, CallableTool2, ToolError, ToolOk, ToolReturnValue
-from starlette.middleware import Middleware
-from starlette.responses import PlainTextResponse
-
-from kimi_cli.mcp.sampling import MCPSamplingHandler
-
-if TYPE_CHECKING:
-    from kimi_cli.soul.agent import Runtime
+lazy from kimi_cli.soul.agent import Runtime
 
 
 def _sanitize_param_name(name: str) -> str:
@@ -235,9 +233,7 @@ class MCPKimixServer:
                 # Return binary content as MCP BlobResourceContents instead of
                 # a text data URI so clients receive proper binary resource data.
                 data = file_path.read_bytes()
-                return ResourceResult(
-                    contents=[ResourceContent(content=data, mime_type=mime_type)]
-                )
+                return ResourceResult(contents=[ResourceContent(content=data, mime_type=mime_type)])
             except Exception as exc:
                 return f"Error reading file: {exc}"
 
@@ -410,6 +406,4 @@ async def serve_http(
     if _is_localhost_host(host):
         # Localhost servers without TLS/auth must guard against DNS rebinding.
         middleware.append(Middleware(_LocalhostDNSRebindingMiddleware))
-    await server.run_http_async(
-        host=host, port=port, middleware=middleware or None
-    )
+    await server.run_http_async(host=host, port=port, middleware=middleware or None)

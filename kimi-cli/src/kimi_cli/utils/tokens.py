@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
 
 import orjson
 
 from kimi_cli.native_loader import (
     get_compat as _native_get_compat,
+)
+from kimi_cli.native_loader import (
     get_module as _native_get_module,
+)
+from kimi_cli.native_loader import (
     use_native as _native_use_native,
 )
 
@@ -24,9 +27,9 @@ def _compat_text():
         _COMPAT_TEXT = _native_get_compat("text")
     return _COMPAT_TEXT
 
-if TYPE_CHECKING:
-    from kosong.message import Message
-    from kosong.tooling import Tool
+
+lazy from kosong.message import Message
+lazy from kosong.tooling import Tool
 
 
 def _is_cjk_text(text: str, threshold: float = 0.15) -> bool:

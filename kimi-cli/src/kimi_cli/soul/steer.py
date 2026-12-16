@@ -13,12 +13,9 @@ gemini/google_genai, kimi, mock/echo).
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING
 
 from kosong.message import ContentPart
-
-if TYPE_CHECKING:
-    from kimi_cli.soul.kimisoul import KimiSoul
+lazy from kimi_cli.soul.kimisoul import KimiSoul
 
 
 class Steer:

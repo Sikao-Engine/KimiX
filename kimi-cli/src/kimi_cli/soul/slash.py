@@ -13,13 +13,11 @@ import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import regex as re
-from kaos.path import KaosPath
-from kosong.message import Message
 
 import kimi_cli.prompts as prompts
+from kaos.path import KaosPath
 from kimi_cli import logger
 from kimi_cli.soul import wire_send
 from kimi_cli.soul.compaction import ManualCompactionError
@@ -28,9 +26,8 @@ from kimi_cli.soul.message import system
 from kimi_cli.utils.export import is_sensitive_file
 from kimi_cli.utils.path import load_agents_md, sanitize_cli_path, shorten_home
 from kimi_cli.wire.types import StatusUpdate, TextPart
-
-if TYPE_CHECKING:
-    from kimi_cli.soul.kimisoul import KimiSoul
+from kosong.message import Message
+lazy from kimi_cli.soul.kimisoul import KimiSoul
 
 type SoulSlashCmdFunc = Callable[[KimiSoul, str], None | Awaitable[None]]
 """
@@ -250,7 +247,6 @@ async def cmd_afk(soul: KimiSoul, args: str):
 async def cmd_add_dir(soul: KimiSoul, args: str):
     """Add a directory to the workspace. Usage: /add-dir <path>. Run without args to list added dirs"""  # noqa: E501
     from kaos.path import KaosPath
-
     from kimi_cli.utils.path import is_within_directory, list_directory
 
     args = sanitize_cli_path(args)

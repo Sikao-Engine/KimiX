@@ -60,7 +60,7 @@ imports this module LAZILY inside the delegate bodies.  The IR wrappers import
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 # ── reused tables / constants / helpers (canonical homes stay bash_core + paths) ─
 # The frozen ``_CmdIfSegment`` / ``_CmdIfMatch`` / ``_CmdForMatch`` match records,
@@ -75,22 +75,19 @@ from kimix_native.shell_compat.bash_core import (
     _CALL_BATCH_RE,
     _CMD_IF_TAIL_SAFE_CHARS,
     _CMD_REL_OPS,
-    _CmdForMatch,
-    _CmdIfMatch,
-    _CmdIfSegment,
     _ERRORLEVEL_RE,
     _FOR_LOOP_TOKEN_RE,
     _GLUED_LABEL_RE,
     _HSPACE_RE,
     _INT_RE,
     _NAME_RE,
+    _CmdForMatch,
+    _CmdIfMatch,
+    _CmdIfSegment,
 )
 from kimix_native.shell_compat.paths import path_replacement
-
-if TYPE_CHECKING:  # pragma: no cover
-    from kimix_native.shell_compat.models import CommandNode
-    from kimix_native.shell_compat.translator import RuleResult, TranslationContext
-
+lazy from kimix_native.shell_compat.models import CommandNode
+lazy from kimix_native.shell_compat.translator import RuleResult, TranslationContext
 
 # ── leading ``@`` rule (plan §3.5 priority 1) ─────────────────────────────────
 
@@ -151,9 +148,7 @@ def at_prefix_rule(
             off_end = reader._read_word(off_start, end, scan_substitutions=False)
             if off_end > off_start:
                 off_lit = reader._literal_word_value(s[off_start:off_end])
-                if off_lit in ("off", "on") and reader._at_boundary_ok(
-                    off_end, end
-                ):
+                if off_lit in ("off", "on") and reader._at_boundary_ok(off_end, end):
                     repl = "set +x" if off_lit == "off" else "set -x"
                     return AtPrefixDecision(
                         off_end,
@@ -165,9 +160,7 @@ def at_prefix_rule(
             return None  # cmd ``@echo.`` idiom: keep it loud
     if raw[0] != "@":
         return None  # quoted-leading @ bails v1 (landed doctrine)
-    return AtPrefixDecision(
-        word_start + 1, "strip", (word_start, word_start + 1, ""), None
-    )
+    return AtPrefixDecision(word_start + 1, "strip", (word_start, word_start + 1, ""), None)
 
 
 def at_boundary_ok(source: str, pos: int, end: int) -> bool:
@@ -214,14 +207,12 @@ def split_top_eq(raw: str) -> Optional[Tuple[str, str]]:
         if ch == '"':
             in_quote = not in_quote
         elif not in_quote and ch == "=" and i + 1 < n and raw[i + 1] == "=":
-            return raw[:i], raw[i + 2:]
+            return raw[:i], raw[i + 2 :]
         i += 1
     return None
 
 
-def cmd_cmp_side(
-    raw: str, *, folded: bool, numeric: bool
-) -> Optional[Tuple[str, bool]]:
+def cmd_cmp_side(raw: str, *, folded: bool, numeric: bool) -> Optional[Tuple[str, bool]]:
     r"""Return ``(bash_operand, was_cmd_quoted)`` for one compare side.
 
     Byte-for-byte port of ``_BashFixScanner._cmd_cmp_side``.  Accepts only the
@@ -236,20 +227,10 @@ def cmd_cmp_side(
     """
     quoted = False
     core = raw
-    if (
-        len(raw) >= 2
-        and raw[0] == '"'
-        and raw[-1] == '"'
-        and '"' not in raw[1:-1]
-    ):
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"' and '"' not in raw[1:-1]:
         quoted = True
         core = raw[1:-1]
-    if (
-        len(core) >= 2
-        and core[0] == "%"
-        and core[-1] == "%"
-        and core.count("%") == 2
-    ):
+    if len(core) >= 2 and core[0] == "%" and core[-1] == "%" and core.count("%") == 2:
         name = core[1:-1]
         if name.lower() == "errorlevel":
             return "$?", quoted
@@ -438,9 +419,7 @@ def validate_cmd_if(
                 return None
             op_start = space(kw_end)
             op_end = reader._read_word(op_start, end, scan_substitutions=False)
-            if op_end <= op_start or not _NAME_RE.match(
-                s[op_start:op_end]
-            ):
+            if op_end <= op_start or not _NAME_RE.match(s[op_start:op_end]):
                 return None  # a defined operand must be a bare identifier
             kind = "defined"
         elif kw_lit == "errorlevel":
@@ -448,9 +427,7 @@ def validate_cmd_if(
                 return None
             op_start = space(kw_end)
             op_end = reader._read_word(op_start, end, scan_substitutions=False)
-            if op_end <= op_start or not _ERRORLEVEL_RE.match(
-                s[op_start:op_end]
-            ):
+            if op_end <= op_start or not _ERRORLEVEL_RE.match(s[op_start:op_end]):
                 return None  # an errorlevel operand must be a plain integer
             kind = "errorlevel"
         else:
@@ -465,8 +442,11 @@ def validate_cmd_if(
             eq_split = split_top_eq(cond_raw)
             if eq_split is not None:
                 cmp_text = build_cmd_cmp(
-                    eq_split[0], eq_split[1], "==",
-                    folded=folded, numeric=False,
+                    eq_split[0],
+                    eq_split[1],
+                    "==",
+                    folded=folded,
+                    numeric=False,
                 )
                 if cmp_text is None:
                     return None
@@ -481,8 +461,11 @@ def validate_cmd_if(
                 if rhs_lit is None:
                     return None
                 cmp_text = build_cmd_cmp(
-                    cond_raw, s[rhs_start:rhs_end], cmd_op,
-                    folded=folded, numeric=True,
+                    cond_raw,
+                    s[rhs_start:rhs_end],
+                    cmd_op,
+                    folded=folded,
+                    numeric=True,
                 )
                 if cmp_text is None:
                     return None
@@ -498,8 +481,15 @@ def validate_cmd_if(
             return None
         segments.append(
             _CmdIfSegment(
-                header_start, negated, op_start, op_end,
-                open_pos, close_pos, kind, folded, cmp_text,
+                header_start,
+                negated,
+                op_start,
+                op_end,
+                open_pos,
+                close_pos,
+                kind,
+                folded,
+                cmp_text,
             )
         )
         # Optional ``else`` tail.  The next word is probed across
@@ -530,8 +520,7 @@ def validate_cmd_if(
                 return None
             if not cmd_if_branch_ok(s, nxt + 1, else_close):
                 return None
-            if (else_close + 1 < end
-                    and s[else_close + 1] not in _CMD_IF_TAIL_SAFE_CHARS):
+            if else_close + 1 < end and s[else_close + 1] not in _CMD_IF_TAIL_SAFE_CHARS:
                 return None
             return _CmdIfMatch(tuple(segments), nxt, else_close)
         lit, _, if_end2 = word(nxt)
@@ -562,54 +551,29 @@ def commit_cmd_if(reader: Any, source: str, match: _CmdIfMatch) -> int:
         keyword = "if" if index == 0 else "elif"
         neg = "! " if seg.negated else ""
         if seg.kind == "defined":
-            reader.edits.append(
-                (seg.header_start, seg.op_start, f"{keyword} [[ {neg}-n ${{")
-            )
-            reader.edits.append(
-                (seg.op_end, seg.open_pos + 1, "+x} ]]; then ")
-            )
+            reader.edits.append((seg.header_start, seg.op_start, f"{keyword} [[ {neg}-n ${{"))
+            reader.edits.append((seg.op_end, seg.open_pos + 1, "+x} ]]; then "))
         elif seg.kind == "errorlevel":
             head = "$? < " if seg.negated else "$? >= "
-            reader.edits.append(
-                (seg.header_start, seg.op_start, f"{keyword} (( {head}")
-            )
-            reader.edits.append(
-                (seg.op_end, seg.open_pos + 1, " )); then ")
-            )
+            reader.edits.append((seg.header_start, seg.op_start, f"{keyword} (( {head}"))
+            reader.edits.append((seg.op_end, seg.open_pos + 1, " )); then "))
         elif seg.kind in ("compare", "arithmetic"):
             assert seg.cmp_text is not None
             if seg.kind == "compare":
-                reader.edits.append(
-                    (seg.header_start, seg.op_start, f"{keyword} [[ {neg}")
-                )
-                reader.edits.append(
-                    (seg.op_end, seg.open_pos + 1, " ]]; then ")
-                )
+                reader.edits.append((seg.header_start, seg.op_start, f"{keyword} [[ {neg}"))
+                reader.edits.append((seg.op_end, seg.open_pos + 1, " ]]; then "))
             else:
                 if seg.negated:
-                    reader.edits.append(
-                        (seg.header_start, seg.op_start,
-                         f"{keyword} (( ! (")
-                    )
-                    reader.edits.append(
-                        (seg.op_end, seg.open_pos + 1, " ) )); then ")
-                    )
+                    reader.edits.append((seg.header_start, seg.op_start, f"{keyword} (( ! ("))
+                    reader.edits.append((seg.op_end, seg.open_pos + 1, " ) )); then "))
                 else:
-                    reader.edits.append(
-                        (seg.header_start, seg.op_start, f"{keyword} (( ")
-                    )
-                    reader.edits.append(
-                        (seg.op_end, seg.open_pos + 1, " )); then ")
-                    )
+                    reader.edits.append((seg.header_start, seg.op_start, f"{keyword} (( "))
+                    reader.edits.append((seg.op_end, seg.open_pos + 1, " )); then "))
             reader.edits.append((seg.op_start, seg.op_end, seg.cmp_text))
         else:  # ``exist`` (the landed default)
-            test = (
-                f"{keyword} [[ ! -e "
-                if seg.negated
-                else f"{keyword} [[ -e "
-            )
+            test = f"{keyword} [[ ! -e " if seg.negated else f"{keyword} [[ -e "
             reader.edits.append((seg.header_start, seg.op_start, test))
-            operand = s[seg.op_start:seg.op_end]
+            operand = s[seg.op_start : seg.op_end]
             replacement = path_replacement(operand)
             if replacement is not None:
                 reader.edits.append((seg.op_start, seg.op_end, replacement))
@@ -843,7 +807,7 @@ def validate_cmd_for(
     # A parenthesised do-body ``do ( ... )`` runs the cmd group once per
     # item; turning it into a bash subshell would drop the shared
     # interpreter context, so it bails (design §4).
-    if s[space(do_end):end][:1] == "(":
+    if s[space(do_end) : end][:1] == "(":
         return None
     if not cmd_if_branch_ok(s, do_end, line_end):
         return None
@@ -852,9 +816,18 @@ def validate_cmd_for(
         return None
 
     return _CmdForMatch(
-        for_start, name, tok_start, tok_end,
-        open_pos, close_pos, do_end, do_end, line_end,
-        comma_spans, list_path_edits, var_edits,
+        for_start,
+        name,
+        tok_start,
+        tok_end,
+        open_pos,
+        close_pos,
+        do_end,
+        do_end,
+        line_end,
+        comma_spans,
+        list_path_edits,
+        var_edits,
     )
 
 
@@ -893,9 +866,7 @@ def commit_cmd_for(reader: Any, source: str, match: _CmdForMatch) -> int:
 # ── unsupported cmd jump refusal (plan §3.5 priority 3) ───────────────────────
 
 
-def peek_literal_word(
-    reader: Any, source: str, pos: int, end: int
-) -> Optional[str]:
+def peek_literal_word(reader: Any, source: str, pos: int, end: int) -> Optional[str]:
     """Return the decoded literal of the word at ``pos`` or ``None``.
 
     Byte-for-byte port of ``_BashFixScanner._peek_literal_word``.  Horizontal
@@ -935,9 +906,7 @@ def cmd_jump_record(
         return "goto"
     if name == "call":
         nxt = peek_literal_word(reader, source, word_end, end)
-        if nxt is not None and (
-            nxt.startswith(":") or _CALL_BATCH_RE.search(nxt)
-        ):
+        if nxt is not None and (nxt.startswith(":") or _CALL_BATCH_RE.search(nxt)):
             return "call :label"
         return None
     if name == "exit":
@@ -1005,7 +974,7 @@ class CmdIfNode:
     @property
     def note(self) -> str:
         """The ``cmd_conditional_fixes`` keyword region (== LIVE note text)."""
-        return self.source[self.if_start:self.match.segments[0].op_end]
+        return self.source[self.if_start : self.match.segments[0].op_end]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1029,7 +998,7 @@ class CmdForNode:
     @property
     def note(self) -> str:
         """The ``cmd_conditional_fixes`` region (== LIVE note text)."""
-        return self.source[self.for_start:self.match.close_pos + 1]
+        return self.source[self.for_start : self.match.close_pos + 1]
 
 
 def cmd_if_node(
@@ -1086,9 +1055,7 @@ def cmd_jump_refusal(
 # validates the structural invariant on every case.
 
 
-def cmd_if_structural_edits(
-    source: str, match: _CmdIfMatch
-) -> List[Tuple[int, int, str]]:
+def cmd_if_structural_edits(source: str, match: _CmdIfMatch) -> List[Tuple[int, int, str]]:
     """The outer ``if`` header/close/else edits (no body recursion) of a match.
 
     Produces exactly the edits :func:`commit_cmd_if` would append *for the
@@ -1126,7 +1093,7 @@ def cmd_if_structural_edits(
         else:  # ``exist``
             test = f"{keyword} [[ ! -e " if seg.negated else f"{keyword} [[ -e "
             edits.append((seg.header_start, seg.op_start, test))
-            operand = s[seg.op_start:seg.op_end]
+            operand = s[seg.op_start : seg.op_end]
             replacement = path_replacement(operand)
             if replacement is not None:
                 edits.append((seg.op_start, seg.op_end, replacement))
@@ -1143,9 +1110,7 @@ def cmd_if_structural_edits(
     return edits
 
 
-def cmd_for_structural_edits(
-    source: str, match: _CmdForMatch
-) -> List[Tuple[int, int, str]]:
+def cmd_for_structural_edits(source: str, match: _CmdForMatch) -> List[Tuple[int, int, str]]:
     """The outer ``for`` loop edits (no body recursion) of a match.
 
     The flat pairwise-disjoint set over the loop's own spans: the loop-name
@@ -1193,9 +1158,7 @@ def rule_cmd_at(
     word_start, word_end = cw.span.start, cw.span.end
     from kimix_native.shell_compat.bash_core import _BashFixScanner
 
-    decision = at_prefix_rule(
-        _BashFixScanner(source), source, word_start, word_end, len(source)
-    )
+    decision = at_prefix_rule(_BashFixScanner(source), source, word_start, word_end, len(source))
     if decision is None:
         return None
     events: List[Tuple[str, str]] = []
@@ -1221,8 +1184,8 @@ def rule_cmd_control(
     command node the tolerant parser tiles inside the body); the structural edit
     set this handler returns is the match's own disjoint spans (see
     cmd_if_structural_edits / cmd_for_structural_edits)."""
-    from kimix_native.shell_compat.translator import RuleResult
     from kimix_native.shell_compat.bash_core import _BashFixScanner
+    from kimix_native.shell_compat.translator import RuleResult
 
     cw = command.command_word
     if cw is None:
@@ -1230,7 +1193,7 @@ def rule_cmd_control(
     # Key on the RAW word text, exactly like the live scanner's
     # if raw == "if" / if raw == "for" arms: a quoted "if" word decodes to if
     # but never triggers the cmd hook (byte-for-byte).
-    raw = source[cw.span.start:cw.span.end]
+    raw = source[cw.span.start : cw.span.end]
     if raw not in ("if", "for"):
         return None
     word_start, word_end = cw.span.start, cw.span.end
@@ -1244,7 +1207,7 @@ def rule_cmd_control(
         if seg0.kind == "exist":
             from kimix_native.shell_compat.paths import path_replacement
 
-            operand = source[seg0.op_start:seg0.op_end]
+            operand = source[seg0.op_start : seg0.op_end]
             if path_replacement(operand) is not None:
                 events = events + (("record_path", operand),)
         # consumed_end marks only the keyword+operand region the header splice
@@ -1292,17 +1255,15 @@ def rule_cmd_jump(
     ``unsupported``).  Returns a :class:`RuleResult` carrying only the
     ``record_unsupported`` event; the command text stays byte-for-byte.
     """
-    from kimix_native.shell_compat.translator import RuleResult
     from kimix_native.shell_compat.bash_core import _BashFixScanner
+    from kimix_native.shell_compat.translator import RuleResult
 
     cw = command.command_word
     if cw is None:
         return None
-    raw = source[cw.span.start:cw.span.end]
+    raw = source[cw.span.start : cw.span.end]
     reader = _BashFixScanner(source)
-    key = cmd_jump_record(
-        reader, source, raw, cw.literal_value, cw.span.end, len(source)
-    )
+    key = cmd_jump_record(reader, source, raw, cw.literal_value, cw.span.end, len(source))
     if key is None:
         return None
     return RuleResult(events=(("record_unsupported", key),))

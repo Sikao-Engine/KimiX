@@ -6,17 +6,15 @@ import shutil
 from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TextIO
+from typing import Any, Literal, TextIO
 
 import orjson
 import regex as re
 from kaos.path import KaosPath
 from kimi_cli.utils.io import atomic_json_write
+lazy from kimi_cli.tools.ask import SupervisorAskBridge
 
 from kimix.ui.printing import Color, MessageType, colorful_print, print_warning
-
-if TYPE_CHECKING:
-    from kimi_cli.tools.ask import SupervisorAskBridge
 
 _WORKFLOW_PREFIX = "spvs_"
 _STATE_FILE = "workflow.json"
@@ -95,13 +93,15 @@ class SupervisorState:
             raise SupervisorWorkflowError(f"Workflow state at {path} has no original request.")
         if stage not in _STAGES:
             raise SupervisorWorkflowError(
-                f"Workflow state at {path} has an invalid stage: {stage!r}.")
+                f"Workflow state at {path} has an invalid stage: {stage!r}."
+            )
 
         def non_negative_int(key: str) -> int:
             value = raw.get(key, 0)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise SupervisorWorkflowError(
-                    f"Workflow field {key!r} must be a non-negative integer.")
+                    f"Workflow field {key!r} must be a non-negative integer."
+                )
             return value
 
         compacted = raw.get("review_compacted", False)
@@ -110,7 +110,8 @@ class SupervisorState:
         session_id = raw.get("implementation_session_id", "")
         if not isinstance(session_id, str):
             raise SupervisorWorkflowError(
-                "Workflow field 'implementation_session_id' must be text.")
+                "Workflow field 'implementation_session_id' must be text."
+            )
         last_error = raw.get("last_error")
         if last_error is not None and not isinstance(last_error, str):
             raise SupervisorWorkflowError("Workflow field 'last_error' must be text or null.")
@@ -351,7 +352,7 @@ def _context_usage(session: Any) -> float | None:
         return None
     try:
         usage = float(getattr(status, "context_usage", -1.0))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     return usage if usage >= 0.0 else None
 
@@ -461,9 +462,7 @@ def _remove_worker_directory(work_dir: Path, session_id: str) -> None:
         print_warning(f"Failed to remove supervisor worker scratch directory: {exc}")
 
 
-def _destroy_implementation_session(
-    session: Any, work_dir: Path, session_id: str
-) -> None:
+def _destroy_implementation_session(session: Any, work_dir: Path, session_id: str) -> None:
     """Close and delete a workflow-owned worker, releasing live references.
 
     ``close_session`` untracks the SDK instance, runs session close hooks
@@ -550,9 +549,7 @@ def _run_implementation(
             if recorder is not None:
                 recorder.close()
         finally:
-            _destroy_implementation_session(
-                session, work_dir, state.implementation_session_id
-            )
+            _destroy_implementation_session(session, work_dir, state.implementation_session_id)
             # Do not retain the closed SDK object or its provider/tool graph in
             # this long-lived orchestration frame. The durable report is enough
             # for the independent review stage.
@@ -574,7 +571,7 @@ def _run_review(state: SupervisorState, directory: Path, default_session: Any) -
     # compaction observed by ``run_supervisor`` already set ``review_compacted``,
     # so it is never repeated here.
     if not state.review_compacted and _review_needs_compaction(default_session):
-        colorful_print(text='Compacting reviewer context...', fg=Color.BRIGHT_MAGENTA, flush=True)
+        colorful_print(text="Compacting reviewer context...", fg=Color.BRIGHT_MAGENTA, flush=True)
         compact_context(default_session)
         state.review_compacted = True
         state.save(directory)
@@ -622,7 +619,7 @@ def _schedule_review_compaction(
     """
     if state.review_compacted or not _review_needs_compaction(default_session):
         return None
-    colorful_print(text='Compacting reviewer context...', fg=Color.BRIGHT_MAGENTA, flush=True)
+    colorful_print(text="Compacting reviewer context...", fg=Color.BRIGHT_MAGENTA, flush=True)
     return bridge.submit_compaction()
 
 

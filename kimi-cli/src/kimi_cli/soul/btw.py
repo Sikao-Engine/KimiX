@@ -12,23 +12,17 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
-from typing import TYPE_CHECKING
 
 import kosong
-from kosong.message import Message, ToolCall
-from kosong.tooling import Tool, ToolError, ToolResult
-
 from kimi_cli.soul import LLMNotSet, wire_send
-from kimi_cli.soul.message import normalize_history
-from kimi_cli.soul.message import strip_system_reminders, system_reminder
+from kimi_cli.soul.message import normalize_history, strip_system_reminders, system_reminder
 from kimi_cli.soul.stream_filter import _EmptyPartFilteredChatProvider
 from kimi_cli.utils.logging import logger
 from kimi_cli.wire.types import BtwBegin, BtwEnd, TextPart
-
-if TYPE_CHECKING:
-    from kosong.chat_provider import StreamedMessagePart
-
-    from kimi_cli.soul.kimisoul import KimiSoul
+from kosong.message import Message, ToolCall
+from kosong.tooling import Tool, ToolError, ToolResult
+lazy from kimi_cli.soul.kimisoul import KimiSoul
+lazy from kosong.chat_provider import StreamedMessagePart
 
 _BTW_MAX_TURNS = 2
 
@@ -124,7 +118,6 @@ async def execute_side_question(
         (response_text, None) on success, (None, error_message) on failure.
     """
     import time
-
 
     t0 = time.monotonic()
     _outcome = "error"

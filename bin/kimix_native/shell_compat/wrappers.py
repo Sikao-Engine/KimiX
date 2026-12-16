@@ -57,7 +57,7 @@ from __future__ import annotations
 
 import dataclasses
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Optional, Tuple
 
 # ── reused tables / helpers (canonical homes stay bash_core + fallback_data) ──
 from kimix_native.shell_compat.bash_core import (
@@ -76,8 +76,8 @@ from kimix_native.shell_compat.bash_core import (
     _SHELL_WRAPPERS,
     _WRAPPER_OPERAND_COUNTS,
     _WRAPPER_OPTIONS_WITH_VALUE,
-    _WRAPPER_PATH_OPTIONS,
     _WRAPPER_PATH_OPTION_LONG,
+    _WRAPPER_PATH_OPTIONS,
 )
 from kimix_native.shell_compat.fallback_data import (
     _FALLBACK_BODIES,
@@ -85,11 +85,7 @@ from kimix_native.shell_compat.fallback_data import (
     _FALLBACKS,
     _UNSUPPORTED_BODIES,
 )
-
-if TYPE_CHECKING:  # pragma: no cover
-    from kimix_native.shell_compat.models import CommandNode
-    from kimix_native.shell_compat.spans import SourceSpan
-
+lazy from kimix_native.shell_compat.models import CommandNode
 
 # ── plan §3.4 command classification ──────────────────────────────────────────
 
@@ -134,8 +130,23 @@ class CommandClass(str, Enum):
 #: ``_CMD_STRUCTURAL_WORDS``) and ``while``/``until``/``case`` are structural
 #: openers that belong to the DATA-class family (never rewritten as commands).
 _KEYWORD_DATA = frozenset(
-    {"then", "do", "else", "elif", "fi", "done", "esac", "in",
-     "while", "until", "case", "{", "}", "!", "function"}
+    {
+        "then",
+        "do",
+        "else",
+        "elif",
+        "fi",
+        "done",
+        "esac",
+        "in",
+        "while",
+        "until",
+        "case",
+        "{",
+        "}",
+        "!",
+        "function",
+    }
 )
 
 #: cmd.exe structural hook words recognised at command position by the live
@@ -348,9 +359,7 @@ def wrapper_kind_of(
     return None
 
 
-def wrapper_operands(
-    kind: str, operand_counts: Dict[str, int] = _WRAPPER_OPERAND_COUNTS
-) -> int:
+def wrapper_operands(kind: str, operand_counts: Dict[str, int] = _WRAPPER_OPERAND_COUNTS) -> int:
     """Plain-operand count the wrapper consumes before its command word."""
     return operand_counts.get(kind, 0)
 
@@ -388,12 +397,7 @@ def wrapper_step(state: Any, raw: str, decode: Callable[[str], Optional[str]]) -
     if state.kind == "command" and word in {"-v", "-V"}:
         return ACTION_INSPECT
     if state.kind == "command" and (
-        word == "-p"
-        or (
-            word.startswith("-")
-            and not word.startswith("--")
-            and "p" in word[1:]
-        )
+        word == "-p" or (word.startswith("-") and not word.startswith("--") and "p" in word[1:])
     ):
         state.opaque = True
         return ACTION_SKIP
@@ -402,8 +406,7 @@ def wrapper_step(state: Any, raw: str, decode: Callable[[str], Optional[str]]) -
         state.skip_next = True
         return ACTION_SKIP
     if state.kind == "env" and (
-        word.startswith("--split-string=")
-        or (word.startswith("-S") and word != "-S")
+        word.startswith("--split-string=") or (word.startswith("-S") and word != "-S")
     ):
         return ACTION_INSPECT
     if word == "--":
@@ -564,9 +567,7 @@ def contextual_path_replacement(
         if word.startswith("--cd="):
             value = raw[len("--cd=") :]
             replacement = path_replacement(value)
-            return (
-                "--cd=" + replacement if replacement is not None else None
-            ), None
+            return ("--cd=" + replacement if replacement is not None else None), None
         if word.startswith("-"):
             return None, state
         return None, "guest"
@@ -786,9 +787,7 @@ def shell_c_script_range(
     return (script_start, script_end)
 
 
-def exec_operand_shell_word(
-    command_word: Optional[str], word_value: Optional[str]
-) -> bool:
+def exec_operand_shell_word(command_word: Optional[str], word_value: Optional[str]) -> bool:
     """True when a shell word in ARGUMENT position is an executed inline shell.
 
     The scanner gate for ``find -exec sh -c``/``xargs sh -c``: only when the
@@ -848,8 +847,7 @@ def plausible_script_file(raw: str) -> bool:
         return True
     lower = raw.lower()
     return any(
-        lower.endswith(ext)
-        for ext in (".sh", ".bash", ".zsh", ".ksh", ".dash", ".ash", ".bats")
+        lower.endswith(ext) for ext in (".sh", ".bash", ".zsh", ".ksh", ".dash", ".ash", ".bats")
     )
 
 
@@ -962,9 +960,7 @@ def unwrap_decision(
             # re-emitted, but its statically visible command words still
             # need their fallback definitions registered for the nested
             # shell that re-parses the expanded text.
-            return UnwrapDecision(
-                "keep", script_span=(k, script_end), harvest=True
-            )
+            return UnwrapDecision("keep", script_span=(k, script_end), harvest=True)
         # The wrapper stays: ``bash -c 'script'`` runs the script in a CHILD
         # shell whose isolation (``exit``, assignments, ``cd``, traps)
         # inlining into the surrounding script would silently destroy.  Only
@@ -981,9 +977,7 @@ def unwrap_decision(
     # whitespace run that separated it from the real command).  The caller
     # supplies the shell word's own start for the edit span and uses
     # ``scan_index`` as the resume position.
-    return UnwrapDecision(
-        "unwrap", keep_wrapper=wrapped, script_span=None, scan_index=j
-    )
+    return UnwrapDecision("unwrap", keep_wrapper=wrapped, script_span=None, scan_index=j)
 
 
 # ── fallback prefix / export generation ───────────────────────────────────────
@@ -1005,8 +999,7 @@ def fallback_prefix(names: List[str]) -> str:
         return ""
     definitions = "\n".join(_FALLBACKS[name] for name in unique_names)
     exports = "\n".join(
-        f"if declare -F {name} >/dev/null; then export -f {name}; fi"
-        for name in unique_names
+        f"if declare -F {name} >/dev/null; then export -f {name}; fi" for name in unique_names
     )
     return definitions + "\n" + exports + "\n"
 
@@ -1036,8 +1029,6 @@ def _command_value(command: "CommandNode") -> Optional[str]:
     return cw.literal_value if cw is not None else None
 
 
-
-
 def _command_operands(command: "CommandNode", source: str) -> list:
     """The command's operand words in the scanner's source-word order.
 
@@ -1058,9 +1049,7 @@ def _command_operands(command: "CommandNode", source: str) -> list:
     return words
 
 
-def reparse_operand_index(
-    command: "CommandNode", source: str
-) -> Optional[int]:
+def reparse_operand_index(command: "CommandNode", source: str) -> Optional[int]:
     """Index into the command's scanner word stream of the runtime script word.
 
     The word stream is :func:`_command_operands` (arguments + embedded owner
@@ -1127,14 +1116,11 @@ def reparse_operand_index(
     # handled above; the remaining names gate on an in-argv shell word.
     if command_value in _EXEC_OPERAND_COMMANDS:
         values = [
-            w.literal_value if w.literal_value is not None else args[i]
-            for i, w in enumerate(words)
+            w.literal_value if w.literal_value is not None else args[i] for i, w in enumerate(words)
         ]
         for index, value in enumerate(values):
             if exec_operand_shell_word(command_value, value):
-                located = _shell_c_index_by_scan(
-                    command, source, words, after=index
-                )
+                located = _shell_c_index_by_scan(command, source, words, after=index)
                 if located is not None:
                     return located
         return None
@@ -1157,9 +1143,7 @@ def _shell_c_index_by_scan(
 
     if not words:
         return None
-    region_start = (
-        words[after].span.end if after >= 0 else words[0].span.start
-    )
+    region_start = words[after].span.end if after >= 0 else words[0].span.start
     region_end = command.span.end
     if region_start >= region_end:
         return None
@@ -1174,9 +1158,7 @@ def _shell_c_index_by_scan(
     return None
 
 
-def _embedded_script_index(
-    command: "CommandNode", source: str, words: list
-) -> Optional[int]:
+def _embedded_script_index(command: "CommandNode", source: str, words: list) -> Optional[int]:
     """Index of the command's first embedded script owner word in ``words``.
 
     ``words`` is the scanner word stream (:func:`_command_operands`).  Returns
@@ -1199,11 +1181,7 @@ def _decode_word(raw: str) -> Optional[str]:
     return _BashFixScanner._literal_word_value(raw)
 
 
-
-
-def unwrap_decision_for_command(
-    command: "CommandNode", source: str
-) -> UnwrapDecision:
+def unwrap_decision_for_command(command: "CommandNode", source: str) -> UnwrapDecision:
     """IR wrapper of :func:`unwrap_decision` for a parsed shell command.
 
     Builds a scanner over the same source as the reader (Phase-4 pattern) so

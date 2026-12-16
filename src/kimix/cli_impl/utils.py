@@ -1,16 +1,14 @@
 from __future__ import annotations
 
 import textwrap
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import Any, Iterator
 
 import regex as re
 
 from kimix.ui.printing import (
     GRAY_LIGHT,
-    BgColor,
     BgColor256,
     Color,
-    Color256,
     Style,
     _ansi_prefix,
     _resolve_bg,
@@ -19,8 +17,7 @@ from kimix.ui.printing import (
     colorful_text,
 )
 
-if TYPE_CHECKING:
-    from .ipc import CLIIPCServer
+lazy from .ipc import CLIIPCServer
 
 _active_ipc_server: CLIIPCServer | None = None
 
@@ -90,23 +87,23 @@ def _split_text(lines: list[str], command_map: set[str] | None = None) -> list[s
     for line in lines:
         strip_line = line.strip()
         if len(strip_line) == 0:
-            current_text.append('')
+            current_text.append("")
             continue
-        if strip_line.startswith('/'):
+        if strip_line.startswith("/"):
             if len(strip_line) > 1:
                 cmd = strip_line[1:].split()[0]
                 if command_map is not None and cmd not in command_map:
                     current_text.append(line)
                     continue
             if current_text:
-                text_arr.append('\n'.join(current_text))
+                text_arr.append("\n".join(current_text))
                 current_text = []
             if len(strip_line) > 1:
                 text_arr.append(strip_line)
         else:
             current_text.append(line)
     if current_text:
-        text_arr.append('\n'.join(current_text))
+        text_arr.append("\n".join(current_text))
     return text_arr
 
 
@@ -380,6 +377,7 @@ def _md_terminal_width(width: int | None) -> int:
         return max(width, 20)
     try:
         import shutil
+
         return shutil.get_terminal_size().columns or 80
     except Exception:
         return 80
@@ -388,7 +386,9 @@ def _md_terminal_width(width: int | None) -> int:
 def _md_render_heading_bar(width: int, char: str, theme: dict[str, Any]) -> str:
     bar_text = char * max(width, 1)
     hr_spec = theme["hr"]
-    return colorful_text(bar_text, fg=hr_spec.get("fg"), bg=hr_spec.get("bg"), styles=hr_spec.get("styles"))
+    return colorful_text(
+        bar_text, fg=hr_spec.get("fg"), bg=hr_spec.get("bg"), styles=hr_spec.get("styles")
+    )
 
 
 def _md_render_heading(
@@ -455,14 +455,23 @@ def _md_render_blockquote(line: str, theme: dict[str, Any], width: int | None = 
     marker_spec = theme["blockquote_marker"]
     marker_prefix = marker_spec.get("prefix", "▌ ")
     marker_vis = len(marker_prefix)
-    marker = colorful_text(marker_prefix, fg=marker_spec.get("fg"), bg=marker_spec.get("bg"), styles=marker_spec.get("styles"))
+    marker = colorful_text(
+        marker_prefix,
+        fg=marker_spec.get("fg"),
+        bg=marker_spec.get("bg"),
+        styles=marker_spec.get("styles"),
+    )
     # Apply inline highlighting first, then wrap in blockquote style
     highlighted = _md_highlight_inline(content, theme)
     blockquote_spec = theme["blockquote_text"]
     bq_fg = blockquote_spec.get("fg")
     bq_bg = blockquote_spec.get("bg")
     bq_styles = blockquote_spec.get("styles", [])
-    bq_prefix = _ansi_prefix(_resolve_fg(bq_fg), _resolve_bg(bq_bg), tuple(s.value for s in bq_styles) if bq_styles else ())
+    bq_prefix = _ansi_prefix(
+        _resolve_fg(bq_fg),
+        _resolve_bg(bq_bg),
+        tuple(s.value for s in bq_styles) if bq_styles else (),
+    )
     if bq_prefix:
         # After each ANSI reset, re-apply blockquote style so bg/fg/italic persists
         highlighted = highlighted.replace("\x1b[0m", f"\x1b[0m{bq_prefix}")
@@ -525,7 +534,9 @@ def _md_render_hr(width: int, theme: dict[str, Any]) -> str:
     hr_spec = theme["hr"]
     char = hr_spec.get("char", "─")
     bar_text = char * max(width, 1)
-    return colorful_text(bar_text, fg=hr_spec.get("fg"), bg=hr_spec.get("bg"), styles=hr_spec.get("styles"))
+    return colorful_text(
+        bar_text, fg=hr_spec.get("fg"), bg=hr_spec.get("bg"), styles=hr_spec.get("styles")
+    )
 
 
 def _md_split_table_cells(row: str) -> list[str]:
@@ -651,6 +662,7 @@ def _md_render_paragraph(text: str, theme: dict[str, Any], width: int | None) ->
 # Main entry points
 # ---------------------------------------------------------------------------
 
+
 def render_markdown(
     text: str,
     *,
@@ -681,6 +693,7 @@ def render_markdown(
         if paragraph_lines:
             output.append(_md_render_paragraph(" ".join(paragraph_lines), merged_theme, width))
             paragraph_lines = []
+
     while idx < len(lines):
         line = lines[idx]
         stripped = line.strip()
@@ -727,7 +740,11 @@ def render_markdown(
             continue
 
         # List item
-        if _TASK_LIST_RE.match(stripped) or _UNORDERED_LIST_RE.match(stripped) or _ORDERED_LIST_RE.match(stripped):
+        if (
+            _TASK_LIST_RE.match(stripped)
+            or _UNORDERED_LIST_RE.match(stripped)
+            or _ORDERED_LIST_RE.match(stripped)
+        ):
             _flush_paragraph()
             output.append(_md_render_list(line, merged_theme))
             idx += 1

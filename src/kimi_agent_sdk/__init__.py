@@ -97,11 +97,11 @@ from kimi_cli.wire.types import (
     TodoDisplayBlock,
     TodoDisplayItem,
     TokenUsage,
-    UnknownDisplayBlock,
     ToolCallPart,
     ToolResult,
     TurnBegin,
     TurnEnd,
+    UnknownDisplayBlock,
     WireMessage,
     is_event,
     is_request,
@@ -206,8 +206,7 @@ __all__ = [
 type KimiAgentException = KimiCLIException
 
 
-if TYPE_CHECKING:
-    from fastmcp.mcp_config import MCPConfig
+lazy from fastmcp.mcp_config import MCPConfig
 
 
 def __getattr__(name: str) -> Any:

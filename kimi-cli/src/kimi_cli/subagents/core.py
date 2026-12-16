@@ -10,16 +10,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
 
 from kimi_cli.soul.context import Context
 from kimi_cli.soul.kimisoul import KimiSoul
 from kimi_cli.subagents.builder import SubagentBuilder
 from kimi_cli.subagents.models import AgentLaunchSpec, AgentTypeDefinition
 from kimi_cli.subagents.store import SubagentStore
-
-if TYPE_CHECKING:
-    from kimi_cli.soul.agent import Runtime
+lazy from kimi_cli.soul.agent import Runtime
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

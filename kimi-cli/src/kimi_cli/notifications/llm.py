@@ -1,17 +1,14 @@
 from __future__ import annotations
 
-import regex as re
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
 
-from kosong.message import Message
+import regex as re
 
 from kimi_cli.wire.types import TextPart
+from kosong.message import Message
+lazy from kimi_cli.soul.agent import Runtime
 
 from .models import NotificationView
-
-if TYPE_CHECKING:
-    from kimi_cli.soul.agent import Runtime
 
 _NOTIFICATION_ID_RE = re.compile(r'<notification id="([^"]+)"')
 

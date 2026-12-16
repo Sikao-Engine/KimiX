@@ -49,17 +49,13 @@ delegate bodies (Phase-3/4/5 pattern), so no load-time cycle exists.
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 from kimix_native.shell_compat.fallback_data import (
-    _FALLBACKS,
     _single_quote,
 )
-
-if TYPE_CHECKING:  # pragma: no cover
-    from kimix_native.shell_compat.models import CommandNode
-    from kimix_native.shell_compat.spans import SourceSpan
-    from kimix_native.shell_compat.wrappers import CommandClass
+lazy from kimix_native.shell_compat.models import CommandNode
+lazy from kimix_native.shell_compat.spans import SourceSpan
 
 
 class OverlappingEdits(ValueError):
@@ -136,8 +132,7 @@ class EditPlan:
         for prev_start, prev_end, _ in self._edits:
             if start < prev_end and prev_start < end:
                 raise OverlappingEdits(
-                    f"overlapping edits: ({prev_start}, {prev_end}) / "
-                    f"({start}, {end})"
+                    f"overlapping edits: ({prev_start}, {prev_end}) / ({start}, {end})"
                 )
         self._edits.append((start, end, replacement))
 
@@ -252,14 +247,10 @@ class TranslationContext:
         """
         self.names.extend(n for n in inner.names if n not in self.names)
         self.path_notes.extend(inner.path_notes)
-        self.shell_notes.extend(
-            n for n in inner.shell_notes if n not in self.shell_notes
-        )
+        self.shell_notes.extend(n for n in inner.shell_notes if n not in self.shell_notes)
         self.nul_fixes.extend(inner.nul_fixes)
         self.cmd_conditional_notes.extend(inner.cmd_conditional_notes)
-        self.unsupported.extend(
-            n for n in inner.unsupported if n not in self.unsupported
-        )
+        self.unsupported.extend(n for n in inner.unsupported if n not in self.unsupported)
 
     # ── fallback prefix (plan §3.5: only when >= 1 fallback registered) ───
 
@@ -305,7 +296,7 @@ class RuleResult:
     context's ``consumed_end`` so the orchestrator skips any command node
     starting before that extent (the tolerant parser tiles nested keywords as
     their own command nodes whose re-validation would re-schedule the same
-    region). """
+    region)."""
 
     edit: Optional[Tuple[int, int, str]] = None
     events: Tuple[Tuple[str, str], ...] = ()
@@ -359,7 +350,10 @@ class RuleDispatcher:
         return tuple((priority, name) for priority, name, _ in self._rules)
 
     def dispatch(
-        self, command: "CommandNode", source: str, context: TranslationContext,
+        self,
+        command: "CommandNode",
+        source: str,
+        context: TranslationContext,
         on_dispatch: "Optional[Callable[[int], None]]" = None,
     ) -> None:
         """Run every registered rule for *command* in priority order.
@@ -419,15 +413,9 @@ def register_cmd_rules(dispatcher: RuleDispatcher) -> RuleDispatcher:
         rule_cmd_jump,
     )
 
-    dispatcher.register(
-        RuleDispatcher.PRIORITY_CMD_AT, "cmd_at", rule_cmd_at
-    )
-    dispatcher.register(
-        RuleDispatcher.PRIORITY_CMD_CONTROL, "cmd_control", rule_cmd_control
-    )
-    dispatcher.register(
-        RuleDispatcher.PRIORITY_UNSUPPORTED, "cmd_jump", rule_cmd_jump
-    )
+    dispatcher.register(RuleDispatcher.PRIORITY_CMD_AT, "cmd_at", rule_cmd_at)
+    dispatcher.register(RuleDispatcher.PRIORITY_CMD_CONTROL, "cmd_control", rule_cmd_control)
+    dispatcher.register(RuleDispatcher.PRIORITY_UNSUPPORTED, "cmd_jump", rule_cmd_jump)
     return dispatcher
 
 

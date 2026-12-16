@@ -13,17 +13,13 @@ continues. A hard ``max_nudges`` cap per turn prevents deadlocks.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import orjson
-from kosong.message import Message
 
+from kimi_cli.soul.message import is_system_reminder_message
 from kimi_cli.soul.tool_taxonomy import EDIT_TOOLS, VERIFICATION_TOOL_HINTS
 from kimi_cli.tools import RETIRED_TODO_TOOL_NAMES
-from kimi_cli.soul.message import is_system_reminder_message
-
-if TYPE_CHECKING:
-    from kimi_cli.soul.kimisoul import KimiSoul
+from kosong.message import Message
+lazy from kimi_cli.soul.kimisoul import KimiSoul
 
 _MAX_UNFINISHED_LISTED = 10
 
@@ -100,10 +96,7 @@ class VerificationGate:
             todos = [todos]
         if not isinstance(todos, list):
             return False
-        return any(
-            isinstance(t, dict) and t.get("status") in ("done", "completed")
-            for t in todos
-        )
+        return any(isinstance(t, dict) and t.get("status") in ("done", "completed") for t in todos)
 
     # ------------------------------------------------------------------
     # Gate check

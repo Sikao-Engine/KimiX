@@ -2,20 +2,19 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-if TYPE_CHECKING:
-    from kimi_cli.mcp.client import MCPClient
-    from kimi_cli.mcp.config import (
-        discover_mcp_configs,
-        load_global_mcp_config,
-        load_project_mcp_config,
-        merge_mcp_configs,
-    )
-    from kimi_cli.mcp.prompts import MCPPromptManager
-    from kimi_cli.mcp.resources import MCPResourceManager
-    from kimi_cli.mcp.roots import MCPRootsHandler
-    from kimi_cli.mcp.sampling import MCPSamplingHandler
-    from kimi_cli.mcp.server import MCPKimixServer, serve_http, serve_stdio
-    from kimi_cli.mcp.types import MCPConnectionInfo
+lazy from kimi_cli.mcp.client import MCPClient
+lazy from kimi_cli.mcp.config import (
+    discover_mcp_configs,
+    load_global_mcp_config,
+    load_project_mcp_config,
+    merge_mcp_configs,
+)
+lazy from kimi_cli.mcp.prompts import MCPPromptManager
+lazy from kimi_cli.mcp.resources import MCPResourceManager
+lazy from kimi_cli.mcp.roots import MCPRootsHandler
+lazy from kimi_cli.mcp.sampling import MCPSamplingHandler
+lazy from kimi_cli.mcp.server import MCPKimixServer, serve_http, serve_stdio
+lazy from kimi_cli.mcp.types import MCPConnectionInfo
 
 __all__ = [
     "MCPClient",

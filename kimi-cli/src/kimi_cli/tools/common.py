@@ -15,6 +15,7 @@ from typing import Any
 
 import orjson
 import regex as re
+
 from kimi_cli.native_loader import (
     get_compat as _native_get_compat,
 )
@@ -25,7 +26,6 @@ from kimi_cli.native_loader import (
     use_native as _native_use_native,
 )
 from kimi_cli.utils.subprocess_cleanup import close_pipe_transports
-
 from kosong.tooling import ToolReturnValue
 
 # ── Long param extraction ──────────────────────────────────────────────────
@@ -81,7 +81,7 @@ one-liner does not carry six literal ``\\n`` escapes.
 """
 
 
-_JSON_ESCAPE_HINTS = ('\\"', '\\\\')
+_JSON_ESCAPE_HINTS = ('\\"', "\\\\")
 """Other escape artifacts an encoder emits alongside ``\\n``.
 
 A serializer escapes a quote (``\\"``) and doubles a backslash (``\\\\``);
@@ -115,8 +115,8 @@ def _count_unquoted_escaped_newlines(value: str) -> int:
     length = len(value)
     while i < length:
         ch = value[i]
-        if ch == '\\':
-            if quote is None and i + 1 < length and value[i + 1] == 'n':
+        if ch == "\\":
+            if quote is None and i + 1 < length and value[i + 1] == "n":
                 count += 1
             i += 2
             continue
@@ -142,9 +142,9 @@ def _looks_escaped_newlines(value: str) -> bool:
     the difference between "save the escaped text and ask for a retry" and
     "run the perfectly valid command".
     """
-    if not value or '\n' in value:
+    if not value or "\n" in value:
         return False
-    count = value.count('\\n')
+    count = value.count("\\n")
     if count < _ESCAPED_NEWLINE_MIN_COUNT:
         return False
     if _count_unquoted_escaped_newlines(value) == 0:
@@ -184,11 +184,11 @@ def _looks_like_malformed_json_param(value: str) -> bool:
             pass
         # Also check if it looks like a JSON string that wasn't decoded
         # e.g. starts with " and has escaped quotes inside
-        if '"' in stripped[1:-1] and '\\' in stripped:
+        if '"' in stripped[1:-1] and "\\" in stripped:
             return True
     # Case 2: Looks like a JSON array or object — the value is a structured
     # JSON value (list or dict) being passed where a plain string is expected.
-    if stripped and stripped[0] in ('[', '{'):
+    if stripped and stripped[0] in ("[", "{"):
         try:
             parsed = orjson.loads(stripped)
             if isinstance(parsed, list) and len(parsed) > 1:
@@ -221,7 +221,7 @@ def _extract_content_from_malformed(value: str) -> str | None:
             pass
 
     # Case 2: JSON array of strings -- join them
-    if stripped.startswith('['):
+    if stripped.startswith("["):
         try:
             parsed = orjson.loads(stripped)
             if isinstance(parsed, list) and all(isinstance(item, str) for item in parsed):
@@ -230,7 +230,7 @@ def _extract_content_from_malformed(value: str) -> str | None:
             pass
 
     # Case 3: JSON object -- try to find a content-like key
-    if stripped.startswith('{'):
+    if stripped.startswith("{"):
         try:
             parsed = orjson.loads(stripped)
             if isinstance(parsed, dict):
@@ -248,7 +248,7 @@ def _extract_content_from_malformed(value: str) -> str | None:
     # is legal one-line code (``tr '\n' ' '``), so only a genuinely flattened
     # payload is rewritten here; anything else must reach the tool untouched.
     if _looks_escaped_newlines(stripped):
-        return stripped.replace('\\n', '\n')
+        return stripped.replace("\\n", "\n")
 
     return None
 
@@ -336,9 +336,7 @@ def _build_long_param_retry_msg(
     file_notes = []
     for param_name, file_path in saved_files.items():
         display = _display_temp_path(file_path)
-        file_notes.append(
-            f"  - `{param_name}`: saved to `{display}`"
-        )
+        file_notes.append(f"  - `{param_name}`: saved to `{display}`")
 
     return (
         f"{original_error}\n\n"
@@ -443,28 +441,53 @@ def make_tool_error(
         },
     )
 
+
 import queue  # noqa: E402 -- deliberately a late import
 import subprocess  # noqa: E402 -- deliberately a late import
 import threading  # noqa: E402 -- deliberately a late import
-from typing import TYPE_CHECKING  # noqa: E402 -- deliberately a late import
 
 # Common error keywords for detecting error lines in process output
 _ERROR_KEYWORDS = [
-    "error", "exception", "traceback", "failed", "failure",
-    "fatal", "panic", "abort", "assertion", "undefined",
-    "syntaxerror", "typeerror", "valueerror", "keyerror",
-    "importerror", "modulenotfounderror", "attributeerror",
-    "nameerror", "runtimeerror", "oserror", "ioerror",
-    "zerodivisionerror", "indexerror", "memoryerror",
-    "recursionerror", "unboundlocalerror", "referenceerror",
-    "permission denied", "access denied", "not found",
-    "cannot find", "does not exist", "no such file",
-    "connection refused", "timeout", "unhandled",
+    "error",
+    "exception",
+    "traceback",
+    "failed",
+    "failure",
+    "fatal",
+    "panic",
+    "abort",
+    "assertion",
+    "undefined",
+    "syntaxerror",
+    "typeerror",
+    "valueerror",
+    "keyerror",
+    "importerror",
+    "modulenotfounderror",
+    "attributeerror",
+    "nameerror",
+    "runtimeerror",
+    "oserror",
+    "ioerror",
+    "zerodivisionerror",
+    "indexerror",
+    "memoryerror",
+    "recursionerror",
+    "unboundlocalerror",
+    "referenceerror",
+    "permission denied",
+    "access denied",
+    "not found",
+    "cannot find",
+    "does not exist",
+    "no such file",
+    "connection refused",
+    "timeout",
+    "unhandled",
 ]
 
 _ERROR_PATTERN = re.compile(
-    r'\b(?:' + '|'.join(re.escape(k) for k in _ERROR_KEYWORDS) + r')\b',
-    re.IGNORECASE
+    r"\b(?:" + "|".join(re.escape(k) for k in _ERROR_KEYWORDS) + r")\b", re.IGNORECASE
 )
 
 
@@ -561,6 +584,7 @@ _RTK_KNOWN_COMMANDS: frozenset[str] = frozenset(
 def _rtk_binary_path() -> Path | None:
     """Return the path to the RTK binary in the share ``bin`` directory, if present."""
     from kimi_cli.share import get_share_dir
+
     bin_name = "rtk.exe" if os.name == "nt" else "rtk"
     candidate = get_share_dir() / "bin" / bin_name
     return candidate if candidate.is_file() else None
@@ -604,11 +628,10 @@ def filter_output(text: str) -> str:
 import contextlib  # noqa: E402
 
 from kimi_cli.session import Session  # noqa: E402
+lazy from kimi_cli.tools.background.utils import BackgroundStream
 
-if TYPE_CHECKING:
-    from kimi_cli.tools.background.utils import BackgroundStream
 OUTPUT_LIMIT = 16384
-_temp_folder = Path('.kimix_cache') / f'tmp_{os.getpid()}'
+_temp_folder = Path(".kimix_cache") / f"tmp_{os.getpid()}"
 # Absolute form used for cleanup so removal does not depend on the process
 # cwd at exit time (tools may run subprocesses with different cwds).
 _temp_folder_abs = _temp_folder.resolve()
@@ -765,16 +788,14 @@ _cleanup_stale_temp_folders()
 atexit.register(cleanup_temp_folder)
 
 
-
-
-def _create_temp_file_name(ext: str = '.md') -> str:
+def _create_temp_file_name(ext: str = ".md") -> str:
     global _temp_idx
     id = _temp_idx
     _temp_idx += 1
     return str(_temp_folder / (str(id) + ext))
 
 
-def _export_to_temp_file(key: Path | None, content: str, ext: str = '.txt') -> tuple[str, bool]:
+def _export_to_temp_file(key: Path | None, content: str, ext: str = ".txt") -> tuple[str, bool]:
     global _temp_idx
     """Export content to a temporary file and return the file path."""
     id = _temp_idx
@@ -792,16 +813,19 @@ def _export_to_temp_file(key: Path | None, content: str, ext: str = '.txt') -> t
     _temp_folder.mkdir(parents=True, exist_ok=True)
     name = str(_temp_folder / (str(id) + ext))
     # Append content if key exists, otherwise overwrite/create
-    mode = 'a' if not new_id else 'w'
-    with open(name, mode, encoding='utf-8') as f:
+    mode = "a" if not new_id else "w"
+    with open(name, mode, encoding="utf-8") as f:
         f.write(content)
     return name, new_id
 
 
-async def _export_to_temp_file_async(key: Path | None, content: str, ext: str = '.txt') -> tuple[str, bool]:
+async def _export_to_temp_file_async(
+    key: Path | None, content: str, ext: str = ".txt"
+) -> tuple[str, bool]:
     global _temp_idx
     """Async version: Export content to a temporary file and return the file path."""
     import anyio
+
     id = _temp_idx
     new_id = True
     if key:
@@ -820,13 +844,13 @@ async def _export_to_temp_file_async(key: Path | None, content: str, ext: str = 
     _temp_folder.mkdir(parents=True, exist_ok=True)
     name = _temp_folder / (str(id) + ext)
     # Append content if key exists, otherwise overwrite/create
-    mode = 'a' if not new_id else 'w'
-    async with await anyio.open_file(name, mode, encoding='utf-8') as f:
+    mode = "a" if not new_id else "w"
+    async with await anyio.open_file(name, mode, encoding="utf-8") as f:
         await f.write(content)
     return str(name), new_id
 
 
-def _create_script_file(content: str, ext: str = '.py') -> str:
+def _create_script_file(content: str, ext: str = ".py") -> str:
     """Write *content* to a new code/script file inside the shared temp folder.
 
     Tools (e.g. the Python tool's inline code, the Run tool's long
@@ -844,7 +868,7 @@ def _create_script_file(content: str, ext: str = '.py') -> str:
     id = _temp_idx
     _temp_idx += 1
     name = _temp_folder / (str(id) + ext)
-    name.write_text(content, encoding='utf-8')
+    name.write_text(content, encoding="utf-8")
     return str(name.resolve())
 
 
@@ -859,7 +883,7 @@ def _display_temp_path(path: str | Path) -> str:
     p = Path(path)
     try:
         rel = p.resolve().relative_to(_temp_folder.resolve())
-    except (OSError, ValueError):
+    except OSError, ValueError:
         rel = None
     if rel is not None:
         return str(_temp_folder / rel).replace("\\", "/")
@@ -893,10 +917,7 @@ def _command_saved_message(command: str, ext: str, tool_name: str) -> str:
         return ""
     script_path = _create_script_file(command, ext=ext)
     saved = f"[command saved to {_display_temp_path(script_path)}]"
-    return (
-        f"{saved} Edit the saved script and run it again with this tool"
-        f" ({tool_name}) to retry."
-    )
+    return f"{saved} Edit the saved script and run it again with this tool ({tool_name}) to retry."
 
 
 def _maybe_export_output(output: str, key: Path | None = None) -> str:
@@ -910,7 +931,7 @@ def _maybe_export_output(output: str, key: Path | None = None) -> str:
         The output string, or a message indicating it was exported to a temp file.
     """
     if not output:
-        return ''
+        return ""
     if len(output) > OUTPUT_LIMIT:
         if key is not None:
             if type(key) is not Path:
@@ -932,7 +953,7 @@ async def _maybe_export_output_async(output: str, key: Path | None = None) -> st
         The output string, or a message indicating it was exported to a temp file.
     """
     if not output:
-        return ''
+        return ""
     if len(output) > OUTPUT_LIMIT:
         if key is not None:
             if type(key) is not Path:
@@ -966,9 +987,8 @@ async def _summarize_long_output_async(session: Session, command: str, output: s
 
     custom_config = session.custom_config
     chat_provider = custom_config.get("chat_provider")
-    default_sub_provider = (
-        base.get_default_sub_provider("sub_agent")
-        or custom_config.get("provider_dict", base._default_provider)
+    default_sub_provider = base.get_default_sub_provider("sub_agent") or custom_config.get(
+        "provider_dict", base._default_provider
     )
 
     sub_session_id = str(uuid.uuid4())
@@ -989,9 +1009,7 @@ async def _summarize_long_output_async(session: Session, command: str, output: s
 
         _OUTPUT_FILE_THRESHOLD = 100 * 1024  # noqa: N806
         if len(output) > _OUTPUT_FILE_THRESHOLD:
-            temp_path, _ = await _export_to_temp_file_async(
-                key=None, content=output, ext=".txt"
-            )
+            temp_path, _ = await _export_to_temp_file_async(key=None, content=output, ext=".txt")
             display_temp_path = temp_path.replace("\\", "/")
             output_section = (
                 f"Output saved to `{display_temp_path}` (>100KB). "
@@ -1215,11 +1233,11 @@ def _build_session_output_block(
         f"wait_matched: {str(wait_matched).lower() if wait_matched is not None else 'null'}"
     )
     lines.append(
-        f"elapsed_seconds: {elapsed_seconds:.2f}" if elapsed_seconds is not None else "elapsed_seconds: null"
+        f"elapsed_seconds: {elapsed_seconds:.2f}"
+        if elapsed_seconds is not None
+        else "elapsed_seconds: null"
     )
-    lines.append(
-        f"original_path: {original_path if original_path else 'null'}"
-    )
+    lines.append(f"original_path: {original_path if original_path else 'null'}")
     return "\n".join(lines)
 
 
@@ -1273,6 +1291,7 @@ def _dedup_output(
     if max_block_lines <= 1:
         # Count occurrences per line (preserving original form)
         from collections import Counter
+
         counts = Counter(lines)
         emitted: set[str] = set()
         result: list[str] = []
@@ -1385,9 +1404,7 @@ def _truncate_lines(
                 hi = min(omitted_hi, e + error_context_lines + 1)
                 preserved = lines[lo:hi]
 
-    marker_note = (
-        f" ({len(preserved)} error-context line(s) preserved)" if preserved else ""
-    )
+    marker_note = f" ({len(preserved)} error-context line(s) preserved)" if preserved else ""
     fold = f"\n\n[... {omitted} lines omitted{marker_note} ...]\n\n"
     if preserved:
         return head + "\n" + "\n".join(preserved) + fold + tail
@@ -1498,9 +1515,7 @@ def _split_shell_segments(command: str) -> list[tuple[str, str]]:
     return segments
 
 
-def _read_shell_word(
-    cmd: str, i: int
-) -> tuple[str, int, int] | tuple[None, None, None]:
+def _read_shell_word(cmd: str, i: int) -> tuple[str, int, int] | tuple[None, None, None]:
     """Read the next shell word starting at or after ``i``.
 
     Returns ``(word, word_start, next_index)``.  Quoted regions and command
@@ -1755,6 +1770,7 @@ async def _token_filter_output(
     # robust ANSI parser to catch edge cases the regex-based filter_output missed.
     if apply_dedup and output:
         from rich.text import Text
+
         output = Text.from_ansi(output).plain
     # Content-dropping stages (micro-compress, dedup, truncate) are measured
     # against the post-ANSI baseline: stripping escape codes is a rendering
@@ -1772,6 +1788,7 @@ async def _token_filter_output(
         from kimi_cli.tools.file.micro_compress import (
             compress as _mc_compress,
         )
+
         if has_errors:  # noqa: SIM108 -- the branch carries an explanatory comment
             # Diagnostics are the most valuable signal for a failed build:
             # run only the lossless stages so error text is preserved verbatim
@@ -1842,9 +1859,7 @@ async def _maybe_export_rtk_original_async(output: str) -> tuple[str | None, boo
     _, meta = parse_rtk_rg_output(output.splitlines())
     if not (meta.get("folded_files") or meta.get("skipped_files")):
         return None, False
-    temp_path, _ = await _export_to_temp_file_async(
-        key=None, content=output, ext=".txt"
-    )
+    temp_path, _ = await _export_to_temp_file_async(key=None, content=output, ext=".txt")
     return temp_path, True
 
 
@@ -1954,7 +1969,7 @@ def kill_child_tree(pid: int, *, force: bool = False) -> None:
                 # wait and let the caller escalate to ``force=True``.
                 timeout=2.0,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError, subprocess.TimeoutExpired:
             pass
         return
     try:
@@ -1966,7 +1981,7 @@ def kill_child_tree(pid: int, *, force: bool = False) -> None:
         killpg = getattr(os, "killpg", None)
         if killpg is not None:
             killpg(pid, sig)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError, PermissionError:
         pass
 
 
@@ -2027,6 +2042,7 @@ class ProcessTask:
         redact: bool = False,
     ) -> None:
         import shutil
+
         # On Windows, subprocess.Popen with shell=False does not resolve .cmd/.bat
         # via PATHEXT. Use shutil.which to find the real executable (e.g. pnpm.CMD).
         if not Path(path).exists():
@@ -2130,7 +2146,7 @@ class ProcessTask:
                 raise RuntimeError("Subprocess stdout is None")
 
             async def read_stdout() -> None:
-                decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                 try:
                     while True:
                         if self._stop_event.is_set():
@@ -2145,7 +2161,7 @@ class ProcessTask:
                                 bounded_put(q, text)
                                 _write_output(text)
                         else:
-                            text = decoder.decode(b'', final=True)
+                            text = decoder.decode(b"", final=True)
                             if text:
                                 text = filter_output(text)
                                 if self.redact:
@@ -2153,10 +2169,10 @@ class ProcessTask:
                                 bounded_put(q, text)
                                 _write_output(text)
                             break
-                except (IOError, OSError, ValueError):
+                except IOError, OSError, ValueError:
                     pass
                 finally:
-                    text = decoder.decode(b'', final=True)
+                    text = decoder.decode(b"", final=True)
                     if text:
                         text = filter_output(text)
                         if self.redact:
@@ -2167,7 +2183,7 @@ class ProcessTask:
             async def read_stderr() -> None:
                 if process.stderr is None:
                     return
-                decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                 try:
                     while True:
                         if self._stop_event.is_set():
@@ -2183,7 +2199,7 @@ class ProcessTask:
                                 bounded_put(q, msg)
                                 _write_output(msg)
                         else:
-                            text = decoder.decode(b'', final=True)
+                            text = decoder.decode(b"", final=True)
                             if text:
                                 text = filter_output(text)
                                 if self.redact:
@@ -2192,10 +2208,10 @@ class ProcessTask:
                                 bounded_put(q, msg)
                                 _write_output(msg)
                             break
-                except (IOError, OSError, ValueError):
+                except IOError, OSError, ValueError:
                     pass
                 finally:
-                    text = decoder.decode(b'', final=True)
+                    text = decoder.decode(b"", final=True)
                     if text:
                         text = filter_output(text)
                         if self.redact:
@@ -2216,9 +2232,9 @@ class ProcessTask:
                         except queue.Empty:
                             await asyncio.sleep(0.01)
                             continue
-                        process.stdin.write(data.encode('utf-8', errors='replace'))
+                        process.stdin.write(data.encode("utf-8", errors="replace"))
                         await process.stdin.drain()
-                except (IOError, OSError, ValueError, asyncio.CancelledError):
+                except IOError, OSError, ValueError, asyncio.CancelledError:
                     pass
 
             # Start reader/writer tasks
@@ -2263,26 +2279,26 @@ class ProcessTask:
             try:
                 remaining_stdout = await process.stdout.read()
                 if remaining_stdout:
-                    text = remaining_stdout.decode('utf-8', errors='replace')
+                    text = remaining_stdout.decode("utf-8", errors="replace")
                     text = filter_output(text)
                     if self.redact:
                         text = redact_sensitive_output(text)
                     bounded_put(q, text)
                     _write_output(text)
-            except (IOError, OSError, ValueError):
+            except IOError, OSError, ValueError:
                 pass
             if process.stderr is not None:
                 try:
                     remaining_stderr = await process.stderr.read()
                     if remaining_stderr:
-                        text = remaining_stderr.decode('utf-8', errors='replace')
+                        text = remaining_stderr.decode("utf-8", errors="replace")
                         text = filter_output(text)
                         if self.redact:
                             text = redact_sensitive_output(text)
                         msg = "[stderr] " + text
                         bounded_put(q, msg)
                         _write_output(msg)
-                except (IOError, OSError, ValueError):
+                except IOError, OSError, ValueError:
                     pass
             # Report completion status
             return_code = process.returncode
@@ -2293,7 +2309,9 @@ class ProcessTask:
                 full_output = output_buffer.getvalue()
                 error_line = _find_error_line_index(full_output)
                 if error_line is not None:
-                    q.put_nowait(f"\n[Process exited with code {return_code}, error at line {error_line}]")
+                    q.put_nowait(
+                        f"\n[Process exited with code {return_code}, error at line {error_line}]"
+                    )
                 else:
                     q.put_nowait(f"\n[Process exited with code {return_code}]")
                 return False, return_code
@@ -2371,7 +2389,7 @@ class ProcessTask:
                     data += "\n"
                 self._input_queue.put_nowait(data)
                 return True
-        except (IOError, OSError, ValueError):
+        except IOError, OSError, ValueError:
             # Process may have terminated or stdin is closed
             pass
         return False
@@ -2388,12 +2406,12 @@ class ProcessTask:
             The generated task ID.
         """
         from kimi_cli.tools.background.utils import BackgroundStream, add_task, generate_task_id
+
         self._stream = BackgroundStream()
         self._stream.force_stop_function = self._force_stop_function
         # Generate a task ID based on the executable name
         self._task_id = generate_task_id(session, kind, name)
-        await self._stream.start(self._run_process_bg,
-                           self._stop_function, self._input_function)
+        await self._stream.start(self._run_process_bg, self._stop_function, self._input_function)
         # Register the task
         add_task(session, self._task_id, self._stream)
         assert self._task_id is not None
@@ -2421,6 +2439,7 @@ class ProcessTask:
         """
         if inactivity_timeout is None:
             from kimi_cli.tools.background.utils import DEFAULT_INACTIVITY_TIMEOUT
+
             inactivity_timeout = DEFAULT_INACTIVITY_TIMEOUT
         if self._stream is None:
             return True, 0.0, False
@@ -2463,4 +2482,3 @@ class ProcessTask:
         if self._stream is not None:
             return self._stream._completed_event
         return None
-

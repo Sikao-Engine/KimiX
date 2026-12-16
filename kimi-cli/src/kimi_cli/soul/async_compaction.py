@@ -23,7 +23,7 @@ import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 import xxhash
 
@@ -41,11 +41,9 @@ from kimi_cli.utils.tokens import count_message_tokens
 from kosong.chat_provider import TokenUsage
 from kosong.message import Message
 from kosong.tooling import Tool
-
-if TYPE_CHECKING:
-    from kimi_cli.llm import LLM
-    from kimi_cli.session_state import TodoItemState
-    from kimi_cli.soul.llm_request_recorder import LLMRequestRecorder
+lazy from kimi_cli.llm import LLM
+lazy from kimi_cli.session_state import TodoItemState
+lazy from kimi_cli.soul.llm_request_recorder import LLMRequestRecorder
 
 AsyncCompactionState = Literal["idle", "running", "ready"]
 
@@ -395,7 +393,7 @@ class AsyncCompactionManager:
                 await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
             else:
                 await task
-        except (TimeoutError, asyncio.CancelledError):
+        except TimeoutError, asyncio.CancelledError:
             return None
         except Exception:  # noqa: BLE001
             return None
@@ -451,7 +449,7 @@ class AsyncCompactionManager:
             task.cancel()
             try:
                 await task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            except asyncio.CancelledError, Exception:  # noqa: BLE001
                 pass
 
     def reset_watermark(self) -> None:

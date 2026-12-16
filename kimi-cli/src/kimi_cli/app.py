@@ -8,12 +8,13 @@ import time
 import warnings
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
+
+from pydantic import SecretStr
+lazy from fastmcp.mcp_config import MCPConfig
 
 import kaos
 from kaos.path import KaosPath
-from pydantic import SecretStr
-
 from kimi_cli import logger
 from kimi_cli.agentspec import DEFAULT_AGENT_FILE
 from kimi_cli.auth.oauth import OAuthManager
@@ -31,9 +32,6 @@ from kimi_cli.utils.aioqueue import QueueShutDown
 from kimi_cli.utils.logging import open_original_stderr, redirect_stderr_to_logger
 from kimi_cli.wire import Wire, WireUISide
 from kimi_cli.wire.types import ApprovalRequest, ApprovalResponse, ContentPart, WireMessage
-
-if TYPE_CHECKING:
-    from fastmcp.mcp_config import MCPConfig
 
 
 def __getattr__(name: str) -> Any:

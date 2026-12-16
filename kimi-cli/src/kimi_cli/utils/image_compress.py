@@ -32,17 +32,16 @@ from __future__ import annotations
 
 import math
 import os
-import regex as re
 import warnings
 from dataclasses import dataclass
 from io import BytesIO
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
+
+import regex as re
+lazy import numpy as np
+lazy from PIL import Image
 
 from kimi_cli.utils.image_format_policy import normalize_image_mime
-
-if TYPE_CHECKING:
-    import numpy as np
-    from PIL import Image
 
 # ---------------------------------------------------------------------------
 # Budgets and limits
@@ -556,9 +555,7 @@ def crop_image_for_model(
             ),
         )
     if len(data) > max_decode_bytes:
-        return CropImageFailure(
-            ok=False, error="The image is too large to decode for cropping."
-        )
+        return CropImageFailure(ok=False, error="The image is too large to decode for cropping.")
 
     try:
         image = _decode_image(data)
@@ -918,7 +915,7 @@ def mipmap_downsample(
             if h2 < MIN_MIPMAP_EDGE_PX or w2 < MIN_MIPMAP_EDGE_PX:
                 break
             levels.append((arr, w2, h2))
-    except (MemoryError, Exception):
+    except MemoryError, Exception:
         return passthrough()
 
     # Find the first level whose longest edge fits max_edge, then encode and

@@ -5,11 +5,12 @@ import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 import pydantic
 from jinja2 import Environment as JinjaEnvironment
 from jinja2 import FileSystemLoader, StrictUndefined, TemplateError, UndefinedError
+lazy from fastmcp.mcp_config import MCPConfig
 
 from kaos.path import KaosPath
 from kimi_cli.agentspec import load_agent_spec
@@ -42,9 +43,6 @@ from kimi_cli.utils.path import is_within_directory
 from kimi_cli.vfs import VFS
 from kimi_cli.wire.root_hub import RootWireHub
 from kosong.tooling import Toolset
-
-if TYPE_CHECKING:
-    from fastmcp.mcp_config import MCPConfig
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -251,7 +249,7 @@ class Runtime:
             session=session,
             builtin_args=BuiltinSystemPromptArgs(
                 KIMI_WORK_DIR=session.work_dir,
-                KIMI_SKILLS=skills_formatted or '',
+                KIMI_SKILLS=skills_formatted or "",
                 KIMI_OS=environment.os_kind,
             ),
             denwa_renji=DenwaRenji(),
@@ -332,7 +330,9 @@ class Agent:
     runtime: Runtime
     """Each agent has its own runtime, which should be derived from its main agent."""
 
-    def get_system_prompt(self, is_compacting: bool = False, compact_export_path: str | None = None) -> str:
+    def get_system_prompt(
+        self, is_compacting: bool = False, compact_export_path: str | None = None
+    ) -> str:
         if callable(self.system_prompt):
             if is_compacting:
                 # cache-05: the compacting render is one-shot and NEVER
@@ -377,7 +377,7 @@ async def load_agent(
     mcp_configs: list[MCPConfig] | list[dict[str, Any]],
     start_mcp_loading: bool = True,
     # record failed tool-call
-    **custom_arguments # Add by maxwell
+    **custom_arguments,  # Add by maxwell
 ) -> Agent:
     """
     Load agent from specification file.
@@ -393,7 +393,7 @@ async def load_agent(
     """
     logger.info("Loading agent: {agent_file}", agent_file=agent_file)
     agent_spec = load_agent_spec(agent_file)
-    custom_system_prompt = custom_arguments.get('custom_system_prompt')
+    custom_system_prompt = custom_arguments.get("custom_system_prompt")
     if custom_system_prompt is not None:
         system_prompt: str | Callable[[Runtime, bool], str] = custom_system_prompt
     else:
@@ -426,7 +426,7 @@ async def load_agent(
             )
         )
 
-    toolset = KimiToolset() # Add by maxwell
+    toolset = KimiToolset()  # Add by maxwell
     tool_deps = {
         KimiToolset: toolset,
         Runtime: runtime,
@@ -439,16 +439,13 @@ async def load_agent(
         LaborMarket: runtime.labor_market,
         Environment: runtime.environment,
     }
-    custom_data = custom_arguments.get('custom_data')
+    custom_data = custom_arguments.get("custom_data")
     if custom_data is not None:
         runtime.session.custom_data.update(custom_data)
 
-    vfs_path: Path | None = custom_arguments.get('vfs_path')
+    vfs_path: Path | None = custom_arguments.get("vfs_path")
     if vfs_path is not None:
-        vfs = VFS(
-            virtual_root=vfs_path,
-            work_dir=Path(str(runtime.builtin_args.KIMI_WORK_DIR))
-        )
+        vfs = VFS(virtual_root=vfs_path, work_dir=Path(str(runtime.builtin_args.KIMI_WORK_DIR)))
         tool_deps[VFS] = vfs
     else:
         tool_deps[VFS] = None
@@ -492,10 +489,7 @@ async def load_agent(
             toolset.defer_mcp_tool_loading(validated_mcp_configs, runtime)
 
     return Agent(
-        name=agent_spec.name,
-        system_prompt=system_prompt,
-        toolset=toolset,
-        runtime=runtime
+        name=agent_spec.name, system_prompt=system_prompt, toolset=toolset, runtime=runtime
     )
 
 

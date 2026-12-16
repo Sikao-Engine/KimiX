@@ -5,16 +5,15 @@ placeholder conversion, best-effort full-text storage under cache/web,
 deterministic head+tail truncation with a footer pointing at the stored full
 text, and the per-page character budget resolver.
 """
+
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 import regex as re
 
-if TYPE_CHECKING:
-    from kimi_cli.config import Config
+lazy from kimi_cli.config import Config
 
 # Default per-page char budget sent to the model. Override via
 # ``web.extract_char_limit`` in config.
@@ -49,14 +48,13 @@ def convert_base64_images_to_links(text: str) -> str:
       ``(data:image/png;base64,AAAA...)``        -> ``[IMAGE]``
       bare ``data:image/...;base64,AAAA...``     -> ``[IMAGE]``
     """
+
     # 1. Markdown image with base64 source -> keep alt text, drop the blob.
     def _md_repl(m: re.Match[str]) -> str:
         alt = (m.group("alt") or "").strip()
         return f"[IMAGE: {alt}]" if alt else "[IMAGE]"
 
-    md_b64 = re.compile(
-        r"!\[(?P<alt>[^\]]*)\]\(\s*data:image/[^;]+;base64,[A-Za-z0-9+/=\s]+\)"
-    )
+    md_b64 = re.compile(r"!\[(?P<alt>[^\]]*)\]\(\s*data:image/[^;]+;base64,[A-Za-z0-9+/=\s]+\)")
     out = md_b64.sub(_md_repl, text)
 
     # 2. Parenthesised base64 (non-markdown) and 3. bare base64 -> [IMAGE].
@@ -181,6 +179,6 @@ def get_extract_char_limit(config: Config | None = None) -> int:
             # Floor at 2k (below that the footer dominates) and cap at 500k so
             # a typo can't blow up context.
             return max(2000, min(int(config.web.extract_char_limit), 500_000))
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             pass
     return DEFAULT_EXTRACT_CHAR_LIMIT
