@@ -51,10 +51,8 @@ from __future__ import annotations
 
 import sys
 from dataclasses import replace
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:  # pragma: no cover
-    from kimix_native.shell_compat.bash_core import BashFix
+lazy from kimix_native.shell_compat.bash_core import BashFix
 
 __all__ = ["windows_post_passes"]
 
@@ -97,9 +95,7 @@ def windows_post_passes(
             result = replace(
                 result,
                 command=fixed,
-                cmd_command_string_fixes=(
-                    result.cmd_command_string_fixes + programs
-                ),
+                cmd_command_string_fixes=(result.cmd_command_string_fixes + programs),
             )
     if "cmd" in result.command.lower():
         cmd_fix = cmd_script_path_fix(result.command)
@@ -111,9 +107,7 @@ def windows_post_passes(
             result = replace(
                 result,
                 command=fixed,
-                path_changes=path_changes_after_cmd_repair(
-                    result.path_changes, words
-                ),
+                path_changes=path_changes_after_cmd_repair(result.path_changes, words),
                 cmd_path_fixes=result.cmd_path_fixes + words,
             )
     return result

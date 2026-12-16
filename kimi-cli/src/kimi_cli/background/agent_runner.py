@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import replace
-from typing import TYPE_CHECKING
 
 from kimi_cli.approval_runtime import (
     ApprovalSource,
@@ -18,11 +17,9 @@ from kimi_cli.subagents.output import SubagentOutputWriter
 from kimi_cli.subagents.runner import run_with_summary_continuation
 from kimi_cli.utils.logging import logger
 from kimi_cli.wire import Wire
-
-if TYPE_CHECKING:
-    from kimi_cli.approval_runtime.models import ApprovalRuntimeEvent
-    from kimi_cli.background.manager import BackgroundTaskManager
-    from kimi_cli.soul.agent import Runtime
+lazy from kimi_cli.approval_runtime.models import ApprovalRuntimeEvent
+lazy from kimi_cli.background.manager import BackgroundTaskManager
+lazy from kimi_cli.soul.agent import Runtime
 
 
 class BackgroundAgentRunner:

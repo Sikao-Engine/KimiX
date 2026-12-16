@@ -48,7 +48,7 @@ import traceback
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import orjson
 import pendulum
@@ -64,10 +64,8 @@ from kosong.chat_provider import (
     APITimeoutError,
     ChatProviderError,
 )
-
-if TYPE_CHECKING:
-    from kimi_cli.session import Session as CliSession
-    from kimi_cli.soul.kimisoul import KimiSoul
+lazy from kimi_cli.session import Session as CliSession
+lazy from kimi_cli.soul.kimisoul import KimiSoul
 
 __all__ = [
     "DEFAULT_MAX_SNAPSHOTS",
@@ -217,9 +215,7 @@ def record_session_error(
         return None
     try:
         collector = _Collector()
-        work_dir = collector.collect(
-            "work_dir", lambda: _resolve_work_dir(soul, session)
-        )
+        work_dir = collector.collect("work_dir", lambda: _resolve_work_dir(soul, session))
         snapshot = _build_snapshot(
             collector,
             phase=phase,
@@ -296,9 +292,7 @@ def _build_snapshot(
     snapshot["error"] = collector.collect("error", lambda: _error_section(error, secondary_errors))
     snapshot["restart"] = collector.collect(
         "restart",
-        lambda: _restart_section(
-            soul, restart_attempt, max_restarts, restartable, error
-        ),
+        lambda: _restart_section(soul, restart_attempt, max_restarts, restartable, error),
     )
     snapshot["session"] = collector.collect("session", lambda: _session_section(session))
     snapshot["llm"] = collector.collect("llm", lambda: _llm_section(runtime))
@@ -339,8 +333,7 @@ def _error_section(
 ) -> dict[str, Any]:
     if error is None:
         related = {
-            str(name): _exception_info(exc)
-            for name, exc in (secondary_errors or {}).items()
+            str(name): _exception_info(exc) for name, exc in (secondary_errors or {}).items()
         }
         info: dict[str, Any] = {"type": None, "related": related or None}
         return info
@@ -449,15 +442,20 @@ def _llm_section(runtime: Any | None) -> dict[str, Any] | None:
     for attr in ("name", "model_name", "thinking_effort", "thinking"):
         info[attr] = _json_safe(getattr(provider, attr, None))
     info["max_context_size"] = getattr(llm, "max_context_size", None)
-    info["capabilities"] = sorted(
-        str(cap) for cap in (getattr(llm, "capabilities", None) or ())
-    )
+    info["capabilities"] = sorted(str(cap) for cap in (getattr(llm, "capabilities", None) or ()))
     gen_kwargs = getattr(provider, "_generation_kwargs", None)
     if isinstance(gen_kwargs, Mapping):
         info["generation_kwargs"] = _json_safe(dict(gen_kwargs))
     # Provider configuration (base URL, headers, key presence — never the key).
-    for attr in ("base_url", "default_headers", "extra_body", "_extra_body",
-                 "default_max_tokens", "max_completion_tokens", "metadata"):
+    for attr in (
+        "base_url",
+        "default_headers",
+        "extra_body",
+        "_extra_body",
+        "default_max_tokens",
+        "max_completion_tokens",
+        "metadata",
+    ):
         value = getattr(provider, attr, None)
         if value is not None:
             info[f"provider_{attr}"] = _json_safe(value)
@@ -736,9 +734,7 @@ def _exception_info(exc: BaseException | None, *, depth: int = 0) -> dict[str, A
         info["original_error"] = _exception_info(original, depth=depth + 1)
     if exc.__traceback__ is not None:
         info["traceback"] = _truncate_str(
-            "".join(
-                traceback.format_exception(type(exc), exc, exc.__traceback__)
-            ),
+            "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
             _MAX_TRACEBACK_CHARS,
         )
     if depth < 4:
@@ -880,8 +876,7 @@ def _truncate_message_strings(value: Any, *, depth: int) -> Any:
         return [_truncate_message_strings(item, depth=depth + 1) for item in value]
     if isinstance(value, dict):
         return {
-            key: _truncate_message_strings(item, depth=depth + 1)
-            for key, item in value.items()
+            key: _truncate_message_strings(item, depth=depth + 1) for key, item in value.items()
         }
     return value
 

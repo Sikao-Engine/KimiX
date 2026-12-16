@@ -1,17 +1,15 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import Any, NamedTuple, cast
 
 from pydantic import BaseModel
+lazy import aiohttp
 
 from kimi_cli.auth import KIMI_CODE_PLATFORM_ID
 from kimi_cli.config import Config, LLMModel, load_config, save_config
 from kimi_cli.llm import ModelCapability
 from kimi_cli.utils.logging import logger
-
-if TYPE_CHECKING:
-    import aiohttp
 
 
 class ModelInfo(BaseModel):

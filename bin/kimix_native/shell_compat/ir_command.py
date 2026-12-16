@@ -27,12 +27,10 @@ imports this module's dispatcher only at call time, so no load-time cycle.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
-if TYPE_CHECKING:  # pragma: no cover
-    from kimix_native.shell_compat.models import CommandNode
-    from kimix_native.shell_compat.translator import RuleResult, TranslationContext
-
+lazy from kimix_native.shell_compat.models import CommandNode
+lazy from kimix_native.shell_compat.translator import RuleResult, TranslationContext
 
 # ── shared primitives (single definitions, delegated to the scanner) ─────────
 
@@ -65,8 +63,22 @@ def _cmd_owned(raw_word: str) -> bool:
 # parser tiles them as command words).
 _KEYWORD_SKIP = frozenset(
     {
-        "while", "until", "case", "select", "do", "done", "then", "else",
-        "elif", "fi", "esac", "in", "function", "!", "{", "}",
+        "while",
+        "until",
+        "case",
+        "select",
+        "do",
+        "done",
+        "then",
+        "else",
+        "elif",
+        "fi",
+        "esac",
+        "in",
+        "function",
+        "!",
+        "{",
+        "}",
     }
 )
 
@@ -142,14 +154,9 @@ def _wrapper_key(raw: str, source: str) -> str:
         _SHELL_KEYWORDS,
     )
 
-    unescaped = (
-        raw[1:] if (raw.startswith("\\") and raw[1:] not in _SHELL_KEYWORDS) else raw
-    )
+    unescaped = raw[1:] if (raw.startswith("\\") and raw[1:] not in _SHELL_KEYWORDS) else raw
     wrapper_key = unescaped
-    if (
-        wrapper_key not in _FALLBACK_COMMAND_WRAPPERS
-        and wrapper_key not in _COMMAND_WRAPPERS
-    ):
+    if wrapper_key not in _FALLBACK_COMMAND_WRAPPERS and wrapper_key not in _COMMAND_WRAPPERS:
         literal_unescaped: Optional[str] = None
         if raw != unescaped or raw[:1] in ("'", '"', "$"):
             decoded = _decode(raw)
@@ -220,9 +227,7 @@ class CommandDecision:
         self.paths5.extend(inner.path_notes)
         self.shells5.extend(n for n in inner.shell_notes if n not in self.shells5)
         self.nuls5.extend(inner.nul_fixes)
-        self.unsupported5.extend(
-            n for n in inner.unsupported if n not in self.unsupported5
-        )
+        self.unsupported5.extend(n for n in inner.unsupported if n not in self.unsupported5)
 
 
 # ── nested-script re-emit (engine reader; shared with the scanner inner scan) ─
@@ -262,11 +267,7 @@ def _harvest_span(d: CommandDecision, source: str, ss: int, se: int) -> None:
     from kimix_native.shell_compat.bash_core import _opaque_inline_expansions
 
     inner_text = source[ss:se]
-    if (
-        len(inner_text) >= 2
-        and inner_text[0] in "'\""
-        and inner_text[-1] == inner_text[0]
-    ):
+    if len(inner_text) >= 2 and inner_text[0] in "'\"" and inner_text[-1] == inner_text[0]:
         inner_text = inner_text[1:-1]
     sanitized, substitutions = _opaque_inline_expansions(inner_text)
     for src in (sanitized, *substitutions):
@@ -277,9 +278,7 @@ def _harvest_span(d: CommandDecision, source: str, ss: int, se: int) -> None:
             continue
         d.names5.extend(n for n in inner.names if n not in d.names5)
         d.shells5.extend(n for n in inner.shell_notes if n not in d.shells5)
-        d.unsupported5.extend(
-            n for n in inner.unsupported if n not in d.unsupported5
-        )
+        d.unsupported5.extend(n for n in inner.unsupported if n not in d.unsupported5)
 
 
 # ── slot 6: path rules ────────────────────────────────────────────────────────
@@ -300,15 +299,14 @@ def _walk_assignment_paths(
         if decision is None:
             continue
         offset, original, replacement = decision
-        d.slot6_edits.append(
-            (word.span.start + offset, word.span.end, replacement)
-        )
+        d.slot6_edits.append((word.span.start + offset, word.span.end, replacement))
         d.paths6.append(original)
 
 
 def _cmd_word_path(d: CommandDecision, source: str, command: "CommandNode") -> None:
     """slot 6: a command word can itself be a Windows / virtual path."""
-    from kimix_native.shell_compat import paths as P, wrappers as W
+    from kimix_native.shell_compat import paths as P
+    from kimix_native.shell_compat import wrappers as W
     from kimix_native.shell_compat.bash_core import _COMMAND_WRAPPERS, _SHELL_WRAPPERS
 
     cw = command.command_word
@@ -331,14 +329,16 @@ def _add_arg_path(d: CommandDecision, source: str, word: Any, slot: int) -> None
     araw = _raw(word, source)
     pr = P.path_replacement(araw)
     if pr is not None:
-        (d.slot6_edits if slot == 6 else d.slot5_edits).append(
-            (word.span.start, word.span.end, pr)
-        )
+        (d.slot6_edits if slot == 6 else d.slot5_edits).append((word.span.start, word.span.end, pr))
         (d.paths6 if slot == 6 else d.paths5).append(araw)
 
 
 def _walk_arguments(
-    d: CommandDecision, source: str, command: "CommandNode", *, start_after: int = 0,
+    d: CommandDecision,
+    source: str,
+    command: "CommandNode",
+    *,
+    start_after: int = 0,
     pattern_word: Optional[str] = None,
 ) -> None:
     """slot 6: argument paths using the EFFECTIVE command's operand policy.
@@ -409,9 +409,7 @@ def _walk_arguments_after(
     pattern_word: Optional[str] = None,
 ) -> None:
     """slot 6: words after a wrapped command use its own operand policy."""
-    _walk_arguments(
-        d, source, command, start_after=consumed_to, pattern_word=pattern_word
-    )
+    _walk_arguments(d, source, command, start_after=consumed_to, pattern_word=pattern_word)
 
 
 def _walk_redirections(d: CommandDecision, source: str, command: "CommandNode") -> None:
@@ -436,18 +434,21 @@ def _walk_redirections(d: CommandDecision, source: str, command: "CommandNode") 
 # ── slot 5: wrapper / unwrap / reparse ────────────────────────────────────────
 
 
-def _consume_wrapper(d: CommandDecision, source: str, command: "CommandNode", *, wrapper_key: str) -> None:
+def _consume_wrapper(
+    d: CommandDecision, source: str, command: "CommandNode", *, wrapper_key: str
+) -> None:
     """slot 5: drive the wrapper operand state machine over the IR argument
     words; the wrapped command word is registered (slot5 name) and runner-swapped
     when the wrapping executable cannot invoke shell functions."""
-    from kimix_native.shell_compat import paths as P, wrappers as W
+    from kimix_native.shell_compat import paths as P
+    from kimix_native.shell_compat import wrappers as W
     from kimix_native.shell_compat.bash_core import (
         _FALLBACK_COMMAND_WRAPPERS,
         _SAME_SHELL_WRAPPERS,
         _SHELL_WRAPPERS,
         _WRAPPER_OPERAND_COUNTS,
-        _WRAPPER_PATH_OPTIONS,
         _WRAPPER_PATH_OPTION_LONG,
+        _WRAPPER_PATH_OPTIONS,
     )
     from kimix_native.shell_compat.fallback_data import _wrapper_runner
 
@@ -518,12 +519,12 @@ def _consume_wrapper(d: CommandDecision, source: str, command: "CommandNode", *,
         idx += 1
         wrapped_done = True
     if wrapped_done:
-        _walk_arguments_after(
-            d, source, command, consumed_to, pattern_word=wval
-        )
+        _walk_arguments_after(d, source, command, consumed_to, pattern_word=wval)
 
 
-def _shell_operand(d: CommandDecision, source: str, command: "CommandNode", shell_word: Any) -> bool:
+def _shell_operand(
+    d: CommandDecision, source: str, command: "CommandNode", shell_word: Any
+) -> bool:
     """slot 5: a shell invoked as a wrapper operand (env bash -c) or by an
     exec-operand command (find -exec sh -c): in-place -c repair."""
     from kimix_native.shell_compat import wrappers as W
@@ -536,7 +537,9 @@ def _shell_operand(d: CommandDecision, source: str, command: "CommandNode", shel
     return True
 
 
-def _reparse_operand_words(d: CommandDecision, source: str, command: "CommandNode", *, count: int) -> None:
+def _reparse_operand_words(
+    d: CommandDecision, source: str, command: "CommandNode", *, count: int
+) -> None:
     """slot 5: eval (count=-1, every operand) / trap (count=1, first operand)
     inline-script operands - re-scan + re-emit the quoted operand, and register
     the unquoted LEADING word's fallback (mirrors the scanner reparse branch)."""
@@ -569,7 +572,9 @@ def _reparse_operand_words(d: CommandDecision, source: str, command: "CommandNod
             remaining -= 1
 
 
-def _handle_shell_command_word(d: CommandDecision, source: str, command: "CommandNode", cw: Any, val: str) -> None:
+def _handle_shell_command_word(
+    d: CommandDecision, source: str, command: "CommandNode", cw: Any, val: str
+) -> None:
     """slot 5: a command-position redundant shell - unwrap (drop the shell word)
     or repair the -c inline script in place, dispatching to the SAME
     unwrap_decision / shell_c_script_range ported functions the scanner calls."""
@@ -607,7 +612,10 @@ def _handle_shell_command_word(d: CommandDecision, source: str, command: "Comman
         # unwrapped command drives the pattern suppression (bash rg /tmp/z ->
         # /tmp/z is the first bare operand = the pattern, NOT a path).
         _walk_arguments(
-            d, source, command, start_after=after_cmd,
+            d,
+            source,
+            command,
+            start_after=after_cmd,
             pattern_word=unwrapped_cmd,
         )
         return
@@ -635,7 +643,8 @@ def _classify_command_word(
     """Run the scanner's per-command word machine for one command word (slot 4-8
     buckets).  Shared by the plain command word and the leading-@ strip's
     continuation."""
-    from kimix_native.shell_compat import paths as P, wrappers as W
+    from kimix_native.shell_compat import paths as P
+    from kimix_native.shell_compat import wrappers as W
     from kimix_native.shell_compat.bash_core import (
         _COMMAND_WRAPPERS,
         _SHELL_WRAPPERS,
@@ -701,8 +710,8 @@ def decide_at_continuation(d: CommandDecision, command: "CommandNode", source: s
     the buckets, exactly the scanner's re-dispatch at word_start + 1.  Returns
     False for a @echo off|on statement or a non-strip form (slot 1 owns those
     wholly)."""
-    from kimix_native.shell_compat.cmd_translator import at_prefix_rule
     from kimix_native.shell_compat.bash_core import _BashFixScanner
+    from kimix_native.shell_compat.cmd_translator import at_prefix_rule
 
     cw = command.command_word
     raw = _raw(cw, source)
@@ -730,8 +739,9 @@ def decide_at_continuation(d: CommandDecision, command: "CommandNode", source: s
     return True
 
 
-def _at_cmd_control(d: CommandDecision, command: "CommandNode", source: str,
-                    keyword: str, kw_start: int) -> bool:
+def _at_cmd_control(
+    d: CommandDecision, command: "CommandNode", source: str, keyword: str, kw_start: int
+) -> bool:
     """Fold a stripped cmd if/for's structural edits + note (+ the exist
     operand's path) into the slot-5 buckets - the slot-2 rule re-dispatched at
     the keyword's own start index (the @-continuation)."""
@@ -756,7 +766,7 @@ def _at_cmd_control(d: CommandDecision, command: "CommandNode", source: str,
         if seg0.kind == "exist":
             from kimix_native.shell_compat.paths import path_replacement
 
-            operand = source[seg0.op_start:seg0.op_end]
+            operand = source[seg0.op_start : seg0.op_end]
             if path_replacement(operand) is not None:
                 d.cmd_paths5.append(operand)
         d.cmd_consumed5 = seg0.op_end
@@ -881,7 +891,9 @@ def _fold(d: CommandDecision, child: CommandDecision) -> None:
 # ── 3.5 slot 4-8 handlers (genuine IR handlers over a CommandNode) ────────────
 
 
-def rule_fallback(command: "CommandNode", source: str, context: "TranslationContext") -> Optional["RuleResult"]:
+def rule_fallback(
+    command: "CommandNode", source: str, context: "TranslationContext"
+) -> Optional["RuleResult"]:
     """3.5 priority-4 handler: command-word fallback registration / unsupported
     refusal (slot 4; no edit)."""
     from kimix_native.shell_compat.translator import RuleResult
@@ -895,7 +907,9 @@ def rule_fallback(command: "CommandNode", source: str, context: "TranslationCont
     return RuleResult(events=tuple(events))
 
 
-def rule_wrapper(command: "CommandNode", source: str, context: "TranslationContext") -> Optional["RuleResult"]:
+def rule_wrapper(
+    command: "CommandNode", source: str, context: "TranslationContext"
+) -> Optional["RuleResult"]:
     """3.5 priority-5 handler: wrapper / unwrap / runtime-reparse / embedded
     script re-emit (slot 5), incl. the @-strip cmd if/for continuation folded into
     the cmd buckets."""
@@ -923,7 +937,9 @@ def rule_wrapper(command: "CommandNode", source: str, context: "TranslationConte
     )
 
 
-def rule_path(command: "CommandNode", source: str, context: "TranslationContext") -> Optional["RuleResult"]:
+def rule_path(
+    command: "CommandNode", source: str, context: "TranslationContext"
+) -> Optional["RuleResult"]:
     """3.5 priority-6 handler: Windows / virtual-absolute path rewrites + the
     cmd cd /d flag deletion (slot 6)."""
     from kimix_native.shell_compat.translator import RuleResult
@@ -941,7 +957,9 @@ def rule_path(command: "CommandNode", source: str, context: "TranslationContext"
     )
 
 
-def rule_nul(command: "CommandNode", source: str, context: "TranslationContext") -> Optional["RuleResult"]:
+def rule_nul(
+    command: "CommandNode", source: str, context: "TranslationContext"
+) -> Optional["RuleResult"]:
     """3.5 priority-7 handler: null-device redirections (slot 7)."""
     from kimix_native.shell_compat.translator import RuleResult
 
@@ -954,7 +972,9 @@ def rule_nul(command: "CommandNode", source: str, context: "TranslationContext")
     )
 
 
-def rule_heredoc(command: "CommandNode", source: str, context: "TranslationContext") -> Optional["RuleResult"]:
+def rule_heredoc(
+    command: "CommandNode", source: str, context: "TranslationContext"
+) -> Optional["RuleResult"]:
     """3.5 priority-8 handler: heredoc event collection (slot 8)."""
     from kimix_native.shell_compat.translator import RuleResult
 

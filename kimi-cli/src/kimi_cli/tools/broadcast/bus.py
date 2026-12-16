@@ -57,13 +57,10 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
 
 import apsw
 
 from kimi_cli.utils.logging import logger
-
-T = TypeVar("T")
 
 #: Directory under the work dir that holds the shared broadcast database.
 CACHE_DIR_NAME = ".kimix_cache"
@@ -350,8 +347,7 @@ class BroadcastBus:
                 conn = self._connect_locked()
                 rows = self._exec_locked(
                     conn,
-                    "SELECT time, content FROM broadcast "
-                    "WHERE time >= ? ORDER BY time ASC LIMIT ?",
+                    "SELECT time, content FROM broadcast WHERE time >= ? ORDER BY time ASC LIMIT ?",
                     (cutoff, max_rows),
                 )
                 return [BroadcastMessage(time=int(key), content=text) for key, text in rows]
@@ -414,9 +410,7 @@ class BroadcastBus:
                     return 0
                 self._exec_locked(conn, "BEGIN IMMEDIATE")
                 try:
-                    self._exec_locked(
-                        conn, "DELETE FROM broadcast WHERE time < ?", (cutoff,)
-                    )
+                    self._exec_locked(conn, "DELETE FROM broadcast WHERE time < ?", (cutoff,))
                     self._exec_locked(conn, "COMMIT")
                 except BaseException:
                     with suppress(Exception):
@@ -475,7 +469,7 @@ class BroadcastBus:
         cursor = conn.execute(sql, params) if params else conn.execute(sql)
         return cursor.fetchall()
 
-    def _call(self, label: str, operation: Callable[[], T]) -> T:
+    def _call[T](self, label: str, operation: Callable[[], T]) -> T:
         """Run *operation* with busy retries and corrupt-file recovery."""
         delay = _BUSY_BASE_DELAY_S
         quarantined = False

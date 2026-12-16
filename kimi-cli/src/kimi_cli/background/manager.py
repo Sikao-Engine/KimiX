@@ -6,19 +6,17 @@ import signal
 import subprocess
 import sys
 import time
+from typing import Any
+
 import pendulum
-from typing import TYPE_CHECKING, Any
 
 from kaos.local import local_kaos
-
 from kimi_cli.config import BackgroundConfig
 from kimi_cli.notifications import NotificationEvent, NotificationManager
 from kimi_cli.session import Session
 from kimi_cli.utils.datetime import format_elapsed
 from kimi_cli.utils.logging import logger
-
-if TYPE_CHECKING:
-    from kimi_cli.soul.agent import Runtime
+lazy from kimi_cli.soul.agent import Runtime
 
 from .ids import generate_task_id
 from .models import (
@@ -179,7 +177,6 @@ class BackgroundTaskManager:
         )
         self._store.create_task(spec)
 
-
         runtime = self._store.read_runtime(task_id)
         task_dir = self._store.task_dir(task_id)
         try:
@@ -295,7 +292,7 @@ class BackgroundTaskManager:
     def get_task(self, task_id: str) -> TaskView | None:
         try:
             return self._store.merged_view(task_id)
-        except (FileNotFoundError, ValueError):
+        except FileNotFoundError, ValueError:
             return None
 
     def resolve_output_path(self, task_id: str) -> Path:
@@ -520,7 +517,9 @@ class BackgroundTaskManager:
 
             status_details: list[str] = []
             if finished_at is not None:
-                finished_text = pendulum.from_timestamp(finished_at, tz="local").strftime("%Y-%m-%d %H:%M:%S")
+                finished_text = pendulum.from_timestamp(finished_at, tz="local").strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                )
                 status_details.append(f"{finished_label}: {finished_text}")
             if duration_s is not None:
                 status_details.append(f"Duration: {format_elapsed(duration_s)}")
@@ -653,7 +652,6 @@ class BackgroundTaskManager:
             started_at=runtime.started_at,
         )
 
-
     def _mark_task_failed(self, task_id: str, reason: str) -> None:
         runtime = self._store.read_runtime(task_id)
         if is_terminal_status(runtime.status):
@@ -663,7 +661,6 @@ class BackgroundTaskManager:
         runtime.finished_at = runtime.updated_at
         runtime.failure_reason = reason
         self._store.write_runtime(task_id, runtime)
-
 
     def _mark_task_timed_out(self, task_id: str, reason: str) -> None:
         runtime = self._store.read_runtime(task_id)
@@ -677,7 +674,6 @@ class BackgroundTaskManager:
         runtime.failure_reason = reason
         self._store.write_runtime(task_id, runtime)
 
-
     def _mark_task_killed(self, task_id: str, reason: str) -> None:
         runtime = self._store.read_runtime(task_id)
         if is_terminal_status(runtime.status):
@@ -688,5 +684,3 @@ class BackgroundTaskManager:
         runtime.interrupted = True
         runtime.failure_reason = reason
         self._store.write_runtime(task_id, runtime)
-
-

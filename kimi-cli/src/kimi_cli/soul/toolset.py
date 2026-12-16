@@ -4,28 +4,51 @@ import asyncio
 import contextlib
 import importlib
 import inspect
-import orjson
 import os
 import re
 import sys
 import time
 import typing
+from collections.abc import Iterable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import lru_cache
 from pathlib import Path
-from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any, Callable, Literal, overload
 
+import orjson
 from pydantic import AliasChoices, BaseModel
 from rapidfuzz import fuzz, process
 
+from kimi_cli import logger
+from kimi_cli.exception import InvalidToolError, MCPRuntimeError
+from kimi_cli.hooks.engine import HookEngine
+from kimi_cli.native_loader import get_compat as _native_get_compat
+from kimi_cli.safety_check import sanitize_for_tokenizer
+from kimi_cli.soul.context_budget import context_reserve, safety_margin_for_window
+from kimi_cli.tools import RETIRED_TODO_TOOL_NAMES, SkipThisTool, resolve_tool_class
+from kimi_cli.tools.utils import repair_json_schema_arguments, repair_tool_arguments
+from kimi_cli.wire.types import (
+    AudioURLPart,
+    ContentPart,
+    ImageURLPart,
+    LLMToolSchema,
+    MCPServerSnapshot,
+    MCPStatusSnapshot,
+    TextPart,
+    ThinkPart,
+    ToolCall,
+    ToolCallRequest,
+    ToolResult,
+    ToolReturnValue,
+    VideoURLPart,
+)
 from kosong.tooling import (
+    TOOL_NAME_REDIRECTS,
     CallableTool,
     CallableTool2,
     HandleResult,
-    TOOL_NAME_REDIRECTS,
     Tool,
     ToolError,
     ToolOk,
@@ -43,31 +66,6 @@ from kosong.tooling.error import (
 from kosong.tooling.mcp import convert_mcp_content
 from kosong.utils.typing import JsonType
 
-from kimi_cli import logger
-from kimi_cli.exception import InvalidToolError, MCPRuntimeError
-from kimi_cli.soul.context_budget import context_reserve, safety_margin_for_window
-from kimi_cli.hooks.engine import HookEngine
-from kimi_cli.native_loader import get_compat as _native_get_compat
-from kimi_cli.tools import RETIRED_TODO_TOOL_NAMES
-from kimi_cli.safety_check import sanitize_for_tokenizer
-from kimi_cli.tools import SkipThisTool, resolve_tool_class
-from kimi_cli.tools.utils import repair_json_schema_arguments, repair_tool_arguments
-from kimi_cli.wire.types import (
-    AudioURLPart,
-    ContentPart,
-    ImageURLPart,
-    LLMToolSchema,
-    MCPServerSnapshot,
-    MCPStatusSnapshot,
-    TextPart,
-    ThinkPart,
-    ToolCall,
-    ToolCallRequest,
-    ToolResult,
-    ToolReturnValue,
-    VideoURLPart,
-)
-
 # Pure-Python reference implementation of canonical JSON sorting (shim-owned).
 _COMPAT_CODEC = None
 
@@ -78,13 +76,13 @@ def _compat_codec():
         _COMPAT_CODEC = _native_get_compat("codec")
     return _COMPAT_CODEC
 
-if TYPE_CHECKING:
-    import mcp
-    from fastmcp.client.client import CallToolResult
-    from fastmcp.mcp_config import MCPConfig
 
-    from kimi_cli.mcp.client import MCPClient
-    from kimi_cli.soul.agent import Runtime
+lazy import mcp
+lazy from fastmcp.client.client import CallToolResult
+lazy from fastmcp.mcp_config import MCPConfig
+
+lazy from kimi_cli.mcp.client import MCPClient
+lazy from kimi_cli.soul.agent import Runtime
 
 current_tool_call = ContextVar[ToolCall | None]("current_tool_call", default=None)
 
@@ -115,20 +113,22 @@ _output_dump_seq = 0
 """Monotonic counter used to name dump files (one sequence per process)."""
 
 
-_READ_ONLY_BLOCKED_TOOLS: frozenset[str] = frozenset({
-    "bash",
-    "pwsh",
-    "Run",
-    "python",
-    "edit",
-    "write",
-    "subagent",
-    "interrupt_agent",
-    "workflow",
-    "job_output",
-    "computer_use",
-    "browser_use",
-})
+_READ_ONLY_BLOCKED_TOOLS: frozenset[str] = frozenset(
+    {
+        "bash",
+        "pwsh",
+        "Run",
+        "python",
+        "edit",
+        "write",
+        "subagent",
+        "interrupt_agent",
+        "workflow",
+        "job_output",
+        "computer_use",
+        "browser_use",
+    }
+)
 """Tools that are forbidden when read_only=True."""
 
 # High similarity threshold for auto-correcting a mistyped tool name.
@@ -371,6 +371,8 @@ def _micro_compress_parts(parts: list[ContentPart]) -> list[ContentPart]:
     """
     from kimi_cli.tools.file.micro_compress import (
         MicroCompressConfig,
+    )
+    from kimi_cli.tools.file.micro_compress import (
         compress as _mc_compress,
     )
 
@@ -382,9 +384,7 @@ def _micro_compress_parts(parts: list[ContentPart]) -> list[ContentPart]:
                 result.append(part)
                 continue
             kind = "code" if _looks_like_readfile_text(text) else "log"
-            compressed = _mc_compress(
-                text, kind=kind, config=MicroCompressConfig()
-            )
+            compressed = _mc_compress(text, kind=kind, config=MicroCompressConfig())
             if len(compressed) < len(text):
                 result.append(TextPart(text=compressed))
                 continue
@@ -479,227 +479,233 @@ def _build_platform_redirects() -> dict[str, str]:
     # tools that were merged into `todo_list`. The retired names are built from
     # parts so that no removed tool name appears in this source while sessions
     # recorded before the merge still resolve.
-    _redirects.update({
-        "SubTodo": "todo_list",
-        "TodoChild": "todo_list",
-        "TodoAdd": "todo_list",
-        "AddSubTodo": "todo_list",
-        "TodoDetail": "todo_list",
-        "TodoEdit": "todo_list",
-        "SubTask": "todo_list",
-        "AddTask": "todo_list",
-        "TaskDetail": "todo_list",
-        "TaskSub": "todo_list",
-        "TodoTree": "todo_list",
-        "TodoStack": "todo_list",
-        "TodoHierarchy": "todo_list",
-        "TodoPlan": "todo_list",
-        "TaskList": "todo_list",
-        "UpdateTodo": "todo_list",
-        "SetTodo": "todo_list",
-        "TodoListSub": "todo_list",
-        **{_legacy: "todo_list" for _legacy in RETIRED_TODO_TOOL_NAMES},
-        # Legacy tool-name redirects (old names -> report canonical names).
-        "ReadFile": "read",
-        "OpenFile": "read",
-        "ViewFile": "read",
-        "CatFile": "read",
-        "ShowFile": "read",
-        "FileRead": "read",
-        "ReadText": "read",
-        "ReadCode": "read",
-        "ReadFiles": "read",
-        "Open": "read",
-        "View": "read",
-        "Cat": "read",
-        "WriteFile": "write",
-        "CreateFile": "write",
-        "NewFile": "write",
-        "SaveFile": "write",
-        "FileWrite": "write",
-        "WriteText": "write",
-        "Save": "write",
-        "Create": "write",
-        "EditFile": "edit",
-        "ModifyFile": "edit",
-        "PatchFile": "edit",
-        "ReplaceFile": "edit",
-        "UpdateFile": "edit",
-        "FileEdit": "edit",
-        "Patch": "edit",
-        "Modify": "edit",
-        "Glob": "glob",
-        "FindFiles": "glob",
-        "ListFiles": "glob",
-        "FileGlob": "glob",
-        "GlobFiles": "glob",
-        "FindFile": "glob",
-        "Ls": "glob",
-        "Dir": "glob",
-        "Grep": "grep",
-        "SearchCode": "grep",
-        "SearchText": "grep",
-        "FindText": "grep",
-        "GrepFiles": "grep",
-        "CodeSearch": "grep",
-        "Rg": "grep",
-        "Ripgrep": "grep",
-        "ReadMediaFile": "read_image",
-        "ReadImage": "read_image",
-        "ViewImage": "read_image",
-        "ImageRead": "read_image",
-        "ReadMedia": "read_image",
-        "ViewMedia": "read_image",
-        "ReadPicture": "read_image",
-        "ShowImage": "read_image",
-        "SearchWeb": "web_search",
-        "WebSearch": "web_search",
-        "SearchInternet": "web_search",
-        "InternetSearch": "web_search",
-        "WebQuery": "web_search",
-        "Google": "web_search",
-        "Bing": "web_search",
-        "FetchURL": "fetch_url",
-        "FetchUrl": "fetch_url",
-        "WebFetch": "fetch_url",
-        "UrlFetch": "fetch_url",
-        "HttpFetch": "fetch_url",
-        "FetchPage": "fetch_url",
-        "PageFetch": "fetch_url",
-        "WebExtract": "web_extract",
-        "ExtractWeb": "web_extract",
-        "UrlExtract": "web_extract",
-        "ExtractUrl": "web_extract",
-        "ExtractUrls": "web_extract",
-        "PageExtract": "web_extract",
-        "ExtractPage": "web_extract",
-        "FetchContent": "web_extract",
-        "ReadUrls": "web_extract",
-        "ReadURLs": "web_extract",
-        "WebFetchContent": "web_extract",
-        "Agent": "subagent",
-        "SubAgent": "subagent",
-        "SpawnAgent": "subagent",
-        "LaunchAgent": "subagent",
-        "RunAgent": "subagent",
-        "AgentTool": "subagent",
-        "CreateAgent": "subagent",
-        "Delegate": "subagent",
+    _redirects.update(
+        {
+            "SubTodo": "todo_list",
+            "TodoChild": "todo_list",
+            "TodoAdd": "todo_list",
+            "AddSubTodo": "todo_list",
+            "TodoDetail": "todo_list",
+            "TodoEdit": "todo_list",
+            "SubTask": "todo_list",
+            "AddTask": "todo_list",
+            "TaskDetail": "todo_list",
+            "TaskSub": "todo_list",
+            "TodoTree": "todo_list",
+            "TodoStack": "todo_list",
+            "TodoHierarchy": "todo_list",
+            "TodoPlan": "todo_list",
+            "TaskList": "todo_list",
+            "UpdateTodo": "todo_list",
+            "SetTodo": "todo_list",
+            "TodoListSub": "todo_list",
+            **{_legacy: "todo_list" for _legacy in RETIRED_TODO_TOOL_NAMES},
+            # Legacy tool-name redirects (old names -> report canonical names).
+            "ReadFile": "read",
+            "OpenFile": "read",
+            "ViewFile": "read",
+            "CatFile": "read",
+            "ShowFile": "read",
+            "FileRead": "read",
+            "ReadText": "read",
+            "ReadCode": "read",
+            "ReadFiles": "read",
+            "Open": "read",
+            "View": "read",
+            "Cat": "read",
+            "WriteFile": "write",
+            "CreateFile": "write",
+            "NewFile": "write",
+            "SaveFile": "write",
+            "FileWrite": "write",
+            "WriteText": "write",
+            "Save": "write",
+            "Create": "write",
+            "EditFile": "edit",
+            "ModifyFile": "edit",
+            "PatchFile": "edit",
+            "ReplaceFile": "edit",
+            "UpdateFile": "edit",
+            "FileEdit": "edit",
+            "Patch": "edit",
+            "Modify": "edit",
+            "Glob": "glob",
+            "FindFiles": "glob",
+            "ListFiles": "glob",
+            "FileGlob": "glob",
+            "GlobFiles": "glob",
+            "FindFile": "glob",
+            "Ls": "glob",
+            "Dir": "glob",
+            "Grep": "grep",
+            "SearchCode": "grep",
+            "SearchText": "grep",
+            "FindText": "grep",
+            "GrepFiles": "grep",
+            "CodeSearch": "grep",
+            "Rg": "grep",
+            "Ripgrep": "grep",
+            "ReadMediaFile": "read_image",
+            "ReadImage": "read_image",
+            "ViewImage": "read_image",
+            "ImageRead": "read_image",
+            "ReadMedia": "read_image",
+            "ViewMedia": "read_image",
+            "ReadPicture": "read_image",
+            "ShowImage": "read_image",
+            "SearchWeb": "web_search",
+            "WebSearch": "web_search",
+            "SearchInternet": "web_search",
+            "InternetSearch": "web_search",
+            "WebQuery": "web_search",
+            "Google": "web_search",
+            "Bing": "web_search",
+            "FetchURL": "fetch_url",
+            "FetchUrl": "fetch_url",
+            "WebFetch": "fetch_url",
+            "UrlFetch": "fetch_url",
+            "HttpFetch": "fetch_url",
+            "FetchPage": "fetch_url",
+            "PageFetch": "fetch_url",
+            "WebExtract": "web_extract",
+            "ExtractWeb": "web_extract",
+            "UrlExtract": "web_extract",
+            "ExtractUrl": "web_extract",
+            "ExtractUrls": "web_extract",
+            "PageExtract": "web_extract",
+            "ExtractPage": "web_extract",
+            "FetchContent": "web_extract",
+            "ReadUrls": "web_extract",
+            "ReadURLs": "web_extract",
+            "WebFetchContent": "web_extract",
+            "Agent": "subagent",
+            "SubAgent": "subagent",
+            "SpawnAgent": "subagent",
+            "LaunchAgent": "subagent",
+            "RunAgent": "subagent",
+            "AgentTool": "subagent",
+            "CreateAgent": "subagent",
+            "Delegate": "subagent",
             "AskUser": "AskUserQuestion",
-        "AskQuestion": "AskUserQuestion",
-        "QuestionUser": "AskUserQuestion",
-        "UserQuestion": "AskUserQuestion",
-        "PromptUser": "AskUserQuestion",
-        "GetUserInput": "AskUserQuestion",
-        "AgentList": "list_agents",
-        "ListAgents": "list_agents",
-        "ListAgent": "list_agents",
-        "Agents": "list_agents",
-        "AgentClose": "interrupt_agent",
-        "InterruptAgent": "interrupt_agent",
-        "CloseAgent": "interrupt_agent",
-        "StopAgent": "interrupt_agent",
-        "KillAgent": "interrupt_agent",
-        "TaskOutput": "job_output",
-        "JobOutput": "job_output",
-        "GetJobOutput": "job_output",
-        "ReadJobOutput": "job_output",
-        "BackgroundOutput": "job_output",
-        "TodoList": "todo_list",
-        "Todo": "todo_list",
-        "Todos": "todo_list",
-        # Plan file tools (kimi_cli.tools.note): the tools were renamed from the
-        # CamelCase class names to snake_case tool names (mirroring
-        # read/write/edit).  Redirect every plausible LLM spelling - the old
-        # class names, snake/kebab/camel variants and common synonyms - to the
-        # canonical snake_case names.  ``normalize_tool_name`` folds case and
-        # separators, so ``write_plan`` / ``WRITE_PLAN`` / ``WritePlan`` all
-        # share one key here.
-        "WritePlan": "write_plan",
-        "ReadPlan": "read_plan",
-        "EditPlan": "edit_plan",
-        "PlanWrite": "write_plan",
-        "PlanRead": "read_plan",
-        "PlanEdit": "edit_plan",
-        "WritePlanFile": "write_plan",
-        "ReadPlanFile": "read_plan",
-        "EditPlanFile": "edit_plan",
-        "SavePlan": "write_plan",
-        "CreatePlan": "write_plan",
-        "NewPlan": "write_plan",
-        "StorePlan": "write_plan",
-        "OverwritePlan": "write_plan",
-        "ViewPlan": "read_plan",
-        "OpenPlan": "read_plan",
-        "ShowPlan": "read_plan",
-        "PlanView": "read_plan",
-        "UpdatePlan": "edit_plan",
-        "ModifyPlan": "edit_plan",
-        "PatchPlan": "edit_plan",
-        "RevisePlan": "edit_plan",
-        "PlanUpdate": "edit_plan",
-        "PlanPatch": "edit_plan",
-        "PlanModify": "edit_plan",
-        "PlanEditor": "edit_plan",
-        "AgentSwarm": "workflow",
-        "Swarm": "workflow",
-        "MultiAgent": "workflow",
-        "AgentGroup": "workflow",
-        "RunWorkflow": "workflow",
-        "Python": "python",
-        "Py": "python",
-        "RunPython": "python",
-        "PythonCode": "python",
-        "ExecPython": "python",
-        "RunPy": "python",
-        "PyRun": "python",
-    })
+            "AskQuestion": "AskUserQuestion",
+            "QuestionUser": "AskUserQuestion",
+            "UserQuestion": "AskUserQuestion",
+            "PromptUser": "AskUserQuestion",
+            "GetUserInput": "AskUserQuestion",
+            "AgentList": "list_agents",
+            "ListAgents": "list_agents",
+            "ListAgent": "list_agents",
+            "Agents": "list_agents",
+            "AgentClose": "interrupt_agent",
+            "InterruptAgent": "interrupt_agent",
+            "CloseAgent": "interrupt_agent",
+            "StopAgent": "interrupt_agent",
+            "KillAgent": "interrupt_agent",
+            "TaskOutput": "job_output",
+            "JobOutput": "job_output",
+            "GetJobOutput": "job_output",
+            "ReadJobOutput": "job_output",
+            "BackgroundOutput": "job_output",
+            "TodoList": "todo_list",
+            "Todo": "todo_list",
+            "Todos": "todo_list",
+            # Plan file tools (kimi_cli.tools.note): the tools were renamed from the
+            # CamelCase class names to snake_case tool names (mirroring
+            # read/write/edit).  Redirect every plausible LLM spelling - the old
+            # class names, snake/kebab/camel variants and common synonyms - to the
+            # canonical snake_case names.  ``normalize_tool_name`` folds case and
+            # separators, so ``write_plan`` / ``WRITE_PLAN`` / ``WritePlan`` all
+            # share one key here.
+            "WritePlan": "write_plan",
+            "ReadPlan": "read_plan",
+            "EditPlan": "edit_plan",
+            "PlanWrite": "write_plan",
+            "PlanRead": "read_plan",
+            "PlanEdit": "edit_plan",
+            "WritePlanFile": "write_plan",
+            "ReadPlanFile": "read_plan",
+            "EditPlanFile": "edit_plan",
+            "SavePlan": "write_plan",
+            "CreatePlan": "write_plan",
+            "NewPlan": "write_plan",
+            "StorePlan": "write_plan",
+            "OverwritePlan": "write_plan",
+            "ViewPlan": "read_plan",
+            "OpenPlan": "read_plan",
+            "ShowPlan": "read_plan",
+            "PlanView": "read_plan",
+            "UpdatePlan": "edit_plan",
+            "ModifyPlan": "edit_plan",
+            "PatchPlan": "edit_plan",
+            "RevisePlan": "edit_plan",
+            "PlanUpdate": "edit_plan",
+            "PlanPatch": "edit_plan",
+            "PlanModify": "edit_plan",
+            "PlanEditor": "edit_plan",
+            "AgentSwarm": "workflow",
+            "Swarm": "workflow",
+            "MultiAgent": "workflow",
+            "AgentGroup": "workflow",
+            "RunWorkflow": "workflow",
+            "Python": "python",
+            "Py": "python",
+            "RunPython": "python",
+            "PythonCode": "python",
+            "ExecPython": "python",
+            "RunPy": "python",
+            "PyRun": "python",
+        }
+    )
 
     if sys.platform == "win32":
         # Windows: redirect all shell names to pwsh.
-        _redirects.update({
-            "bash": "pwsh",
-            "Shell": "pwsh",
-            "Terminal": "pwsh",
-            "Cmd": "pwsh",
-            "Command": "pwsh",
-            "Run": "pwsh",
-            "Execute": "pwsh",
-            "Exec": "pwsh",
-            "RunCommand": "pwsh",
-            "RunShell": "pwsh",
-            "ShellRun": "pwsh",
-            "Sh": "pwsh",
-            "Zsh": "pwsh",
-            "ShellCommand": "pwsh",
-            "BashCommand": "pwsh",
-            "Powershell": "pwsh",
-            "PowerShell": "pwsh",
-            "Pwsh": "pwsh",
-            "PS": "pwsh",
-        })
+        _redirects.update(
+            {
+                "bash": "pwsh",
+                "Shell": "pwsh",
+                "Terminal": "pwsh",
+                "Cmd": "pwsh",
+                "Command": "pwsh",
+                "Run": "pwsh",
+                "Execute": "pwsh",
+                "Exec": "pwsh",
+                "RunCommand": "pwsh",
+                "RunShell": "pwsh",
+                "ShellRun": "pwsh",
+                "Sh": "pwsh",
+                "Zsh": "pwsh",
+                "ShellCommand": "pwsh",
+                "BashCommand": "pwsh",
+                "Powershell": "pwsh",
+                "PowerShell": "pwsh",
+                "Pwsh": "pwsh",
+                "PS": "pwsh",
+            }
+        )
     else:
         # POSIX (Linux/macOS): PowerShell references and generic shells → bash
-        _redirects.update({
-            "Powershell": "bash",
-            "PowerShell": "bash",
-            "Pwsh": "bash",
-            "PS": "bash",
-            "Shell": "bash",
-            "Terminal": "bash",
-            "Cmd": "bash",
-            "Command": "bash",
-            "Run": "bash",
-            "Execute": "bash",
-            "Exec": "bash",
-            "RunCommand": "bash",
-            "RunShell": "bash",
-            "ShellRun": "bash",
-            "Sh": "bash",
-            "Zsh": "bash",
-            "ShellCommand": "bash",
-            "BashCommand": "bash",
-        })
+        _redirects.update(
+            {
+                "Powershell": "bash",
+                "PowerShell": "bash",
+                "Pwsh": "bash",
+                "PS": "bash",
+                "Shell": "bash",
+                "Terminal": "bash",
+                "Cmd": "bash",
+                "Command": "bash",
+                "Run": "bash",
+                "Execute": "bash",
+                "Exec": "bash",
+                "RunCommand": "bash",
+                "RunShell": "bash",
+                "ShellRun": "bash",
+                "Sh": "bash",
+                "Zsh": "bash",
+                "ShellCommand": "bash",
+                "BashCommand": "bash",
+            }
+        )
 
     return {
         normalize_tool_name(k): v
@@ -1046,10 +1052,7 @@ def _has_reasoning_parts(parts: Iterable[ContentPart]) -> bool:
     cycling tool calls as a loop.  Empty ``ThinkPart``(s) (e.g. a provider
     placeholder that carried no actual reasoning) do not count.
     """
-    return any(
-        isinstance(part, ThinkPart) and bool(part.think)
-        for part in parts
-    )
+    return any(isinstance(part, ThinkPart) and bool(part.think) for part in parts)
 
 
 # Soft nudge for very long turns.  Instead of force-stopping the session, we
@@ -1097,7 +1100,7 @@ def _canonical_tool_arguments(arguments: Any) -> str:
         return orjson.dumps(
             _sort_json_value(arguments),
         ).decode("utf-8")
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return str(arguments)
 
 
@@ -1112,9 +1115,7 @@ def _normalize_call_key(tool_name: str, arguments: str) -> ToolCallKey:
     return (tool_name, _canonical_tool_arguments_text(arguments))
 
 
-def _append_reminder_to_return_value(
-    return_value: Any, reminder_text: str
-) -> Any:
+def _append_reminder_to_return_value(return_value: Any, reminder_text: str) -> Any:
     """Append dedup reminder text to a ToolReturnValue output."""
     from kosong.tooling import ToolReturnValue
 
@@ -1450,9 +1451,7 @@ class KimiToolset:
         loop_control = getattr(config, "loop_control", None)
         return context_reserve(
             max_context_size,
-            reserved_context_size=int(
-                getattr(loop_control, "reserved_context_size", 0) or 0
-            ),
+            reserved_context_size=int(getattr(loop_control, "reserved_context_size", 0) or 0),
             max_tokens=getattr(config, "max_tokens", None),
         )
 
@@ -1478,9 +1477,7 @@ class KimiToolset:
         )
         remaining_tokens = max(
             0,
-            max_context_size
-            - current_tokens
-            - self._context_reserve_tokens(max_context_size),
+            max_context_size - current_tokens - self._context_reserve_tokens(max_context_size),
         )
         remaining_budget_bytes = remaining_tokens * _TOOL_OUTPUT_BYTES_PER_TOKEN
         return max(
@@ -2145,7 +2142,9 @@ class KimiToolset:
             if parent_call is not None
             else f"direct:{self._turn_total_calls + 1}"
         )
-        encoded_args = orjson.dumps(arguments if isinstance(arguments, dict) else {}).decode("utf-8")
+        encoded_args = orjson.dumps(arguments if isinstance(arguments, dict) else {}).decode(
+            "utf-8"
+        )
         tc = ToolCall(
             id=synthetic_id,
             function=ToolCall.FunctionBody(name=resolved, arguments=encoded_args),
@@ -2413,22 +2412,21 @@ class KimiToolset:
                             tool.parameters, arguments
                         )
                     if isinstance(repaired_arguments, dict):
-                        repaired_arguments = _repair_todo_arguments(
-                            tool_name, repaired_arguments
-                        )
+                        repaired_arguments = _repair_todo_arguments(tool_name, repaired_arguments)
 
                     # Long-content param extraction: detect malformed params and save to temp files.
                     # When the LLM passes a long content param (command, code, content, etc.) in
                     # the wrong format (JSON-encoded, list instead of string, etc.), the raw content
                     # is saved to a temp file and a helpful error message is returned.  The next call
                     # can use ``read`` to inspect the file and retry with the correct format.
-                                                  # NOTE: inline import: kimi_cli.tools.common pulls in
-                              # kimi_cli.session at import time, so it is loaded lazily
-                              # here instead of at toolset module level.
+                    # NOTE: inline import: kimi_cli.tools.common pulls in
+                    # kimi_cli.session at import time, so it is loaded lazily
+                    # here instead of at toolset module level.
                     from kimi_cli.tools.common import (  # fmt: skip
-                        _extract_and_save_long_param,
                         _build_long_param_retry_msg,
+                        _extract_and_save_long_param,
                     )
+
                     saved_files = _extract_and_save_long_param(
                         arguments if isinstance(arguments, dict) else {},
                         tool_name,
@@ -2481,14 +2479,12 @@ class KimiToolset:
                         if len(ret.output) >= _MICRO_COMPRESS_MIN_TEXT:
                             from kimi_cli.tools.file.micro_compress import (
                                 MicroCompressConfig,
+                            )
+                            from kimi_cli.tools.file.micro_compress import (
                                 compress as _mc_compress_str,
                             )
 
-                            kind = (
-                                "code"
-                                if _looks_like_readfile_text(ret.output)
-                                else "log"
-                            )
+                            kind = "code" if _looks_like_readfile_text(ret.output) else "log"
                             ret.output = _mc_compress_str(
                                 ret.output,
                                 kind=kind,
@@ -2565,8 +2561,7 @@ class KimiToolset:
                     # (Regression tests: tests/core/test_toolset.py,
                     # test_handle_*_returns_tool_*_error.)
                     if isinstance(e, (TypeError, ValueError)) and (
-                        "dictionary update sequence" in str(e)
-                        or "argument" in str(e).lower()
+                        "dictionary update sequence" in str(e) or "argument" in str(e).lower()
                     ):
                         logger.exception(
                             "Tool argument coercion failed: {tool_name} (call_id={call_id})",
@@ -2649,6 +2644,7 @@ class KimiToolset:
                 append_text += reminder_text
 
             if append_text:
+
                 async def _wrap_with_text(
                     inner_task: asyncio.Task[ToolResult],
                     text: str,
@@ -2874,9 +2870,7 @@ class KimiToolset:
         args: list[Any] = []
         if "__init__" in tool_cls.__dict__:
             # the tool class overrides the `__init__` of base class
-            dep_localns = {
-                cls.__name__: cls for cls in dependencies if isinstance(cls, type)
-            }
+            dep_localns = {cls.__name__: cls for cls in dependencies if isinstance(cls, type)}
             try:
                 type_hints = typing.get_type_hints(tool_cls.__init__, localns=dep_localns)
             except Exception:

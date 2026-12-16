@@ -10,9 +10,7 @@ from pydantic import BaseModel, Field
 
 from kimi_cli.tools.tool_search.index import ToolSearchEntry, ToolSearchIndex
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
-
-if TYPE_CHECKING:
-    from kimi_cli.soul.toolset import KimiToolset
+lazy from kimi_cli.soul.toolset import KimiToolset
 
 
 class ToolSearchParams(BaseModel):
@@ -92,10 +90,7 @@ def build_tool_search_description(
         shown = names[:_MAX_NAMED_SECOND_CLASS]
         listed = ", ".join(f"`{name}`" for name in shown)
         if len(names) > len(shown):
-            listed += (
-                f" … and {len(names) - len(shown)} more "
-                "(an empty `query` lists everything)"
-            )
+            listed += f" … and {len(names) - len(shown)} more (an empty `query` lists everything)"
         description += (
             f" Second-class tools are withheld from your tool list until you search for "
             f"them: {listed}. Calling one of them before `tool_search` is rejected — "

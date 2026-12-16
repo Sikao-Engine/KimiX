@@ -57,18 +57,15 @@ deliberately returns ``None`` for ANSI-C because it only performs *static quote
 removal*; the null-device rewrite is allowed to use the literal — not runtime —
 value, which is why the legacy predicate decodes ANSI-C).
 """
+
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 try:
     import regex as re
 except ImportError:  # pragma: no cover
     import re  # stdlib: the used patterns are all stdlib-compatible
-
-if TYPE_CHECKING:  # pragma: no cover
-    from kimix_native.shell_compat.models import CommandNode, RedirectionNode, WordNode
-    from kimix_native.shell_compat.spans import SourceSpan
 
 # ── reused constants / helpers (canonical home stays bash_core) ──────────────
 # These are the literal values and the matchers/decoder that carry the legacy
@@ -98,6 +95,8 @@ from kimix_native.shell_compat.bash_core import (
     _match_parameter_braces,
     _windows_temp_dir_from_namespace,
 )
+lazy from kimix_native.shell_compat.models import CommandNode, RedirectionNode, WordNode
+lazy from kimix_native.shell_compat.spans import SourceSpan
 
 # The scanner instance used purely for the legacy word/flag decoders and cd-flag
 # word boundary reading (constructed empty for the pure word decoders).
@@ -246,10 +245,7 @@ def plausible_path_segments(raw: str) -> bool:
 
     Byte-for-byte identical to ``_BashFixScanner._plausible_path_segments``.
     """
-    return any(
-        len(segment) >= 2 and segment[0].isalpha()
-        for segment in raw.split("\\")
-    )
+    return any(len(segment) >= 2 and segment[0].isalpha() for segment in raw.split("\\"))
 
 
 def decode_unquoted_word(raw: str) -> str:
@@ -327,10 +323,7 @@ def quote_path_word(normalized: str) -> str:
             out.append(span)
             return
         escaped = (
-            span.replace("\\", "\\\\")
-            .replace('"', '\\"')
-            .replace("$", "\\$")
-            .replace("`", "\\`")
+            span.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
         )
         out.append('"' + escaped + '"')
 
@@ -430,16 +423,12 @@ def _virtual_prefix_rewrite_is_safe(raw: str) -> bool:
         decoded = decode_virtual_path_span(span)
         if decoded is None:
             return True  # preserve the existing conservative rejection path
-        if ":" in decoded or any(
-            segment == ".." for segment in decoded.split("/")
-        ):
+        if ":" in decoded or any(segment == ".." for segment in decoded.split("/")):
             return False
     return True
 
 
-def git_bash_abs_path_replacement(
-    raw: str, temp_dir: Optional[str] = None
-) -> Optional[str]:
+def git_bash_abs_path_replacement(raw: str, temp_dir: Optional[str] = None) -> Optional[str]:
     """Return the native Windows spelling of a Git Bash virtual absolute path.
 
     Implements ``_BashFixScanner._git_bash_abs_path_replacement``
@@ -491,19 +480,11 @@ def path_replacement(raw: str, temp_dir: Optional[str] = None) -> Optional[str]:
 # spelling ``x=/tmp/x`` is not proof that x will be consumed as a path.  The
 # analysis below therefore activates the rule only for a LATER executable-word
 # reference that appends a path suffix (``$L/...`` or ``${L}/...``).
-_PLAIN_PATH_REFERENCE_RE = re.compile(
-    r"(?<![\\$])\$([A-Za-z_][A-Za-z0-9_]*)(?=/)"
-)
-_BRACED_PATH_REFERENCE_RE = re.compile(
-    r"(?<![\\$])\$\{([A-Za-z_][A-Za-z0-9_]*)\}(?=/)"
-)
+_PLAIN_PATH_REFERENCE_RE = re.compile(r"(?<![\\$])\$([A-Za-z_][A-Za-z0-9_]*)(?=/)")
+_BRACED_PATH_REFERENCE_RE = re.compile(r"(?<![\\$])\$\{([A-Za-z_][A-Za-z0-9_]*)\}(?=/)")
 _BRACED_PARAMETER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}\Z")
-_PLAIN_PARAMETER_AT_END_RE = re.compile(
-    r"(?<![\\$])\$([A-Za-z_][A-Za-z0-9_]*)\Z"
-)
-_BRACED_PARAMETER_AT_END_RE = re.compile(
-    r"(?<![\\$])\$\{([A-Za-z_][A-Za-z0-9_]*)\}\Z"
-)
+_PLAIN_PARAMETER_AT_END_RE = re.compile(r"(?<![\\$])\$([A-Za-z_][A-Za-z0-9_]*)\Z")
+_BRACED_PARAMETER_AT_END_RE = re.compile(r"(?<![\\$])\$\{([A-Za-z_][A-Za-z0-9_]*)\}\Z")
 _VIRTUAL_ASSIGNMENT_GATE_RE = re.compile(r"=/[A-Za-z]/")
 _MAX_PATH_WALK_DEPTH = 16
 
@@ -581,11 +562,7 @@ def _record_word_path_references(
                 references.setdefault(name, []).append(span.start + match.start())
         if kind == WordPartKind.PARAMETER_EXPANSION:
             match = _BRACED_PARAMETER_RE.fullmatch(text)
-            if (
-                match is not None
-                and span.end < len(source)
-                and source[span.end] == "/"
-            ):
+            if match is not None and span.end < len(source) and source[span.end] == "/":
                 references.setdefault(match.group(1), []).append(span.start)
         if (
             kind in (WordPartKind.DOUBLE_QUOTE, WordPartKind.LOCALE_QUOTE)
@@ -618,10 +595,7 @@ def _may_have_virtual_path_assignment(source: str) -> bool:
     return (
         "=" in source
         and "$" in source
-        and (
-            "=/tmp" in source
-            or _VIRTUAL_ASSIGNMENT_GATE_RE.search(source) is not None
-        )
+        and ("=/tmp" in source or _VIRTUAL_ASSIGNMENT_GATE_RE.search(source) is not None)
     )
 
 
@@ -633,7 +607,7 @@ def _path_assignment_analysis(source: str):
         from kimix_native.shell_compat.parser import parse
 
         commands = tuple(_executable_commands(parse(source)))
-    except (ImportError, RecursionError):  # pragma: no cover - defensive fallback
+    except ImportError, RecursionError:  # pragma: no cover - defensive fallback
         return (), {}
     references: dict[str, List[int]] = {}
     for command in commands:
@@ -667,9 +641,7 @@ def path_assignment_edit(
     if name.endswith("+"):
         return None
     assignment_end = assignment_start + len(raw)
-    if not any(
-        position >= assignment_end for position in references.get(name, ())
-    ):
+    if not any(position >= assignment_end for position in references.get(name, ())):
         return None
     value_offset = match.end()
     original = raw[value_offset:]
@@ -716,7 +688,7 @@ def has_path_assignment_translation(source: str) -> bool:
             inner_source = node.inner.source
             if inner_source != source and path_assignment_edits(inner_source):
                 return True
-    except (ImportError, RecursionError):  # pragma: no cover - defensive fallback
+    except ImportError, RecursionError:  # pragma: no cover - defensive fallback
         return False
     return False
 
@@ -730,9 +702,7 @@ _CONTEXT_PATH_COMMAND_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:find|test|wsl(?:\.exe)?|wslpath(?:\.exe)?)"
     r"(?![A-Za-z0-9_])|\["
 )
-_VIRTUAL_PATH_CANDIDATE_RE = re.compile(
-    r"/tmp(?![A-Za-z0-9_])|/[A-Za-z]/"
-)
+_VIRTUAL_PATH_CANDIDATE_RE = re.compile(r"/tmp(?![A-Za-z0-9_])|/[A-Za-z]/")
 
 
 def has_python_owned_path_translation(source: str) -> bool:
@@ -740,9 +710,7 @@ def has_python_owned_path_translation(source: str) -> bool:
     if has_path_assignment_translation(source):
         return True
     has_virtual_path = _VIRTUAL_PATH_CANDIDATE_RE.search(source) is not None
-    if _CONTEXT_PATH_COMMAND_RE.search(source) is not None and (
-        has_virtual_path or "\\" in source
-    ):
+    if _CONTEXT_PATH_COMMAND_RE.search(source) is not None and (has_virtual_path or "\\" in source):
         return True
     return has_virtual_path and (":" in source or ".." in source)
 
@@ -750,7 +718,6 @@ def has_python_owned_path_translation(source: str) -> bool:
 # ======================================================================
 # null-device rule (ported from _is_effective_nul_word / the redirection arm)
 # ======================================================================
-
 
 
 def is_effective_nul_word(raw: str) -> bool:
@@ -802,9 +769,7 @@ def path_replacement_for_word(
     return path_replacement(raw, temp_dir)
 
 
-def nul_replacement_for_redirection(
-    redir: "RedirectionNode", source: str
-) -> Optional[str]:
+def nul_replacement_for_redirection(redir: "RedirectionNode", source: str) -> Optional[str]:
     """IR rule: the null-device replacement for a parsed ``RedirectionNode``.
 
     A pure function of the redirection target's EFFECTIVE WORD VALUE plus the

@@ -2,13 +2,12 @@ from __future__ import annotations
 
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
+
+lazy from fastmcp.client.auth.oauth import OAuth, TokenStorageAdapter
+lazy from key_value.aio.stores.filetree import FileTreeStore
 
 from kimi_cli.share import get_share_dir
-
-if TYPE_CHECKING:
-    from fastmcp.client.auth.oauth import OAuth, TokenStorageAdapter
-    from key_value.aio.stores.filetree import FileTreeStore
 
 
 def _mcp_oauth_dir() -> Path:

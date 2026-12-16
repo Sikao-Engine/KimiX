@@ -5,7 +5,6 @@ from __future__ import annotations
 import shutil
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from kimi_cli.plugin import (
     PLUGIN_JSON,
@@ -17,10 +16,8 @@ from kimi_cli.plugin import (
     write_runtime,
 )
 from kimi_cli.share import get_share_dir
-
-if TYPE_CHECKING:
-    from kimi_cli.auth.oauth import OAuthManager
-    from kimi_cli.config import Config
+lazy from kimi_cli.auth.oauth import OAuthManager
+lazy from kimi_cli.config import Config
 
 
 def get_plugins_dir() -> Path:

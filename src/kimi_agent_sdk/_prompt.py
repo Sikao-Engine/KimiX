@@ -3,20 +3,18 @@ from __future__ import annotations
 import inspect
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from kaos.path import KaosPath
 from kimi_cli.config import Config
 from kimi_cli.wire.types import ApprovalRequest
 from kosong.message import ContentPart, Message
+lazy from fastmcp.mcp_config import MCPConfig
 
 from kimi_agent_sdk._aggregator import MessageAggregator
 from kimi_agent_sdk._approval import ApprovalHandlerFn
 from kimi_agent_sdk._exception import PromptValidationError
 from kimi_agent_sdk._session import Session
-
-if TYPE_CHECKING:
-    from fastmcp.mcp_config import MCPConfig
 
 
 async def prompt(

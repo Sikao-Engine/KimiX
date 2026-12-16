@@ -6,22 +6,20 @@ from collections import Counter, deque
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast, get_args
+from typing import Literal, cast, get_args
 
 import orjson
-from kosong.chat_provider import ChatProvider, ChatProviderError, StreamedMessagePart
-from kosong.message import TextPart, ThinkPart
 from pydantic import SecretStr
 
 from kimi_cli.constant import get_user_agent
 from kimi_cli.utils.logging import logger
-
-if TYPE_CHECKING:
-    from kosong.chat_provider import StreamedMessage, TokenUsage
-    from kosong.message import Message
-    from kosong.tooling import Tool
-    from kimi_cli.auth.oauth import OAuthManager
-    from kimi_cli.config import Config, LLMModel, LLMProvider
+from kosong.chat_provider import ChatProvider, ChatProviderError, StreamedMessagePart
+from kosong.message import TextPart, ThinkPart
+lazy from kimi_cli.auth.oauth import OAuthManager
+lazy from kimi_cli.config import Config, LLMModel, LLMProvider
+lazy from kosong.chat_provider import StreamedMessage, TokenUsage
+lazy from kosong.message import Message
+lazy from kosong.tooling import Tool
 
 type ProviderType = Literal[
     "kimi",
@@ -323,7 +321,9 @@ def augment_provider_with_env_vars(provider: LLMProvider, model: LLMModel) -> di
             if not model.model and (model_name := os.getenv("KIMI_MODEL_NAME")):
                 model.model = model_name
                 applied["KIMI_MODEL_NAME"] = model_name
-            if not model.max_context_size and (max_context_size := os.getenv("KIMI_MODEL_MAX_CONTEXT_SIZE")):
+            if not model.max_context_size and (
+                max_context_size := os.getenv("KIMI_MODEL_MAX_CONTEXT_SIZE")
+            ):
                 model.max_context_size = int(max_context_size)
                 applied["KIMI_MODEL_MAX_CONTEXT_SIZE"] = max_context_size
             if not model.capabilities and (capabilities := os.getenv("KIMI_MODEL_CAPABILITIES")):
@@ -344,7 +344,9 @@ def augment_provider_with_env_vars(provider: LLMProvider, model: LLMModel) -> di
             if not model.model and (model_name := os.getenv("XAI_MODEL_NAME")):
                 model.model = model_name
                 applied["XAI_MODEL_NAME"] = model_name
-            if not model.max_context_size and (max_context_size := os.getenv("XAI_MODEL_MAX_CONTEXT_SIZE")):
+            if not model.max_context_size and (
+                max_context_size := os.getenv("XAI_MODEL_MAX_CONTEXT_SIZE")
+            ):
                 model.max_context_size = int(max_context_size)
                 applied["XAI_MODEL_MAX_CONTEXT_SIZE"] = max_context_size
             if not model.capabilities and (capabilities := os.getenv("XAI_MODEL_CAPABILITIES")):
@@ -468,7 +470,10 @@ def _kimi_default_headers(
         headers.update(provider.custom_headers)
     return headers
 
+
 LEGAL_THINKING_EFFORT = frozenset({"off", "low", "medium", "high", "xhigh", "max"})
+
+
 # ---------------------------------------------------------------------------
 # Cross-provider session contract
 # ---------------------------------------------------------------------------
@@ -513,7 +518,6 @@ def create_llm(
     thinking: bool | None = None,
     session_id: str | None = None,
     oauth: OAuthManager | None = None,
-    
     max_tokens: int | None = None,
     temperature: float | None = None,
     top_p: float | None = None,
@@ -529,8 +533,10 @@ def create_llm(
             provider_type=provider.type,
         )
         return None
-    
-    assert not thinking_effort or thinking_effort in LEGAL_THINKING_EFFORT, 'thinking_effort must be `off`, `low`, `medium`, `high`, `xhigh` and `max`'
+
+    assert not thinking_effort or thinking_effort in LEGAL_THINKING_EFFORT, (
+        "thinking_effort must be `off`, `low`, `medium`, `high`, `xhigh` and `max`"
+    )
     resolved_api_key = (
         oauth.resolve_api_key(provider.api_key, provider.oauth)
         if oauth and provider.oauth
@@ -725,6 +731,9 @@ def create_llm(
             # the exception: its `session_id` maps to extra_body.session_id for
             # sticky routing (see the OpenRouter provider).
             from kosong.chat_provider.compat import (
+                GMI,
+                NVIDIA,
+                ZAI,
                 AIGateway,
                 Alibaba,
                 Arcee,
@@ -734,11 +743,9 @@ def create_llm(
                 DeepInfra,
                 DeepSeek,
                 Fireworks,
-                GMI,
                 HuggingFace,
                 Kilocode,
                 KimiCoding,
-                NVIDIA,
                 Nous,
                 Novita,
                 OllamaCloud,
@@ -748,8 +755,8 @@ def create_llm(
                 StepFun,
                 Upstage,
                 Xiaomi,
-                ZAI,
             )
+
             compat_providers = {
                 "ai-gateway": AIGateway,
                 "alibaba": Alibaba,
@@ -866,8 +873,7 @@ def create_llm(
         case "copilot-acp":
             # External ACP subprocess — no kosong ChatProvider implementation.
             logger.warning(
-                "Provider type 'copilot-acp' is not supported by kosong; "
-                "no LLM will be created."
+                "Provider type 'copilot-acp' is not supported by kosong; no LLM will be created."
             )
             return None
         case "anthropic":
@@ -933,21 +939,22 @@ def create_llm(
             )
     _generation_kwargs = None
     if chat_provider is not None:
-        _generation_kwargs = getattr(chat_provider, '_generation_kwargs', None)
-    if temperature is not None and _generation_kwargs and 'temperature' in _generation_kwargs:
-        _generation_kwargs['temperature'] = float(temperature)
-    if top_p is not None and _generation_kwargs and 'top_p' in _generation_kwargs:
-        _generation_kwargs['top_p'] = float(top_p)
-    if top_k is not None and _generation_kwargs and 'top_k' in _generation_kwargs:
-        _generation_kwargs['top_k'] = int(top_k)
-    if max_tokens is not None and _generation_kwargs and 'max_tokens' in _generation_kwargs:
-        _generation_kwargs['max_tokens'] = int(max_tokens)
-    
+        _generation_kwargs = getattr(chat_provider, "_generation_kwargs", None)
+    if temperature is not None and _generation_kwargs and "temperature" in _generation_kwargs:
+        _generation_kwargs["temperature"] = float(temperature)
+    if top_p is not None and _generation_kwargs and "top_p" in _generation_kwargs:
+        _generation_kwargs["top_p"] = float(top_p)
+    if top_k is not None and _generation_kwargs and "top_k" in _generation_kwargs:
+        _generation_kwargs["top_k"] = int(top_k)
+    if max_tokens is not None and _generation_kwargs and "max_tokens" in _generation_kwargs:
+        _generation_kwargs["max_tokens"] = int(max_tokens)
 
     # Apply thinking using the pre-computed capability/thinking decision so it
     # matches the temperature forced above for the kimi provider.
     if thinking_on:
-        chat_provider = chat_provider.with_thinking(thinking_effort if thinking_effort is not None else 'max')
+        chat_provider = chat_provider.with_thinking(
+            thinking_effort if thinking_effort is not None else "max"
+        )
     elif thinking is False:
         chat_provider = chat_provider.with_thinking("off")
     # If thinking is None and model doesn't always think, leave as-is (default behavior)

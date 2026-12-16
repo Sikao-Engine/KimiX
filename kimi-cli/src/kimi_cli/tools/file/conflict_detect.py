@@ -14,12 +14,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 import regex as re
 
-if TYPE_CHECKING:
-    from kimi_cli.session import Session
+lazy from kimi_cli.session import Session
 
 __all__ = [
     "OURS_PREFIX",
@@ -61,6 +60,7 @@ SCAN_FILE_DEFAULT_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB
 PREVIEW_SIDE_LINES = 6
 # Max lines inspected at each boundary when trimming echoed context.
 ECHO_TRIM_LIMIT = 12
+
 
 class ConflictError(Exception):
     """Raised by conflict primitives; callers convert to ToolError."""
@@ -138,7 +138,7 @@ def match_marker(line: str, prefix: str) -> str | None:
     line = _strip_trailing_cr(line)
     if not line.startswith(prefix):
         return None
-    rest = line[len(prefix):]
+    rest = line[len(prefix) :]
     if not rest:
         return ""
     if rest[0] == " ":
@@ -159,9 +159,7 @@ def is_separator(line: str) -> bool:
 # Line scanning
 
 
-def scan_conflict_lines(
-    lines: Sequence[str], first_line_number: int = 1
-) -> list[ConflictBlock]:
+def scan_conflict_lines(lines: Sequence[str], first_line_number: int = 1) -> list[ConflictBlock]:
     """State-machine scan (idle -> ours -> base -> theirs).
 
     Only fully-closed blocks are returned. Malformed sequences reset the
@@ -301,9 +299,7 @@ def scan_file_for_conflicts(
         with open(absolute_path, "rb") as fh:
             data = fh.read(max_bytes + 1)
     except OSError as exc:  # pragma: no cover - caller guards
-        raise ConflictError(
-                f"Cannot scan {absolute_path}: {exc}"
-            ) from exc
+        raise ConflictError(f"Cannot scan {absolute_path}: {exc}") from exc
     truncated = len(data) > max_bytes
     if truncated:
         data = data[:max_bytes]
@@ -463,8 +459,7 @@ def parse_conflict_uri(raw: str) -> ParsedConflictUri | None:
             scope = scope_part  # type: ignore[assignment]
         else:
             raise ConflictError(
-                f"Invalid conflict scope '{scope_part}'. "
-                    "Valid scopes: ours, theirs, base."
+                f"Invalid conflict scope '{scope_part}'. Valid scopes: ours, theirs, base."
             )
 
     if id_part == "*":
@@ -482,9 +477,7 @@ def parse_conflict_uri(raw: str) -> ParsedConflictUri | None:
             "Expected conflict://<N> or conflict://<N>/<ours|theirs|base>."
         ) from None
     if entry_id <= 0:
-        raise ConflictError(
-                f"Invalid conflict id '{id_part}' — ids start at 1."
-            )
+        raise ConflictError(f"Invalid conflict id '{id_part}' — ids start at 1.")
     return ParsedConflictUri(id=entry_id, scope=scope, recovered_prefix=prefix)
 
 
@@ -584,7 +577,7 @@ def _echo_suffix_len(replacement: list[str], context: list[str]) -> int:
     limit = min(ECHO_TRIM_LIMIT, len(replacement) - 1, len(context))
     best = 0
     for k in range(1, limit + 1):
-        if replacement[len(replacement) - k:] == context[:k]:
+        if replacement[len(replacement) - k :] == context[:k]:
             best = k
     return best
 
@@ -611,18 +604,14 @@ def _trim_echo(
 
     # Trailing echo: replacement tail equal to lines after the region.
     k = _echo_suffix_len(replacement, following)
-    if k >= 2 or (
-        k == 1 and _delimiter_balance(replacement[len(replacement) - 1]) == 0
-    ):
+    if k >= 2 or (k == 1 and _delimiter_balance(replacement[len(replacement) - 1]) == 0):
         replacement = replacement[: len(replacement) - k]
         trimmed_trailing = k
 
     return replacement, trimmed_leading, trimmed_trailing
 
 
-def splice_conflict(
-    original_text: str, entry: ConflictEntry, replacement: str
-) -> ConflictSplice:
+def splice_conflict(original_text: str, entry: ConflictEntry, replacement: str) -> ConflictSplice:
     """Replace the recorded marker region with ``replacement``.
 
     Locates the region by content anchored at ``entry.start_line``; falls
@@ -649,24 +638,26 @@ def splice_conflict(
                     located = idx
     if located is None:
         raise ConflictError(
-                f"Conflict #{entry.id} no longer matches the recorded block at "
-                f"{entry.display_path}:{entry.start_line}. Re-read the file to get a current conflict id."
-            )
+            f"Conflict #{entry.id} no longer matches the recorded block at "
+            f"{entry.display_path}:{entry.start_line}. Re-read the file to get a current conflict id."
+        )
 
     region_len = len(signature)
-    replacement_lines = [
-        _strip_trailing_cr(ln) for ln in replacement.split("\n")
-    ] if replacement.strip() or replacement else []
+    replacement_lines = (
+        [_strip_trailing_cr(ln) for ln in replacement.split("\n")]
+        if replacement.strip() or replacement
+        else []
+    )
     if replacement == "":
         replacement_lines = []
 
-    preceding = lines[max(0, located - ECHO_TRIM_LIMIT): located]
-    following = lines[located + region_len: located + region_len + ECHO_TRIM_LIMIT]
+    preceding = lines[max(0, located - ECHO_TRIM_LIMIT) : located]
+    following = lines[located + region_len : located + region_len + ECHO_TRIM_LIMIT]
     replacement_lines, trimmed_leading, trimmed_trailing = _trim_echo(
         preceding, following, replacement_lines
     )
 
-    new_lines = lines[:located] + replacement_lines + lines[located + region_len:]
+    new_lines = lines[:located] + replacement_lines + lines[located + region_len :]
     text = "\n".join(new_lines)
     if uses_crlf:
         text = text.replace("\n", "\r\n")
@@ -700,9 +691,7 @@ def conflict_region_present(content: str, entry: ConflictBlock) -> bool:
 # Rendering / formatting
 
 
-def render_conflict_region(
-    entry: ConflictEntry, scope: Scope | None
-) -> tuple[list[str], int]:
+def render_conflict_region(entry: ConflictEntry, scope: Scope | None) -> tuple[list[str], int]:
     """``(lines, start_line)`` for ``conflict://N`` reads."""
     if scope is None:
         lines = _region_lines(entry)
@@ -714,14 +703,11 @@ def render_conflict_region(
     if scope == "base":
         if entry.base_lines is None:
             raise ConflictError(
-                f"Conflict #{entry.id} is a 2-way conflict — no base section. "
-                    "Use /ours or /theirs."
+                f"Conflict #{entry.id} is a 2-way conflict — no base section. Use /ours or /theirs."
             )
         assert entry.base_line is not None
         return list(entry.base_lines), entry.base_line + 1
-    raise ConflictError(
-                f"Unknown conflict scope '{scope}'."
-            )
+    raise ConflictError(f"Unknown conflict scope '{scope}'.")
 
 
 def _preview_lines(lines: tuple[str, ...]) -> list[str]:
@@ -827,7 +813,7 @@ def format_conflict_summary(
             "- note: file scan hit the byte cap; additional conflicts may exist beyond the scanned prefix."
         )
     lines.append(
-        "NOTICE: Bulk-resolve with `write({ path: \"conflict://*\", content })`, or address a single block with "
+        'NOTICE: Bulk-resolve with `write({ path: "conflict://*", content })`, or address a single block with '
         '`write({ path: "conflict://<N>", content })`. A line exactly `@ours` / `@theirs` / `@base` / `@both` expands '
         "to that recorded section; non-token lines pass through verbatim."
     )

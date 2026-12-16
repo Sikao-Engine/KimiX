@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import ast
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from kimi_cli.soul.toolset import KimiToolset
+lazy from kimi_cli.soul.toolset import KimiToolset
 
 _FORBIDDEN_STRICT_IMPORTS = frozenset(
     {

@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import warnings
-from typing import TYPE_CHECKING
 
 import regex as re
-
-if TYPE_CHECKING:
-    from bs4 import BeautifulSoup, Tag
+lazy from bs4 import BeautifulSoup, Tag
 
 # BeautifulSoup's HTMLParser emits XMLParsedAsHTMLWarning when an ``<?xml ...?>``
 # processing instruction appears before a root tag other than ``html``.

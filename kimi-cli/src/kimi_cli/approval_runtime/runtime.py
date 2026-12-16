@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import uuid
 from contextvars import ContextVar, Token
-from typing import TYPE_CHECKING
+lazy from collections.abc import Callable
 
 from kimi_cli.utils.logging import logger
 from kimi_cli.wire.types import ApprovalRequest, ApprovalResponse
+lazy from kimi_cli.wire.root_hub import RootWireHub
+lazy from kimi_cli.wire.types import DisplayBlock
 
 from .models import (
     ApprovalRequestRecord,
@@ -15,12 +17,6 @@ from .models import (
     ApprovalSource,
     ApprovalSourceKind,
 )
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-    from kimi_cli.wire.root_hub import RootWireHub
-    from kimi_cli.wire.types import DisplayBlock
 
 
 class ApprovalCancelledError(Exception):

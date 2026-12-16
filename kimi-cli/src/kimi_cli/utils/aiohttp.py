@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import ssl
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    import aiohttp
+lazy import aiohttp
 
 # NOTE: ``aiohttp`` (and the SSL context below) are created lazily on first
 # use. Importing aiohttp pulls in a sizeable dependency tree (multidict, yarl,

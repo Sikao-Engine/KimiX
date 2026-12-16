@@ -6,16 +6,14 @@ import asyncio
 import contextlib
 import hmac
 import secrets
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import orjson
 
 from kimi_cli import logger
 from kimi_cli.tools.py.ptc_runtime import format_ptc_tool_signatures
 from kosong.tooling import ToolReturnValue
-
-if TYPE_CHECKING:
-    from kimi_cli.soul.toolset import KimiToolset
+lazy from kimi_cli.soul.toolset import KimiToolset
 
 
 def _serialize_tool_return(ret: ToolReturnValue) -> dict[str, Any]:
@@ -176,7 +174,11 @@ class PTCBridgeServer:
                 "brief": "Recursion blocked",
             }
         resolved = self._toolset.resolve_mcp_alias(name) or name
-        if self._allowlist is not None and resolved not in self._allowlist and name not in self._allowlist:
+        if (
+            self._allowlist is not None
+            and resolved not in self._allowlist
+            and name not in self._allowlist
+        ):
             return {
                 "ok": False,
                 "is_error": True,
@@ -282,7 +284,9 @@ class PTCBridgeServer:
             coros = [
                 self._invoke_one(
                     str(item.get("name", "")) if isinstance(item, dict) else "",
-                    item.get("arguments", {}) if isinstance(item, dict) and isinstance(item.get("arguments"), dict) else {},
+                    item.get("arguments", {})
+                    if isinstance(item, dict) and isinstance(item.get("arguments"), dict)
+                    else {},
                 )
                 for item in raw_calls
             ]

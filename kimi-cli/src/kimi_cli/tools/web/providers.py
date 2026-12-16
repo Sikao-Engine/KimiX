@@ -23,12 +23,13 @@ On failure (either capability)::
 
     {"success": False, "error": str}
 """
+
 from __future__ import annotations
 
 import abc
 import os
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from urllib.parse import urlparse
 
 import orjson
@@ -38,10 +39,8 @@ from pydantic import ValidationError
 from kimi_cli.constant import USER_AGENT
 from kimi_cli.soul.toolset import get_current_tool_call_or_none
 from kimi_cli.utils.logging import logger
-
-if TYPE_CHECKING:
-    from kimi_cli.config import Config
-    from kimi_cli.soul.agent import Runtime
+lazy from kimi_cli.config import Config
+lazy from kimi_cli.soul.agent import Runtime
 
 __all__ = (
     "WebSearchProvider",
@@ -207,9 +206,7 @@ class WebSearchProvider(abc.ABC):
         Override when :meth:`supports_search` returns True. May be ``async def``
         — the dispatcher awaits coroutine results as needed.
         """
-        raise NotImplementedError(
-            f"{self.name} does not support search (override supports_search)"
-        )
+        raise NotImplementedError(f"{self.name} does not support search (override supports_search)")
 
     def extract(self, urls: list[str], format: str | None = None) -> Any:
         """Extract content from one or more URLs.
@@ -351,20 +348,14 @@ def _resolve(configured: str | None, *, capability: str) -> WebSearchProvider | 
                 capability,
             )
 
-    eligible = [
-        p for p in snapshot.values() if _capable(p) and _is_available_safe(p)
-    ]
+    eligible = [p for p in snapshot.values() if _capable(p) and _is_available_safe(p)]
     if len(eligible) == 1:
         return eligible[0]
 
     legacy = _SEARCH_LEGACY_PREFERENCE if capability == "search" else _EXTRACT_LEGACY_PREFERENCE
     for legacy_name in legacy:
         provider = snapshot.get(legacy_name)
-        if (
-            provider is not None
-            and _capable(provider)
-            and _is_available_safe(provider)
-        ):
+        if provider is not None and _capable(provider) and _is_available_safe(provider):
             return provider
 
     return None
@@ -452,7 +443,7 @@ def deepseek_endpoint_url(base_url: str, resource: str) -> str:
     if base.endswith(tail):
         return base
     if base.endswith("/v1"):
-        return f"{base}{tail[len('/v1'):]}"
+        return f"{base}{tail[len('/v1') :]}"
     return f"{base}{tail}"
 
 
@@ -479,9 +470,7 @@ class KimiServiceProvider(WebSearchProvider):
 
     def is_available(self) -> bool:
         svc = self._service_config
-        return bool(
-            svc is not None and svc.base_url and svc.api_key.get_secret_value()
-        )
+        return bool(svc is not None and svc.base_url and svc.api_key.get_secret_value())
 
     def supports_search(self) -> bool:
         return True
@@ -530,8 +519,7 @@ class KimiServiceProvider(WebSearchProvider):
             return {
                 "success": False,
                 "error": (
-                    "Search service is not configured. You may want to try other "
-                    "methods to search."
+                    "Search service is not configured. You may want to try other methods to search."
                 ),
             }
 
@@ -540,8 +528,7 @@ class KimiServiceProvider(WebSearchProvider):
             return {
                 "success": False,
                 "error": (
-                    "Search service is not configured. You may want to try other "
-                    "methods to search."
+                    "Search service is not configured. You may want to try other methods to search."
                 ),
             }
 
@@ -571,9 +558,7 @@ class KimiServiceProvider(WebSearchProvider):
             """
             try:
                 # Server-side timeout is 30s, but page crawling can take longer.
-                search_timeout = aiohttp.ClientTimeout(
-                    total=180, sock_read=90, sock_connect=15
-                )
+                search_timeout = aiohttp.ClientTimeout(total=180, sock_read=90, sock_connect=15)
                 async with (
                     new_client_session(timeout=search_timeout) as session,
                     session.post(url, headers=headers, json=payload) as response,
@@ -601,8 +586,7 @@ class KimiServiceProvider(WebSearchProvider):
                 return {
                     "success": False,
                     "error": (
-                        "Search request timed out. The search service may be slow "
-                        "or unavailable."
+                        "Search request timed out. The search service may be slow or unavailable."
                     ),
                 }
             except aiohttp.ClientError as e:
@@ -614,8 +598,7 @@ class KimiServiceProvider(WebSearchProvider):
                 return {
                     "success": False,
                     "error": (
-                        f"Search request failed: {e}. The search service may be "
-                        "unavailable."
+                        f"Search request failed: {e}. The search service may be unavailable."
                     ),
                 }
 
@@ -626,8 +609,7 @@ class KimiServiceProvider(WebSearchProvider):
             fallback_url = self._derived_service_url("search")
             if fallback_url is not None and fallback_url != svc.base_url:
                 log.warning(
-                    "web_search service returned 404 at {url}; "
-                    "retrying derived URL {fallback_url}",
+                    "web_search service returned 404 at {url}; retrying derived URL {fallback_url}",
                     url=svc.base_url,
                     fallback_url=fallback_url,
                 )
@@ -697,9 +679,7 @@ class DeepseekServiceProvider(WebSearchProvider):
 
     def is_available(self) -> bool:
         svc = self._service_config
-        return bool(
-            svc is not None and svc.base_url and svc.api_key.get_secret_value()
-        )
+        return bool(svc is not None and svc.base_url and svc.api_key.get_secret_value())
 
     def supports_search(self) -> bool:
         return True
@@ -729,8 +709,7 @@ class DeepseekServiceProvider(WebSearchProvider):
             return {
                 "success": False,
                 "error": (
-                    "Search service is not configured. You may want to try other "
-                    "methods to search."
+                    "Search service is not configured. You may want to try other methods to search."
                 ),
             }
 
@@ -739,8 +718,7 @@ class DeepseekServiceProvider(WebSearchProvider):
             return {
                 "success": False,
                 "error": (
-                    "Search service is not configured. You may want to try other "
-                    "methods to search."
+                    "Search service is not configured. You may want to try other methods to search."
                 ),
             }
 
@@ -806,8 +784,7 @@ class DeepseekServiceProvider(WebSearchProvider):
             return {
                 "success": False,
                 "error": (
-                    "Search request timed out. The search service may be slow "
-                    "or unavailable."
+                    "Search request timed out. The search service may be slow or unavailable."
                 ),
             }
         except aiohttp.ClientError as e:
@@ -818,10 +795,7 @@ class DeepseekServiceProvider(WebSearchProvider):
             )
             return {
                 "success": False,
-                "error": (
-                    f"Search request failed: {e}. The search service may be "
-                    "unavailable."
-                ),
+                "error": (f"Search request failed: {e}. The search service may be unavailable."),
             }
 
         if not isinstance(data, dict):
@@ -1063,9 +1037,7 @@ class TavilyProvider(WebSearchProvider):
     def supports_extract(self) -> bool:
         return True
 
-    async def _tavily_request(
-        self, endpoint: str, payload: dict[str, Any]
-    ) -> tuple[int, Any]:
+    async def _tavily_request(self, endpoint: str, payload: dict[str, Any]) -> tuple[int, Any]:
         """POST to the Tavily API and return ``(status, parsed_json)``.
 
         Raises ``ValueError`` when ``TAVILY_API_KEY`` is unset; network
@@ -1171,11 +1143,7 @@ class TavilyProvider(WebSearchProvider):
                 for u in urls
             ]
         if status != 200 or not isinstance(data, dict):
-            detail = (
-                f"HTTP {status}"
-                if status != 200
-                else "response was not valid JSON"
-            )
+            detail = f"HTTP {status}" if status != 200 else "response was not valid JSON"
             log.warning("Tavily extract failed: {detail}", detail=detail)
             return [
                 {
@@ -1265,8 +1233,7 @@ class ExaProvider(WebSearchProvider):
         api_key = _env("EXA_API_KEY")
         if not api_key:
             raise ValueError(
-                "EXA_API_KEY environment variable not set. "
-                "Get your API key at https://exa.ai"
+                "EXA_API_KEY environment variable not set. Get your API key at https://exa.ai"
             )
         return {
             "x-api-key": api_key,
@@ -1356,11 +1323,7 @@ class ExaProvider(WebSearchProvider):
                 for u in urls
             ]
         if status != 200 or not isinstance(data, dict):
-            detail = (
-                f"HTTP {status}"
-                if status != 200
-                else "response was not valid JSON"
-            )
+            detail = f"HTTP {status}" if status != 200 else "response was not valid JSON"
             log.warning("Exa extract failed: {detail}", detail=detail)
             return [
                 {
@@ -1773,10 +1736,7 @@ class FirecrawlProvider(WebSearchProvider):
                             "title": title,
                             "content": "",
                             "raw_content": "",
-                            "error": (
-                                "Blocked: URL targets a private or internal "
-                                "network address"
-                            ),
+                            "error": ("Blocked: URL targets a private or internal network address"),
                         }
                     )
                     continue
@@ -1957,11 +1917,7 @@ class ParallelProvider(WebSearchProvider):
                 for u in urls
             ]
         if status != 200 or not isinstance(data, dict):
-            detail = (
-                f"HTTP {status}"
-                if status != 200
-                else "response was not valid JSON"
-            )
+            detail = f"HTTP {status}" if status != 200 else "response was not valid JSON"
             log.warning("Parallel extract failed: {detail}", detail=detail)
             return [
                 {
@@ -1999,9 +1955,7 @@ class ParallelProvider(WebSearchProvider):
                     "content": "",
                     "raw_content": "",
                     "error": (
-                        error.get("content")
-                        or error.get("error_type")
-                        or "extraction failed"
+                        error.get("content") or error.get("error_type") or "extraction failed"
                     ),
                     "metadata": {"sourceURL": error.get("url") or ""},
                 }
@@ -2071,7 +2025,7 @@ class XAIProvider(WebSearchProvider):
 
         try:
             limit = int(limit)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             limit = 5
         limit = max(1, min(limit, 100))
 
@@ -2116,9 +2070,7 @@ class XAIProvider(WebSearchProvider):
         # envelope (model overloaded, content-policy refusal, etc.).
         api_error = data.get("error")
         if isinstance(api_error, dict):
-            err_msg = (
-                api_error.get("message") or api_error.get("code") or "unknown error"
-            )
+            err_msg = api_error.get("message") or api_error.get("code") or "unknown error"
             log.warning("xAI web search returned error envelope: {error}", error=err_msg)
             return {"success": False, "error": f"xAI returned an error: {err_msg}"}
 

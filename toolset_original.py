@@ -6,16 +6,33 @@ import hashlib
 import importlib
 import inspect
 import json
-import orjson
 import time
-import contextvars
+import typing
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-import typing
 from typing import TYPE_CHECKING, Any, Literal, overload
-import hashlib
+
+from kimi_cli import logger
+from kimi_cli.exception import InvalidToolError, MCPRuntimeError
+from kimi_cli.hooks.engine import HookEngine
+from kimi_cli.safety_check import sanitize_for_tokenizer
+from kimi_cli.tools import SkipThisTool
+from kimi_cli.wire.types import (
+    AudioURLPart,
+    ContentPart,
+    ImageURLPart,
+    MCPServerSnapshot,
+    MCPStatusSnapshot,
+    TextPart,
+    ThinkPart,
+    ToolCall,
+    ToolCallRequest,
+    ToolResult,
+    ToolReturnValue,
+    VideoURLPart,
+)
 from kosong.tooling import (
     CallableTool,
     CallableTool2,
@@ -32,40 +49,12 @@ from kosong.tooling.error import (
 )
 from kosong.tooling.mcp import convert_mcp_content
 from kosong.utils.typing import JsonType
-
-from kimi_cli import logger
-from kimi_cli.exception import InvalidToolError, MCPRuntimeError
-from kimi_cli.hooks.engine import HookEngine
-from kimi_cli.safety_check import sanitize_for_tokenizer
-from kimi_cli.tools import SkipThisTool
-from kimi_cli.wire.types import (
-    AudioURLPart,
-    BackgroundTaskDisplayBlock,
-    BriefDisplayBlock,
-    ContentPart,
-    DiffDisplayBlock,
-    ImageURLPart,
-    MCPServerSnapshot,
-    MCPStatusSnapshot,
-    ShellDisplayBlock,
-    TextPart,
-    ThinkPart,
-    TodoDisplayBlock,
-    ToolCall,
-    ToolCallRequest,
-    ToolResult,
-    ToolReturnValue,
-    VideoURLPart,
-)
-
-if TYPE_CHECKING:
-    import fastmcp
-    import mcp
-    from fastmcp.client.client import CallToolResult
-    from fastmcp.client.transports import ClientTransport
-    from fastmcp.mcp_config import MCPConfig
-
-    from kimi_cli.soul.agent import Runtime
+lazy import fastmcp
+lazy import mcp
+lazy from fastmcp.client.client import CallToolResult
+lazy from fastmcp.client.transports import ClientTransport
+lazy from fastmcp.mcp_config import MCPConfig
+lazy from kimi_cli.soul.agent import Runtime
 
 current_tool_call = ContextVar[ToolCall | None]("current_tool_call", default=None)
 
@@ -73,9 +62,10 @@ _current_session_id: ContextVar[str] = ContextVar("_current_session_id", default
 _temp_idx = 0
 print_tool_func = print
 
-_temp_folder: Path = Path.home() / '.kimi' / 'logs'
+_temp_folder: Path = Path.home() / ".kimi" / "logs"
 
-def _export_to_temp_file(content: str, ext:str='.log') -> str:
+
+def _export_to_temp_file(content: str, ext: str = ".log") -> str:
     global _temp_idx
     """Export content to a temporary file and return the file path."""
     id = _temp_idx
@@ -83,7 +73,7 @@ def _export_to_temp_file(content: str, ext:str='.log') -> str:
     _temp_folder.mkdir(parents=True, exist_ok=True)
     name = str(_temp_folder / (str(id) + ext))
     # Append content if key exists, otherwise overwrite/create
-    with open(name, 'w', encoding='utf-8') as f:
+    with open(name, "w", encoding="utf-8") as f:
         f.write(content)
     return name
 
@@ -372,9 +362,11 @@ class KimiToolset:
                     MAX_BYTES = 128 << 10  # 128KB
                     if type(ret.output) == str:
                         len_bytes = len(ret.output.encode("utf-8"))
-                        if len_bytes > MAX_BYTES:   # Add by Maxwell: process large size
+                        if len_bytes > MAX_BYTES:  # Add by Maxwell: process large size
                             temp_file = _export_to_temp_file(ret.output)
-                            ret.output = f'Output too large ({len_bytes} bytes), exported to `{temp_file}`'
+                            ret.output = (
+                                f"Output too large ({len_bytes} bytes), exported to `{temp_file}`"
+                            )
                     # Surface repeat-failure count so the model knows it's looping.
                     if ret.is_error and calls_len >= 2:
                         repeat_msg = f"[repeated failure {calls_len}]"
@@ -382,7 +374,7 @@ class KimiToolset:
                             ret.message = f"{ret.message} {repeat_msg}"
                         else:
                             ret.message = repeat_msg
-                            
+
                 except Exception as e:
                     tool_elapsed = time.monotonic() - t0
                     logger.exception(
@@ -419,7 +411,9 @@ class KimiToolset:
                         (name, count) for name, count in self._recent_tool_call if name != func_name
                     ]
                     self._recent_command_calls = [
-                        (key, count) for key, count in self._recent_command_calls if key != call_key_hash
+                        (key, count)
+                        for key, count in self._recent_command_calls
+                        if key != call_key_hash
                     ]
                 logger.info(
                     "Tool {tool_name} completed in {elapsed:.1f}s (call_id={call_id})",
@@ -620,7 +614,6 @@ class KimiToolset:
         """
         import fastmcp
         from fastmcp.mcp_config import MCPConfig, RemoteMCPServer
-
         from kimi_cli.mcp_oauth import create_mcp_oauth, has_mcp_oauth_tokens
         from kimi_cli.ui.shell.prompt import toast
 

@@ -1,20 +1,18 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import mcp.types
-from kosong.message import ContentPart
 from pydantic import AnyUrl
+lazy import fastmcp
+lazy from fastmcp.client.client import CallToolResult
+lazy from fastmcp.mcp_config import MCPConfig
 
 from kimi_cli.mcp.resources import MCPResourceManager
 from kimi_cli.mcp.roots import MCPRootsHandler
 from kimi_cli.mcp.sampling import MCPSamplingHandler
-
-if TYPE_CHECKING:
-    import fastmcp
-    from fastmcp.client.client import CallToolResult
-    from fastmcp.mcp_config import MCPConfig
+from kosong.message import ContentPart
 
 
 class MCPClient:
@@ -84,9 +82,7 @@ class MCPClient:
         *,
         timeout_ms: int | None = None,
     ) -> CallToolResult:
-        timeout = (
-            timedelta(milliseconds=timeout_ms) if timeout_ms is not None else self._timeout
-        )
+        timeout = timedelta(milliseconds=timeout_ms) if timeout_ms is not None else self._timeout
         async with self._client as client:
             return await client.call_tool(
                 name,

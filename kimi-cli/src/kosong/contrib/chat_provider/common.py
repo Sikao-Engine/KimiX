@@ -4,16 +4,14 @@ import asyncio
 import os
 import time
 from collections.abc import AsyncIterator, Sequence
-from typing import TYPE_CHECKING, Literal, TypeVar
+from typing import Literal, TypeVar
 
 import regex as re
 
 from kosong.chat_provider import APITimeoutError, StreamedMessagePart, TokenUsage
 from kosong.history import repair_tool_message_pairing
 from kosong.message import Message
-
-if TYPE_CHECKING:
-    from kosong.message import ToolCall
+lazy from kosong.message import ToolCall
 
 type ToolMessageConversion = Literal["extract_text"]
 
@@ -188,8 +186,6 @@ def normalize_history(history: Sequence[Message]) -> Sequence[Message]:
     return normalize_tool_call_ids(repair_tool_message_pairing(history))
 
 
-T = TypeVar("T")
-
 _STREAM_ITERATION_TIMEOUT_DEFAULT = 60.0
 _STREAM_ITERATION_TIMEOUT_ENV = "KOSONG_STREAM_ITERATION_TIMEOUT"
 
@@ -261,7 +257,7 @@ class StallWatch:
         return time.monotonic() - self._last_data_ts
 
 
-class _StreamTimeoutIterator(AsyncIterator[T]):
+class _StreamTimeoutIterator[T](AsyncIterator[T]):
     """Wrap an async iterator so a stalled stream surfaces as APITimeoutError.
 
     Each next item is awaited with a per-attempt timeout. When a *watch* is
@@ -311,22 +307,14 @@ class _StreamTimeoutIterator(AsyncIterator[T]):
             if self._pending is None:
                 self._pending = asyncio.ensure_future(self._iterator.__anext__())
             try:
-                item = await asyncio.wait_for(
-                    asyncio.shield(self._pending), timeout=self._timeout
-                )
+                item = await asyncio.wait_for(asyncio.shield(self._pending), timeout=self._timeout)
             except TimeoutError:
                 now = time.monotonic()
-                if (
-                    self._watch is not None
-                    and self._watch.seconds_since_data() < self._timeout
-                ):
+                if self._watch is not None and self._watch.seconds_since_data() < self._timeout:
                     # The wire is alive (keep-alives arriving): the lag is in
                     # producing the next *complete* chunk, not in the network.
                     # Re-arm instead of killing a healthy stream.
-                    if (
-                        self._idle_timeout
-                        and now - self._last_item_ts >= self._idle_timeout
-                    ):
+                    if self._idle_timeout and now - self._last_item_ts >= self._idle_timeout:
                         await self._give_up()
                         raise APITimeoutError(
                             "Stream idle: no parseable data for "
@@ -335,9 +323,7 @@ class _StreamTimeoutIterator(AsyncIterator[T]):
                         ) from None
                     continue
                 await self._give_up()
-                silence = (
-                    self._watch.seconds_since_data() if self._watch else self._timeout
-                )
+                silence = self._watch.seconds_since_data() if self._watch else self._timeout
                 raise APITimeoutError(
                     f"Stream stalled: no data received for {silence:.3g}s"
                 ) from None
@@ -402,9 +388,7 @@ def with_stream_timeout[T](
         timeout = get_stream_iteration_timeout()
     if idle_timeout is None:
         idle_timeout = get_stream_idle_timeout()
-    return _StreamTimeoutIterator(
-        iterator, timeout=timeout, watch=watch, idle_timeout=idle_timeout
-    )
+    return _StreamTimeoutIterator(iterator, timeout=timeout, watch=watch, idle_timeout=idle_timeout)
 
 
 class BaseStreamedMessage:

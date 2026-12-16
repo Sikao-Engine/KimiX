@@ -1,15 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import orjson
 from pydantic import ValidationError
+lazy from fastmcp.mcp_config import MCPConfig
 
 from kimi_cli.share import get_share_dir
-
-if TYPE_CHECKING:
-    from fastmcp.mcp_config import MCPConfig
 
 GLOBAL_MCP_FILE_NAME = "mcp.json"
 PROJECT_MCP_DIR = ".kimix"

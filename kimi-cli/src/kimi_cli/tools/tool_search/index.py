@@ -5,16 +5,13 @@ from __future__ import annotations
 import math
 from collections import Counter
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import regex as re
 
-from kosong.tooling import normalize_tool_name
-
 from kimi_cli.utils.tokens import count_tokens
-
-if TYPE_CHECKING:
-    from kimi_cli.soul.toolset import KimiToolset, ToolType
+from kosong.tooling import normalize_tool_name
+lazy from kimi_cli.soul.toolset import KimiToolset, ToolType
 
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _CJK_TOKEN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
@@ -388,7 +385,9 @@ def render_deferred_catalog(
         if max_groups is not None and len(sorted_groups) > max_groups:
             omitted = len(sorted_groups) - max_groups
             omitted_tools = sum(len(names) for _, names in sorted_groups[max_groups:])
-            lines.append(f"- ... (+{omitted} more servers / {omitted_tools} tools; use tool_search)")
+            lines.append(
+                f"- ... (+{omitted} more servers / {omitted_tools} tools; use tool_search)"
+            )
         return header + "\n".join(lines) + "\n" + footer
 
     # Progressively tighten sample names per group until strictly within max_tokens.

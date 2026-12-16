@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+lazy import mcp.types
 
 import kosong.message
-
-if TYPE_CHECKING:
-    import mcp.types
 
 
 def convert_mcp_content(part: mcp.types.ContentBlock) -> kosong.message.ContentPart:

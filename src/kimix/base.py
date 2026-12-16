@@ -8,43 +8,22 @@ here for backward compatibility during the migration window (P8).
 from __future__ import annotations
 
 import asyncio
-import functools
-import io
 import os
-import regex as re
 import subprocess
 import sys
 import threading
-import time
 import warnings
-from dataclasses import dataclass
-from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import Any, Callable
 
-import orjson
-from kimi_cli.wire.types import (
-    ApprovalRequest,
-    BackgroundTaskDisplayBlock,
-    BriefDisplayBlock,
-    CompactionBegin,
-    CompactionEnd,
-    DiffDisplayBlock,
-    DisplayBlock,
-    ShellDisplayBlock,
-    StepBegin,
-    StepInterrupted,
-    TextPart,
-    ThinkPart,
-    TodoDisplayBlock,
-    ToolCall,
-    ToolCallPart,
-    ToolResult,
-    UnknownDisplayBlock,
-)
-
-if TYPE_CHECKING:
-    from kimi_agent_sdk import Session
+# --- Re-exports: private names (backward compatibility) ---------------------
+# Legacy private names from the printing/stream layers resolve lazily via
+# PEP 562 ``__getattr__`` with a DeprecationWarning (P8 migration window;
+# removal in the next minor release — see ChangeLog.md). Core names
+# (``_stream``, ``_quiet``, ``_colorful_print``, ``_process_lru``,
+# ``_threads``) are imported explicitly above and stay warning-free.
+from kimix.ui import printing as _printing_mod
+from kimix.ui import stream as _stream_mod
 
 # --- Re-exports: printing layer -------------------------------------------
 from kimix.ui.printing import *  # noqa: F401,F403
@@ -65,15 +44,6 @@ from kimix.ui.stream import (  # noqa: F401
     print_agent_json,
     print_agent_json_flush_text,
 )
-
-# --- Re-exports: private names (backward compatibility) ---------------------
-# Legacy private names from the printing/stream layers resolve lazily via
-# PEP 562 ``__getattr__`` with a DeprecationWarning (P8 migration window;
-# removal in the next minor release — see ChangeLog.md). Core names
-# (``_stream``, ``_quiet``, ``_colorful_print``, ``_process_lru``,
-# ``_threads``) are imported explicitly above and stay warning-free.
-from kimix.ui import printing as _printing_mod
-from kimix.ui import stream as _stream_mod
 
 _DEPRECATED_PRIVATE_NAMES: dict[str, Any] = {
     name: value
@@ -96,6 +66,7 @@ def __getattr__(name: str) -> Any:  # PEP 562 module-level __getattr__
         return _DEPRECATED_PRIVATE_NAMES[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
+
 def run_thread(
     function: Callable[..., Any], args: tuple[Any, ...] | None = None
 ) -> threading.Thread:
@@ -106,7 +77,7 @@ def run_thread(
     if args is None:
         args = ()
     elif type(args) is not tuple:
-        args = (args, )
+        args = (args,)
     thd = threading.Thread(target=function, args=args)
     thd.start()
     _threads.append(thd)
@@ -129,8 +100,7 @@ def sync_all() -> None:
 def _run_process_with_log(command: str) -> tuple[str, int]:
     print_info(f"Shell: {command}")
     result = subprocess.run(command, shell=True, capture_output=True)
-    output = result.stdout.decode(
-        "utf-8", errors="replace") if result.stdout else ""
+    output = result.stdout.decode("utf-8", errors="replace") if result.stdout else ""
     if result.stderr:
         output += "\n" + result.stderr.decode("utf-8", errors="replace")
     return output, result.returncode
@@ -273,13 +243,10 @@ def get_skill_dirs(use_kaos_path: bool = True) -> list[Any]:
             return [KaosPath(str(i)) for i in _default_skill_dirs]
         return _default_skill_dirs
 
-    _default_skill_dirs = [
-        p for rel in COMMON_SKILL_DIRS if (p := Path(os.curdir) / rel).exists()
-    ]
+    _default_skill_dirs = [p for rel in COMMON_SKILL_DIRS if (p := Path(os.curdir) / rel).exists()]
     # If there's a `skills` subdirectory under the skill dir, use `*/skills` pattern
     _default_skill_dirs = [
-        p / "*/skills" if (p / "skills").is_dir() else p
-        for p in _default_skill_dirs
+        p / "*/skills" if (p / "skills").is_dir() else p for p in _default_skill_dirs
     ]
     if _default_skill_dirs:
         for d in _default_skill_dirs:

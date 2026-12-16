@@ -44,17 +44,14 @@ delegates to the moved functions lazily inside delegate bodies.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
-if TYPE_CHECKING:  # pragma: no cover
-    from kimix_native.shell_compat.models import HeredocNode, ScriptNode
+lazy from kimix_native.shell_compat.models import HeredocNode, ScriptNode
 
 _HEREDOC_TRAILING_OPERATORS = frozenset({"&&", "||", "|", "|&", ";", "&"})
 
 
-def _apply_heredoc_operator_move(
-    source: str, redir_line_end: int, terminator_end: int
-) -> str:
+def _apply_heredoc_operator_move(source: str, redir_line_end: int, terminator_end: int) -> str:
     """Move a control-operator line following a heredoc terminator to the redirection line.
 
     Bash requires a control operator that continues a heredoc-delimited command
@@ -237,24 +234,18 @@ def _apply_heredoc_operator_move(
             ):
                 nxt = stay_lines[1]
                 lead = len(nxt) - len(nxt.lstrip(" \t\r"))
-                op2, _op2_end = _read_shell_control_operator(
-                    nxt, lead, len(nxt)
-                )
+                op2, _op2_end = _read_shell_control_operator(nxt, lead, len(nxt))
                 if op2 in _HEREDOC_TRAILING_OPERATORS and not (
                     op2 == "&" and nxt[lead + len(op2) :].startswith(">")
                 ):
                     stay = " ".join(
                         [stay_lines[0].rstrip(" \t\r")]
-                        + [
-                            ln.strip(" \t\r")
-                            for ln in stay_lines[1:]
-                            if ln.strip(" \t\r")
-                        ]
+                        + [ln.strip(" \t\r") for ln in stay_lines[1:] if ln.strip(" \t\r")]
                     )
 
     parts: list[str] = []
     if lines:
-        parts.append(lines[0][len(op):].strip())
+        parts.append(lines[0][len(op) :].strip())
         parts.extend(line.strip() for line in lines[1:])
     # Re-join stripped parts, but keep a backslash line-continuation as a real
     # newline: splicing the next line on with a space would turn ``\`` + NL
@@ -344,9 +335,7 @@ def heredoc_event_for(source: str, doc: "HeredocNode") -> Optional[Tuple[int, in
     return (redir_line_end, doc.body_end)
 
 
-def _claim_events(
-    source: str, docs: "List[HeredocNode]"
-) -> List[Tuple[int, int]]:
+def _claim_events(source: str, docs: "List[HeredocNode]") -> List[Tuple[int, int]]:
     """Merge per-document events into the scanner's per-redirection-line list.
 
     The legacy scanner walks its ``pending_heredocs`` list for ONE delimiter
@@ -458,9 +447,7 @@ def fix_heredoc_trailing_operators_ir(
     if not events:
         return source
     for redir_line_end, terminator_end in reversed(events):
-        source = _apply_heredoc_operator_move(
-            source, redir_line_end, terminator_end
-        )
+        source = _apply_heredoc_operator_move(source, redir_line_end, terminator_end)
     return source
 
 

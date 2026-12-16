@@ -1,27 +1,25 @@
 from __future__ import annotations
 
 import json
-
-import pendulum
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import aiofiles
 import orjson
-from kosong.message import Message
-from kosong.utils.jsonx import loads_relaxed
+import pendulum
 
+from kimi_cli.native_loader import (
+    get_module as _native_get_module,
+)
+from kimi_cli.native_loader import (
+    use_native as _native_use_native,
+)
 from kimi_cli.notifications.llm import is_notification_message
 from kimi_cli.soul.message import is_system_reminder_message, system
 from kimi_cli.utils.message import message_stringify
 from kimi_cli.utils.path import sanitize_cli_path
 from kimi_cli.utils.string import shorten
-
-from kimi_cli.native_loader import (
-    get_module as _native_get_module,
-    use_native as _native_use_native,
-)
 from kimi_cli.wire.types import (
     AudioURLPart,
     ContentPart,
@@ -31,9 +29,9 @@ from kimi_cli.wire.types import (
     ToolCall,
     VideoURLPart,
 )
-
-if TYPE_CHECKING:
-    from kimi_cli.soul.context import Context
+from kosong.message import Message
+from kosong.utils.jsonx import loads_relaxed
+lazy from kimi_cli.soul.context import Context
 
 # Resolved once at import time (stable runtime: result never changes).
 _NATIVE_TOOLS = _native_get_module("tools")
@@ -72,7 +70,7 @@ def _extract_tool_call_hint(args_json: str) -> str:
     """
     try:
         parsed: object = loads_relaxed(args_json)
-    except (orjson.JSONDecodeError, json.JSONDecodeError, TypeError):
+    except orjson.JSONDecodeError, json.JSONDecodeError, TypeError:
         return ""
     if not isinstance(parsed, dict):
         return ""
@@ -122,7 +120,7 @@ def _format_tool_call_md(tool_call: ToolCall) -> str:
     try:
         parsed = loads_relaxed(args_raw)
         args_formatted = orjson.dumps(parsed, option=orjson.OPT_INDENT_2).decode()
-    except (orjson.JSONDecodeError, json.JSONDecodeError):
+    except orjson.JSONDecodeError, json.JSONDecodeError:
         args_formatted = args_raw
 
     return f"{title}\n<!-- call_id: {tool_call.id} -->\n```json\n{args_formatted}\n```"
@@ -493,7 +491,7 @@ def _stringify_tool_calls(tool_calls: Sequence[ToolCall]) -> str:
         try:
             args = loads_relaxed(args_raw)
             args_str = orjson.dumps(args).decode()
-        except (orjson.JSONDecodeError, TypeError):
+        except orjson.JSONDecodeError, TypeError:
             args_str = args_raw
         lines.append(f"Tool Call: {tc.function.name}({args_str})")
     return "\n".join(lines)

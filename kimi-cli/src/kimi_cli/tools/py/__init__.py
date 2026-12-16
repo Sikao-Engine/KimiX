@@ -5,17 +5,16 @@ import contextlib
 import functools
 import os
 import sys
-from pathlib import Path
 import tempfile
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
 import regex as re
-from kimi_cli.session import Session
-from kimi_cli.share import get_share_dir
 from pydantic import AliasChoices, BaseModel, Field, model_validator
 
-from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
+from kimi_cli.session import Session
+from kimi_cli.share import get_share_dir
 from kimi_cli.tools.common import (
     ProcessTask,
     _append_elapsed,
@@ -41,11 +40,10 @@ from kimi_cli.tools.prompt_common import (
     timeout_field,
     wait_for_pattern_field,
 )
-
-if TYPE_CHECKING:
-    from kimi_cli.soul.agent import Runtime
-    from kimi_cli.soul.toolset import KimiToolset
-    from kimi_cli.tools.background.utils import BackgroundStream
+from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
+lazy from kimi_cli.soul.agent import Runtime
+lazy from kimi_cli.soul.toolset import KimiToolset
+lazy from kimi_cli.tools.background.utils import BackgroundStream
 
 
 class Params(BaseModel):
@@ -59,10 +57,7 @@ class Params(BaseModel):
             "is run as a file. " + accepts_alias_text("code", "file", word=False)
         ),
     )
-    output_path: str | None = Field(
-        default=None,
-        description="Output file path."
-    )
+    output_path: str | None = Field(default=None, description="Output file path.")
     timeout: int = timeout_field()
     mode: Literal["execute", "send", "interactive", "ptc"] = Field(
         default="execute",
@@ -223,9 +218,7 @@ class python(CallableTool2[Params]):  # noqa: N801
         bin_dir = str(get_share_dir() / "bin")
         path_sep = os.pathsep
         current_path = os.environ.get("PATH", "")
-        already_first = (
-            current_path.startswith(bin_dir + path_sep) or current_path == bin_dir
-        )
+        already_first = current_path.startswith(bin_dir + path_sep) or current_path == bin_dir
 
         def _prepend(env: dict[str, str]) -> dict[str, str]:
             if already_first:
@@ -236,8 +229,7 @@ class python(CallableTool2[Params]):  # noqa: N801
 
         exe = Path(python_exe)
         is_venv = (
-            exe.parent.name in ("Scripts", "bin")
-            and (exe.parent.parent / "pyvenv.cfg").is_file()
+            exe.parent.name in ("Scripts", "bin") and (exe.parent.parent / "pyvenv.cfg").is_file()
         )
 
         if not is_venv:
@@ -325,8 +317,6 @@ class python(CallableTool2[Params]):  # noqa: N801
             )
         return None
 
-
-
     def _resolve_script_source(self, params: Params) -> tuple[str | None, bool]:
         """Resolve the script source from params.
 
@@ -343,14 +333,14 @@ class python(CallableTool2[Params]):  # noqa: N801
 
         # Priority 1: code ending with .py and existing file → file path mode
         code_path = Path(params.code)
-        if params.code.endswith('.py') and code_path.is_file():
+        if params.code.endswith(".py") and code_path.is_file():
             return params.code, True
 
         # Priority 2: inline code — write to the shared temp folder (not the
         # session folder) so generated scripts don't accumulate in session
         # state.  The returned path is absolute (subprocess-ready); display it
         # via ``_display_temp_path`` so messages show the short relative form.
-        script_path = _create_script_file(params.code, ext='.py')
+        script_path = _create_script_file(params.code, ext=".py")
         return script_path, False
 
     async def __call__(self, params: Params) -> ToolReturnValue:
@@ -429,9 +419,7 @@ class python(CallableTool2[Params]):  # noqa: N801
             max_concurrency=max_ptc_concurrency,
             per_call_timeout=float(params.timeout),
         )
-        launcher_path = _create_script_file(
-            build_ptc_launcher_source(script_path), ext=".py"
-        )
+        launcher_path = _create_script_file(build_ptc_launcher_source(script_path), ext=".py")
         temp_cwd_ctx: tempfile.TemporaryDirectory[str] | None = (
             tempfile.TemporaryDirectory(prefix="kimix_ptc_") if params.ptc_sandbox else None
         )
@@ -440,8 +428,12 @@ class python(CallableTool2[Params]):  # noqa: N801
         try:
             port = await bridge.start()
             python_exe = self._resolve_python(params)
-            scrub_on = True if params.ptc_sandbox else (
-                bool(cfg.get("scrub_env", True)) and not bool(cfg.get("env_passthrough", False))
+            scrub_on = (
+                True
+                if params.ptc_sandbox
+                else (
+                    bool(cfg.get("scrub_env", True)) and not bool(cfg.get("env_passthrough", False))
+                )
             )
             redact_on = bool(cfg.get("redact_secrets", True))
             base_env = self._build_env(python_exe, scrub_env=scrub_on)
@@ -460,9 +452,11 @@ class python(CallableTool2[Params]):  # noqa: N801
             )
             task_id = await process_task.start(self._session, "python_ptc")
             try:
-                _completed, waited_seconds, _inactivity_timed_out = (
-                    await process_task.wait_with_monitor(params.timeout)
-                )
+                (
+                    _completed,
+                    waited_seconds,
+                    _inactivity_timed_out,
+                ) = await process_task.wait_with_monitor(params.timeout)
             except asyncio.CancelledError:
                 await process_task.stop()
                 remove_task_id(self._session, task_id)
@@ -576,16 +570,23 @@ class python(CallableTool2[Params]):  # noqa: N801
 
         if params.wait_for_pattern is not None and process_task.stream is not None:
             from kimi_cli.tools.background.utils import DEFAULT_INACTIVITY_TIMEOUT
+
             inactivity_timeout = min(DEFAULT_INACTIVITY_TIMEOUT, float(params.timeout))
             output, matched, elapsed = await process_task.stream.wait_for_output(
-                timeout=params.timeout, pattern=pattern,
+                timeout=params.timeout,
+                pattern=pattern,
                 inactivity_timeout=inactivity_timeout,
             )
             alive = await process_task.thread_is_alive()
             status = "running" if alive else "completed"
             return await self._format_session_result(
-                task_id, process_task.stream, params, output, status,
-                wait_matched=matched, elapsed_seconds=elapsed,
+                task_id,
+                process_task.stream,
+                params,
+                output,
+                status,
+                wait_matched=matched,
+                elapsed_seconds=elapsed,
                 message=(
                     f"Interactive Python started. task_id: `{task_id}`. "
                     "Send 'exit()' to close the session."
@@ -669,16 +670,23 @@ class python(CallableTool2[Params]):  # noqa: N801
                 # the bash tool's background-wait behavior).  Without a
                 # pattern the immediate fire-and-forget return is preserved.
                 from kimi_cli.tools.background.utils import DEFAULT_INACTIVITY_TIMEOUT
+
                 inactivity_timeout = min(DEFAULT_INACTIVITY_TIMEOUT, float(params.timeout))
                 output, wait_matched, elapsed_seconds = await process_task.stream.wait_for_output(
-                    timeout=params.timeout, pattern=pattern,
+                    timeout=params.timeout,
+                    pattern=pattern,
                     inactivity_timeout=inactivity_timeout,
                 )
                 alive = await process_task.thread_is_alive()
                 status = "running" if alive else "completed"
                 return await self._format_session_result(
-                    task_id, process_task.stream, params, output, status,
-                    wait_matched=wait_matched, elapsed_seconds=elapsed_seconds,
+                    task_id,
+                    process_task.stream,
+                    params,
+                    output,
+                    status,
+                    wait_matched=wait_matched,
+                    elapsed_seconds=elapsed_seconds,
                     message=(
                         f"{source_label} saved to `{display_script_path}`. "
                         f"Running in background. task_id: `{task_id}`. "
@@ -688,7 +696,7 @@ class python(CallableTool2[Params]):  # noqa: N801
                 )
             return ToolOk(
                 output=f"{source_label} saved to `{display_script_path}`. Running in background. task_id: `{task_id}`. Use `job_output`.",
-                brief="Background task started"
+                brief="Background task started",
             )
 
         wait_matched: bool | None = None
@@ -699,26 +707,36 @@ class python(CallableTool2[Params]):  # noqa: N801
         try:
             if params.wait_for_pattern is not None and process_task.stream is not None:
                 from kimi_cli.tools.background.utils import DEFAULT_INACTIVITY_TIMEOUT
+
                 inactivity_timeout = min(DEFAULT_INACTIVITY_TIMEOUT, float(params.timeout))
                 output, wait_matched, elapsed_seconds = await process_task.stream.wait_for_output(
-                    timeout=params.timeout, pattern=pattern,
+                    timeout=params.timeout,
+                    pattern=pattern,
                     inactivity_timeout=inactivity_timeout,
                 )
                 if await process_task.thread_is_alive():
                     return await self._format_session_result(
-                        task_id, process_task.stream, params, output, "running",
-                        wait_matched=wait_matched, elapsed_seconds=elapsed_seconds,
+                        task_id,
+                        process_task.stream,
+                        params,
+                        output,
+                        "running",
+                        wait_matched=wait_matched,
+                        elapsed_seconds=elapsed_seconds,
                         message="Pattern matched; still running.",
                         brief="Pattern matched",
                     )
             else:
                 # Wait for completion with timeout (allow a small buffer for cleanup)
-                _completed, waited_seconds, _inactivity_timed_out = (
-                    await process_task.wait_with_monitor(params.timeout)
-                )
+                (
+                    _completed,
+                    waited_seconds,
+                    _inactivity_timed_out,
+                ) = await process_task.wait_with_monitor(params.timeout)
         except asyncio.CancelledError:
             await process_task.stop()
             from kimi_cli.tools.background.utils import remove_task_id
+
             remove_task_id(self._session, task_id)
             output = await process_task.stream.get_output() if process_task.stream else ""
             output = await _maybe_export_output_async(output)
@@ -734,11 +752,12 @@ class python(CallableTool2[Params]):  # noqa: N801
             return ToolError(
                 output=output,
                 message=f"{source_label} saved to `{display_script_path}`. Running in background. task_id: `{task_id}`. Use `job_output`.",
-                brief="Timeout"
+                brief="Timeout",
             )
 
         # Clean up foreground task registration
         from kimi_cli.tools.background.utils import remove_task_id
+
         remove_task_id(self._session, task_id)
 
         # Get output
@@ -752,10 +771,12 @@ class python(CallableTool2[Params]):  # noqa: N801
 
         # Handle output_path parameter if provided
         if params.output_path:
-            async with await anyio.open_file(params.output_path, 'w', encoding='utf-8', errors='replace') as f:
+            async with await anyio.open_file(
+                params.output_path, "w", encoding="utf-8", errors="replace"
+            ) as f:
                 await f.write(output)
             display_path = params.output_path.replace("\\", "/")
-            output = f'output exported to: {display_path}'
+            output = f"output exported to: {display_path}"
             # Use plain output for legacy output_path — skip structured block
             if not success:
                 return ToolError(
@@ -765,7 +786,7 @@ class python(CallableTool2[Params]):  # noqa: N801
                         + self._module_not_found_hint(output, python_exe),
                         spent_seconds,
                     ),
-                    brief="Python execution error"
+                    brief="Python execution error",
                 )
             success_message = f"{source_label}: `{display_script_path}`"
             return ToolOk(
@@ -794,15 +815,14 @@ class python(CallableTool2[Params]):  # noqa: N801
         if not success:
             msg = (
                 f"{source_label}: `{display_script_path}` failed "
-                f"(interpreter: {python_exe})"
-                + self._module_not_found_hint(output, python_exe)
+                f"(interpreter: {python_exe})" + self._module_not_found_hint(output, python_exe)
             )
             if suffix:
                 msg = f"{msg} {suffix}"
             return ToolError(
                 output=block,
                 message=_append_elapsed(msg, spent_seconds),
-                brief="Python execution error"
+                brief="Python execution error",
             )
 
         success_message = f"{source_label}: `{display_script_path}`"
@@ -811,7 +831,7 @@ class python(CallableTool2[Params]):  # noqa: N801
         return ToolOk(
             output=block,
             message=_append_elapsed(success_message, spent_seconds),
-            brief=f"Python {'file' if is_file_mode else 'code'} executed"
+            brief=f"Python {'file' if is_file_mode else 'code'} executed",
         )
 
     def _compile_pattern(self, wait_for_pattern: str | None) -> re.Pattern[str] | ToolError:
@@ -845,8 +865,7 @@ class python(CallableTool2[Params]):  # noqa: N801
             return ToolError(
                 output="",
                 message=(
-                    f"Task '{params.task_id}' not found. "
-                    f"Available tasks: [{', '.join(started)}]"
+                    f"Task '{params.task_id}' not found. Available tasks: [{', '.join(started)}]"
                 ),
                 brief=f"Task '{params.task_id}' not found",
             )
@@ -869,16 +888,23 @@ class python(CallableTool2[Params]):  # noqa: N801
             )
 
         from kimi_cli.tools.background.utils import DEFAULT_INACTIVITY_TIMEOUT
+
         inactivity_timeout = min(DEFAULT_INACTIVITY_TIMEOUT, float(params.timeout))
         output, matched, elapsed = await stream.wait_for_output(
-            timeout=params.timeout, pattern=pattern,
+            timeout=params.timeout,
+            pattern=pattern,
             inactivity_timeout=inactivity_timeout,
         )
         alive = await stream.thread_is_alive()
         status = "running" if alive else "completed"
         return await self._format_session_result(
-            task_id, stream, params, output, status,
-            wait_matched=matched, elapsed_seconds=elapsed,
+            task_id,
+            stream,
+            params,
+            output,
+            status,
+            wait_matched=matched,
+            elapsed_seconds=elapsed,
             message=(
                 f"Sent to `{task_id}`. Status: {status}."
                 + self._module_not_found_hint(output, self._resolve_python(params))
@@ -972,9 +998,7 @@ class python(CallableTool2[Params]):  # noqa: N801
         if status == "completed":
             # Only a finished sub-process has a meaningful "spent time"; a
             # still-running task would report the wait time instead.
-            message = _append_elapsed(
-                message, _subprocess_elapsed(stream, elapsed_seconds)
-            )
+            message = _append_elapsed(message, _subprocess_elapsed(stream, elapsed_seconds))
         return ToolOk(output=block, message=message, brief=brief)
 
     async def _format_background_output(
@@ -1005,8 +1029,7 @@ class python(CallableTool2[Params]):  # noqa: N801
         if not success:
             msg = (
                 f"{source_label}: `{display_script_path}` failed "
-                f"(interpreter: {python_exe})"
-                + self._module_not_found_hint(output, python_exe)
+                f"(interpreter: {python_exe})" + self._module_not_found_hint(output, python_exe)
             )
             if suffix:
                 msg = f"{msg} {suffix}"
