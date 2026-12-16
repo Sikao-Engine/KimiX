@@ -717,22 +717,27 @@ class TestOutputTruncatedFlag:
 
 
 # ---------------------------------------------------------------------------
-# run_in_background=True must return immediately with a task_id (same
-# semantics as mode="send"), not block until the script finishes.
+# Background mode (`mode="send"`) must return immediately with a task_id, not
+# block until the script finishes.  The legacy `run_in_background=True` boolean
+# is only an accepted input shape (normalized to mode="send"); it is no longer
+# part of the advertised schema.
 # ---------------------------------------------------------------------------
-class TestRunInBackground:
-    def test_params_expose_run_in_background(self) -> None:
+class TestBackgroundMode:
+    def test_params_no_longer_expose_run_in_background(self) -> None:
         props = PythonParams.model_json_schema()["properties"]
-        assert "run_in_background" in props
-        assert PythonParams(code="print(1)").run_in_background is False
-        assert PythonParams(code="print(1)", run_in_background=True).run_in_background is True
+        assert "run_in_background" not in props
+        assert "run_in_background" not in PythonParams.model_fields
+        # Legacy input still normalizes to the canonical `mode`.
+        legacy = PythonParams.model_validate({"code": "print(1)", "run_in_background": True})
+        assert legacy.mode == "send"
+        assert not hasattr(legacy, "run_in_background")
 
     @pytest.mark.asyncio
-    async def test_run_in_background_returns_task_id_without_waiting(
+    async def test_send_mode_returns_task_id_without_waiting(
         self, tool: python, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         mock_cls = _fake_process_task(monkeypatch)
-        result = await tool(PythonParams(code="print('hello')", run_in_background=True))
+        result = await tool(PythonParams(code="print('hello')", mode="send"))
         assert isinstance(result, ToolOk)
         assert "fake-task-id" in result.output
         assert "Running in background" in result.output
@@ -742,19 +747,21 @@ class TestRunInBackground:
         inst.thread_is_alive.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_run_in_background_wins_over_default_execute_mode(
+    async def test_legacy_run_in_background_wins_over_explicit_execute_mode(
         self, tool: python, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         mock_cls = _fake_process_task(monkeypatch)
-        result = await tool(
-            PythonParams(code="print('hello')", mode="execute", run_in_background=True)
+        params = PythonParams.model_validate(
+            {"code": "print('hello')", "mode": "execute", "run_in_background": True}
         )
+        assert params.mode == "send"
+        result = await tool(params)
         assert isinstance(result, ToolOk)
         assert "fake-task-id" in result.output
         mock_cls.return_value.wait_with_monitor.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_run_in_background_real_process_returns_promptly_and_pollable(
+    async def test_send_mode_real_process_returns_promptly_and_pollable(
         self, tool: python
     ) -> None:
         """End-to-end: a script that sleeps longer than the call itself must
@@ -768,13 +775,13 @@ class TestRunInBackground:
         result = await tool(
             PythonParams(
                 code="import time; time.sleep(2.0); print('bg-marker-123')",
-                run_in_background=True,
+                mode="send",
             )
         )
         elapsed = time.monotonic() - started_at
         assert isinstance(result, ToolOk)
         # The call returns immediately — far less than the 2s script runtime.
-        assert elapsed < 1.5, f"run_in_background blocked for {elapsed:.2f}s"
+        assert elapsed < 1.5, f"mode='send' blocked for {elapsed:.2f}s"
         match = re.search(r"task_id: `([^`]+)`", result.output)
         assert match is not None, f"no task_id in: {result.output}"
         task_id = match.group(1)
@@ -785,13 +792,6 @@ class TestRunInBackground:
         assert "bg-marker-123" in done.output
 
 
-
-# ---------------------------------------------------------------------------
-# mode="send" (background) with wait_for_pattern must block until the pattern
-# appears, the task settles, or the timeout expires — mirroring the bash
-# tool's _execute_background.  An invalid pattern must error BEFORE the
-# process is spawned.  Without a pattern the send path must still return
-# immediately (fire-and-forget).
 # ---------------------------------------------------------------------------
 class TestSendWaitForPattern:
     @pytest.mark.asyncio

@@ -809,10 +809,12 @@ async def test_probe_recursive_guard_and_companions() -> None:
 
     lister = _parent("lister")
     lister.custom_config = {"chat_provider": None}
-    for scope in ("children", "descendants"):
-        listing = await AgentList(lister)(AgentListParams(scope=scope))
-        assert listing.is_error is False
-        assert json.loads(listing.output) == []
+    listing = await AgentList(lister)(AgentListParams())
+    assert listing.is_error is False
+    assert json.loads(listing.output) == []
+    # `scope` was a documented no-op; it is no longer part of the params model.
+    assert "scope" not in AgentListParams.model_fields
+    assert "scope" not in AgentListParams.model_json_schema()["properties"]
 
     _get_store(lister).put(_entry(_sub_session(), "listed-1", state="completed"))
     populated = await AgentList(lister)(AgentListParams())

@@ -98,7 +98,8 @@ def mode_field(
 ) -> Field:
     """``mode`` field with per-tool wording.
 
-    Deprecated ``run``/``background`` aliases are normalized silently by
+    Deprecated ``run``/``background`` mode aliases and the legacy boolean
+    flags (``interactive``, ``run_in_background``) are normalized silently by
     ``normalize_mode_validator``, so they are not documented here.
     """
     parts = [f"'execute': {execute_desc}", f"'send': {send_desc}"]
@@ -112,10 +113,19 @@ def mode_field(
 def normalize_mode_validator(data: dict) -> dict:
     """Convert deprecated boolean flags and mode aliases to canonical names.
 
-    Body is identical to the pre-refactor ``BashParams._normalize_mode`` /
-    ``PowershellParams._normalize_mode`` / ``Params._normalize_mode``.
+    The boolean spellings are legacy input shapes only: they are NOT declared
+    schema fields any more (``mode`` is the single canonical switch).  They
+    stay accepted so old transcripts / model habits keep working:
+
+    * ``run_in_background=True`` -> ``mode='send'``
+    * ``interactive=True`` -> ``mode='interactive'``
+    * ``mode='run'|'background'`` -> ``mode='execute'|'send'``
+
+    ``interactive`` wins over ``run_in_background`` when both are sent.
     """
     if isinstance(data, dict):
+        if data.get("run_in_background", False):
+            data["mode"] = "send"
         if data.get("interactive", False):
             data["mode"] = "interactive"
         if "mode" in data:

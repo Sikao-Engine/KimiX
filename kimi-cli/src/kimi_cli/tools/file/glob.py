@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import override
 
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, model_validator
 
 from kaos.path import KaosPath
 from kimi_cli.native_loader import (
@@ -449,10 +449,6 @@ class Params(BaseModel):
         default=True,
         description="Default True: skip .gitignore-matched files. False: include all.",
     )
-    include_ignored: bool = Field(
-        default=False,
-        description="[Deprecated] Use respect_gitignore=False instead.",
-    )
     verbose: bool = Field(
         default=False,
         description="Include size, mtime, and type per match.",
@@ -472,6 +468,21 @@ class Params(BaseModel):
             "MAX_MATCHES collection cap still applies."
         ),
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_legacy(cls, data: object) -> object:
+        """Map the deprecated ``include_ignored`` boolean onto ``respect_gitignore``.
+
+        ``include_ignored=True`` means "include gitignored files", i.e.
+        ``respect_gitignore=False``; it keeps winning over an explicit
+        ``respect_gitignore`` (what the old call-site code did).  The key is a
+        legacy input shape only: not a field, allow-listed in
+        ``toolset._LEGACY_ARGUMENT_KEYS``.
+        """
+        if isinstance(data, dict) and data.get("include_ignored"):
+            data = {**data, "respect_gitignore": False}
+        return data
 
 
 class Glob(CallableTool2[Params]):
@@ -550,10 +561,7 @@ class Glob(CallableTool2[Params]):
             # when the paths exist but are hidden by an ignore rule.
             ignored_count = 0
 
-            # Handle deprecated include_ignored -> respect_gitignore inversion
             respect_gitignore = params.respect_gitignore
-            if params.include_ignored:
-                respect_gitignore = False
 
             try:
                 async with asyncio.timeout(params.timeout):

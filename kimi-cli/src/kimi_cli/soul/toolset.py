@@ -1161,14 +1161,23 @@ _UNSUPPORTED_ARGS_MAX_LISTED = 5
 _LEGACY_ARGUMENT_KEYS: frozenset[str] = frozenset(
     {
         # normalize_mode_validator (tools/prompt_common.py) — BashParams,
-        # PowershellParams, py.Params: ``interactive=True`` -> mode="interactive".
+        # PowershellParams, py.Params: legacy boolean flags
+        # ``interactive=True`` -> mode="interactive" and
+        # ``run_in_background=True`` -> mode="send".  ``mode`` is the only
+        # declared switch; the booleans are accepted input shapes only.
         "interactive",
-        # PowershellParams._normalize_mode — legacy millisecond timeout and
-        # legacy background flag (py.Params declares run_in_background).
-        "timeoutMs",
         "run_in_background",
-        # TaskOutputParams._normalize_legacy_timeout (also a declared alias).
+        # PowershellParams._normalize_mode — legacy millisecond timeout.
+        "timeoutMs",
+        # TaskOutputParams._normalize_legacy (also a declared alias; timeout_ms -> timeout).
         "timeout_ms",
+        # TaskOutputParams._normalize_legacy — deprecated boolean alias of
+        # action='kill' (the `kill` field was removed from the schema).
+        "kill",
+        # glob Params._normalize_legacy — deprecated boolean alias of
+        # respect_gitignore=False (the `include_ignored` field was removed from
+        # glob's schema; grep's real `include_ignored` field is unaffected).
+        "include_ignored",
         # EditParams._normalize_single_edit — single-edit shorthand.
         "old_string",
         "new_string",

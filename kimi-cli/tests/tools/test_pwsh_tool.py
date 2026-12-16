@@ -335,9 +335,18 @@ def test_params_timeout_ms_alias_converted_to_seconds() -> None:
     assert p.timeout == 90
 
 
-def test_params_run_in_background_maps_to_send_mode() -> None:
+def test_params_legacy_run_in_background_maps_to_send_mode() -> None:
+    """Legacy boolean input shape only: ``mode`` is the declared switch."""
     p = PowershellParams(command="Get-Date", run_in_background=True)
     assert p.mode == "send"
+
+
+def test_params_dead_fields_removed() -> None:
+    """Dead / duplicate fields are no longer declared or advertised."""
+    props = PowershellParams.model_json_schema()["properties"]
+    for gone in ("description", "sandbox_permissions", "justification", "run_in_background"):
+        assert gone not in props, f"{gone} must not be advertised by pwsh"
+        assert gone not in PowershellParams.model_fields, f"{gone} must not be declared"
 
 
 def test_params_empty_command_rejected() -> None:
@@ -554,7 +563,7 @@ async def test_call_background_mode(session: Session) -> None:
 
     tool = _make_tool(session)
     result = await tool(
-        PowershellParams(command='Write-Output "bg-hello"', run_in_background=True)
+        PowershellParams(command='Write-Output "bg-hello"', mode="send")
     )
     assert isinstance(result, ToolOk)
     assert "task_id" in result.output
@@ -571,7 +580,7 @@ async def test_background_forbidden_command_blocked(session: Session) -> None:
     tool._forbidden_keywords = ["write-output"]
 
     result = await tool(
-        PowershellParams(command='Write-Output "must-not-run"', run_in_background=True)
+        PowershellParams(command='Write-Output "must-not-run"', mode="send")
     )
 
     assert isinstance(result, ToolError)
@@ -605,7 +614,7 @@ async def test_background_uses_ps5_transform(
     tool._pwsh_path = None
     tool._pwsh_fallback_path = "powershell-fake"
 
-    result = await tool(PowershellParams(command="Original-Command", run_in_background=True))
+    result = await tool(PowershellParams(command="Original-Command", mode="send"))
 
     assert isinstance(result, ToolOk)
     assert captured["executable"] == "powershell-fake"
@@ -625,7 +634,7 @@ async def test_background_set_location_is_honored(session: Session, tmp_path: An
                 f"Set-Location -LiteralPath '{escaped_path}'; "
                 "Write-Output (Get-Location).Path"
             ),
-            run_in_background=True,
+            mode="send",
         )
     )
     assert isinstance(started, ToolOk)
@@ -652,7 +661,7 @@ async def test_background_pattern_wait_preserves_failure_and_output(session: Ses
     initial = await tool(
         PowershellParams(
             command='Write-Output "before-exit"; exit 3',
-            run_in_background=True,
+            mode="send",
             wait_for_pattern="never",
             timeout=20,
         )
@@ -769,7 +778,7 @@ async def test_background_pattern_wait_ignores_output_inactivity(
     initial = await tool(
         PowershellParams(
             command='Start-Sleep -Milliseconds 800; Write-Output "quiet-done"',
-            run_in_background=True,
+            mode="send",
             wait_for_pattern="quiet-done",
             timeout=5,
         )

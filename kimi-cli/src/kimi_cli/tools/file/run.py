@@ -181,7 +181,7 @@ class Run(CallableTool2[RunParams]):
     name: str = "Run"
     description: str = (
         "Run an executable or bash command. "
-        + _interactive_scope_text(is_shell=False)
+        + _interactive_scope_text("run_in_background=True", sessions=False, close_hint=False)
     )
     params: type[RunParams] = RunParams
 

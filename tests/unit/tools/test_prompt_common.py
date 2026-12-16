@@ -146,6 +146,14 @@ def test_accepts_alias_text() -> None:
 
 
 def test_normalize_mode_validator() -> None:
+    assert normalize_mode_validator({"run_in_background": True}) == {
+        "run_in_background": True,
+        "mode": "send",
+    }
+    # `interactive` wins over the legacy background flag when both are sent.
+    assert normalize_mode_validator(
+        {"run_in_background": True, "interactive": True}
+    ) == {"run_in_background": True, "interactive": True, "mode": "interactive"}
     assert normalize_mode_validator({"interactive": True}) == {"interactive": True, "mode": "interactive"}
     assert normalize_mode_validator({"mode": "run"}) == {"mode": "execute"}
     assert normalize_mode_validator({"mode": "background"}) == {"mode": "send"}
@@ -175,7 +183,7 @@ def test_descriptions_unchanged() -> None:
 
     assert tools["bash"].description == (
         "Execute a bash command, ALWAYS native POSIX syntax. "
-        "For long sessions: interactive=True, then task_id=<id> to continue; "
+        "For long sessions: mode='send' or mode='interactive', then task_id=<id> to continue; "
         "wait_for_pattern to block; job_output to monitor; send 'exit' to close."
           " On Windows prefer the `pwsh` tool. Git Bash `cmd` is auto-fixed before it runs:"
           " unquoted `\\`→`/`, `/tmp/…`, `/c/…`→native paths, `nul`→`/dev/null`, `cd /d`→`cd`,"
@@ -187,7 +195,7 @@ def test_descriptions_unchanged() -> None:
 
     assert tools["pwsh"].description == (
         "<PWSH_MD> "
-        "For long sessions: interactive=True, then task_id=<id> to continue; "
+        "For long sessions: mode='send' or mode='interactive', then task_id=<id> to continue; "
         "wait_for_pattern to block; job_output to monitor; send 'exit' to close. "
         "Windows paths must use backslashes (`\\`) instead of forward slashes (`/`)."
         + self_kill_hint_text
@@ -195,11 +203,13 @@ def test_descriptions_unchanged() -> None:
 
     assert tools["python"].description == (
         "Execute Python code or a .py file (auto-detected via `code`). "
+        "Use mode='ptc' for Programmatic Tool Calling (`tools.<name>(...)` / `tools.batch(...)`) "
+        "to loop, branch, and filter host tool results in one turn without bloating history. "
         "Scripts run with a resolved interpreter (project .venv, else backend). "
         "Install packages with '<python> -m pip install <pkg>' or 'uv pip install <pkg>' "
         "in the project dir — not bare 'pip install'. "
         "The child env is scrubbed of secret-looking vars by default. "
-        "For long runs: run_in_background=True, then task_id=<id> to continue; "
+        "For long runs: mode='send', then task_id=<id> to continue; "
         "wait_for_pattern to block; job_output to monitor."
     )
 
@@ -311,9 +321,78 @@ def test_validators_shared() -> None:
     for model in models:
         payload = {"cmd": "x"} if model is not PyParams else {"code": "x"}
         assert model.model_validate({**payload, "interactive": True}).mode == "interactive"
+        assert model.model_validate({**payload, "run_in_background": True}).mode == "send"
         assert model.model_validate({**payload, "mode": "run"}).mode == "execute"
         assert model.model_validate({**payload, "mode": "background"}).mode == "send"
         assert model.model_validate({**payload, "mode": "execute"}).mode == "execute"
+
+
+def test_removed_dead_params_absent_from_schema() -> None:
+    """The dead / duplicate fields are gone from the advertised param schemas.
+
+    ``pwsh`` used to advertise ``description`` (never read anywhere),
+    ``sandbox_permissions`` / ``justification`` (never read by the shell tool)
+    and ``run_in_background`` (a pure alias of ``mode='send'``); python used to
+    advertise the same ``run_in_background`` alias.  ``mode`` is the single
+    declared switch; the legacy booleans stay accepted as input shapes only.
+    """
+    from kimi_cli.tools.file.bash.pwsh_tool import PowershellParams
+    from kimi_cli.tools.py import Params as PyParams
+
+    gone = ("description", "sandbox_permissions", "justification", "run_in_background")
+    for model in (PowershellParams, PyParams):
+        props = model.model_json_schema()["properties"]
+        for field in gone:
+            assert field not in props, f"{model.__name__} still advertises {field}"
+            assert field not in model.model_fields, f"{model.__name__} still declares {field}"
+    # Legacy boolean input still normalizes to the canonical mode.
+    assert PowershellParams(command="x", run_in_background=True).mode == "send"
+    assert PyParams(code="x", run_in_background=True).mode == "send"
+
+
+def test_other_tools_dead_params_removed_from_schema() -> None:
+    """Round-2 cleanup: dead / deprecated fields are no longer advertised.
+
+    * ``read_image.quality`` — declared 1..100 but never read (the compressor keeps
+      its own fixed JPEG quality ladder).
+    * ``write`` / ``edit`` ``sandbox_permissions`` — never read; the tools have no
+      sandbox-widening code path.
+    * ``list_agents.scope`` — both accepted values returned the same list.
+    * ``job_output.kill`` — boolean alias of ``action='kill'``.
+    * ``glob.include_ignored`` — boolean alias of ``respect_gitignore=False``.
+    """
+    from kimi_cli.tools.background import TaskOutputParams
+    from kimi_cli.tools.file.edit.params import EditParams
+    from kimi_cli.tools.file.glob import Params as GlobParams
+    from kimi_cli.tools.file.read_media import Params as ReadMediaParams
+    from kimi_cli.tools.file.write import Params as WriteParams
+    from kimi_cli.tools.subagent import AgentListParams
+
+    removed = {
+        ReadMediaParams: ("quality",),
+        WriteParams: ("sandbox_permissions",),
+        EditParams: ("sandbox_permissions",),
+        AgentListParams: ("scope",),
+        TaskOutputParams: ("kill",),
+        GlobParams: ("include_ignored",),
+    }
+    for model, gone in removed.items():
+        props = model.model_json_schema()["properties"]
+        for field in gone:
+            assert field not in props, f"{model.__name__} still advertises {field}"
+            assert field not in model.model_fields, f"{model.__name__} still declares {field}"
+
+    # `EditParams.resolved_mode` is internal computed state: still a declared
+    # field (validators set it, `_call_core` repairs it) but hidden from the
+    # advertised schema via `SkipJsonSchema`.
+    assert "resolved_mode" not in EditParams.model_json_schema()["properties"]
+    assert "resolved_mode" in EditParams.model_fields
+
+    # The two deprecated duplicates still normalise to their canonical field.
+    assert TaskOutputParams(kill=True).action == "kill"
+    assert TaskOutputParams(kill=True, action="get").action == "kill"
+    assert GlobParams(pattern="*.log", include_ignored=True).respect_gitignore is False
+    assert GlobParams(pattern="*.log").respect_gitignore is True
 
 
 def test_pwsh_legacy_timeout_ms_converts_to_seconds() -> None:

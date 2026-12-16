@@ -633,16 +633,15 @@ async def test_probe12_every_params_alias(
     assert by_name == by_alias
     assert by_alias.old == "a" and by_alias.new == "b"
 
-    # Schema advertises the aliases, hides the internal resolved_mode.
+    # Schema advertises the aliases and hides the internal resolved_mode state.
     schema = EditParams.model_json_schema()
     props = schema["properties"]
     assert {"file_path", "edits", "old_string", "new_string", "mode"} <= set(props)
-    # DEVIATION/finding: the internal `resolved_mode` field leaks into the
-    # advertised parameter schema (exclude=True only affects dumps), and the
-    # live tool advertisement inherits it (report §4 (k)).
-    assert "resolved_mode" in props
-    assert props["resolved_mode"]["anyOf"][0]["enum"] == ["replace", "sloppy"]
-    assert "resolved_mode" in edit_file_tool.base.parameters["properties"]
+    # `resolved_mode` is internal: computed by the validator, hidden from the
+    # advertised schema (SkipJsonSchema), still a declared field.
+    assert "resolved_mode" not in props
+    assert "resolved_mode" not in edit_file_tool.base.parameters["properties"]
+    assert "resolved_mode" in EditParams.model_fields
     item = schema["$defs"]["ReplaceEditItem"]
     assert item["required"] == ["old_string", "new_string"]
     assert set(item["properties"]) == {
@@ -1233,7 +1232,7 @@ async def test_probe17_allow_auto_generated_field(
     assert refused_header.brief == "Auto-generated file"
 
 
-async def test_probe18_justification_and_sandbox_permissions_fields(
+async def test_probe18_justification_field_and_sandbox_permissions_removed(
     runtime: Runtime, session: Session, temp_work_dir: KaosPath
 ) -> None:
     target = temp_work_dir / "prompted.txt"
@@ -1254,7 +1253,6 @@ async def test_probe18_justification_and_sandbox_permissions_fields(
                 path=str(target),
                 edits=[ReplaceEditItem(old="aaa", new="bbb")],
                 justification="because the ticket says so",
-                sandbox_permissions="workspace-write",
             )
         )
 
@@ -1264,7 +1262,7 @@ async def test_probe18_justification_and_sandbox_permissions_fields(
     name, _action, prompt = calls[0]
     assert name == "edit"
     assert prompt.endswith("because the ticket says so")
-    # `sandbox_permissions` is accepted and then never read by the edit tool: the
-    # field is schema noise today (report §4 (k)).
-    assert "workspace-write" not in prompt
-    assert "workspace-write" not in result.message
+    # `sandbox_permissions` was never read: the field is gone from the schema.
+    props = EditParams.model_json_schema()["properties"]
+    assert "sandbox_permissions" not in props
+    assert "sandbox_permissions" not in EditParams.model_fields

@@ -129,25 +129,27 @@ class TaskOutputParams(BaseModel):
         description="Output file path."
     )
     wait_for_pattern: str | None = wait_for_pattern_field()
-    kill: bool = Field(
-        default=False,
-        description="[Deprecated] Use action='kill' instead.",
-    )
 
     @model_validator(mode="before")
     @classmethod
-    def _normalize_legacy_timeout(cls, data: dict) -> dict:
-        """Convert legacy ``timeout_ms`` (milliseconds) to ``timeout`` (seconds)."""
-        if isinstance(data, dict) and "timeout" not in data and data.get("timeout_ms") is not None:
-            data = {**data, "timeout": max(1, int(data["timeout_ms"]) // 1000)}
-        return data
+    def _normalize_legacy(cls, data: dict) -> dict:
+        """Fold legacy input shapes into canonical fields.
 
-    @model_validator(mode="after")
-    def _normalize_kill(self) -> TaskOutputParams:
-        """Convert deprecated kill=True to action='kill'."""
-        if self.kill:
-            object.__setattr__(self, 'action', 'kill')
-        return self
+        * ``timeout_ms`` (milliseconds) -> ``timeout`` (seconds);
+        * ``kill=True`` (deprecated boolean alias) -> ``action='kill'``.  It wins
+          over an explicitly passed ``action``, as it always did.
+
+        ``kill`` is a legacy input shape only: it is not a declared field any
+        more and is allow-listed in ``toolset._LEGACY_ARGUMENT_KEYS``.  Truthiness
+        follows ``prompt_common.normalize_mode_validator`` (JSON booleans are the
+        expected input).
+        """
+        if isinstance(data, dict):
+            if "timeout" not in data and data.get("timeout_ms") is not None:
+                data = {**data, "timeout": max(1, int(data["timeout_ms"]) // 1000)}
+            if data.get("kill"):
+                data = {**data, "action": "kill"}
+        return data
 
 
 class TaskOutput(CallableTool2):

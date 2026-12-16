@@ -109,7 +109,7 @@ def _build_image_delivery_limit_error(
         f"({final_bytes} bytes over the {byte_budget}-byte budget, "
         f"or over the {max_edge}px max edge). "
         "The original was not sent; do not retry unchanged. Use region for a smaller crop, "
-        "lower quality, or max_dimension to shrink first, then read the copy."
+        "or max_dimension to shrink first, then read the copy."
     )
 
 
@@ -200,12 +200,6 @@ class Params(BaseModel):
         default=None,
         description="Maximum width/height in pixels; larger images are downsampled. "
         "Default (None) uses the model's built-in limit.",
-    )
-    quality: int = Field(
-        default=85,
-        ge=1,
-        le=100,
-        description="JPEG/WebP compression quality for the output (higher = better, larger).",
     )
     auto_convert: bool = Field(
         default=True,

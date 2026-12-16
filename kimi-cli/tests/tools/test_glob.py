@@ -677,3 +677,14 @@ async def test_glob_max_results_unlimited(glob_tool: Glob, temp_work_dir: KaosPa
     assert len(output_lines) == MAX_MATCHES
     assert "lines omitted" not in result.output
     assert f"Search capped at {MAX_MATCHES} matches." in result.message
+
+
+def test_include_ignored_is_legacy_input_only() -> None:
+    """The deprecated alias no longer appears in the schema but still works."""
+    props = Params.model_json_schema()["properties"]
+    assert "include_ignored" not in props
+    assert "include_ignored" not in Params.model_fields
+    assert Params(pattern="*.log", include_ignored=True).respect_gitignore is False
+    assert Params(pattern="*.log", include_ignored=True, respect_gitignore=True).respect_gitignore is False
+    assert Params(pattern="*.log", include_ignored=False).respect_gitignore is True
+    assert Params(pattern="*.log").respect_gitignore is True

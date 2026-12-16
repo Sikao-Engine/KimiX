@@ -677,11 +677,6 @@ Windows: `path` accepts native (`C:/Users/foo`) and POSIX-style (`/c/Users/foo`)
                     "description": "Default True: skip .gitignore-matched files. False: include all.",
                     "type": "boolean",
                 },
-                "include_ignored": {
-                    "default": False,
-                    "description": "[Deprecated] Use respect_gitignore=False instead.",
-                    "type": "boolean",
-                },
                 "verbose": {
                     "default": False,
                     "description": "Include size, mtime, and type per match.",
@@ -828,21 +823,10 @@ Windows: `path` accepts native (`C:/Users/foo`) and POSIX-style (`/c/Users/foo`)
                     "description": "Full UTF-8 text content to write. Accepts `content` or `text`.",
                     "type": "string",
                 },
-                "sandbox_permissions": {
-                    "anyOf": [
-                        {
-                            "enum": ["workspace-write", "danger-full-access"],
-                            "type": "string",
-                        },
-                        {"type": "null"},
-                    ],
-                    "default": None,
-                    "description": "The wider sandbox mode this file operation needs. Only valid as a one-shot retry of an operation the sandbox just denied; requires justification and user approval.",
-                },
                 "justification": {
                     "anyOf": [{"type": "string"}, {"type": "null"}],
                     "default": None,
-                    "description": "Required with sandbox_permissions: one sentence for the user on why this operation needs the wider access.",
+                    "description": "Optional reason shown to the user in the approval prompt for this write.",
                 },
                 "mode": {
                     "default": "overwrite",
@@ -995,21 +979,10 @@ Windows: `path` accepts native (`C:/Users/foo`) and POSIX-style (`/c/Users/foo`)
                     "default": None,
                     "description": "Input text for sloppy mode.",
                 },
-                "sandbox_permissions": {
-                    "anyOf": [
-                        {
-                            "enum": ["workspace-write", "danger-full-access"],
-                            "type": "string",
-                        },
-                        {"type": "null"},
-                    ],
-                    "default": None,
-                    "description": "The wider sandbox mode this file operation needs.",
-                },
                 "justification": {
                     "anyOf": [{"type": "string"}, {"type": "null"}],
                     "default": None,
-                    "description": "Required with sandbox_permissions: explanation for the user.",
+                    "description": "Optional reason shown to the user in the approval prompt for this edit.",
                 },
                 "allow_conflicts": {
                     "default": False,
@@ -1020,13 +993,6 @@ Windows: `path` accepts native (`C:/Users/foo`) and POSIX-style (`/c/Users/foo`)
                     "default": False,
                     "description": "Allow editing files that appear to be auto-generated (opt-out of the auto-generated-file guard).",
                     "type": "boolean",
-                },
-                "resolved_mode": {
-                    "anyOf": [
-                        {"enum": ["replace", "sloppy"], "type": "string"},
-                        {"type": "null"},
-                    ],
-                    "default": None,
                 },
             },
             "type": "object",

@@ -40,6 +40,17 @@ def test_canonical_timeout_is_in_seconds() -> None:
     assert TaskOutputParams(timeout=60).timeout == 60
 
 
+def test_deprecated_kill_field_is_legacy_input_only() -> None:
+    """`kill` is no longer announced; `kill=True` still means action='kill'."""
+    props = TaskOutputParams.model_json_schema()["properties"]
+    assert "kill" not in props
+    assert "kill" not in TaskOutputParams.model_fields
+    assert TaskOutputParams(kill=True).action == "kill"
+    # It keeps winning over an explicit action, as the old after-validator did.
+    assert TaskOutputParams(kill=True, action="get").action == "kill"
+    assert TaskOutputParams(kill=False, action="get").action == "get"
+
+
 # ── Defect 3.1: block → wait rename ─────────────────────────────────────
 
 

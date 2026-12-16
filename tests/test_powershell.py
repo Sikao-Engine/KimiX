@@ -583,14 +583,30 @@ class TestPowershellSafetyWiring:
         ):
             return Powershell(session=mock_session)
 
-    def test_cwd_and_workdir_params_removed(self) -> None:
-        """Powershell no longer exposes ``cwd``/``deduplicate_output``; the
-        report-canonical ``workdir`` param is accepted (fresh process per call,
-        applied via Set-Location instead of persisting cwd state)."""
+    def test_removed_params_are_not_exposed(self) -> None:
+        """Dead / duplicate / retired params are gone from the pwsh schema.
+
+        ``cwd`` / ``workdir`` / ``deduplicate_output`` / ``token_kill`` were
+        retired earlier; ``description`` / ``sandbox_permissions`` /
+        ``justification`` were never read by this tool, and ``run_in_background``
+        was only an alias of ``mode='send'`` (the legacy boolean stays accepted
+        as an input shape, not as a schema field).
+        """
         props = PowershellParams.model_json_schema()["properties"]
-        for gone in ("cwd", "deduplicate_output", "token_kill"):
+        for gone in (
+            "cwd",
+            "workdir",
+            "deduplicate_output",
+            "token_kill",
+            "description",
+            "sandbox_permissions",
+            "justification",
+            "run_in_background",
+        ):
             assert gone not in props, f"{gone} must be removed from PowershellParams"
-        assert "workdir" in props
+        # `mode` is the only declared background/interactive switch.
+        assert "mode" in props
+        assert PowershellParams(command="x", run_in_background=True).mode == "send"
 
     async def test_process_task_runs_without_cwd(self, pwsh_instance: Powershell) -> None:
         """No working directory is passed to the subprocess anymore."""

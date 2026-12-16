@@ -350,6 +350,48 @@ def test_legacy_timeout_keys_not_reported() -> None:
     assert _unsupported_argument_keys(TaskOutputParams, {"timeout_ms": 1000}) == []
 
 
+def test_legacy_background_flags_not_reported() -> None:
+    """``run_in_background`` / ``interactive`` are legacy input shapes.
+
+    They are no longer declared fields (``mode`` is the only switch) but the
+    ``mode="before"`` validators still consume them, so the toolset must not
+    flag them as unsupported arguments.
+    """
+    from kimi_cli.tools.py import Params as PyParams
+
+    assert _unsupported_argument_keys(
+        PowershellParams, {"command": "x", "run_in_background": True}
+    ) == []
+    assert _unsupported_argument_keys(PowershellParams, {"command": "x", "interactive": True}) == []
+    assert _unsupported_argument_keys(PyParams, {"code": "x", "run_in_background": True}) == []
+    # The flags are legacy-only: never declared, so never advertised back.
+    assert "run_in_background" not in PowershellParams.model_fields
+    assert "interactive" not in PowershellParams.model_fields
+    assert "run_in_background" not in PyParams.model_fields
+
+
+def test_legacy_kill_and_include_ignored_not_reported() -> None:
+    """Deprecated boolean aliases stay accepted (before-validators) and silent."""
+    # ``TaskOutputParams`` is already imported at module level; the others are
+    # local because the module-level import list does not include them.
+    from kimi_cli.tools.file.glob import Params as GlobParams
+    from kimi_cli.tools.file.write import Params as WriteParams
+    from kimi_cli.tools.subagent import AgentListParams
+
+    assert _unsupported_argument_keys(TaskOutputParams, {"job_id": "j1", "kill": True}) == []
+    assert _unsupported_argument_keys(
+        GlobParams, {"pattern": "*.py", "include_ignored": True}
+    ) == []
+    # They are legacy-only: never declared, never advertised back.
+    assert "kill" not in TaskOutputParams.model_fields
+    assert "include_ignored" not in GlobParams.model_fields
+    # Removed dead fields are NOT legacy aliases: they are still reported.
+    assert _unsupported_argument_keys(
+        WriteParams, {"file_path": "a.txt", "content": "x", "sandbox_permissions": "x"}
+    ) == ["sandbox_permissions"]
+    assert _unsupported_argument_keys(AgentListParams, {"scope": "children"}) == ["scope"]
+
+
 def test_legacy_edit_shorthand_not_reported() -> None:
     assert _unsupported_argument_keys(
         EditParams, {"old_string": "a", "new_string": "b"}

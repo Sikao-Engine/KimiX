@@ -89,7 +89,15 @@ def test_defaults_are_documented_values() -> None:
     assert params.mkdir is True
     assert params.allow_conflicts is False
     assert params.allow_auto_generated is False
-    assert params.sandbox_permissions is None
+
+
+def test_dead_sandbox_permissions_param_removed() -> None:
+    """`sandbox_permissions` was schema noise: declared, never read."""
+    props = Params.model_json_schema()["properties"]
+    assert "sandbox_permissions" not in props
+    assert "sandbox_permissions" not in Params.model_fields
+    # `justification` stays (it decorates the approval prompt).
+    assert "justification" in props
 
 
 def test_unknown_keys_are_silently_ignored() -> None:

@@ -2081,8 +2081,8 @@ def _prompt_job_output(ctx: _ReflectionContext) -> _PromptBody:
 Job output tool (**the presentation/routing layer to review**):
 - `{tool_path}` — `TaskOutput(CallableTool2)`, `name = "job_output"`,
   `TaskOutputParams` (`job_id`/`task_id` alias, `action`, `wait`/`block` alias,
-  `timeout`/`timeout_ms` alias, `output_path`, `wait_for_pattern`, deprecated
-  `kill`), `_failure_message`, `_exception_message`, `_list_tasks`,
+  `timeout`/`timeout_ms` alias, `output_path`, `wait_for_pattern`),
+  `_failure_message`, `_exception_message`, `_list_tasks`,
   `_get_output`, `_kill_task`, `_get_history_output`,
   `_process_completed_output`.
 
@@ -2438,7 +2438,7 @@ def _prompt_read_image(ctx: _ReflectionContext) -> _PromptBody:
 Image/video read tool (**the policy core to review**):
 - `{tool_path}` — `ReadMediaFile(CallableTool2[Params])`, `name = "read_image"`,
   `Params` (`file_path`/`path` alias, `region`, `region_pct`, `full_resolution`,
-  `info_only`, `max_dimension`, `quality`, `auto_convert`), `_call_core`,
+  `info_only`, `max_dimension`, `auto_convert`), `_call_core`,
   `_read_media`, `_validate_path`, `_build_image_decode_limit_error`,
   `_build_full_resolution_limit_error`, `_try_mipmap_fallback`.
 - `{shared}` — `build_image_delivery_limit_error`, `build_media_note`,
@@ -2502,14 +2502,13 @@ region coordinates stay derivable.
   (`untouched` / `downsampled` / `crop` / `full`) and any downgrade must be
   explicit; no silent re-encode or resize.
 - **Fail closed on budget**: an over-budget image is never sent; the error tells
-  the model which parameter to change (region / smaller `max_dimension` /
-  `quality`).
+  the model which parameter to change (region / smaller `max_dimension`).
 - **Argument exclusivity**: `region` XOR `region_pct`; `full_resolution` XOR
   `info_only`; region/full-resolution are image-only.
 - **`region_pct` needs sniffable dimensions**, else the explicit "use pixel
   coordinates" error; percentages must map to the original, not the delivered
   image.
-- **Clamps**: `quality` stays 1..100 and `max_dimension` only overrides the model
+- **Clamps**: `max_dimension` only overrides the model
   default (never the budget).
 - **Side effects**: auto-conversion writes a sibling `.converted.png` on
   purpose; do not assume a cleanup pass exists.'''
@@ -2549,7 +2548,7 @@ def _prompt_write(ctx: _ReflectionContext) -> _PromptBody:
 
 Write tool (**the guard pipeline to review**):
 - `{tool_path}` — `WriteFile(CallableTool2[Params])`, `name = "write"`,
-  `Params` (`file_path`/`path`, `content`/`text`, `sandbox_permissions`,
+  `Params` (`file_path`/`path`, `content`/`text`,
   `justification`, `mode`, `auto_fix_json`, `mkdir`, `show_diff`,
   `allow_conflicts`, `allow_auto_generated`), `_call_core`,
   `_dispatch_conflict_write`, `_resolve_single_conflict_by_id`,
@@ -2683,8 +2682,9 @@ Edit tool (**the dispatcher and the two executors to review**):
   wrapping (`_validate_path`, `_resolve_for_write`, `_read_text`, `_write_text`,
   `_check_format`, `_check_conflicts`, `_try_repair_json`).
 - `{params}` — `EditParams` (`mode`, `file_path`/`path`, `edit`/`edits`,
-  `old_string`, `new_string`, `replace_all`, `input`, `sandbox_permissions`,
-  `justification`, `allow_conflicts`, `allow_auto_generated`, `resolved_mode`),
+  `old_string`, `new_string`, `replace_all`, `input`,
+  `justification`, `allow_conflicts`, `allow_auto_generated`, `resolved_mode`
+  (internal, not advertised)),
   `ReplaceEditItem`, `detect_mode`, `normalize_edit_mode`.
 - `{modes}` — `MODE_REGISTRY` (`replace`, `sloppy`).
 - `{replace_mode}` — `ReplaceModeExecutor`: literal -> strip -> fuzzy ladder,
@@ -2915,7 +2915,8 @@ def _prompt_list_agents(ctx: _ReflectionContext) -> _PromptBody:
 
 List-agents tool (**the view to review**):
 - `{tool_path}` — `AgentList(CallableTool2)`, `name = "list_agents"`,
-  `AgentListParams` (`scope`), `AgentList.__call__`.  Its sibling
+  `AgentListParams` (empty — the tool takes no arguments), `AgentList.__call__`.
+  Its sibling
   `AgentClose` (`name = "interrupt_agent"`) is the only writer that removes an
   entry.
 - `{store}` — `AgentSessionStore.list_active`, `get`, `put`, `close`,
@@ -2950,8 +2951,8 @@ discoverable so `subagent(session_id=...)` can continue them.
   claim a run.
 - **Close symmetry**: `interrupt_agent` / `close_session=True` must notify the
   module registries so nothing keeps pointing at a dead session.
-- **`scope`**: `children` and `descendants` currently return the same list; a
-  real filtering change is a behaviour change that needs a test.
+- **`scope` removed**: it was a no-op (`children` and `descendants` returned
+  the same list); `AgentListParams` takes no arguments.
 - **Unknown ids**: `interrupt_agent` on an unknown id returns
   `ToolError("Session not found")`; `list_agents` never errors on an empty
   store.'''
@@ -2986,7 +2987,7 @@ def _prompt_glob(ctx: _ReflectionContext) -> _PromptBody:
 Glob tool (**the file to review**):
 - `{tool_path}` — `Glob(CallableTool2[Params])`, `name = "glob"`,
   `Params` (`pattern`, `path`/`directory` alias, `include_dirs`,
-  `respect_gitignore`, deprecated `include_ignored`, `verbose`, `timeout`,
+  `respect_gitignore`, `verbose`, `timeout`,
   `max_results`/`fold` alias), `MAX_MATCHES=1000`, `MAX_BYTES=100 KiB`,
   `_is_unsafe_recursive_pattern`, `_get_gitignore_rules`, `_parse_gitignore`,
   `_gitignore_match`, `_is_ignored_by_gitignore`, `_top_dirs_summary`.
@@ -3033,8 +3034,9 @@ micro-compress -> byte cap, each with its own visible message.
 
 ## 4. What to review (invariants a correct `glob` result must keep)
 - **Unsafe patterns rejected before I/O**: `**`, `**/*` and backslash variants.
-- **Ignore defaults**: `respect_gitignore` defaults to `True`;
-  `include_ignored=True` must force it to `False` (deprecated alias).
+- **Ignore defaults**: `respect_gitignore` defaults to `True`; the removed
+  `include_ignored=True` alias is normalised to `respect_gitignore=False` by
+  the params validator.
 - **Negation semantics**: `!pattern` un-ignores, including directory-only
   negations un-ignoring descendants.
 - **Ancestor rules**: a rule matching an ancestor directory must exclude its

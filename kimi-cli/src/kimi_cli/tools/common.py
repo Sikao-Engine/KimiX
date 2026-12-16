@@ -1848,28 +1848,37 @@ async def _maybe_export_rtk_original_async(output: str) -> tuple[str | None, boo
     return temp_path, True
 
 
-def _interactive_scope_text(*, is_shell: bool = True) -> str:
+def _interactive_scope_text(
+    start: str,
+    *,
+    sessions: bool = True,
+    close_hint: bool = True,
+) -> str:
     """Return the interactive/background usage scope prompt for tool descriptions.
 
-    Shell tools (Bash, pwsh) use ``interactive=True``, while the
-    ``Run`` tool uses ``run_in_background=True``.  This is the single source
-    of truth so that tool descriptions stay in sync.
+    ``start`` is the documented way to start a long-running session: the
+    ``mode='send'`` / ``mode='interactive'`` switch of Bash, pwsh and python,
+    or ``run_in_background=True`` for the ``Run`` tool.  ``sessions`` selects
+    the lead ("For long sessions" vs "For long runs") and ``close_hint``
+    appends the persistent-shell "send 'exit' to close" sentence.  This is
+    the single source of truth so that tool descriptions stay in sync.
 
     Args:
-        is_shell: ``True`` for shell tools (Bash/pwsh), ``False`` for Run.
+        start: The start phrase shown to the model, e.g. ``"mode='send'"``.
+        sessions: ``True`` for the interactive-shell tools (Bash/pwsh).
+        close_hint: ``True`` to document that sending ``exit`` closes the shell.
 
     Returns:
         A sentence describing how to start interactive/background sessions.
     """
-    if is_shell:
-        return (
-            "For long sessions: interactive=True, then task_id=<id> to continue; "
-            "wait_for_pattern to block; job_output to monitor; send 'exit' to close."
-        )
-    return (
-        "For long runs: run_in_background=True, then task_id=<id> to continue; "
-        "wait_for_pattern to block; job_output to monitor."
+    lead = "For long sessions" if sessions else "For long runs"
+    text = (
+        f"{lead}: {start}, then task_id=<id> to continue; "
+        "wait_for_pattern to block; job_output to monitor"
     )
+    if close_hint:
+        text += "; send 'exit' to close"
+    return text + "."
 
 
 def _env_with_rg_bin_path(env: dict[str, str] | None = None) -> dict[str, str]:

@@ -1273,13 +1273,11 @@ class Agent(CallableTool2):
 
 
 class AgentListParams(BaseModel):
-    scope: str = Field(
-        default="children",
-        description=(
-            "`children` (default) lists direct children only. `descendants` is "
-            "accepted but returns the same list."
-        ),
-    )
+    """Parameters for ``list_agents`` — the tool takes no arguments.
+
+    Kept as an (empty) model because ``CallableTool2`` requires a params type;
+    the tool always lists every active subagent session of the current session.
+    """
 
 
 class AgentList(CallableTool2):

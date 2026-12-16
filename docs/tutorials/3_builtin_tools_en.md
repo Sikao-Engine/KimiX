@@ -49,13 +49,13 @@ Execute programs or built-in mapped commands (100+ commands: `cat`, `ls`, `grep`
 Execute commands or script snippets in a bash shell, supporting shell features such as pipes, redirection, and variable expansion.
 - **Platform**: mainly Linux / macOS.
 - **Use cases**: running shell scripts, combining commands with pipes, complex commands requiring shell interpretation.
-- **Interactive mode**: set `interactive=True` to start a persistent bash session. The tool returns a `task_id` immediately. To continue, call `Bash` again with `task_id=<id>` and `cmd` set to the input text; output is returned in the same call. Use `wait_for_pattern` to block until a prompt appears. Send `exit` to close the session.
+- **Interactive mode**: set `mode='interactive'` to start a persistent bash session. The tool returns a `task_id` immediately. To continue, call `Bash` again with `task_id=<id>` and `cmd` set to the input text; output is returned in the same call. Use `wait_for_pattern` to block until a prompt appears. Send `exit` to close the session.
 
 #### `pwsh`
 Execute commands or script snippets in PowerShell, supporting Windows-specific commands and pipelines.
 - **Platform**: mainly Windows.
 - **Use cases**: Windows management commands, calling .NET tools, handling cross-platform script compatibility on Windows.
-- **Interactive mode**: set `interactive=True` to start a persistent PowerShell session. The tool returns a `task_id` immediately. To continue, call `pwsh` again with `task_id=<id>` and `cmd` set to the input text; output is returned in the same call. Use `wait_for_pattern` to block until a prompt appears. Send `exit` to close the session.
+- **Interactive mode**: set `mode='interactive'` to start a persistent PowerShell session. The tool returns a `task_id` immediately. To continue, call `pwsh` again with `task_id=<id>` and `cmd` set to the input text; output is returned in the same call. Use `wait_for_pattern` to block until a prompt appears. Send `exit` to close the session.
 
 #### `Python`
 Execute Python code in a subprocess. Params: `code` (required), `output_path`, `timeout` (default 10s, range 3–60s). Exceeds timeout → background task. Max 8 concurrent Python processes. Code >30000 chars auto-saved to temp `.py` file.
@@ -66,7 +66,7 @@ Get output from background tasks. Supports blocking wait, polling, `kill`, and `
 #### Interactive sessions with `Bash`, `pwsh`, and `Run`
 These tools can start a persistent session and continue it in later turns using the same tool:
 
-1. Start: `Bash` / `pwsh` with `interactive=True`, or `Run` with `run_in_background=True`. The response includes a `task_id`.
+1. Start: `Bash` / `pwsh` / `python` with `mode='interactive'` (or `mode='send'` for a background run), or `Run` with `run_in_background=True`. The response includes a `task_id`.
 2. Continue: call the same tool with `task_id=<id>` and `cmd`/`command` set to the input text. The input is sent to the process stdin and the accumulated output is returned in the same call.
 3. Wait for a prompt: supply `wait_for_pattern` with a regex; the tool blocks up to `timeout` until the pattern appears.
 4. Close: send the shell-specific exit command (e.g., `exit`) via `task_id` + `cmd`/`command`.

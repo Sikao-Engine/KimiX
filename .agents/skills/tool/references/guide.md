@@ -248,7 +248,7 @@ add_task(task_id, stream)
 ## Reusing Subprocess Tools for Interactive Sessions
 
 The `Bash`, `pwsh`, and `Run` tools support dual-mode interaction:
-1. **Start a session** — call the tool with `interactive=True` (Bash/pwsh) or `run_in_background=True` (Run). The response includes a `task_id`.
+1. **Start a session** — call the tool with `mode='interactive'` (Bash/pwsh/python) or `mode='send'` for a background run; `Run` still uses `run_in_background=True`. The response includes a `task_id`.
 2. **Continue the session** — call the *same* tool again with `task_id=<id>` and `cmd`/`command` set to the input text. The tool sends the input to the process stdin, waits up to `timeout` seconds, and returns the new output plus structured metadata (`status`, `wait_matched`, `elapsed_seconds`, etc.).
 3. **Wait for a prompt** — supply `wait_for_pattern` with a regex. The tool blocks until the pattern appears in the accumulated output.
 

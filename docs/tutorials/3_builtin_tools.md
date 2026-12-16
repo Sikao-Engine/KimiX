@@ -131,7 +131,7 @@ edit —— 精准替换
 #### `Bash` / `pwsh` / `Run` 的交互式会话
 这三个工具都支持以同一个工具完成“启动会话 → 继续交互”的完整流程：
 
-1. **启动**：`Bash` / `pwsh` 使用 `interactive=True`，或 `Run` 使用 `run_in_background=True`。响应中包含 `task_id`。
+1. **启动**：`Bash` / `pwsh` / `python` 使用 `mode='interactive'`（或 `mode='send'` 后台运行），`Run` 使用 `run_in_background=True`。响应中包含 `task_id`。
 2. **继续**：再次调用同一个工具，传入 `task_id=<id>`，并将 `cmd` / `command` 设为要发送的输入文本。工具会将输入写入进程 stdin，并在同一调用中返回累计输出。
 3. **等待提示**：通过 `wait_for_pattern` 传入正则表达式，工具会在 `timeout` 时间内阻塞，直到匹配到对应输出。
 4. **关闭**：通过 `task_id` + `cmd` / `command` 发送 shell 对应的退出命令（如 `exit`）。

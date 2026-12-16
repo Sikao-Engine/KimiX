@@ -102,19 +102,10 @@ class Params(BaseModel):
         description="Full UTF-8 text content to write. "
         + alias_note("content", "text", word=False),
     )
-    sandbox_permissions: Literal["workspace-write", "danger-full-access"] | None = Field(
-        default=None,
-        description=(
-            "The wider sandbox mode this file operation needs. "
-            "Only valid as a one-shot retry of an operation the sandbox just "
-            "denied; requires justification and user approval."
-        ),
-    )
     justification: str | None = Field(
         default=None,
         description=(
-            "Required with sandbox_permissions: one sentence for the user on "
-            "why this operation needs the wider access."
+            "Optional reason shown to the user in the approval prompt for this write."
         ),
     )
     mode: Literal["overwrite", "append"] = Field(

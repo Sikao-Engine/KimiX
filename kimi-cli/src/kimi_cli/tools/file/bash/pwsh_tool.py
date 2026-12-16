@@ -227,13 +227,6 @@ class PowershellParams(BaseModel):
             + accepts_alias_text("command", "cmd", word=False)
         ),
     )
-    description: str | None = Field(
-        default=None,
-        description=(
-            "Clear, concise description of what the command does in active "
-            "voice, 5-10 words (shown in the UI)."
-        ),
-    )
     timeout: int = Field(
         default=30,
         validation_alias=AliasChoices("timeout", "timeoutMs"),
@@ -242,29 +235,6 @@ class PowershellParams(BaseModel):
         description=(
             "Timeout in seconds; kills the command on expiry. "
             + accepts_alias_text("timeout", "timeoutMs", word=False)
-        ),
-    )
-    run_in_background: bool = Field(
-        default=False,
-        description=(
-            "Run in the background and return a job id immediately "
-            "(read with job_output; stop with job_output action='kill'). "
-            "No timeout applies."
-        ),
-    )
-    sandbox_permissions: Literal["workspace-write", "danger-full-access"] | None = Field(
-        default=None,
-        description=(
-            "The wider sandbox mode this command needs (`workspace-write` or "
-            "`danger-full-access`). Only valid as a one-shot retry of a command "
-            "the sandbox just denied; requires justification and user approval."
-        ),
-    )
-    justification: str | None = Field(
-        default=None,
-        description=(
-            "Required with sandbox_permissions: one sentence for the user "
-            "explaining why this exact command needs the wider access."
         ),
     )
     mode: Literal["execute", "send", "interactive"] = mode_field(
@@ -285,8 +255,6 @@ class PowershellParams(BaseModel):
             # Legacy `timeoutMs` (milliseconds) -> canonical `timeout` (seconds).
             if "timeout" not in data and data.get("timeoutMs") is not None:
                 data = {**data, "timeout": max(1, int(data["timeoutMs"]) // 1000)}
-            if data.get("run_in_background", False):
-                data["mode"] = "send"
         return data
 
     _validate_cmd = shell_cmd_required_validator("command")
@@ -302,7 +270,7 @@ class Powershell(CallableTool2[PowershellParams]):
     def __init__(self, session: Session):
         desc = load_desc(Path(__file__).parent / "pwsh_tool.md")
         super().__init__(description=desc)
-        self.description += " " + _interactive_scope_text(is_shell=True)
+        self.description += " " + _interactive_scope_text("mode='send' or mode='interactive'")
         self._session = session
 
         # The tool is enabled whenever a PowerShell executable actually exists

@@ -91,13 +91,6 @@ class Params(BaseModel):
     task_id: str | None = task_id_field("code", tail="running a new script")
     wait_for_pattern: str | None = wait_for_pattern_field()
     max_lines: int | None = max_lines_field()
-    run_in_background: bool = Field(
-        default=False,
-        description=(
-            "Alias for mode='send': run in background, return task_id immediately. "
-            "Poll with job_output."
-        ),
-    )
 
     @model_validator(mode="before")
     @classmethod
@@ -142,7 +135,7 @@ class python(CallableTool2[Params]):  # noqa: N801
         "Install packages with '<python> -m pip install <pkg>' or 'uv pip install <pkg>' "
         "in the project dir — not bare 'pip install'. "
         "The child env is scrubbed of secret-looking vars by default. "
-        + _interactive_scope_text(is_shell=False)
+        + _interactive_scope_text("mode='send'", sessions=False, close_hint=False)
     )
     params: type[Params] = Params
 
@@ -370,7 +363,7 @@ class python(CallableTool2[Params]):  # noqa: N801
                 return await self._execute_ptc(params)
             if params.mode == "interactive":
                 return await self._start_interactive(params)
-            elif params.mode == "send" or params.run_in_background:
+            elif params.mode == "send":
                 # Execute in background mode
                 return await self._execute_code(params, background=True)
             else:

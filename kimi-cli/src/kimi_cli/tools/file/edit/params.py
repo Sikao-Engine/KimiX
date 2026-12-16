@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from kosong.tooling import alias_note
 
@@ -82,13 +83,9 @@ class EditParams(BaseModel):
         description="Input text for sloppy mode.",
     )
 
-    sandbox_permissions: Literal["workspace-write", "danger-full-access"] | None = Field(
-        default=None,
-        description="The wider sandbox mode this file operation needs.",
-    )
     justification: str | None = Field(
         default=None,
-        description="Required with sandbox_permissions: explanation for the user.",
+        description="Optional reason shown to the user in the approval prompt for this edit.",
     )
     allow_conflicts: bool = Field(
         default=False,
@@ -111,8 +108,10 @@ class EditParams(BaseModel):
         ),
     )
 
-    # Internal: resolved mode populated by model_validator.
-    resolved_mode: EditMode | None = Field(default=None, exclude=True)
+    # Internal: resolved mode populated by model_validator.  SkipJsonSchema keeps
+    # it out of the advertised params schema (exclude=True only hides it from
+    # model_dump()); it is still a field the validators set and tests read.
+    resolved_mode: SkipJsonSchema[EditMode | None] = Field(default=None, exclude=True)
 
     @model_validator(mode="before")
     @classmethod

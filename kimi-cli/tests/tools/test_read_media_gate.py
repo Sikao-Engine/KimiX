@@ -62,15 +62,11 @@ def test_full_resolution_and_info_only_together_rejected() -> None:
     assert "full_resolution=True and info_only=True" in str(exc.value)
 
 
-@pytest.mark.parametrize("quality", [0, 101, -1])
-def test_quality_out_of_bounds_rejected(quality: int) -> None:
-    with pytest.raises(ValidationError):
-        Params(path="a.png", quality=quality)
-
-
-@pytest.mark.parametrize("quality", [1, 50, 100])
-def test_quality_in_bounds_accepted(quality: int) -> None:
-    assert Params(path="a.png", quality=quality).quality == quality
+def test_quality_param_removed() -> None:
+    """`quality` was a dead knob: the compressor keeps its own JPEG quality ladder."""
+    props = Params.model_json_schema()["properties"]
+    assert "quality" not in props
+    assert "quality" not in Params.model_fields
 
 
 @pytest.mark.parametrize("region_pct", ["nonsense", "1,2,3", "1,2,3,4,5", "a,b,c,d"])

@@ -737,7 +737,7 @@ class Bash(CallableTool2[BashParams]):
     name: str = "bash"
     description: str = (
         "Execute a bash command, ALWAYS native POSIX syntax. "
-        + _interactive_scope_text(is_shell=True)
+        + _interactive_scope_text("mode='send' or mode='interactive'")
     )
     params: type[BashParams] = BashParams
 

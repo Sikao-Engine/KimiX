@@ -33,7 +33,7 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
     },
     "write": {
         "class": "WriteFile",
-        "canonical": ["file_path", "content", "sandbox_permissions", "justification"],
+        "canonical": ["file_path", "content", "justification"],
         "aliases": {"path": "file_path", "text": "content"},
         "desc_lead": "Create or fully replace a UTF-8 text file.",
         "param_desc": {
@@ -43,7 +43,7 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
     },
     "edit": {
         "class": "EditFile",
-        "canonical": ["file_path", "old_string", "new_string", "replace_all", "sandbox_permissions", "justification"],
+        "canonical": ["file_path", "old_string", "new_string", "replace_all", "justification"],
         "aliases": {"path": "file_path"},
         "desc_lead": "Edit an existing UTF-8 text file by replacing literal text.",
         "param_desc": {
@@ -84,13 +84,12 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
     },
     "pwsh": {
         "class": "Powershell",
-        "canonical": ["command", "description", "timeout", "workdir", "run_in_background", "sandbox_permissions", "justification"],
+        "canonical": ["command", "timeout", "mode", "task_id", "wait_for_pattern", "max_lines"],
         "aliases": {"cmd": "command", "timeoutMs": "timeout"},
-        "desc_lead": "Execute a PowerShell command",
+        "desc_lead": "Execute a pwsh command",
         "param_desc": {
-            "command": "PowerShell command, or path to an existing `.ps1` script file, executed via PowerShell. Accepts `command` or `cmd`.",
+            "command": "pwsh command or path to an existing `.ps1` script file (executed via pwsh). Accepts `command` or `cmd`.",
             "timeout": "Timeout in seconds; kills the command on expiry. Accepts `timeout` or `timeoutMs`.",
-            "workdir": "Working directory for this command. Defaults to the session workspace; a relative path is resolved against it.",
         },
     },
     "web_search": {
@@ -115,10 +114,10 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
     },
     "list_agents": {
         "class": "AgentList",
-        "canonical": ["scope"],
+        "canonical": [],  # takes no arguments
         "aliases": {},
         "desc_lead": "List the subagents of this session that are still open, by durable id and label.",
-        "param_desc": {"scope": "`children` (default) lists direct children only."},
+        "param_desc": {},
     },
     "interrupt_agent": {
         "class": "AgentClose",

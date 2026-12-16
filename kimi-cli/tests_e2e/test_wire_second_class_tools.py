@@ -185,7 +185,7 @@ def test_direct_second_class_call_is_rejected_with_tool_search_hint(tmp_path) ->
         {
             "id": "tc-1",
             "name": "list_agents",
-            "arguments": json.dumps({"scope": "children"}),
+            "arguments": json.dumps({}),
         }
     )
     events = _run_session(
@@ -218,7 +218,7 @@ def test_second_class_tool_is_callable_after_tool_search(tmp_path) -> None:
         {
             "id": "tc-2",
             "name": "list_agents",
-            "arguments": json.dumps({"scope": "children"}),
+            "arguments": json.dumps({}),
         }
     )
     events = _run_session(
