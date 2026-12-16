@@ -90,7 +90,7 @@ def _result_is_blocked(result: ToolResult) -> bool:
     rv = result.return_value
     return (
         isinstance(rv, ToolError)
-        and "forbidden in read-only mode" in str(rv.message)
+        and "not available in read-only mode" in str(rv.message)
     )
 
 

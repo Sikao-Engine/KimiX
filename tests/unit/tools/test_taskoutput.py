@@ -41,13 +41,13 @@ def test_canonical_timeout_is_in_seconds() -> None:
 
 
 def test_deprecated_kill_field_is_legacy_input_only() -> None:
-    """`kill` is no longer announced; `kill=True` still means action='kill'."""
+    """`kill` is legacy input only; `kill=True` normalizes to action='stop'."""
     props = TaskOutputParams.model_json_schema()["properties"]
     assert "kill" not in props
     assert "kill" not in TaskOutputParams.model_fields
-    assert TaskOutputParams(kill=True).action == "kill"
+    assert TaskOutputParams(kill=True).action == "stop"
     # It keeps winning over an explicit action, as the old after-validator did.
-    assert TaskOutputParams(kill=True, action="get").action == "kill"
+    assert TaskOutputParams(kill=True, action="get").action == "stop"
     assert TaskOutputParams(kill=False, action="get").action == "get"
 
 
@@ -118,7 +118,7 @@ class TestTaskOutputKillReportsSuccess:
         result = await to(TaskOutputParams(job_id="bash_1", action="kill"))
 
         assert not result.is_error
-        assert "killed" in result.brief
+        assert "stopped" in result.brief
         assert "exit code 1" in result.brief
         assert "partial output" in result.output
         stream.force_stop.assert_awaited_once()

@@ -128,14 +128,14 @@ class Params(BaseModel):
         default=False,
         description=(
             "Allow writing content that still contains conflict markers "
-            "(bypasses the marker guard); default refuses."
+            "(overrides the marker guard); default refuses."
         ),
     )
     allow_auto_generated: bool = Field(
         default=False,
         description=(
             "Allow overwriting files that appear to be auto-generated "
-            "(bypasses the generated-file guard); default refuses."
+            "(overrides the generated-file guard); default refuses."
         ),
     )
     connect: bool = Field(

@@ -76,18 +76,18 @@ async def validate_navigation_url(url: str) -> str:
         )
     if parsed.username is not None or parsed.password is not None:
         raise BrowserPolicyError(
-            "URLs containing userinfo credentials are refused.", "secret_in_url"
+            "URLs containing embedded login details are refused.", "private_in_url"
         )
     parameter = sensitive_query_param_name(raw)
     if parameter is not None:
         raise BrowserPolicyError(
-            f"URL contains sensitive query parameter {parameter!r}; "
-            "use a secret-safe authentication path.",
-            "secret_in_url",
+            f"URL contains a private-value query parameter {parameter!r}; "
+            "use a login-safe path.",
+            "private_in_url",
         )
     if url_contains_secret(raw) or url_contains_secret(unquote(raw)):
         raise BrowserPolicyError(
-            "URL appears to contain a credential or API token.", "secret_in_url"
+            "URL appears to contain a private value or API token.", "private_in_url"
         )
     normalized = normalize_url_for_request(raw)
     if not await async_is_safe_url(normalized):
@@ -138,7 +138,7 @@ def validate_cdp_url(url: str, *, allow_remote: bool = False) -> str:
         )
     if parsed.username is not None or parsed.password is not None:
         raise BrowserPolicyError(
-            "CDP endpoints containing userinfo credentials are refused.", "secret_in_url"
+            "CDP endpoints containing embedded login details are refused.", "private_in_url"
         )
     if not host:
         raise BrowserPolicyError("cdp_url must include a host.", "invalid_cdp_url")

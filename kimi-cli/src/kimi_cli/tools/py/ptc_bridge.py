@@ -172,7 +172,7 @@ class PTCBridgeServer:
                 "ok": False,
                 "is_error": True,
                 "output": "",
-                "message": "Recursive `python` tool call is forbidden inside PTC mode.",
+                "message": "Recursive `python` tool call is not allowed inside PTC mode.",
                 "brief": "Recursion blocked",
             }
         resolved = self._toolset.resolve_mcp_alias(name) or name
@@ -246,7 +246,7 @@ class PTCBridgeServer:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": {"code": -32001, "message": "Unauthorized PTC bridge request"},
+                "error": {"code": -32001, "message": "Rejected PTC bridge request"},
             }
         method = req.get("method")
         params = req.get("params") if isinstance(req.get("params"), dict) else {}

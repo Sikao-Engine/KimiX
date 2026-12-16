@@ -711,7 +711,7 @@ class Params(BaseModel):
     force: bool =         Field(
         default=False,
         description=(
-            "Bypass guards: replace/clear all-done, reopening a done item, rename "
+            "Override guards: replace/clear all-done, reopening a done item, rename "
             "collisions, and the single-in_progress / regression checks."
         ),
     )
@@ -1325,7 +1325,7 @@ class TodoList(CallableTool2[Params]):
             message_lines.append(all_done_reminder)
         if force and had_old_todos:
             message_lines.append(
-                "Warning: force=True bypassed the all-done guard and replaced the existing list."
+                "Warning: force=True overrode the all-done guard and replaced the existing list."
             )
         if counts["in_progress"] > 1:
             message_lines.append(

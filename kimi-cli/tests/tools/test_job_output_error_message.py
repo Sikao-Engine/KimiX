@@ -91,7 +91,7 @@ async def test_kill_force_cancels_async_worker_and_finalizes() -> None:
     )
 
     assert not result.is_error
-    assert "killed" in result.brief
+    assert "stopped" in result.brief
     assert "worker cancelled" in result.output
     assert not await stream.thread_is_alive()
     assert "async_stuck" not in get_all_tasks(session)  # type: ignore[arg-type]

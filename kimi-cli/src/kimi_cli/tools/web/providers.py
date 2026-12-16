@@ -2066,7 +2066,7 @@ class XAIProvider(WebSearchProvider):
         if not api_key:
             return {
                 "success": False,
-                "error": "No xAI credentials found. Set XAI_API_KEY.",
+                "error": "No xAI access key found. Set XAI_API_KEY.",
             }
 
         try:

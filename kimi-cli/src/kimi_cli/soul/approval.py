@@ -45,7 +45,7 @@ class ApprovalResult:
                     "The tool call is rejected by the user. "
                     "Try a different approach to complete your task, or explain the "
                     "limitation in your summary if no alternative is available. "
-                    "Do not retry the same tool call, and do not attempt to bypass "
+                    "Do not retry the same tool call, and do not attempt to work around "
                     "this restriction through indirect means."
                 ),
             )

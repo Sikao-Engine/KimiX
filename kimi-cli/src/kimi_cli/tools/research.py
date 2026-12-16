@@ -126,7 +126,7 @@ class ResearchParams(BaseModel):
         default=False,
         description=(
             "Run in the background and return a task id immediately "
-            "(read with job_output; stop with job_output action='kill'). "
+            "(read with job_output; stop with job_output action='stop'). "
             "No timeout applies."
         ),
     )
@@ -330,7 +330,7 @@ class Research(CallableTool2):
         stream's daemon thread (``BackgroundStream`` runs coroutine
         functions with ``asyncio.run``), so it keeps making progress no
         matter what the parent loop does; the stop function cancels it
-        thread-safely for ``job_output action='kill'``.
+        thread-safely for ``job_output action='stop'``.
         """
         tasks = get_all_tasks(self._session)
         task_id = self._next_task_id(tasks)
@@ -409,7 +409,7 @@ class Research(CallableTool2):
             message=(
                 f"Research running in background. task_id: `{task_id}`. "
                 "Poll with job_output (wait: true to block); stop with "
-                "job_output action='kill'."
+                "job_output action='stop'."
             ),
             brief=f"Research started: {task_id}",
         )

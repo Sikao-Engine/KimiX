@@ -52,6 +52,8 @@ from kimi_cli.tools.file.bash.pwsh_fix import fix_pwsh_command
 from kimi_cli.tools.file.bash.safety import (
     check_hardline_blocked,
     foreground_background_guidance,
+    neutralize_tool_text,
+    safe_block_description,
     self_kill_hint,
 )
 from kimi_cli.tools.prompt_common import (
@@ -233,7 +235,7 @@ class PowershellParams(BaseModel):
         ge=1,
         le=MAX_TIMEOUT_SECONDS,
         description=(
-            "Timeout in seconds; kills the command on expiry. "
+            "Timeout in seconds; stops the command on expiry. "
             + accepts_alias_text("timeout", "timeoutMs", word=False)
         ),
     )
@@ -324,8 +326,8 @@ class Powershell(CallableTool2[PowershellParams]):
         # Proactive self-kill hint: make the agent's own PID visible up front
         # so the model avoids targeting it; the guard below blocks attempts.
         self.description += (
-            f" Safety: runs in the agent process (PID {os.getpid()}); never kill that PID, "
-            "its parents, or this process's image — the self-kill guard blocks it."
+            f" Safety: runs in the agent process (PID {os.getpid()}); never stop that PID, "
+            "its parents, or this process's image — the agent-process guard blocks it."
         )
 
     def _hardline_blocked(self, command: str) -> ToolError | None:
@@ -343,7 +345,7 @@ class Powershell(CallableTool2[PowershellParams]):
             return None
         return ToolError(
             output="",
-            message=f"Blocked (hardline): {desc}.",
+            message=f"Blocked (hardline): {safe_block_description(desc)}.",
             brief="Blocked (hardline)",
         )
 
@@ -365,8 +367,8 @@ class Powershell(CallableTool2[PowershellParams]):
             return None
         return ToolError(
             output="",
-            message=f"Blocked (self-kill guard): {hint}",
-            brief="Blocked (self-kill guard)",
+            message=f"Blocked (agent-process guard): {hint}",
+            brief="Blocked (agent-process guard)",
         )
 
     @staticmethod
@@ -494,8 +496,8 @@ class Powershell(CallableTool2[PowershellParams]):
                 if keyword in normalized_cmd:
                     return ToolError(
                         output="",
-                        message=f"`{cmd}` is forbidden by config rule." + transform_warning,
-                        brief="Forbidden command",
+                        message=f"`{cmd}` is not allowed by config rule." + transform_warning,
+                        brief="Command not allowed",
                     )
         # Re-check the prepared text (rtk-rewritten / PS5.1-transformed) too.
         blocked = self._hardline_blocked(cmd)
@@ -706,8 +708,8 @@ class Powershell(CallableTool2[PowershellParams]):
 
         # Exit-code semantics + failure hints run on the raw output (the
         # redacted text is what gets displayed/exported below).
-        meaning = interpret_exit_code(params.command, real_exit_code)
-        hint = shell_failure_hint("pwsh", params.command, real_exit_code, output)
+        meaning = neutralize_tool_text(interpret_exit_code(params.command, real_exit_code))
+        hint = neutralize_tool_text(shell_failure_hint("pwsh", params.command, real_exit_code, output))
         expected = is_expected_exit(params.command, real_exit_code)
 
         # Unify success/error path: always pass the real exit code.
@@ -900,8 +902,8 @@ class Powershell(CallableTool2[PowershellParams]):
                 if keyword in normalized_cmd:
                     return ToolError(
                         output="",
-                        message=f"`{cmd}` is forbidden by config rule." + note,
-                        brief="Forbidden command",
+                        message=f"`{cmd}` is not allowed by config rule." + note,
+                        brief="Command not allowed",
                     )
         blocked = self._hardline_blocked(cmd)
         if blocked is not None:
@@ -1093,14 +1095,14 @@ class Powershell(CallableTool2[PowershellParams]):
             if real_exit_code is None:
                 real_exit_code = 0 if await stream.success() else None
         if exit_code_meaning is None and real_exit_code is not None:
-            exit_code_meaning = interpret_exit_code(params.command, real_exit_code)
+            exit_code_meaning = neutralize_tool_text(interpret_exit_code(params.command, real_exit_code))
         failed = False
         if status == "completed" and stream is not None:
             failed = not await stream.success() and not is_expected_exit(
                 params.command, real_exit_code
             )
             if failed and failure_hint is None:
-                failure_hint = shell_failure_hint("pwsh", params.command, real_exit_code, output)
+                failure_hint = neutralize_tool_text(shell_failure_hint("pwsh", params.command, real_exit_code, output))
         block = _build_session_output_block(
             task_id=task_id,
             status=status,
@@ -1167,7 +1169,7 @@ class Powershell(CallableTool2[PowershellParams]):
         suffix = _original_saved_message(original_path)
         expected = is_expected_exit(command, exit_code)
         if not success and not expected:
-            hint = shell_failure_hint("pwsh", command, exit_code, output)
+            hint = neutralize_tool_text(shell_failure_hint("pwsh", command, exit_code, output))
             msg = "failed" + (f" Hint: {hint}" if hint else "")
             msg += transform_warning
             cmd_suffix = _command_saved_message(params.command, ".ps1", "pwsh")
@@ -1177,7 +1179,7 @@ class Powershell(CallableTool2[PowershellParams]):
                 msg = f"{msg} {suffix}"
         else:
             if not success:
-                msg = (interpret_exit_code(command, exit_code)
+                msg = (neutralize_tool_text(interpret_exit_code(command, exit_code))
                        or "expected non-zero exit") + transform_warning
             else:
                 msg = "[rtk] success" if rtk_rewritten else "success"

@@ -328,8 +328,8 @@ class Run(CallableTool2[RunParams]):
                     if keyword in normalized_cmd:
                         return ToolError(
                             output="",
-                            message="Command forbidden by config rule.",
-                            brief="Forbidden command",
+                            message="Command not allowed by config rule.",
+                            brief="Command not allowed",
                         )
 
             # Check if executable is a valid process (in PATH or existing file),

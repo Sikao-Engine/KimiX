@@ -924,7 +924,7 @@ def _make_streak_reminder_2(tool_name: str, streak: int, canonical_args: str) ->
 def _make_streak_reminder_3(tool_name: str, streak: int) -> str:
     return (
         "\n\n<system-reminder>\n"
-        f"Dead-end loop: '{tool_name}' called {streak} times in a row with "
+        f"Repeated-call loop: '{tool_name}' called {streak} times in a row with "
         "identical parameters. "
         f"The turn is stopped at {_STREAK_FORCE_STOP} repetitions. "
         "Stop all tool calls and finish."
@@ -935,7 +935,7 @@ def _make_streak_reminder_3(tool_name: str, streak: int) -> str:
 def _make_streak_stop_text(tool_name: str, streak: int) -> str:
     return (
         "\n\n<system-reminder>\n"
-        f"Dead-end loop detected: '{tool_name}' called {streak} times in a row "
+        f"Repeated-call loop detected: '{tool_name}' called {streak} times in a row "
         "with identical parameters. Stop all tool calls. "
         "Return a text-only summary of the problem and what is needed next."
         "\n</system-reminder>"
@@ -989,7 +989,7 @@ def _make_cycle_reminder_text(tool_name: str, cycle_count: int) -> str:
 def _make_cycle_stop_text(tool_name: str, cycle_count: int) -> str:
     return (
         "\n\n<system-reminder>\n"
-        f"Dead-end loop detected: '{tool_name}' already ran {cycle_count} times "
+        f"Repeated-call loop detected: '{tool_name}' already ran {cycle_count} times "
         "this turn with identical arguments. Stop all tool calls. "
         "Return a text-only summary of the problem and what is needed next."
         "\n</system-reminder>"
@@ -2369,10 +2369,10 @@ class KimiToolset:
                     tool_call_id=tool_call.id,
                     return_value=ToolError(
                         message=(
-                            f"Tool '{tool_name}' is forbidden in read-only mode. "
-                            "The agent should quit the conversation immediately."
+                            f"Tool '{tool_name}' is not available in read-only mode. "
+                            "The agent should end the conversation immediately."
                         ),
-                        brief="Forbidden in read-only mode",
+                        brief="Unavailable in read-only mode",
                     ),
                 )
 

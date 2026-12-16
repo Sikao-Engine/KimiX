@@ -253,8 +253,8 @@ class Params(BaseModel):
     )
     deduplicate_output: bool = Field(
         default=True,
-        alias="token_kill",  # backward compat
-        description="Deduplicate repeated output lines via rtk (token killer). "
+        validation_alias=AliasChoices("deduplicate_output", "token_kill"),  # backward compat
+        description="Deduplicate repeated output lines via rtk (token-saving filter). "
         "Set to False to see raw, unfiltered output.",
     )
     max_output_lines: int = Field(

@@ -66,7 +66,7 @@ class TestStudentRoleIdentity:
 
         prompt = _student_prompt(tmp_path)
         assert f"PID {os.getpid()}" in prompt
-        assert "never kill your own process" in prompt.lower()
+        assert "never stop your own process" in prompt.lower()
 
 
 class TestStudentImplementationInstructions:

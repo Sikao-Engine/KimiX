@@ -1070,7 +1070,7 @@ async def test_grep_filters_sensitive_files_always(grep_tool: Grep):
         assert "visible.txt" in result.output
         assert ".env" not in result.output
         assert "id_rsa" not in result.output
-        assert "sensitive" in result.message.lower()
+        assert "protected" in result.message.lower()
 
 
 async def test_grep_filters_sensitive_in_content_mode(grep_tool: Grep):
@@ -1083,7 +1083,7 @@ async def test_grep_filters_sensitive_in_content_mode(grep_tool: Grep):
         assert not result.is_error
         assert "visible.txt" in result.output
         assert ".env" not in result.output
-        assert "sensitive" in result.message.lower()
+        assert "protected" in result.message.lower()
 
 
 async def test_grep_filters_sensitive_context_lines(grep_tool: Grep):
@@ -1102,7 +1102,7 @@ async def test_grep_filters_sensitive_context_lines(grep_tool: Grep):
         # Neither match lines nor context lines from .env should appear
         assert ".env" not in result.output
         assert "hunter2" not in result.output
-        assert "sensitive" in result.message.lower()
+        assert "protected" in result.message.lower()
 
 
 async def test_grep_filters_sensitive_hyphenated_path(grep_tool: Grep):
@@ -1134,7 +1134,7 @@ async def test_grep_all_sensitive_preserves_warning(grep_tool: Grep):
         )
         assert not result.is_error
         assert "No matches found" in result.message
-        assert "sensitive" in result.message.lower()
+        assert "protected" in result.message.lower()
         assert ".env" in result.message
 
 
@@ -1452,7 +1452,7 @@ async def test_backup_grep_sensitive_file_filter(grep_tool: Grep, temp_work_dir:
     assert not result.is_error
     assert "ok.txt" in result.output
     assert ".env" not in result.output
-    assert "sensitive" in result.message.lower()
+    assert "protected" in result.message.lower()
 
 
 async def test_backup_grep_ignored_dirs(grep_tool: Grep, temp_work_dir: KaosPath):

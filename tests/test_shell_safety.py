@@ -359,7 +359,7 @@ class TestDetectSelfKill:
         desc = self.detect("kill -9 4100")
         assert desc is not None
         assert "4100" in desc
-        assert "kill" in desc
+        assert "process-signal" in desc
 
     def test_loop_variable_detection_mentions_pid_and_var(self) -> None:
         desc = self.detect("for pid in 4100 5000; do taskkill /PID $pid /F; done")

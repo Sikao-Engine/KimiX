@@ -66,7 +66,7 @@ async def test_navigation_policy_has_non_network_fixtures_and_hard_floors() -> N
     assert caught.value.code == "unsafe_url"
     with pytest.raises(BrowserPolicyError) as caught:
         await validate_navigation_url("https://example.com/?access_token=secret")
-    assert caught.value.code == "secret_in_url"
+    assert caught.value.code == "private_in_url"
 
 
 def test_redirected_page_url_redacts_sensitive_query() -> None:

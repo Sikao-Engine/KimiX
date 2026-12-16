@@ -29,7 +29,7 @@ Use `python` for long commands; on error retry, adjust, or decompose.
 Verify with tests/checks — never declare done from reading alone.
 ''',
     'sp_worker_optional': '{YOLO}\n{SUBAGENT}\n{TRIVIAL}\n',
-    'sp_worker_process': 'PID {PID}: NEVER kill your own process.\n',
+    'sp_worker_process': 'PID {PID}: NEVER stop your own process.\n',
     'sp_thinker_items': '''\
 Think in <thinking>...</thinking>; end with <quit/>. No text outside tags.
 Self-verify: catch errors and bad assumptions.

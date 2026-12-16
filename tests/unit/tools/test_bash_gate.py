@@ -481,7 +481,7 @@ async def test_probe07_dangerous_command_refused_with_specific_brief() -> None:
     with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask") as process_task:
         selfkill = await tool(BashParams(cmd=f"kill -9 {os.getpid()}"))
     assert isinstance(selfkill, ToolError), selfkill
-    assert selfkill.brief == "Blocked (self-kill guard)"
+    assert selfkill.brief == "Blocked (agent-process guard)"
     assert str(os.getpid()) in selfkill.message
     process_task.assert_not_called()
 
@@ -917,8 +917,8 @@ async def test_probe18_error_briefs_forbidden_pattern_and_task() -> None:
     with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask") as process_task:
         forbidden = await policy(BashParams(cmd="curl secret"))
     assert isinstance(forbidden, ToolError), forbidden
-    assert forbidden.brief == "Forbidden command"
-    assert "forbidden by config rule" in forbidden.message
+    assert forbidden.brief == "Command not allowed"
+    assert "not allowed by config rule" in forbidden.message
     process_task.assert_not_called()
 
     tool = _tool()

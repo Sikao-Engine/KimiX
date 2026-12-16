@@ -60,7 +60,7 @@ async def test_force_kill_terminates_process_task(kind: str, session: Session) -
     )
 
     assert not killed.is_error
-    assert "killed" in killed.brief
+    assert "stopped" in killed.brief
     assert not await stream.thread_is_alive()
     assert task_id not in get_all_tasks(session)
     record = get_finished_task(session, task_id)

@@ -279,13 +279,13 @@ class TestRunForbiddenCommands:
         params = RunParams(command="git commit -m msg")
         result = await run_tool(params)
         assert isinstance(result, ToolError)
-        assert result.brief == "Forbidden command"
+        assert result.brief == "Command not allowed"
 
     async def test_forbidden_command_with_path_in_path(self, run_tool: Run) -> None:
         params = RunParams(command="git commit -m msg")
         result = await run_tool(params)
         assert isinstance(result, ToolError)
-        assert result.brief == "Forbidden command"
+        assert result.brief == "Command not allowed"
 
     async def test_forbidden_command_rm_rf(self, run_tool: Run) -> None:
         params = RunParams(command="rm -rf /")
@@ -307,7 +307,7 @@ class TestRunForbiddenCommands:
         params = RunParams(command="git commitment something")
         result = await run_tool(params)
         assert isinstance(result, ToolError)
-        assert result.brief == "Forbidden command"
+        assert result.brief == "Command not allowed"
 
     async def test_empty_forbidden_commands(
         self, run_tool: Run, mock_process_task: MagicMock

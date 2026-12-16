@@ -94,12 +94,12 @@ class TaskOutputParams(BaseModel):
             + accepts_alias_text("job_id", "task_id", word=False)
         ),
     )
-    action: Literal["get", "list", "kill"] = Field(
+    action: Literal["get", "list", "stop"] = Field(
         default="get",
         description=(
             "'get': Return output from the job specified by `job_id` (default). "
             "'list': List all jobs (when job_id is empty). "
-            "'kill': Force-stop the job specified by `job_id` and return its final output."
+            "'stop': Stop the job specified by `job_id` and return its final output."
         ),
     )
     wait: bool = Field(
@@ -147,8 +147,8 @@ class TaskOutputParams(BaseModel):
         if isinstance(data, dict):
             if "timeout" not in data and data.get("timeout_ms") is not None:
                 data = {**data, "timeout": max(1, int(data["timeout_ms"]) // 1000)}
-            if data.get("kill"):
-                data = {**data, "action": "kill"}
+            if data.get("kill") or data.get("action") == "kill":
+                data = {**data, "action": "stop"}
         return data
 
 
@@ -193,10 +193,10 @@ class TaskOutput(CallableTool2):
                 return await self._list_tasks(tasks)
 
             # Action: kill a specific task
-            if params.action == "kill":
+            if params.action == "stop":
                 if not params.job_id:
                     return ToolError(
-                        message="task_id is required for action='kill'.",
+                        message="task_id is required for action='stop'.",
                         output="",
                         brief="Missing task_id",
                     )
@@ -301,7 +301,7 @@ class TaskOutput(CallableTool2):
         return ToolOk(
             output=processed if processed else "(no output)",
             message=_append_elapsed(message, spent_seconds),
-            brief=f"Task '{params.job_id}' killed{exit_note}",
+            brief=f"Task '{params.job_id}' stopped{exit_note}",
         )
 
     async def _process_completed_output(

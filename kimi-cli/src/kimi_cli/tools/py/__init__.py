@@ -134,7 +134,7 @@ class python(CallableTool2[Params]):  # noqa: N801
         "Scripts run with a resolved interpreter (project .venv, else backend). "
         "Install packages with '<python> -m pip install <pkg>' or 'uv pip install <pkg>' "
         "in the project dir — not bare 'pip install'. "
-        "The child env is scrubbed of secret-looking vars by default. "
+        "The child env is scrubbed of private-looking vars by default. "
         + _interactive_scope_text("mode='send'", sessions=False, close_hint=False)
     )
     params: type[Params] = Params
@@ -408,7 +408,7 @@ class python(CallableTool2[Params]):  # noqa: N801
                 return ToolError(
                     output="",
                     message=ast_err,
-                    brief="PTC sandbox violation",
+                    brief="PTC sandbox check failed",
                 )
 
         from kimi_cli.soul.toolset import current_tool_call

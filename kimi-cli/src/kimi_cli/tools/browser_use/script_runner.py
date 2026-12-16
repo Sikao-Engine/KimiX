@@ -96,23 +96,23 @@ def validate_browser_script_ast(source: str) -> ast.Module:
             )
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             raise BrowserScriptError(
-                "Imports are forbidden in browser_use run_script.", "script_sandbox_violation"
+                "Imports are not allowed in browser_use run_script.", "script_sandbox_violation"
             )
         if isinstance(node, ast.Attribute) and (
             node.attr.startswith("__") or node.attr.endswith("__")
         ):
             raise BrowserScriptError(
-                f"Access to dunder attribute `{node.attr}` is forbidden in run_script.",
+                f"Access to dunder attribute `{node.attr}` is not allowed in run_script.",
                 "script_sandbox_violation",
             )
         if isinstance(node, ast.Name) and node.id in _FORBIDDEN_NAMES:
             raise BrowserScriptError(
-                f"Use of `{node.id}` is forbidden in run_script.",
+                f"Use of `{node.id}` is not allowed in run_script.",
                 "script_sandbox_violation",
             )
         if isinstance(node, (ast.Global, ast.Nonlocal)):
             raise BrowserScriptError(
-                "global/nonlocal statements are forbidden in run_script.",
+                "global/nonlocal statements are not allowed in run_script.",
                 "script_sandbox_violation",
             )
     return tree

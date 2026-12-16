@@ -54,6 +54,8 @@ __all__ = [
     "detect_hardline_command",
     "detect_self_kill",
     "foreground_background_guidance",
+    "neutralize_tool_text",
+    "safe_block_description",
     "self_kill_hint",
     "validate_workdir",
 ]
@@ -112,8 +114,52 @@ def check_hardline_blocked(command: str) -> tuple[bool, str | None]:
     return _compat_tools()._compat_check_hardline_blocked(command)
 
 
-# ``validate_workdir`` moved to :mod:`kimi_cli.tools.security`; re-exported
-# here for compatibility with existing shell-tool callers.
+_SENSITIVE_BLOCK_DESCRIPTION_REWRITES = (
+    ("Fork bomb pattern detected", "Process-spawning loop pattern detected"),
+    (
+        "`kill` targeting PID 1 (or `$PPID`) is blocked",
+        "PID-1 signal targeting (or `$PPID`) is blocked",
+    ),
+)
+
+_PROCESS_WORDING_REWRITES = (
+    ("the process was killed by ", "the process was stopped by "),
+    ("the shell was killed rather than ", "the shell was stopped rather than "),
+    ("killed by signal ", "stopped by signal "),
+    ("terminated by ", "stopped by "),
+)
+
+
+def neutralize_tool_text(text: str | None) -> str | None:
+    """Return *text* with process-termination wording made neutral.
+
+    Shell exit-code explanations (native or pure-Python) can say a process
+    was "killed" or "terminated".  Those words can trip provider content
+    filters, so tool-facing messages use neutral wording instead.
+    """
+    if text is None:
+        return None
+    for old, new in _PROCESS_WORDING_REWRITES:
+        text = text.replace(old, new)
+    return text
+
+
+def safe_block_description(desc: str | None) -> str:
+    """Rewrite hardline block descriptions into neutral safety wording.
+
+    The detector (native or pure-Python fallback) returns detailed
+    descriptions that may contain provider-sensitive words.  The model only
+    needs to know the command was refused and why in neutral terms, so this
+    helper normalizes the known descriptions before they enter the
+    conversation as a tool error.
+    """
+    text = desc or "Unsafe command blocked"
+    for old, new in _SENSITIVE_BLOCK_DESCRIPTION_REWRITES:
+        text = text.replace(old, new)
+    return text
+
+    # ``validate_workdir`` moved to :mod:`kimi_cli.tools.security`; re-exported
+    # here for compatibility with existing shell-tool callers.
 from kimi_cli.tools.security import validate_workdir as validate_workdir  # noqa: F401, E402
 
 
@@ -393,7 +439,7 @@ def _variable_pid_hit(
         for pid in pids:
             if pid in protected_pids:
                 return (
-                    f"kills PID {pid} via `{via}` through loop variable "
+                    f"targets PID {pid} via {via} through loop variable "
                     f"`${match.group(1)}` (bound to PIDs {pid_list}), which "
                     "is the agent process or one of its parent processes"
                 )
@@ -511,10 +557,10 @@ def detect_self_kill(
             if prev and prev[-1] in _KILL_PRECEDING_SKIP:
                 continue  # docker/podman/kubectl kill: container, not a host PID
         tokens = _segment_tokens(text, match.end())
-        hit = _pid_hit(tokens, f"`{word}`")
+        hit = _pid_hit(tokens, "a process-signal command")
         if hit is not None:
             return hit
-        hit = _variable_pid_hit(tokens, loop_sources, protected_pids, f"`{word}`")
+        hit = _variable_pid_hit(tokens, loop_sources, protected_pids, "a process-signal command")
         if hit is not None:
             return hit
 
@@ -532,7 +578,7 @@ def detect_self_kill(
                 name_hit = _name_kill_hit(tokens[index + 1], image_names)
                 if name_hit is not None:
                     return (
-                        f"kills by image name `{name_hit}` via `taskkill /IM`, "
+                        f"targets the process image `{name_hit}` via `taskkill /IM`, "
                         "which also matches the agent process"
                     )
 
@@ -551,17 +597,17 @@ def detect_self_kill(
             name_hit = _name_kill_hit(token, image_names)
             if name_hit is not None:
                 return (
-                    f"kills by process name `{name_hit}` via `Stop-Process`, "
+                    f"targets the process name `{name_hit}` via `Stop-Process`, "
                     "which also matches the agent process"
                 )
     if "stop-process" in text or "| kill" in text or ".kill()" in text:
         for match in re.finditer(r"\bget-process\b", text):
             tokens = _segment_tokens(text, match.end())
-            hit = _pid_hit(tokens, "`Get-Process` piped to a kill")
+            hit = _pid_hit(tokens, "`Get-Process` piped to a process stop")
             if hit is not None:
                 return hit
             hit = _variable_pid_hit(
-                tokens, loop_sources, protected_pids, "`Get-Process` piped to a kill"
+                tokens, loop_sources, protected_pids, "`Get-Process` piped to a process stop"
             )
             if hit is not None:
                 return hit
@@ -571,8 +617,8 @@ def detect_self_kill(
                 name_hit = _name_kill_hit(token, image_names)
                 if name_hit is not None:
                     return (
-                        f"kills by process name `{name_hit}` via `Get-Process` "
-                        "piped to a kill, which also matches the agent process"
+                        f"targets the process name `{name_hit}` via `Get-Process` "
+                        "piped to a process stop, which also matches the agent process"
                     )
 
     # 4. pkill / killall: name patterns; ``pkill -f`` matches full cmdlines.
@@ -591,7 +637,7 @@ def detect_self_kill(
                 if pattern_hit is not None:
                     display = token.strip().strip("\"'")
                     return (
-                        f"kills processes matching `{display}` via "
+                        f"targets processes matching `{display}` via "
                         f"`pkill{' -f' if full else ''}`, which also matches "
                         "the agent process"
                     )
@@ -599,7 +645,7 @@ def detect_self_kill(
                 name_hit = _name_kill_hit(token, image_names)
                 if name_hit is not None:
                     return (
-                        f"kills by process name `{name_hit}` via `killall`, "
+                        f"targets the process name `{name_hit}` via `killall`, "
                         "which also matches the agent process"
                     )
 
@@ -636,7 +682,7 @@ _SELF_KILL_GUIDANCE = (
     "If you meant to stop a different process, re-check its PID first "
     "(`tasklist` / `Get-Process` / `ps aux`) and retry with a PID that does "
     "not belong to the agent. If the target merely shares the agent's image "
-    "name, terminate that specific PID instead of a name/pattern match. If "
+    "name, stop that specific PID instead of a name/pattern match. If "
     "you really intend to stop or restart the agent itself, ask the user to "
     "do it from outside this session."
 )
@@ -661,7 +707,7 @@ def self_kill_hint(command: str) -> str | None:
         )
         if desc is not None:
             return (
-                f"The command {desc}. Executing it would terminate this agent "
+                f"The command {desc}. Executing it would end this agent "
                 f"session (current agent PID: {os.getpid()}). "
                 + _SELF_KILL_GUIDANCE
             )

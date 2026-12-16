@@ -84,13 +84,13 @@ def test_not_sensitive_normal_files(path: str):
 
 def test_sensitive_file_warning_single():
     warning = sensitive_file_warning([".env"])
-    assert "1 sensitive file(s)" in warning
+    assert "1 protected file(s)" in warning
     assert ".env" in warning
-    assert "protect secrets" in warning
+    assert "keep stored account data private" in warning
 
 
 def test_sensitive_file_warning_multiple():
     warning = sensitive_file_warning([".env", ".env.local", "id_rsa"])
-    assert "3 sensitive file(s)" in warning
+    assert "3 protected file(s)" in warning
     assert ".env" in warning
     assert "id_rsa" in warning

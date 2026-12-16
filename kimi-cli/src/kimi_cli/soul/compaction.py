@@ -123,7 +123,7 @@ _MODE_GUIDANCE: dict[CompactMode, str] = {
     ),
     CompactMode.AGGRESSIVE: (
         "**Compaction Style Guidance:** Be aggressive. Prioritize brevity, drop "
-        "intermediate attempts, exploratory dead-ends, and low-priority details. "
+        "intermediate attempts, exploratory paths that led nowhere, and low-priority details. "
         "Keep only the essential facts, decisions, and current state."
     ),
     CompactMode.RETENTIVE: (

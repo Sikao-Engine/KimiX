@@ -91,7 +91,7 @@ def test_cdp_endpoint_rejects_bad_schemes_and_embedded_credentials() -> None:
 
     with pytest.raises(BrowserPolicyError) as caught:
         validate_cdp_url("http://user:secret@127.0.0.1:9222")
-    assert caught.value.code == "secret_in_url"
+    assert caught.value.code == "private_in_url"
 
 
 # ---------------------------------------------------------------------------

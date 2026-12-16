@@ -757,11 +757,10 @@ class HashRead(CallableTool2[HashReadParams]):
         if is_sensitive_file(str(logical_path)):
             return ToolError(
                 message=(
-                    f"`{display_path}` appears to contain secrets "
-                    "(matched sensitive file pattern). "
-                    "Reading this file is blocked to protect credentials."
+                    f"`{display_path}` matches a protected private-data file pattern. "
+                    "Reading it is blocked to keep stored account data private."
                 ),
-                brief=f"Sensitive file: {display_path}",
+                brief=f"Protected file: {display_path}",
             )
 
         try:

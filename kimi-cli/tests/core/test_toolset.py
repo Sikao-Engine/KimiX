@@ -699,10 +699,10 @@ async def test_adjacent_streak_reminds_at_5_10_15_and_stops_at_20():
     assert "repeated_times: 10" in outputs[10]
     assert '- arguments: {"value":"x"}' in outputs[10]
     # the third is the last warning before the stop
-    assert "Dead-end loop" in outputs[15]
+    assert "Repeated-call loop" in outputs[15]
     assert "The turn is stopped at 20 repetitions" in outputs[15]
     # the stopping call carries the stop text
-    assert "Dead-end loop detected" in outputs[20]
+    assert "Repeated-call loop detected" in outputs[20]
     # between the thresholds the ladder is silent
     for step in (6, 7, 11, 16, 19):
         assert "system-reminder" not in outputs[step]
@@ -765,7 +765,7 @@ async def test_per_key_cycle_reminds_at_3_and_stops_at_6():
     assert "'ToolB' has already run 3 times this turn" in outputs[6]
     for step in range(7, 11):
         assert "system-reminder" not in outputs[step]
-    assert "Dead-end loop detected" in outputs[11]
+    assert "Repeated-call loop detected" in outputs[11]
     assert ts.force_stop_reason == "cycle-repeat"
     assert ts.force_stop_key == _canonical_key("ToolA", "x")
 

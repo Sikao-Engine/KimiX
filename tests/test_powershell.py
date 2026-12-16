@@ -652,7 +652,7 @@ class TestPowershellSafetyWiring:
                 PowershellParams(cmd=f"Stop-Process -Id {os.getpid()}")
             )
         assert isinstance(result, ToolError)
-        assert result.brief == "Blocked (self-kill guard)"
+        assert result.brief == "Blocked (agent-process guard)"
         assert str(os.getpid()) in result.message
         mock_pt.assert_not_called()
 
@@ -665,7 +665,7 @@ class TestPowershellSafetyWiring:
                 PowershellParams(cmd=f"Stop-Process -Name {stem}")
             )
         assert isinstance(result, ToolError)
-        assert result.brief == "Blocked (self-kill guard)"
+        assert result.brief == "Blocked (agent-process guard)"
         mock_pt.assert_not_called()
 
     async def test_self_kill_guard_blocks_foreach_loop_pid_target(
@@ -676,7 +676,7 @@ class TestPowershellSafetyWiring:
         with patch("kimi_cli.tools.file.bash.pwsh_tool.ProcessTask") as mock_pt:
             result = await pwsh_instance(PowershellParams(cmd=cmd))
         assert isinstance(result, ToolError)
-        assert result.brief == "Blocked (self-kill guard)"
+        assert result.brief == "Blocked (agent-process guard)"
         assert str(os.getpid()) in result.message
         mock_pt.assert_not_called()
 

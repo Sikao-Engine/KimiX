@@ -50,6 +50,8 @@ from kimi_cli.tools.file.bash.output_enhance import (
 from kimi_cli.tools.file.bash.safety import (
     check_hardline_blocked,
     foreground_background_guidance,
+    neutralize_tool_text,
+    safe_block_description,
     self_kill_hint,
 )
 from kimi_cli.tools.prompt_common import (
@@ -784,8 +786,8 @@ class Bash(CallableTool2[BashParams]):
         # Proactive self-kill hint: make the agent's own PID visible up front
         # so the model avoids targeting it; the guard below blocks attempts.
         self.description += (
-            f" Safety: runs in the agent process (PID {os.getpid()}); never kill that PID, "
-            "its parents, or this process's image — the self-kill guard blocks it."
+            f" Safety: runs in the agent process (PID {os.getpid()}); never stop that PID, "
+            "its parents, or this process's image — the agent-process guard blocks it."
         )
 
     def _hardline_blocked(self, command: str) -> ToolError | None:
@@ -803,7 +805,7 @@ class Bash(CallableTool2[BashParams]):
             return None
         return ToolError(
             output="",
-            message=f"Blocked (hardline): {desc}.",
+            message=f"Blocked (hardline): {safe_block_description(desc)}.",
             brief="Blocked (hardline)",
         )
 
@@ -829,8 +831,8 @@ class Bash(CallableTool2[BashParams]):
             return None
         return ToolError(
             output="",
-            message=f"Blocked (self-kill guard): {hint}",
-            brief="Blocked (self-kill guard)",
+            message=f"Blocked (agent-process guard): {hint}",
+            brief="Blocked (agent-process guard)",
         )
 
     @staticmethod
@@ -1131,8 +1133,8 @@ class Bash(CallableTool2[BashParams]):
 
         # Exit-code semantics + failure hints run on the raw output (the
         # redacted text is what gets displayed/exported below).
-        meaning = interpret_exit_code(params.cmd, real_exit_code)
-        hint = shell_failure_hint("bash", params.cmd, real_exit_code, output)
+        meaning = neutralize_tool_text(interpret_exit_code(params.cmd, real_exit_code))
+        hint = neutralize_tool_text(shell_failure_hint("bash", params.cmd, real_exit_code, output))
         expected = is_expected_exit(params.cmd, real_exit_code)
 
         # Unify success/error path: always pass the real exit code.
@@ -1197,8 +1199,8 @@ class Bash(CallableTool2[BashParams]):
                 shown = command if display_command is None else display_command
                 return ToolError(
                     output="",
-                    message=f"`{shown}` is forbidden by config rule.",
-                    brief="Forbidden command",
+                    message=f"`{shown}` is not allowed by config rule.",
+                    brief="Command not allowed",
                 )
         return None
 
@@ -1404,7 +1406,7 @@ class Bash(CallableTool2[BashParams]):
                 output="",
                 message=(
                     "Incomplete interactive Bash input is disabled while "
-                    "forbidden-command rules are configured."
+                    "command-filter rules are configured."
                 ),
                 brief="Unsafe command fragment",
             )
@@ -1529,14 +1531,14 @@ class Bash(CallableTool2[BashParams]):
             if real_exit_code is None and stream is not None:
                 real_exit_code = 0 if await stream.success() else None
         if exit_code_meaning is None and real_exit_code is not None:
-            exit_code_meaning = interpret_exit_code(params.cmd, real_exit_code)
+            exit_code_meaning = neutralize_tool_text(interpret_exit_code(params.cmd, real_exit_code))
         failed = False
         if status == "completed" and stream is not None:
             failed = not await stream.success() and not is_expected_exit(
                 params.cmd, real_exit_code
             )
             if failed and failure_hint is None:
-                failure_hint = shell_failure_hint("bash", params.cmd, real_exit_code, output)
+                failure_hint = neutralize_tool_text(shell_failure_hint("bash", params.cmd, real_exit_code, output))
         block = _build_session_output_block(
             task_id=task_id,
             status=status,
@@ -1601,7 +1603,7 @@ class Bash(CallableTool2[BashParams]):
         suffix = _original_saved_message(original_path)
         expected = is_expected_exit(params.cmd, exit_code)
         if not success and not expected:
-            hint = shell_failure_hint("bash", params.cmd, exit_code, output)
+            hint = neutralize_tool_text(shell_failure_hint("bash", params.cmd, exit_code, output))
             msg = "failed" + (f" Hint: {hint}" if hint else "")
             cmd_suffix = _command_saved_message(params.cmd, ".sh", "bash")
             if cmd_suffix:
@@ -1610,7 +1612,7 @@ class Bash(CallableTool2[BashParams]):
                 msg = f"{msg} {suffix}"
         else:
             if not success:
-                msg = interpret_exit_code(params.cmd, exit_code) or "expected non-zero exit"
+                msg = neutralize_tool_text(interpret_exit_code(params.cmd, exit_code)) or "expected non-zero exit"
             else:
                 msg = "[rtk] success" if rtk_rewritten else "success"
             if suffix:

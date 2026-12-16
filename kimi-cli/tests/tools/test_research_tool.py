@@ -403,7 +403,7 @@ async def test_background_kill_cancels_child_and_cleans_up(tmp_path, monkeypatch
     reader = TaskOutput(tool._session)
     killed = await reader(TaskOutputParams(job_id=task_id, action="kill"))
     assert not killed.is_error
-    assert "killed" in killed.brief
+    assert "stopped" in killed.brief
 
     # The cancelled child was closed and its bookkeeping dropped: no leak.
     assert len(closed) == 1
@@ -442,7 +442,7 @@ async def test_background_kill_forces_hanging_cleanup_to_exit(tmp_path, monkeypa
     )
 
     assert not killed.is_error
-    assert "killed" in killed.brief
+    assert "stopped" in killed.brief
     assert not await stream.thread_is_alive()
     assert task_id not in get_all_tasks(tool._session)
     assert len(closed) == 1

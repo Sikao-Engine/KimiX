@@ -429,7 +429,7 @@ class Params(BaseModel):
             "Glob pattern to match file paths against (e.g. `**/*.ts`). A "
             "pattern with no \"/\" matches the basename at any depth (`*` and "
             "`*.ts` search the whole tree); include a separator to anchor depth. "
-            "All-wildcard recursive patterns (``**``, ``**/*``) are forbidden."
+            "All-wildcard recursive patterns (``**``, ``**/*``) are not accepted."
         )
     )
     path: str | None = Field(

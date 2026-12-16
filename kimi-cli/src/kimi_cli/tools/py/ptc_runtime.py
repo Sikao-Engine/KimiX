@@ -139,22 +139,22 @@ def check_ptc_sandbox_ast(source: str) -> str | None:
             for alias in node.names:
                 root = alias.name.split(".", 1)[0]
                 if root in _FORBIDDEN_STRICT_IMPORTS:
-                    return f"Strict PTC sandbox forbids importing `{alias.name}`."
+                    return f"Strict PTC sandbox does not allow importing `{alias.name}`."
         elif isinstance(node, ast.ImportFrom):
             mod = (node.module or "").split(".", 1)[0]
             if mod in _FORBIDDEN_STRICT_IMPORTS:
-                return f"Strict PTC sandbox forbids importing from `{node.module}`."
+                return f"Strict PTC sandbox does not allow importing from `{node.module}`."
         elif isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name) and func.id in ("__import__", "eval", "exec"):
-                return f"Strict PTC sandbox forbids calling `{func.id}`."
+                return f"Strict PTC sandbox does not allow calling `{func.id}`."
             if (
                 isinstance(func, ast.Attribute)
                 and isinstance(func.value, ast.Name)
                 and func.value.id == "os"
                 and func.attr in _FORBIDDEN_STRICT_OS_CALLS
             ):
-                return f"Strict PTC sandbox forbids `os.{func.attr}`."
+                return f"Strict PTC sandbox does not allow `os.{func.attr}`."
     return None
 
 

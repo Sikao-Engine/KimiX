@@ -7005,7 +7005,7 @@ class TestShellSafetyWiring:
         with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask") as mock_pt:
             result = await bash_instance(BashParams(cmd=f"kill -9 {os.getpid()}"))
         assert isinstance(result, ToolError)
-        assert result.brief == "Blocked (self-kill guard)"
+        assert result.brief == "Blocked (agent-process guard)"
         assert str(os.getpid()) in result.message
         mock_pt.assert_not_called()
 
@@ -7016,7 +7016,7 @@ class TestShellSafetyWiring:
         with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask") as mock_pt:
             result = await bash_instance(BashParams(cmd=f"taskkill /F /IM {image}"))
         assert isinstance(result, ToolError)
-        assert result.brief == "Blocked (self-kill guard)"
+        assert result.brief == "Blocked (agent-process guard)"
         mock_pt.assert_not_called()
 
     async def test_self_kill_guard_blocks_loop_pid_target(
@@ -7028,7 +7028,7 @@ class TestShellSafetyWiring:
         with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask") as mock_pt:
             result = await bash_instance(BashParams(cmd=cmd))
         assert isinstance(result, ToolError)
-        assert result.brief == "Blocked (self-kill guard)"
+        assert result.brief == "Blocked (agent-process guard)"
         assert str(os.getpid()) in result.message
         mock_pt.assert_not_called()
 

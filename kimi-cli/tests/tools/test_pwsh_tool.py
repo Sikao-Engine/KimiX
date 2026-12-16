@@ -480,7 +480,7 @@ def test_self_kill_blocked(session: Session, monkeypatch: pytest.MonkeyPatch) ->
     tool = _make_tool(session)
     blocked = tool._self_kill_blocked(f"Stop-Process -Id {__import__('os').getpid()} -Force")
     assert isinstance(blocked, ToolError)
-    assert "self-kill" in blocked.message.lower()
+    assert "agent-process" in blocked.message.lower()
 
 
 def test_self_kill_disabled_by_config(session: Session) -> None:
@@ -496,7 +496,7 @@ async def test_forbidden_command_blocked(session: Session) -> None:
     params = PowershellParams(command="Invoke-WebRequest http://example.com")
     result = await tool(params)
     assert isinstance(result, ToolError)
-    assert "forbidden" in result.message.lower()
+    assert "not allowed" in result.message.lower()
 
 
 # ── Pattern compilation ───────────────────────────────────────────────────────
@@ -584,7 +584,7 @@ async def test_background_forbidden_command_blocked(session: Session) -> None:
     )
 
     assert isinstance(result, ToolError)
-    assert "forbidden" in result.message.lower()
+    assert "not allowed" in result.message.lower()
 
 
 @pytest.mark.asyncio

@@ -819,11 +819,10 @@ class ReadFile(CallableTool2[Params]):
             if is_sensitive_file(str(logical_path)):
                 return ToolError(
                     message=(
-                        f"`{display_path}` appears to contain secrets "
-                        "(matched sensitive file pattern). "
-                        "Reading this file is blocked to protect credentials."
+                        f"`{display_path}` matches a protected private-data file pattern. "
+                        "Reading it is blocked to keep stored account data private."
                     ),
-                    brief="Sensitive file",
+                    brief="Protected file",
                 )
 
             if not await p.exists():

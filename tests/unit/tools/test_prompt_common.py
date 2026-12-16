@@ -177,8 +177,8 @@ def test_descriptions_unchanged() -> None:
     # Proactive self-kill hint appended by the shell tools at init time; the
     # PID is the live process PID, so the snapshot interpolates it.
     self_kill_hint_text = (
-        f" Safety: runs in the agent process (PID {os.getpid()}); never kill that PID, "
-        "its parents, or this process's image — the self-kill guard blocks it."
+        f" Safety: runs in the agent process (PID {os.getpid()}); never stop that PID, "
+        "its parents, or this process's image — the agent-process guard blocks it."
     )
 
     assert tools["bash"].description == (
@@ -208,7 +208,7 @@ def test_descriptions_unchanged() -> None:
         "Scripts run with a resolved interpreter (project .venv, else backend). "
         "Install packages with '<python> -m pip install <pkg>' or 'uv pip install <pkg>' "
         "in the project dir — not bare 'pip install'. "
-        "The child env is scrubbed of secret-looking vars by default. "
+        "The child env is scrubbed of private-looking vars by default. "
         "For long runs: mode='send', then task_id=<id> to continue; "
         "wait_for_pattern to block; job_output to monitor."
     )
@@ -389,8 +389,8 @@ def test_other_tools_dead_params_removed_from_schema() -> None:
     assert "resolved_mode" in EditParams.model_fields
 
     # The two deprecated duplicates still normalise to their canonical field.
-    assert TaskOutputParams(kill=True).action == "kill"
-    assert TaskOutputParams(kill=True, action="get").action == "kill"
+    assert TaskOutputParams(kill=True).action == "stop"
+    assert TaskOutputParams(kill=True, action="get").action == "stop"
     assert GlobParams(pattern="*.log", include_ignored=True).respect_gitignore is False
     assert GlobParams(pattern="*.log").respect_gitignore is True
 

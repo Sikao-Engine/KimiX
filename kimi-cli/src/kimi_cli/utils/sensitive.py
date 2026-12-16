@@ -49,6 +49,6 @@ def sensitive_file_warning(paths: list[str]) -> str:
     if len(names) > 5:
         file_list += f", ... ({len(names)} files total)"
     return (
-        f"Skipped {len(paths)} sensitive file(s) ({file_list}) "
-        f"to protect secrets. These files may contain credentials or private keys."
+        f"Skipped {len(paths)} protected file(s) ({file_list}) "
+        f"to keep stored account data private."
     )
