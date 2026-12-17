@@ -109,14 +109,15 @@ class TestCountMessageTokens:
         msg = Message(role="user", content=[TextPart(text="a" * 400)])
         assert count_message_tokens([msg]) == 100
 
-    def test_ignores_non_text_parts(self):
+    def test_counts_think_parts(self):
+        """Providers return reasoning to the model, so it occupies the context."""
         from kimi_cli.wire.types import ThinkPart
 
         msg = Message(
             role="user",
             content=[TextPart(text="a" * 40), ThinkPart(think="b" * 400)],
         )
-        assert count_message_tokens([msg]) == 10
+        assert count_message_tokens([msg]) == 10 + 100
 
     def test_multiple_messages(self):
         msgs = [

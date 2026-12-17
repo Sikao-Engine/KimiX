@@ -75,15 +75,24 @@ def count_tokens(text: str, model: str | None = None) -> int:
 def count_message_tokens(messages: Sequence[Message], model: str | None = None) -> int:
     """Estimate tokens for a sequence of messages.
 
-    Sums tokens from all :class:`TextPart` content in each message.
+    Sums tokens from every content part that the provider receives back in the
+    next request: visible :class:`TextPart` text and reasoning
+    :class:`ThinkPart` text.  The OpenAI (Chat Completions and Responses),
+    Anthropic and Kimi providers echo the assistant's thinking content back to
+    the model (``reasoning_content`` / signed thinking blocks / reasoning
+    items), so those tokens occupy the context window just like visible text.
+    Counting text only made the pending estimate, the post-compaction recount
+    and the pruning/compaction budgets under-report thinking-heavy histories.
     """
-    from kimi_cli.wire.types import TextPart
+    from kimi_cli.wire.types import TextPart, ThinkPart
 
     total = 0
     for msg in messages:
         for part in msg.content:
             if isinstance(part, TextPart):
                 total += count_tokens(part.text, model=model)
+            elif isinstance(part, ThinkPart):
+                total += count_tokens(part.think, model=model)
     return total
 
 

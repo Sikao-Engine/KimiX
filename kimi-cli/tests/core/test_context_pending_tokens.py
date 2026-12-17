@@ -15,7 +15,7 @@ from kosong.message import Message, Role
 
 from kimi_cli.soul.compaction import estimate_text_tokens, should_auto_compact
 from kimi_cli.soul.context import Context
-from kimi_cli.wire.types import TextPart
+from kimi_cli.wire.types import TextPart, ThinkPart
 
 
 def _msg(role: Role, text: str) -> Message:
@@ -62,6 +62,23 @@ async def test_multiple_appends_accumulate(tmp_path: Path) -> None:
 
     expected = estimate_text_tokens([msg1]) + estimate_text_tokens([msg2])
     assert ctx.token_count_with_pending == expected
+
+
+@pytest.mark.asyncio
+async def test_pending_estimate_counts_think_parts(tmp_path: Path) -> None:
+    """Thinking content is returned to the provider, so it grows the context."""
+    ctx = Context(file_backend=tmp_path / "ctx.jsonl")
+    (tmp_path / "ctx.jsonl").touch()
+
+    msg = Message(
+        role="assistant",
+        content=[ThinkPart(think="b" * 400), TextPart(text="a" * 40)],
+    )
+    await ctx.append_message(msg)
+
+    assert ctx.token_count == 0
+    assert ctx.token_count_with_pending == estimate_text_tokens([msg])
+    assert ctx.token_count_with_pending == 100 + 10
 
 
 @pytest.mark.asyncio

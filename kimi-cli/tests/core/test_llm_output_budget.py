@@ -22,7 +22,7 @@ from kimi_cli.utils.tokens import (
     count_tool_tokens,
     estimate_request_overhead,
 )
-from kimi_cli.wire.types import TextPart
+from kimi_cli.wire.types import TextPart, ThinkPart
 from kosong.message import Message
 from kosong.tooling import Tool
 
@@ -183,3 +183,23 @@ class TestPostCompactionEstimate:
         assert soul._estimate_context_tokens(None) == count_message_tokens(
             history, model=soul.model_name
         )
+
+    def test_reasoning_parts_are_counted(self):
+        """Preserved thinking is echoed back by openai/anthropic/kimi providers."""
+        history = [
+            Message(
+                role="assistant",
+                content=[ThinkPart(think="thinking " * 100), TextPart(text="answer")],
+            )
+        ]
+        soul = self._soul([], history)
+        think_only = [Message(role="assistant", content=[ThinkPart(think="thinking " * 100)])]
+        text_only = [Message(role="assistant", content=[TextPart(text="answer")])]
+
+        estimated = soul._estimate_context_tokens(None)
+        assert estimated == count_message_tokens(history, model=soul.model_name)
+        assert estimated == (
+            count_message_tokens(think_only, model=soul.model_name)
+            + count_message_tokens(text_only, model=soul.model_name)
+        )
+        assert estimated > count_message_tokens(text_only, model=soul.model_name)

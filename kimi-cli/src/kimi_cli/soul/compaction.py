@@ -235,10 +235,11 @@ class CompactionResult(NamedTuple):
 
         When LLM usage is available, ``usage.output`` gives the exact token count
         of the generated summary (the first message).  Preserved messages (all
-        subsequent messages) are estimated from their text length.
+        subsequent messages) are estimated from their text and reasoning
+        content (both are sent back to the provider).
 
         When usage is not available (no compaction LLM call was made), all
-        messages are estimated from text length.
+        messages are estimated from their text and reasoning content.
 
         The estimate is intentionally conservative — it will be replaced by the
         real value on the next LLM call.
@@ -260,7 +261,7 @@ class CompactionResult(NamedTuple):
 
 
 def estimate_text_tokens(messages: Sequence[Message], model: str | None = None) -> int:
-    """Estimate tokens from message text content.
+    """Estimate tokens from message content (visible text and reasoning).
 
     Backwards-compatible wrapper around :func:`count_message_tokens`.
     """

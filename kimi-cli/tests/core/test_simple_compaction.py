@@ -123,20 +123,36 @@ def test_estimated_token_count_without_usage_estimates_all_from_text():
     assert result.estimated_token_count == 300 // 4
 
 
-def test_estimated_token_count_ignores_non_text_parts():
-    """Non-text parts (think, etc.) should not inflate the estimate."""
+def test_estimated_token_count_includes_think_parts():
+    """ThinkPart content is returned to the provider, so it counts as context."""
     messages = [
         Message(
             role="user",
             content=[
                 TextPart(text="a" * 40),
-                ThinkPart(think="internal reasoning " * 100),
+                ThinkPart(think="b" * 400),
             ],
         ),
     ]
     result = CompactionResult(messages=messages, usage=None)
 
-    assert result.estimated_token_count == 40 // 4
+    assert result.estimated_token_count == 10 + 100
+    assert result.estimated_token_count == count_message_tokens(messages)
+
+
+def test_estimated_token_count_with_usage_counts_preserved_think_parts():
+    """Preserved messages keep their reasoning tokens in the post-compaction count."""
+    summary_msg = Message(role="user", content=[TextPart(text="compacted summary")])
+    preserved_msg = Message(
+        role="assistant",
+        content=[ThinkPart(think="b" * 400), TextPart(text="a" * 80)],
+    )
+    usage = TokenUsage(input_other=1000, output=150, input_cache_read=0)
+
+    result = CompactionResult(messages=[summary_msg, preserved_msg], usage=usage)
+
+    assert result.estimated_token_count == 150 + count_message_tokens([preserved_msg])
+    assert result.estimated_token_count == 150 + 100 + 20
 
 
 def test_estimated_token_count_empty_messages():
