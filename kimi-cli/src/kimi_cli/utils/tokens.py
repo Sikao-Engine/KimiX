@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import orjson
@@ -25,6 +26,8 @@ def _compat_text():
     return _COMPAT_TEXT
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+
     from kosong.message import Message
     from kosong.tooling import Tool
 
@@ -72,27 +75,108 @@ def count_tokens(text: str, model: str | None = None) -> int:
     return _estimate_chars_tokens(text)
 
 
-def count_message_tokens(messages: Sequence[Message], model: str | None = None) -> int:
-    """Estimate tokens for a sequence of messages.
+@dataclass(frozen=True, slots=True)
+class MessageTokenSegments:
+    """Model-visible text segments of one message, grouped by origin.
 
-    Sums tokens from every content part that the provider receives back in the
-    next request: visible :class:`TextPart` text and reasoning
-    :class:`ThinkPart` text.  The OpenAI (Chat Completions and Responses),
-    Anthropic and Kimi providers echo the assistant's thinking content back to
-    the model (``reasoning_content`` / signed thinking blocks / reasoning
-    items), so those tokens occupy the context window just like visible text.
-    Counting text only made the pending estimate, the post-compaction recount
-    and the pruning/compaction budgets under-report thinking-heavy histories.
+    Single abstraction over Kosong's ``Message`` / ``ContentPart`` / ``ToolCall``
+    layout for token accounting. :func:`extract_message_token_segments` fills
+    these buckets once so individual estimators only select a scope instead of
+    re-walking message fields with their own ``isinstance`` chains:
+
+    - ``visible``: ``TextPart`` text (user/assistant output and tool results).
+    - ``reasoning``: ``ThinkPart`` plaintext reasoning echoed to providers.
+    - ``tool_input``: assistant ``ToolCall`` function names and JSON arguments.
+    - ``metadata``: wire correlation fields (``Message.name``,
+      ``Message.tool_call_id`` and ``ToolCall.id``).
+
+    Opaque cryptographic blobs (``ThinkPart.encrypted`` signatures / encrypted
+    reasoning and ``ToolCall.extras`` thought signatures) are not plaintext
+    model tokens. Media parts (``ImageURLPart`` / ``AudioURLPart`` /
+    ``VideoURLPart``) consume provider-specific vision/audio tokens rather than
+    text tokens. Both are intentionally omitted from these text segments.
+    """
+
+    visible: tuple[str, ...] = ()
+    reasoning: tuple[str, ...] = ()
+    tool_input: tuple[str, ...] = ()
+    metadata: tuple[str, ...] = ()
+
+    def generated(self) -> Iterator[str]:
+        """Yield segments the model generated (completion tokens)."""
+        yield from self.reasoning
+        yield from self.visible
+        yield from self.tool_input
+
+    def echoed(self) -> Iterator[str]:
+        """Yield every segment sent back to the provider in a later request."""
+        yield from self.metadata
+        yield from self.generated()
+
+
+def extract_message_token_segments(message: Message) -> MessageTokenSegments:
+    """Project *message* into its canonical :class:`MessageTokenSegments`.
+
+    This is the only place that needs to know how Kosong stores text,
+    reasoning, tool calls and correlation ids on a message; empty segments and
+    non-text parts are skipped.
     """
     from kimi_cli.wire.types import TextPart, ThinkPart
 
+    visible: list[str] = []
+    reasoning: list[str] = []
+    for part in message.content:
+        if isinstance(part, TextPart):
+            if part.text:
+                visible.append(part.text)
+        elif isinstance(part, ThinkPart):
+            if part.think:
+                reasoning.append(part.think)
+
+    tool_input: list[str] = []
+    metadata: list[str] = []
+    if message.name:
+        metadata.append(message.name)
+    if message.tool_call_id:
+        metadata.append(message.tool_call_id)
+    for call in message.tool_calls or ():
+        if call.id:
+            metadata.append(call.id)
+        if call.function.name:
+            tool_input.append(call.function.name)
+        if call.function.arguments:
+            tool_input.append(call.function.arguments)
+
+    return MessageTokenSegments(
+        visible=tuple(visible),
+        reasoning=tuple(reasoning),
+        tool_input=tuple(tool_input),
+        metadata=tuple(metadata),
+    )
+
+
+def _count_segments(segments: Iterable[str], model: str | None) -> int:
+    total = 0
+    for text in segments:
+        total += count_tokens(text, model=model)
+    return total
+
+
+def count_message_tokens(messages: Sequence[Message], model: str | None = None) -> int:
+    """Estimate tokens for a sequence of messages.
+
+    Sums the request-echoed segments of every message (see
+    :func:`extract_message_token_segments`): visible output text and tool
+    return output, reasoning content, assistant tool-call input (function name
+    and arguments), and wire correlation ids/names. All of these occupy the
+    context window when the history is sent back to the provider.
+
+    System prompts and tool schemas live outside the message history; add
+    :func:`estimate_request_overhead` when estimating a full request.
+    """
     total = 0
     for msg in messages:
-        for part in msg.content:
-            if isinstance(part, TextPart):
-                total += count_tokens(part.text, model=model)
-            elif isinstance(part, ThinkPart):
-                total += count_tokens(part.think, model=model)
+        total += _count_segments(extract_message_token_segments(msg).echoed(), model)
     return total
 
 
@@ -104,20 +188,10 @@ def estimate_output_tokens(message: Message, model: str | None = None) -> int:
     non-usage-aware backends), so the count falls back to this estimate. It
     covers every token the model *generated* — reasoning, visible text and
     tool-call arguments — i.e. what ``TokenUsage.output`` would have counted,
-    which keeps the reported rate comparable across providers.
+    which keeps the reported rate comparable across providers. Wire metadata
+    (message/tool-call ids and names) is excluded.
     """
-    from kimi_cli.wire.types import TextPart, ThinkPart
-
-    total = 0
-    for part in message.content:
-        if isinstance(part, ThinkPart):
-            total += count_tokens(part.think, model=model)
-        elif isinstance(part, TextPart):
-            total += count_tokens(part.text, model=model)
-    for tool_call in message.tool_calls or ():
-        total += count_tokens(tool_call.function.name, model=model)
-        total += count_tokens(tool_call.function.arguments or "", model=model)
-    return total
+    return _count_segments(extract_message_token_segments(message).generated(), model)
 
 
 def count_tool_tokens(tools: Sequence[Tool], model: str | None = None) -> int:

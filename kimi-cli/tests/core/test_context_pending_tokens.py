@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 
 import pytest
-from kosong.message import Message, Role
+from kosong.message import Message, Role, ToolCall
 
 from kimi_cli.soul.compaction import estimate_text_tokens, should_auto_compact
 from kimi_cli.soul.context import Context
@@ -79,6 +79,28 @@ async def test_pending_estimate_counts_think_parts(tmp_path: Path) -> None:
     assert ctx.token_count == 0
     assert ctx.token_count_with_pending == estimate_text_tokens([msg])
     assert ctx.token_count_with_pending == 100 + 10
+
+
+@pytest.mark.asyncio
+async def test_pending_estimate_counts_tool_calls_and_tool_results(tmp_path: Path) -> None:
+    """Tool input (arguments) and tool return output both grow pending usage."""
+    ctx = Context(file_backend=tmp_path / "ctx.jsonl")
+    (tmp_path / "ctx.jsonl").touch()
+
+    call = ToolCall(
+        id="call_1",
+        function=ToolCall.FunctionBody(name="write_file", arguments="x" * 4000),
+    )
+    assistant_msg = Message(role="assistant", content=[], tool_calls=[call])
+    tool_msg = Message(role="tool", content=[TextPart(text="y" * 800)], tool_call_id="call_1")
+
+    await ctx.append_message(assistant_msg)
+    assert ctx.token_count_with_pending == estimate_text_tokens([assistant_msg])
+    assert ctx.token_count_with_pending >= 1000  # 4000 chars of tool input
+
+    await ctx.append_message(tool_msg)
+    assert ctx.token_count_with_pending == estimate_text_tokens([assistant_msg, tool_msg])
+    assert ctx.token_count_with_pending >= 1000 + 200
 
 
 @pytest.mark.asyncio

@@ -157,6 +157,65 @@ def test_estimated_token_count_with_usage_counts_preserved_think_parts():
     assert result.estimated_token_count == 150 + 100 + 20
 
 
+def test_estimated_token_count_counts_tool_calls_and_tool_results():
+    """Preserved and compacted tool input/output must be included in token estimates."""
+    call = ToolCall(
+        id="call_1",
+        function=ToolCall.FunctionBody(name="write_file", arguments="x" * 4000),
+    )
+    tool_call_msg = Message(role="assistant", content=[], tool_calls=[call])
+    tool_result_msg = Message(
+        role="tool", content=[TextPart(text="y" * 800)], tool_call_id="call_1"
+    )
+    summary_msg = Message(role="user", content=[TextPart(text="summary")])
+
+    without_usage = CompactionResult(messages=[tool_call_msg, tool_result_msg], usage=None)
+    assert without_usage.estimated_token_count == count_message_tokens(
+        [tool_call_msg, tool_result_msg]
+    )
+    # 4000 chars of arguments (1000) + 800 chars of tool output (200) + ids/names
+    assert without_usage.estimated_token_count >= 1200
+
+    usage = TokenUsage(input_other=500, output=50, input_cache_read=0)
+    with_usage = CompactionResult(
+        messages=[summary_msg, tool_call_msg, tool_result_msg], usage=usage
+    )
+    assert with_usage.estimated_token_count == 50 + count_message_tokens(
+        [tool_call_msg, tool_result_msg]
+    )
+    assert with_usage.estimated_token_count >= 50 + 1200
+
+
+async def test_compact_shadowed_tokens_include_tool_call_arguments():
+    """The compacted-region estimate (and shrink check) must count tool-call input."""
+    call = ToolCall(
+        id="call_big",
+        function=ToolCall.FunctionBody(name="write_file", arguments="z" * 8000),
+    )
+    messages = [
+        Message(role="system", content=[TextPart(text="System note")]),
+        Message(role="user", content=[TextPart(text="Old question " * 20)]),
+        Message(
+            role="assistant",
+            content=[TextPart(text="Writing file")],
+            tool_calls=[call],
+        ),
+        Message(role="tool", content=[TextPart(text="ok")], tool_call_id="call_big"),
+        Message(role="user", content=[TextPart(text="Older question 2 " * 20)]),
+        Message(role="assistant", content=[TextPart(text="Older answer 2")]),
+        Message(role="user", content=[TextPart(text="Latest question")]),
+        Message(role="assistant", content=[TextPart(text="Latest answer")]),
+    ]
+    provider = RecordingProvider(parts=[TextPart(text="short summary")])
+    llm = _fake_llm(provider)
+
+    result = await SimpleCompaction(max_preserved_messages=2).compact(messages, llm)
+
+    assert result.compaction_id  # compaction was accepted, not discarded
+    assert result.shadowed_tokens == count_message_tokens(messages[1:6])
+    assert result.shadowed_tokens >= 2000
+
+
 def test_estimated_token_count_empty_messages():
     """Empty message list should return 0."""
     result = CompactionResult(messages=[], usage=None)

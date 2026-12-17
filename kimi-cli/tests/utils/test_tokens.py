@@ -6,6 +6,7 @@ import orjson
 import pytest
 
 from kimi_cli.utils.tokens import (
+    MessageTokenSegments,
     _estimate_chars_tokens,
     _is_cjk_text,
     count_message_tokens,
@@ -13,8 +14,9 @@ from kimi_cli.utils.tokens import (
     count_tool_tokens,
     estimate_output_tokens,
     estimate_request_overhead,
+    extract_message_token_segments,
 )
-from kimi_cli.wire.types import TextPart, ThinkPart
+from kimi_cli.wire.types import ImageURLPart, TextPart, ThinkPart
 from kosong.message import Message, ToolCall
 from kosong.tooling import Tool
 
@@ -119,6 +121,101 @@ class TestCountMessageTokens:
         )
         assert count_message_tokens([msg]) == 10 + 100
 
+    def test_counts_tool_calls_and_tool_return_output(self):
+        """Tool input (name + arguments) and tool results are echoed back to the LLM."""
+        call = ToolCall(
+            id="call_1",
+            function=ToolCall.FunctionBody(
+                name="write_file",
+                arguments='{"path": "a.py", "content": "' + "x" * 400 + '"}',
+            ),
+        )
+        assistant = Message(
+            role="assistant",
+            content=[ThinkPart(think="y" * 400), TextPart(text="z" * 40)],
+            tool_calls=[call],
+        )
+        tool_result = Message(
+            role="tool",
+            content=[TextPart(text="w" * 800)],
+            tool_call_id="call_1",
+        )
+
+        expected = (
+            count_tokens("call_1")
+            + count_tokens("write_file")
+            + count_tokens(call.function.arguments or "")
+            + count_tokens("y" * 400)
+            + count_tokens("z" * 40)
+            + count_tokens("call_1")  # tool result's tool_call_id
+            + count_tokens("w" * 800)
+        )
+        assert count_message_tokens([assistant, tool_result]) == expected
+
+    def test_counts_tool_calls_with_empty_content(self):
+        """An assistant message carrying only tool_calls must not estimate as 0."""
+        arguments = '{"command": "' + "ls -la " * 100 + '"}'
+        call = ToolCall(
+            id="call_2",
+            function=ToolCall.FunctionBody(name="bash", arguments=arguments),
+        )
+        msg = Message(role="assistant", content=[], tool_calls=[call])
+
+        assert count_message_tokens([msg]) > 0
+        assert count_message_tokens([msg]) == (
+            count_tokens("call_2") + count_tokens("bash") + count_tokens(arguments)
+        )
+
+    def test_counts_message_and_tool_call_identifiers(self):
+        """``name``, ``tool_call_id`` and ``ToolCall.id`` are sent in the request."""
+        call = ToolCall(
+            id="toolu_123",
+            function=ToolCall.FunctionBody(name="probe", arguments="{}"),
+        )
+        msgs = [
+            Message(role="user", name="alice", content=[]),
+            Message(role="assistant", content=[], tool_calls=[call]),
+            Message(role="tool", content=[], tool_call_id="toolu_123"),
+        ]
+        expected = (
+            count_tokens("alice")
+            + count_tokens("toolu_123")
+            + count_tokens("probe")
+            + count_tokens("{}")
+            + count_tokens("toolu_123")
+        )
+        assert count_message_tokens(msgs) == expected
+
+    def test_handles_none_tool_call_arguments(self):
+        call = ToolCall(
+            id="call_none",
+            function=ToolCall.FunctionBody(name="ping", arguments=None),
+        )
+        msg = Message(role="assistant", content=[], tool_calls=[call])
+        assert count_message_tokens([msg]) == count_tokens("call_none") + count_tokens("ping")
+
+    def test_excludes_opaque_encrypted_signatures(self):
+        """Encrypted blobs/signatures are not plaintext model tokens."""
+        blob = "gAAAAA" * 500
+        call = ToolCall(
+            id="c1",
+            function=ToolCall.FunctionBody(name="bash", arguments="{}"),
+            extras={"thought_signature": blob},
+        )
+        msg = Message(
+            role="assistant",
+            content=[ThinkPart(think="hmm", encrypted=blob)],
+            tool_calls=[call],
+        )
+        plain = Message(
+            role="assistant",
+            content=[ThinkPart(think="hmm")],
+            tool_calls=[
+                ToolCall(id="c1", function=ToolCall.FunctionBody(name="bash", arguments="{}"))
+            ],
+        )
+        assert count_message_tokens([msg]) == count_message_tokens([plain])
+
     def test_multiple_messages(self):
         msgs = [
             Message(role="user", content=[TextPart(text="a" * 200)]),
@@ -130,6 +227,84 @@ class TestCountMessageTokens:
         pytest.importorskip("tiktoken")
         msg = Message(role="user", content=[TextPart(text="hello world")])
         assert count_message_tokens([msg], model="gpt-4") == 2
+
+
+class TestExtractMessageTokenSegments:
+    """The shared message-type abstraction behind both token estimators."""
+
+    def test_projects_each_segment_kind_into_its_bucket(self):
+        call = ToolCall(
+            id="call_1",
+            function=ToolCall.FunctionBody(name="bash", arguments='{"command": "ls"}'),
+        )
+        msg = Message(
+            role="assistant",
+            name="agent",
+            content=[TextPart(text="answer"), ThinkPart(think="reasoning")],
+            tool_calls=[call],
+        )
+        tool_msg = Message(role="tool", content=[TextPart(text="ok")], tool_call_id="call_1")
+
+        segments = extract_message_token_segments(msg)
+        assert segments == MessageTokenSegments(
+            visible=("answer",),
+            reasoning=("reasoning",),
+            tool_input=("bash", '{"command": "ls"}'),
+            metadata=("agent", "call_1"),
+        )
+        assert tuple(segments.generated()) == (
+            "reasoning",
+            "answer",
+            "bash",
+            '{"command": "ls"}',
+        )
+        assert tuple(segments.echoed()) == (
+            "agent",
+            "call_1",
+            "reasoning",
+            "answer",
+            "bash",
+            '{"command": "ls"}',
+        )
+        assert extract_message_token_segments(tool_msg).metadata == ("call_1",)
+
+    def test_skips_empty_parts_and_non_text_payloads(self):
+        call = ToolCall(
+            id="",
+            function=ToolCall.FunctionBody(name="ping", arguments=None),
+            extras={"thought_signature": "opaque"},
+        )
+        msg = Message(
+            role="assistant",
+            content=[
+                TextPart(text=""),
+                ThinkPart(think="", encrypted="opaque"),
+                ImageURLPart(image_url=ImageURLPart.ImageURL(url="data:image/png;base64,AAA")),
+            ],
+            tool_calls=[call],
+        )
+        segments = extract_message_token_segments(msg)
+        assert segments == MessageTokenSegments(tool_input=("ping",))
+        assert tuple(segments.echoed()) == ("ping",)
+
+    def test_both_estimators_are_scopes_over_the_same_projection(self):
+        call = ToolCall(
+            id="call_1",
+            function=ToolCall.FunctionBody(name="bash", arguments='{"command": "ls"}'),
+        )
+        msg = Message(
+            role="assistant",
+            name="agent",
+            content=[TextPart(text="answer"), ThinkPart(think="reasoning")],
+            tool_calls=[call],
+        )
+        segments = extract_message_token_segments(msg)
+        assert count_message_tokens([msg]) == sum(
+            count_tokens(s) for s in segments.echoed()
+        )
+        assert estimate_output_tokens(msg) == sum(
+            count_tokens(s) for s in segments.generated()
+        )
 
 
 class TestBackwardsCompatibility:

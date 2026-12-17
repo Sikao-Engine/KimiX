@@ -32,7 +32,7 @@ from kimi_cli.utils.tokens import (
     estimate_request_overhead,
 )
 from kimi_cli.wire.types import TextPart, ThinkPart
-from kosong.message import Message
+from kosong.message import Message, ToolCall
 from kosong.tooling import Tool
 
 
@@ -357,3 +357,24 @@ class TestPostCompactionEstimate:
             + count_message_tokens(text_only, model=soul.model_name)
         )
         assert estimated > count_message_tokens(text_only, model=soul.model_name)
+
+    def test_tool_calls_and_tool_results_are_counted(self):
+        """Preserved tool input and tool return output occupy context after compaction."""
+        call = ToolCall(
+            id="call_1",
+            function=ToolCall.FunctionBody(name="write_file", arguments="x" * 4000),
+        )
+        history = [
+            Message(role="assistant", content=[], tool_calls=[call]),
+            Message(role="tool", content=[TextPart(text="y" * 800)], tool_call_id="call_1"),
+        ]
+        soul = self._soul([], history)
+
+        estimated = soul._estimate_context_tokens(None)
+        text_only = [
+            Message(role="assistant", content=[]),
+            Message(role="tool", content=[TextPart(text="y" * 800)], tool_call_id="call_1"),
+        ]
+        without_tool_input = count_message_tokens(text_only, model=soul.model_name)
+        assert estimated == count_message_tokens(history, model=soul.model_name)
+        assert estimated > without_tool_input
