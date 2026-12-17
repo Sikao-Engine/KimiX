@@ -19,6 +19,7 @@ import pytest
 
 from kimi_cli.soul.compaction import should_auto_compact
 from kimi_cli.soul.context_budget import (
+    MAX_OUTPUT_RESERVE_RATIO,
     MAX_POLICY_FREE_RATIO,
     MIN_FREE_CONTEXT_RATIO,
     SAFETY_MARGIN_RATIO,
@@ -26,6 +27,8 @@ from kimi_cli.soul.context_budget import (
     compaction_threshold,
     context_reserve,
     output_budget_is_wasteful,
+    output_reserve_for_window,
+    request_output_budget,
     resolve_max_output_tokens,
     safety_margin_for_window,
 )
@@ -88,11 +91,23 @@ class TestResolveMaxOutputTokens:
 
 
 class TestContextReserve:
-    def test_output_budget_dominates(self):
-        """200K window, 64K output: 64K + 4096 must stay free."""
+    def test_output_reserve_is_capped_to_a_fraction_of_the_window(self):
+        """384K output on a 1M window must not reserve 38% of the context."""
+        assert MAX_OUTPUT_RESERVE_RATIO == 0.15
+        assert output_reserve_for_window(384_000, 1_000_000) == 150_000
+        # 200K window, 64K output: capped at 30K, plus the 4K safety margin.
+        assert context_reserve(200_000, reserved_context_size=0, max_tokens=64_000) == 34_096
+
+    def test_policy_floor_still_dominates_when_larger(self):
+        """200K window, 64K output: capped output (34K) < 50K policy floor."""
         assert (
             context_reserve(200_000, reserved_context_size=DEFAULT_RESERVED, max_tokens=64_000)
-            == 68_096
+            == 50_000
+        )
+        # 1M window: output reserve 150K + 20K margin = 170K beats the 75K floor.
+        assert (
+            context_reserve(1_000_000, reserved_context_size=DEFAULT_RESERVED, max_tokens=384_000)
+            == 170_000
         )
 
     def test_policy_floor_is_clamped_to_the_window(self):
@@ -140,15 +155,26 @@ class TestThreshold:
         )
 
     def test_reserve_ceiling(self):
-        """200K window, 64K output: the reserve, not the 80% ratio, binds."""
+        """With no policy floor, a huge ratio still defers to the reserve."""
         limit = compaction_threshold(
             200_000,
-            trigger_ratio=0.8,
-            reserved_context_size=DEFAULT_RESERVED,
+            trigger_ratio=0.9,
+            reserved_context_size=0,
             max_tokens=64_000,
+            min_free_context_ratio=0.0,
         )
-        assert limit == 131_904
-        assert limit < int(200_000 * DEFAULT_RATIO)
+        assert limit == 200_000 - (30_000 + SAFETY_MARGIN_TOKENS)  # 165_904
+        assert limit < int(200_000 * 0.9)
+
+    def test_large_output_budget_does_not_force_early_compaction(self):
+        """Regression: 1M window + 384K output compacted at ~60% instead of 80%."""
+        limit = compaction_threshold(
+            1_000_000,
+            trigger_ratio=DEFAULT_RATIO,
+            reserved_context_size=DEFAULT_RESERVED,
+            max_tokens=384_000,
+        )
+        assert limit == 800_000  # the configured 80% ratio is now the binding knob
 
     def test_whichever_is_earlier(self):
         for max_tokens in (0, 8_000, 32_000, 64_000, 128_000):
@@ -186,13 +212,13 @@ class TestThreshold:
 
 
 class TestOutputHeadroomInvariant:
-    """Whenever the trigger does *not* fire, input + max output fits the window."""
+    """A triggered-off request still has a legal clamped output budget."""
 
     @pytest.mark.parametrize(
         ("max_context_size", "max_tokens"),
         [
             (200_000, 64_000),  # hosted 200K preset
-            (1_000_000, 384_000),  # hosted 1M preset
+            (1_000_000, 384_000),  # hosted 1M preset (ds_flash)
             (1_048_576, 65_536),  # hosted 1M preset with a small output
             (200_000, 128_000),  # explicit output budget > reserve
             (65_536, 16_384),  # local 64K model (window < 75K floor)
@@ -202,27 +228,30 @@ class TestOutputHeadroomInvariant:
     )
     def test_no_false_negative(self, max_context_size, max_tokens):
         step = max(1, max_context_size // 500)
+        margin = safety_margin_for_window(max_context_size)
         for token_count in range(0, max_context_size, step):
-            if not _fires(token_count, max_context_size, max_tokens):
-                assert token_count + max_tokens <= max_context_size, (
-                    f"trigger said safe at {token_count} tokens in a "
-                    f"{max_context_size}-token window with a {max_tokens}-token "
-                    "output budget"
-                )
+            if _fires(token_count, max_context_size, max_tokens):
+                continue
+            budget = request_output_budget(
+                max_context_size, token_count, max_tokens=max_tokens
+            )
+            assert budget is not None and budget > 0, (
+                f"trigger said safe at {token_count} tokens in a "
+                f"{max_context_size}-token window but left no output budget"
+            )
+            assert budget <= max_tokens
+            assert token_count + budget + margin <= max_context_size
 
     @pytest.mark.parametrize(
         ("max_context_size", "max_tokens", "expected_limit"),
         [
-            # Regression: the reserve used to collapse to zero for windows
-            # smaller than ``reserved_context_size``, so the trigger degraded to
-            # the ratio and the request that followed did not fit its output.
-            (65_536, 16_384, 65_536 - (16_384 + SAFETY_MARGIN_TOKENS)),
-            (32_768, 8_192, 32_768 - (8_192 + SAFETY_MARGIN_TOKENS)),
-            (74_000, 18_500, 74_000 - (18_500 + SAFETY_MARGIN_TOKENS)),
-            (200_000, 128_000, 200_000 - (128_000 + SAFETY_MARGIN_TOKENS)),
+            (65_536, 16_384, 49_152),  # policy floor (25% clamp) binds
+            (32_768, 8_192, 23_756),  # capped output reserve binds
+            (74_000, 18_500, 55_500),  # policy floor (25% clamp) binds
+            (200_000, 128_000, 150_000),  # policy floor (25% clamp) binds
         ],
     )
-    def test_boundary_reserves_the_full_output_budget(
+    def test_boundary_leaves_a_usable_clamped_output_budget(
         self, max_context_size, max_tokens, expected_limit
     ):
         limit = compaction_threshold(
@@ -232,8 +261,13 @@ class TestOutputHeadroomInvariant:
             max_tokens=max_tokens,
         )
         assert limit == expected_limit
-        assert limit + max_tokens <= max_context_size
         assert not _fires(limit - 1, max_context_size, max_tokens)
+        budget = request_output_budget(
+            max_context_size, limit - 1, max_tokens=max_tokens
+        )
+        assert budget is not None and budget > 0
+        margin = safety_margin_for_window(max_context_size)
+        assert (limit - 1) + budget + margin <= max_context_size
 
     def test_reserve_does_not_depend_on_usage(self):
         """The same threshold applies at every usage level (no feedback loop)."""
@@ -256,6 +290,23 @@ class TestOutputHeadroomInvariant:
             max_tokens=384_000,
         )
         assert limit == 75_000
+
+
+class TestRequestOutputBudget:
+    def test_clamps_to_what_fits_the_remaining_window(self):
+        # ds_flash preset: at 800K input only 180K (1M - 800K - 20K margin) fits.
+        assert request_output_budget(1_000_000, 800_000, max_tokens=384_000) == 180_000
+        assert request_output_budget(1_000_000, 100_000, max_tokens=384_000) == 384_000
+
+    def test_small_cap_is_never_raised(self):
+        assert request_output_budget(40_000, 10_000, max_tokens=4_096) == 4_096
+
+    def test_exhausted_window_returns_none(self):
+        assert request_output_budget(1_000_000, 990_000, max_tokens=384_000) is None
+
+    def test_zero_or_unknown_cap_is_not_applicable(self):
+        assert request_output_budget(200_000, 1_000, max_tokens=0) is None
+        assert request_output_budget(0, 0, max_tokens=64_000) is None
 
 
 class TestOutputBudgetIsWasteful:

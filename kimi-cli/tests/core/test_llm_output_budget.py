@@ -13,9 +13,18 @@ need, so :func:`effective_max_output_tokens` is the single source of truth.
 
 from __future__ import annotations
 
+import copy
 from types import SimpleNamespace
 
-from kimi_cli.llm import effective_max_output_tokens, output_token_kwarg_name
+import pytest
+
+from kimi_cli.llm import (
+    _wrap_generate_with_loop_detection,
+    clone_provider_with_generation_kwargs,
+    effective_max_output_tokens,
+    output_token_kwarg_name,
+    with_output_budget_cap,
+)
 from kimi_cli.soul.kimisoul import KimiSoul
 from kimi_cli.utils.tokens import (
     count_message_tokens,
@@ -59,6 +68,32 @@ class TestOutputTokenKwargName:
     def test_provider_without_a_name(self):
         assert output_token_kwarg_name(object()) == "max_tokens"
 
+    def test_prefers_the_key_the_provider_actually_stores(self):
+        """Thinking openai_legacy stores max_completion_tokens; max_tokens would conflict."""
+        provider = _FakeProvider(generation_kwargs={"max_completion_tokens": 384_000})
+        assert output_token_kwarg_name(provider) == "max_completion_tokens"
+        provider = _FakeProvider(generation_kwargs={"max_output_tokens": 32_000})
+        assert output_token_kwarg_name(provider) == "max_output_tokens"
+
+
+class _ClonableProvider(_FakeProvider):
+    """Fake provider supporting ``with_generation_kwargs`` for clamp tests."""
+
+    def __init__(self, *, generation_kwargs: dict[str, object], **kwargs: object) -> None:
+        super().__init__(generation_kwargs=dict(generation_kwargs), **kwargs)
+        self.clone_count = 0
+
+    def with_generation_kwargs(self, **kwargs: object) -> _ClonableProvider:
+        merged = dict(self._generation_kwargs or {})
+        merged.update(kwargs)
+        cloned = _ClonableProvider(
+            name=self.name,
+            model_name=self.model_name,
+            generation_kwargs=merged,
+        )
+        cloned.clone_count = self.clone_count + 1
+        return cloned
+
 
 class TestEffectiveMaxOutputTokens:
     def test_generation_kwarg_is_the_live_cap(self):
@@ -81,6 +116,10 @@ class TestEffectiveMaxOutputTokens:
         )
         assert effective_max_output_tokens(provider) == 96_000
 
+    def test_max_completion_tokens_generation_kwarg_is_the_live_cap(self):
+        provider = _FakeProvider(generation_kwargs={"max_completion_tokens": 384_000})
+        assert effective_max_output_tokens(provider) == 384_000
+
     def test_no_cap_returns_none(self):
         assert effective_max_output_tokens(_FakeProvider()) is None
         assert effective_max_output_tokens(_FakeProvider(generation_kwargs={})) is None
@@ -98,6 +137,48 @@ class TestEffectiveMaxOutputTokens:
             )
             is None
         )
+
+
+class TestCloneProviderWithGenerationKwargs:
+    @pytest.mark.asyncio
+    async def test_clone_keeps_loop_detection_but_uses_cloned_kwargs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
+
+        class _Provider:
+            name = "fake"
+            model_name = "fake-model"
+
+            def __init__(self) -> None:
+                self._generation_kwargs = {"max_tokens": 100}
+                self.seen: list[dict[str, object]] = []
+
+            def with_generation_kwargs(self, **kwargs: object) -> _Provider:
+                cloned = copy.copy(self)
+                cloned._generation_kwargs = {**self._generation_kwargs, **kwargs}
+                return cloned
+
+            async def generate(self, system_prompt, tools, history):
+                self.seen.append(dict(self._generation_kwargs))
+
+                class _Stream:
+                    def __aiter__(self):
+                        return self
+
+                    async def __anext__(self):
+                        raise StopAsyncIteration
+
+                return _Stream()
+
+        provider = _Provider()
+        _wrap_generate_with_loop_detection(provider)  # type: ignore[arg-type]
+        cloned = clone_provider_with_generation_kwargs(provider, max_tokens=10)
+        stream = await cloned.generate("", [], [])
+        async for _ in stream:
+            pass
+        assert cloned.seen == [{"max_tokens": 10}]
+        assert provider._generation_kwargs == {"max_tokens": 100}
 
 
 def _bare_soul(provider: _FakeProvider | None, config_max_tokens: int | None) -> KimiSoul:
@@ -127,6 +208,79 @@ class TestSoulOutputBudget:
 
     def test_no_llm_returns_none(self):
         assert _bare_soul(None, 64_000)._effective_max_output_tokens() is None
+
+
+class TestWithOutputBudgetCap:
+    def test_clamps_only_caps_that_exceed_the_budget(self):
+        provider = _ClonableProvider(
+            generation_kwargs={
+                "max_completion_tokens": 384_000,
+                "max_tokens": 300_000,
+                "temperature": 0.7,
+            }
+        )
+        clamped = with_output_budget_cap(provider, 180_000)
+        assert clamped is not provider
+        assert clamped._generation_kwargs == {
+            "max_completion_tokens": 180_000,
+            "max_tokens": 180_000,
+            "temperature": 0.7,
+        }
+        # Original provider is untouched (shared across subagents/compaction).
+        assert provider._generation_kwargs["max_completion_tokens"] == 384_000
+
+    def test_returns_same_provider_when_no_clamp_needed(self):
+        provider = _ClonableProvider(generation_kwargs={"max_tokens": 4_096})
+        assert with_output_budget_cap(provider, 180_000) is provider
+        assert with_output_budget_cap(provider, None) is provider
+        assert with_output_budget_cap(provider, 0) is provider
+
+    def test_provider_without_generation_kwargs_is_returned_unchanged(self):
+        provider = _FakeProvider()
+        assert with_output_budget_cap(provider, 1_000) is provider
+
+
+class TestSoulRequestOutputClamp:
+    def _soul(self, window: int, provider: _ClonableProvider, config_max: int) -> KimiSoul:
+        soul = object.__new__(KimiSoul)
+        soul._runtime = SimpleNamespace(
+            llm=SimpleNamespace(chat_provider=provider, max_context_size=window),
+            config=SimpleNamespace(max_tokens=config_max),
+        )
+        return soul
+
+    def test_ds_flash_preset_uses_remaining_window_at_80_percent(self):
+        provider = _ClonableProvider(generation_kwargs={"max_completion_tokens": 384_000})
+        soul = self._soul(1_000_000, provider, 384_000)
+        # 790K input leaves 1M - 790K - 20K margin = 190K output.
+        clamped = soul._clamp_provider_for_request(provider, 790_000)
+        assert clamped._generation_kwargs["max_completion_tokens"] == 190_000
+        # Early in the session the configured 384K still fits unchanged.
+        early = soul._clamp_provider_for_request(provider, 100_000)
+        assert early._generation_kwargs["max_completion_tokens"] == 384_000
+
+    def test_request_input_tokens_counts_overhead_on_fresh_context(self):
+        provider = _ClonableProvider(generation_kwargs={"max_tokens": 8_000})
+        soul = self._soul(200_000, provider, 8_000)
+        soul._context = SimpleNamespace(
+            token_count=0,
+            token_count_with_pending=0,
+
+        )
+        history = [Message(role="user", content=[TextPart(text="hello world")])]
+        tools = [
+            Tool(
+                name="read_file",
+                description="Read a file from disk. " * 10,
+                parameters={"type": "object", "properties": {}},
+            )
+        ]
+        estimated = soul._estimate_request_input_tokens(history, "system prompt", tools)
+        expected = count_message_tokens(history, model=soul.model_name) + (
+            estimate_request_overhead("system prompt", tools, model=soul.model_name)
+        )
+        assert estimated == expected
+        assert estimated > count_message_tokens(history, model=soul.model_name)
 
 
 class TestPostCompactionEstimate:

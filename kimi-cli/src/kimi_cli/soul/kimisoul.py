@@ -36,6 +36,7 @@ from kimi_cli.llm import (
     ModelCapability,
     effective_max_output_tokens,
     output_token_kwarg_name,
+    with_output_budget_cap,
 )
 from kimi_cli.notifications import (
     NotificationView,
@@ -68,6 +69,7 @@ from kimi_cli.soul.compaction import (
 from kimi_cli.soul.context_budget import (
     compaction_threshold,
     output_budget_is_wasteful,
+    request_output_budget,
     resolve_max_output_tokens,
 )
 from kimi_cli.soul.compaction_ledger import CompactionLedger
@@ -935,9 +937,9 @@ class KimiSoul:
         if not output_budget_is_wasteful(max_tokens, llm.max_context_size):
             return
         logger.warning(
-            "max_tokens ({max_tokens}) reserves more than half of the "
-            "{window}-token context window, so the conversation is compacted "
-            "early; consider a smaller max_tokens to use more of the window",
+            "max_tokens ({max_tokens}) exceeds half of the {window}-token context "
+            "window; requests will clamp the output budget to what fits so compaction "
+            "is governed by compaction_trigger_ratio",
             max_tokens=resolve_max_output_tokens(max_tokens, llm.max_context_size),
             window=llm.max_context_size,
         )
@@ -996,6 +998,40 @@ class KimiSoul:
             threshold=threshold,
             streak=self._compaction_no_progress,
         )
+
+    def _clamp_provider_for_request(self, chat_provider: Any, input_tokens: int) -> Any:
+        """Return a provider copy whose output budget fits the remaining window.
+
+        The configured ``max_tokens`` is a capability ceiling (for example 384K on
+        a 1M-window model), not a promise that every request must reserve it.
+        Clamping here keeps ``input + max_output + safety_margin <= window``
+        without compacting at 60% of the window.
+        """
+        llm = self._runtime.llm
+        if llm is None:
+            return chat_provider
+        budget = request_output_budget(
+            llm.max_context_size,
+            input_tokens,
+            max_tokens=self._effective_max_output_tokens(),
+        )
+        return with_output_budget_cap(chat_provider, budget)
+
+    def _estimate_request_input_tokens(
+        self, effective_history: Any, system_prompt: str, tools: Any
+    ) -> int:
+        """Best available estimate of the next request's input tokens."""
+        tokens = self._context.token_count_with_pending
+        if self._context.token_count > 0:
+            # Provider usage already reports the full input (history + system
+            # prompt + tool schemas); pending adds what was appended since.
+            return tokens
+        # New/cleared session: provider usage has not reported the non-history
+        # overhead yet, so count it explicitly for an accurate output clamp.
+        estimated = estimate_text_tokens(
+            effective_history, model=self.model_name
+        ) + estimate_request_overhead(system_prompt, tools, model=self.model_name)
+        return max(tokens, estimated)
 
     def _effective_max_output_tokens(self) -> int | None:
         """Return the completion-token cap the next request will actually use.
@@ -1331,7 +1367,10 @@ class KimiSoul:
         window = llm.max_context_size
         token_count = self._context.token_count_with_pending
         history = self._context.history
-        if not manager.should_start(token_count, window, len(history)):
+        hard_threshold = self._compaction_threshold()
+        if not manager.should_start(
+            token_count, window, len(history), hard_threshold=hard_threshold
+        ):
             return False
         compaction_llm = self._resolve_background_compaction_llm() or llm
         aligned_prompt = (
@@ -1349,6 +1388,7 @@ class KimiSoul:
             token_count=token_count,
             llm=compaction_llm,
             max_context_size=window,
+            hard_threshold=hard_threshold,
             options=self._auto_compaction_options(),
             aligned_system_prompt=aligned_prompt,
             aligned_tools=aligned_tools,
@@ -2566,8 +2606,14 @@ class KimiSoul:
                 else self._agent.toolset
             )
             self._drain_mcp_discoveries()
+            input_tokens = self._estimate_request_input_tokens(
+                effective_history, system_prompt, frozen_tools
+            )
+            request_provider = self._clamp_provider_for_request(
+                chat_provider, input_tokens
+            )
             self._llm_request_recorder.record(
-                chat_provider,
+                request_provider,
                 system_prompt,
                 frozen_tools,
                 effective_history,
@@ -2584,7 +2630,7 @@ class KimiSoul:
             # the spurious [Think] print spam and — critically — tool-call
             # argument truncation/dropping (arguments arriving as "{" then
             # cut off, yielding invalid/empty tool args).
-            filtered_provider = _EmptyPartFilteredChatProvider(chat_provider)
+            filtered_provider = _EmptyPartFilteredChatProvider(request_provider)
             # Reset per attempt: the first visible reasoning chunk of this
             # response announces ``ReasoningBegin`` on the wire *before* its
             # ``ThinkPart``. ``ThinkPart`` is mergeable, so a UI consuming

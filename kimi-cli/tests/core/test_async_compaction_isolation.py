@@ -433,13 +433,12 @@ async def test_step_prologue_never_dispatches_background_compaction(
     from kimi_cli.soul import kimisoul as kimisoul_module
 
     monkeypatch.setattr(kimisoul_module, "wire_send", lambda _msg: None)
-
-    provider = _RecordingProvider(reply="Hello!", reported_input_tokens=7_000)
+    provider = _RecordingProvider(reply="Hello!", reported_input_tokens=70_000)
     soul = _build_soul(
         runtime,
         tmp_path,
         provider,
-        max_context_size=10_000,
+        max_context_size=100_000,
         loop_control_updates={
             "async_compaction_enabled": True,
             "async_compaction_soft_ratio": 0.6,
@@ -449,14 +448,13 @@ async def test_step_prologue_never_dispatches_background_compaction(
             "todo_compact_injection_enabled": False,
         },
     )
-    # Pre-load the context above L_soft (60% of 10k) but below the hard limit.
+    # Pre-load the context above L_soft (60% of 100k) but below the hard limit
+    # (95% ratio capped by the 15% output reserve + margin -> ~81k).
     await soul._context.append_message(
         Message(role="user", content=[TextPart(text="history " * 400)])
     )
-    await soul._context.update_token_count(7_000)
-
+    await soul._context.update_token_count(70_000)
     await soul._turn(Message(role="user", content="Hello"))
-
     assert provider.calls, "the turn never reached the provider"
     assert provider.calls[0] == "loop", (
         "background compaction must not be dispatched before the turn's own request"
@@ -481,15 +479,14 @@ async def test_new_turn_preempts_running_background_compaction(
     from kimi_cli.soul import kimisoul as kimisoul_module
 
     monkeypatch.setattr(kimisoul_module, "wire_send", lambda _msg: None)
-
     provider = _RecordingProvider(
-        reply="Hello!", block_compaction=True, reported_input_tokens=7_000
+        reply="Hello!", block_compaction=True, reported_input_tokens=70_000
     )
     soul = _build_soul(
         runtime,
         tmp_path,
         provider,
-        max_context_size=10_000,
+        max_context_size=100_000,
         loop_control_updates={
             "async_compaction_enabled": True,
             "async_compaction_soft_ratio": 0.6,
@@ -502,12 +499,10 @@ async def test_new_turn_preempts_running_background_compaction(
     await soul._context.append_message(
         Message(role="user", content=[TextPart(text="history " * 400)])
     )
-    await soul._context.update_token_count(7_000)
-
+    await soul._context.update_token_count(70_000)
     await soul._turn(Message(role="user", content="Hello"))
     await asyncio.wait_for(provider.compaction_entered.wait(), timeout=2.0)
     assert soul.async_compaction.is_running
-
     calls_before = len(provider.calls)
     # Second turn: must complete promptly even though the bulk request is blocked.
     await asyncio.wait_for(
@@ -516,3 +511,47 @@ async def test_new_turn_preempts_running_background_compaction(
     assert provider.calls[calls_before] == "loop"
     assert soul._request_gate.stats.preemptions >= 1
     await soul.async_compaction.cancel()
+
+
+# ── hard-threshold anchoring (1M context must not compact at 60%) ─────────────
+def test_soft_threshold_anchors_to_the_hard_boundary() -> None:
+    mgr = AsyncCompactionManager(_QuickCompaction(), soft_trigger_ratio=0.9)
+    # ds_flash preset: 1M window, hard boundary 800K -> background pre-compaction
+    # starts one 20K safety margin before, not at the old 60% (600K).
+    assert mgr.soft_threshold(1_000_000, hard_threshold=800_000) == 780_000
+    assert mgr.should_start(600_000, 1_000_000, 6, hard_threshold=800_000) is False
+    assert mgr.should_start(780_000, 1_000_000, 6, hard_threshold=800_000) is True
+
+
+def test_soft_trigger_never_fires_at_or_above_the_hard_boundary() -> None:
+    mgr = AsyncCompactionManager(_QuickCompaction(), soft_trigger_ratio=0.9)
+    assert mgr.should_start(800_000, 1_000_000, 6, hard_threshold=800_000) is False
+    assert mgr.should_start(850_000, 1_000_000, 6, hard_threshold=800_000) is False
+
+
+def test_explicit_low_soft_ratio_still_arms_earlier() -> None:
+    mgr = AsyncCompactionManager(_QuickCompaction(), soft_trigger_ratio=0.3)
+    # e2e config: 40K window, hard boundary 31_808 -> min(12K, 31_808-4_096) = 12K.
+    assert mgr.soft_threshold(40_000, hard_threshold=31_808) == 12_000
+
+
+def test_maybe_start_accepts_hard_threshold() -> None:
+    mgr = AsyncCompactionManager(_QuickCompaction(), soft_trigger_ratio=0.9)
+    llm = LLM(chat_provider=_RecordingProvider(), max_context_size=1_000_000, capabilities=set())
+    assert (
+        mgr.maybe_start(
+            history=_msgs(),
+            token_count=600_000,
+            llm=llm,
+            max_context_size=1_000_000,
+            hard_threshold=800_000,
+        )
+        is False
+    )
+
+
+def test_default_config_soft_ratio_does_not_compact_at_60_percent() -> None:
+    from kimi_cli.config import LoopControl
+
+    loop = LoopControl()
+    assert loop.async_compaction_soft_ratio == 0.9

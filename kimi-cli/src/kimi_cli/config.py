@@ -524,8 +524,14 @@ Default is 3."""
     async_compaction_enabled: bool = Field(default=True)
     """When true, start non-blocking background compaction at `async_compaction_soft_ratio`
     and swap the completed summary in at the next turn boundary."""
-    async_compaction_soft_ratio: float = Field(default=0.6, ge=0.3, le=0.9)
-    """Context usage ratio (`L_soft`) that triggers background async compaction."""
+    async_compaction_soft_ratio: float = Field(default=0.9, ge=0.3, le=0.9)
+    """Upper-bound context usage ratio (`L_soft`) for background async compaction.
+
+    The actual trigger is ``min(this ratio * window, effective hard compaction
+    threshold - safety margin)`` so the background pass starts shortly before the
+    configured compaction boundary. Default 0.9 (with the default 0.8
+    ``compaction_trigger_ratio``, the effective trigger is the hard threshold
+    minus one safety margin — not a fixed 60% of the window)."""
     async_compaction_request_timeout_s: float = Field(default=300.0, ge=10.0, le=3_600.0)
     """Wall-clock bound for one background summarization request. A stalled
     provider connection is abandoned instead of pinning the background task."""

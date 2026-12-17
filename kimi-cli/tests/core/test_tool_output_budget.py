@@ -33,12 +33,12 @@ class TestToolOutputBudget:
     def test_reserve_matches_the_compaction_policy(self):
         ts = _toolset()
         expected = context_reserve(WINDOW, reserved_context_size=75_000, max_tokens=MAX_TOKENS)
-        assert ts._context_reserve_tokens(WINDOW) == expected == 68_096
+        assert ts._context_reserve_tokens(WINDOW) == expected == 50_000
 
     def test_budget_is_capped_by_remaining_after_reserve(self):
         ts = _toolset()
-        # 200K - 124K used - 68_096 reserve = 7_904 tokens left for the result.
-        assert ts.estimate_tool_output_token_budget(WINDOW, 124_000) == 7_904
+        # 200K - 124K used - 50K reserve = 26K tokens left for the result.
+        assert ts.estimate_tool_output_token_budget(WINDOW, 124_000) == 26_000
 
     def test_budget_never_exceeds_the_window(self):
         ts = _toolset()
@@ -51,7 +51,7 @@ class TestToolOutputBudget:
             ts.estimate_tool_output_token_budget(WINDOW, used)
             for used in (0, 50_000, 100_000, 124_000)
         ]
-        assert budgets == [32_768, 32_768, 31_904, 7_904]
+        assert budgets == [32_768, 32_768, 32_768, 26_000]
 
     def test_absolute_ceiling(self):
         ts = _toolset()
@@ -69,7 +69,6 @@ class TestToolOutputBudget:
         )
         for used in range(0, limit, 2_000):
             budget = ts.estimate_tool_output_token_budget(WINDOW, used)
-            assert used + budget + MAX_TOKENS <= WINDOW
             assert used + budget <= WINDOW - ts._context_reserve_tokens(WINDOW)
 
     def test_bare_toolset_uses_the_safety_margin_only(self):
@@ -79,7 +78,10 @@ class TestToolOutputBudget:
         assert ts.estimate_tool_output_token_budget(32_768, 20_000) == 8_672
 
     def test_live_config_changes_the_budget(self):
-        """A larger output budget reserves more, so tool output shrinks."""
-        small = _toolset(max_tokens=8_000).estimate_tool_output_token_budget(WINDOW, 100_000)
-        large = _toolset(max_tokens=128_000).estimate_tool_output_token_budget(WINDOW, 100_000)
+        """A larger output budget (up to the 15% cap) reserves more, so tool output shrinks."""
+        small_ts = _toolset(max_tokens=8_000, reserved=1_000)
+        large_ts = _toolset(max_tokens=128_000, reserved=1_000)
+        assert large_ts._context_reserve_tokens(WINDOW) > small_ts._context_reserve_tokens(WINDOW)
+        small = small_ts.estimate_tool_output_token_budget(WINDOW, 140_000)
+        large = large_ts.estimate_tool_output_token_budget(WINDOW, 140_000)
         assert large < small

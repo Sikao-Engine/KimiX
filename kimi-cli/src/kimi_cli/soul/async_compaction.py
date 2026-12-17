@@ -1,9 +1,12 @@
 """Asynchronous background compaction manager (MiniMax Code §3.5).
 
 Launches a non-blocking background compaction task once context usage crosses
-the soft threshold (``L_soft = 0.6 * L_max`` by default, well ahead of the hard
-limit), then exposes the completed summary for atomic swap-in at the next turn
-boundary without losing turns appended while the summarization call ran.
+the soft threshold, then exposes the completed summary for atomic swap-in at the
+next turn boundary without losing turns appended while the summarization call
+ran. When the caller provides the effective hard compaction boundary, the soft
+trigger is anchored a safety margin below it (capped by
+``soft_trigger_ratio * window``) so a large window is not compacted at a fixed
+fraction like 60%.
 
 Key invariants:
 - Never mutates the live ``Context`` from the background task.
@@ -34,6 +37,7 @@ from kimi_cli.soul.compaction import (
     compute_summary_token_cap,
 )
 from kimi_cli.soul.compaction_ledger import CompactionLedger
+from kimi_cli.soul.context_budget import safety_margin_for_window
 from kimi_cli.soul.jsonl_search import extract_text_from_content
 from kimi_cli.soul.request_gate import LLMRequestGate
 from kimi_cli.utils.logging import logger
@@ -180,10 +184,35 @@ class AsyncCompactionManager:
         self._blocked_until = 0.0
         self._blocked_reason = None
 
-    def soft_threshold(self, max_context_size: int) -> int:
-        return max(1, int(max_context_size * self._soft_trigger_ratio))
+    def soft_threshold(
+        self, max_context_size: int, hard_threshold: int | None = None
+    ) -> int:
+        """Token count at which background pre-compaction is armed.
 
-    def should_start(self, token_count: int, max_context_size: int, history_len: int) -> bool:
+        When *hard_threshold* is provided (the caller's effective auto-compaction
+        boundary from :func:`kimi_cli.soul.context_budget.compaction_threshold`),
+        the trigger is ``min(soft_ratio * window, hard_threshold - safety_margin)``:
+        pre-compaction starts shortly before the configured/hard boundary instead
+        of compacting a large window at a fixed fraction (the old 0.6 default
+        compacted a 1M window at 60% even when the policy ratio was 80%). An
+        explicit lower ``soft_trigger_ratio`` still arms it earlier.
+        """
+        window = max(0, max_context_size)
+        ratio_threshold = max(1, int(window * self._soft_trigger_ratio))
+        if hard_threshold is None or hard_threshold <= 0:
+            return ratio_threshold
+        lead = safety_margin_for_window(window)
+        pre_threshold = max(1, hard_threshold - lead)
+        return max(1, min(ratio_threshold, pre_threshold))
+
+    def should_start(
+        self,
+        token_count: int,
+        max_context_size: int,
+        history_len: int,
+        *,
+        hard_threshold: int | None = None,
+    ) -> bool:
         if not self._enabled or max_context_size <= 0 or history_len < 3:
             return False
         if self._is_blocked():
@@ -193,7 +222,14 @@ class AsyncCompactionManager:
         # Avoid spinning repeatedly on the exact same history length after a no-op/failure.
         if self._last_started_len > 0 and history_len <= self._last_started_len:
             return False
-        return token_count >= self.soft_threshold(max_context_size)
+        # The hard-limit path will compact synchronously at the next step prologue;
+        # starting a background summary when already over the boundary would only
+        # duplicate that work.
+        if hard_threshold is not None and token_count >= hard_threshold:
+            return False
+        return token_count >= self.soft_threshold(
+            max_context_size, hard_threshold=hard_threshold
+        )
 
     def maybe_start(
         self,
@@ -202,6 +238,7 @@ class AsyncCompactionManager:
         token_count: int,
         llm: LLM,
         max_context_size: int | None = None,
+        hard_threshold: int | None = None,
         options: CompactionOptions | None = None,
         aligned_system_prompt: str | None = None,
         aligned_tools: Sequence[Tool] | None = None,
@@ -219,10 +256,16 @@ class AsyncCompactionManager:
         it explicitly when ``llm`` is a dedicated (smaller/larger) compaction
         provider so thresholds keep tracking the conversation window.
 
+        ``hard_threshold`` is the effective auto-compaction boundary (from the
+        context-budget policy). When given, the background trigger is anchored a
+        safety margin below that boundary instead of an absolute window ratio.
+
         Returns ``True`` if a background compaction task was launched.
         """
         window = max_context_size if max_context_size is not None else llm.max_context_size
-        if not self.should_start(token_count, window, len(history)):
+        if not self.should_start(
+            token_count, window, len(history), hard_threshold=hard_threshold
+        ):
             return False
 
         snapshot = list(history)

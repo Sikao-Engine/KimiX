@@ -18,11 +18,14 @@ import kosong
 from kosong.message import Message, ToolCall
 from kosong.tooling import Tool, ToolError, ToolResult
 
+from kimi_cli.llm import with_output_budget_cap
 from kimi_cli.soul import LLMNotSet, wire_send
+from kimi_cli.soul.context_budget import request_output_budget
 from kimi_cli.soul.message import normalize_history
 from kimi_cli.soul.message import strip_system_reminders, system_reminder
 from kimi_cli.soul.stream_filter import _EmptyPartFilteredChatProvider
 from kimi_cli.utils.logging import logger
+from kimi_cli.utils.tokens import count_message_tokens, estimate_request_overhead
 from kimi_cli.wire.types import BtwBegin, BtwEnd, TextPart
 
 if TYPE_CHECKING:
@@ -140,8 +143,21 @@ async def execute_side_question(
         # OpenAI-compatible backends interleave mid-stream) before kosong
         # merges the stream — same defense as the main agent step and
         # compaction (see kimi_cli.soul.stream_filter).
-        filtered_provider = _EmptyPartFilteredChatProvider(chat_provider)
         system_prompt, history, toolset = _build_btw_context(soul, question)
+        # The side question replays the full main history through the same
+        # provider; clamp its output budget so input + output fits the window.
+        model_name = getattr(chat_provider, "model_name", None)
+        input_tokens = count_message_tokens(history, model=model_name) + (
+            estimate_request_overhead(system_prompt, toolset.tools, model=model_name)
+        )
+        output_budget = request_output_budget(
+            soul._runtime.llm.max_context_size,  # pyright: ignore[reportPrivateUsage]
+            input_tokens,
+            max_tokens=soul._effective_max_output_tokens(),  # pyright: ignore[reportPrivateUsage]
+        )
+        filtered_provider = _EmptyPartFilteredChatProvider(
+            with_output_budget_cap(chat_provider, output_budget)
+        )
 
         text_chunks: list[str] = []
 

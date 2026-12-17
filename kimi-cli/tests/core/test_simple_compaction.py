@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from types import SimpleNamespace
 
 import pytest
 from inline_snapshot import snapshot
@@ -16,6 +17,7 @@ from kimi_cli.soul.compaction import (
     SimpleCompaction,
     SummarizationInput,
     SurfaceChangedError,
+    compaction_provider_output_cap,
     should_auto_compact,
 )
 from kimi_cli.soul.context_budget import compaction_threshold, context_reserve
@@ -279,13 +281,18 @@ class TestShouldAutoCompact:
         )
 
     def test_reserve_binds_when_the_output_budget_is_large(self):
-        """200K window, 64K output: 66% is the hard boundary, not 80%."""
+        """200K window, 64K output: the 25%-clamped policy floor binds at 75%.
+
+        The output reserve is capped at 15% of the window (30K) and no longer
+        pushes the trigger to 66%. The configured output budget is clamped per
+        request to what fits.
+        """
         limit = compaction_threshold(
             200_000, trigger_ratio=0.8, reserved_context_size=75_000, max_tokens=64_000
         )
-        assert limit == 131_904
-        # input + full output still fits at the trigger point
-        assert limit + 64_000 <= 200_000
+        assert limit == 150_000
+        # A legal output budget still fits at the trigger point.
+        assert limit + 30_000 + 4_096 <= 200_000
 
     def test_policy_floor_is_clamped_to_a_quarter_of_the_window(self):
         """An absolute floor cannot dominate a large window."""
@@ -321,7 +328,7 @@ class TestShouldAutoCompact:
         )
 
     def test_large_max_tokens_expands_reserved_boundary(self):
-        """1M window with a 384K output budget: output + margin must stay free."""
+        """1M window, 384K output capability: the reserve is capped at 15%."""
         max_context = 1_048_576
         limit = compaction_threshold(
             max_context,
@@ -330,7 +337,8 @@ class TestShouldAutoCompact:
             max_tokens=384_000,
             safety_margin_tokens=4096,
         )
-        assert limit == max_context - 384_000 - 4096  # 660_480
+        # Output reserve = min(384K, 15% * window) = 157_287, plus 4K margin.
+        assert limit == max_context - (157_287 + 4_096)
         assert should_auto_compact(
             limit,
             max_context,
@@ -376,7 +384,7 @@ class TestShouldAutoCompact:
         assert limit == 75_000
 
     def test_max_tokens_dominates_a_small_policy_floor(self):
-        """50K output + 4K margin beats a 25%-clamped 50K floor."""
+        """Capped output reserve (30K + 4K margin) is below the 50K policy floor."""
         assert (
             compaction_threshold(
                 200_000,
@@ -385,11 +393,11 @@ class TestShouldAutoCompact:
                 max_tokens=50_000,
                 safety_margin_tokens=4096,
             )
-            == 145_904
+            == 150_000
         )
 
     def test_none_max_tokens_reserves_a_quarter_of_the_window(self):
-        """An unset budget is not zero: a provider default still consumes window."""
+        """An unset budget resolves to window/4, then is capped at 15%."""
         assert (
             compaction_threshold(
                 200_000,
@@ -398,7 +406,7 @@ class TestShouldAutoCompact:
                 max_tokens=None,
                 safety_margin_tokens=4096,
             )
-            == 145_904
+            == 150_000
         )
 
     def test_256k_context_with_64k_max_tokens_no_premature_trigger(self):
@@ -411,7 +419,8 @@ class TestShouldAutoCompact:
             "safety_margin_tokens": 4096,
         }
         limit = compaction_threshold(max_context, **kwargs)
-        assert limit == 187_904  # 256K - (64K output + 4096 margin)
+        # Policy floor clamped to 25% (64K) binds; the ratio would be 204.8K.
+        assert limit == 192_000
         assert not should_auto_compact(71_265, max_context, **kwargs)
         assert not should_auto_compact(120_000, max_context, **kwargs)
         assert should_auto_compact(limit, max_context, **kwargs)
@@ -1310,3 +1319,91 @@ def test_surface_fingerprint_helper():
     assert fp.token_count == count_message_tokens(messages)
     assert fp.last_message_text == "world"
     assert _surface_fingerprint([]).last_message_text is None
+
+
+class TestCompactionProviderOutputCap:
+    @staticmethod
+    def _llm(max_context: int = 1_000_000, live_cap: int = 384_000) -> SimpleNamespace:
+        provider = SimpleNamespace(
+            name="openai",
+            model_name="fake-model",
+            _generation_kwargs={"max_tokens": live_cap},
+        )
+        return SimpleNamespace(
+            chat_provider=provider,
+            max_context_size=max_context,
+            model_name="fake-model",
+            model_config=SimpleNamespace(max_tokens=live_cap),
+        )
+
+    def test_thinking_model_gets_remaining_window_not_summary_cap(self):
+        """25K total (reasoning shares the budget) can starve thinking compaction."""
+        cap = compaction_provider_output_cap(
+            self._llm(),
+            summary_cap=25_000,
+            request_input_tokens=800_000,
+            thinking_active=True,
+        )
+        assert cap == 180_000  # 1M - 800K - 20K margin
+
+    def test_non_thinking_model_uses_the_summary_cap(self):
+        cap = compaction_provider_output_cap(
+            self._llm(),
+            summary_cap=25_000,
+            request_input_tokens=800_000,
+            thinking_active=False,
+        )
+        assert cap == 25_000
+
+    def test_overflow_recovery_clamps_to_what_fits(self):
+        """Even a thinking model's compaction request must be legal at 700K input."""
+        cap = compaction_provider_output_cap(
+            self._llm(),
+            summary_cap=25_000,
+            request_input_tokens=700_000,
+            thinking_active=True,
+        )
+        assert cap == 280_000  # full 384K would overflow 700K + 384K > 1M
+        assert 700_000 + cap + 20_000 <= 1_000_000
+
+    def test_tight_remaining_window_below_summary_cap_wins(self):
+        llm = self._llm()
+        assert (
+            compaction_provider_output_cap(
+                llm,
+                summary_cap=25_000,
+                request_input_tokens=970_000,
+                thinking_active=False,
+            )
+            == 10_000
+        )
+        assert (
+            compaction_provider_output_cap(
+                llm,
+                summary_cap=25_000,
+                request_input_tokens=970_000,
+                thinking_active=True,
+            )
+            == 10_000
+        )
+
+    def test_unknown_or_zero_window(self):
+        llm = SimpleNamespace(chat_provider=object(), max_context_size=0)
+        assert (
+            compaction_provider_output_cap(
+                llm,
+                summary_cap=25_000,
+                request_input_tokens=1_000,
+                thinking_active=True,
+            )
+            is None
+        )
+        assert (
+            compaction_provider_output_cap(
+                llm,
+                summary_cap=25_000,
+                request_input_tokens=1_000,
+                thinking_active=False,
+            )
+            == 25_000
+        )

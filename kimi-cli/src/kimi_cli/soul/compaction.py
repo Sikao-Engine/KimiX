@@ -14,24 +14,34 @@ from kosong.tooling import Tool
 from kosong.tooling.empty import EmptyToolset
 
 import kimi_cli.prompts as prompts
-from kimi_cli.llm import LLM
+from kimi_cli.llm import (
+    LLM,
+    effective_max_output_tokens,
+    with_output_budget_cap,
+)
 from kimi_cli.session_state import TodoItemState, format_todo_injection
 from kimi_cli.soul.compaction_ledger import CompactionLedger, CompactionRecord
 from kimi_cli.soul.context_budget import (
     MAX_POLICY_FREE_RATIO,
     MIN_FREE_CONTEXT_RATIO,
     compaction_threshold,
+    request_output_budget,
 )
 from kimi_cli.soul.llm_request_recorder import LLMRequestRecorder
 from kimi_cli.soul.message import system
 from kimi_cli.soul.stream_filter import _EmptyPartFilteredChatProvider
 from kimi_cli.soul.tool_pairing import balanced_cut_indices, nearest_balanced_cut_before
 from kimi_cli.utils.logging import logger
-from kimi_cli.utils.tokens import count_message_tokens, count_tokens
+from kimi_cli.utils.tokens import (
+    count_message_tokens,
+    count_tokens,
+    estimate_request_overhead,
+)
 from kimi_cli.wire.types import ContentPart, TextPart, ThinkPart
 
 DEFAULT_SOFT_COMPACTION_RATIO = 0.6
 DEFAULT_HARD_SUMMARY_TOKEN_CAP = 25_000
+LEGACY_COMPACTION_SYSTEM_PROMPT = "You are a helpful assistant that compacts conversation context."
 
 
 def compute_summary_token_cap(
@@ -56,6 +66,79 @@ def compute_summary_token_cap(
         return cap
     l_soft = max(1, int(max_context_size * ratio))
     return max(512, min(int(0.2 * l_soft), cap))
+
+
+def estimate_compaction_input_tokens(
+    llm: LLM,
+    *,
+    shadowed_tokens: int,
+    compact_message: Message | None,
+    aligned: bool,
+    instruction_message: Message | None,
+    system_prompt: str | None,
+    tools: Sequence[Tool],
+) -> int:
+    """Estimate the compaction LLM request's input tokens (history + overhead)."""
+    try:
+        raw_model_name = getattr(llm, "model_name", None)
+        model_name = raw_model_name if isinstance(raw_model_name, str) else None
+    except Exception:  # noqa: BLE001 — estimation must never break compaction
+        model_name = None
+    try:
+        if aligned:
+            total = shadowed_tokens
+            if instruction_message is not None:
+                total += count_message_tokens([instruction_message], model=model_name)
+            return total + estimate_request_overhead(
+                system_prompt, tools, model=model_name
+            )
+        if compact_message is not None:
+            total = count_message_tokens([compact_message], model=model_name)
+        else:
+            total = shadowed_tokens
+        return total + count_tokens(LEGACY_COMPACTION_SYSTEM_PROMPT, model=model_name)
+    except Exception:  # noqa: BLE001 — fall back to the region estimate
+        return shadowed_tokens
+
+
+def compaction_provider_output_cap(
+    llm: LLM,
+    *,
+    summary_cap: int,
+    request_input_tokens: int,
+    thinking_active: bool,
+) -> int | None:
+    """Return the output budget to put on the compaction request.
+
+    Thinking models count reasoning against ``max_completion_tokens``; capping the
+    request at the (small) visible-summary cap can exhaust the budget mid-reasoning
+    and yield an empty response. They instead get whatever still fits after the
+    request input, so an overflow-recovery compaction stays legal. Non-thinking
+    models get the tighter ``min(summary_cap, available)``; the visible summary is
+    bounded post-generation regardless.
+    """
+    if summary_cap <= 0:
+        return None
+    window = getattr(llm, "max_context_size", 0)
+    if not isinstance(window, int) or window <= 0:
+        return None if thinking_active else summary_cap
+    try:
+        live_cap = effective_max_output_tokens(llm.chat_provider)
+    except Exception:  # noqa: BLE001
+        live_cap = None
+    if live_cap is None:
+        model_config = getattr(llm, "model_config", None)
+        maybe_cap = getattr(model_config, "max_tokens", None)
+        live_cap = maybe_cap if isinstance(maybe_cap, int) else None
+    available = request_output_budget(
+        window, request_input_tokens, max_tokens=live_cap
+    )
+    preferred = None if thinking_active else summary_cap
+    if available is None:
+        return preferred
+    if preferred is None:
+        return available
+    return min(preferred, available)
 
 
 def _truncate_summary_parts(
@@ -339,7 +422,8 @@ def should_auto_compact(
     The threshold is ``min(max_context_size * trigger_ratio,
     max_context_size - reserve)``, where ``reserve`` is usage-independent:
 
-    * the request's own output budget plus a window-scaled safety margin,
+    * the request's output budget (capped at a fraction of the window) plus a
+      window-scaled safety margin,
     * the configured ``reserved_context_size`` clamped to a fraction of the
       window, and
     * a proportional free-space floor,
@@ -633,13 +717,39 @@ class SimpleCompaction:
         # Without it, a single empty delta splits the summary into fragments
         # or drops content entirely.
         base_provider = llm.chat_provider
-        if (
-            summary_cap > 0
-            and type(base_provider).__module__.startswith("kosong.")
-            and callable(getattr(base_provider, "with_generation_kwargs", None))
+        thinking_active = getattr(base_provider, "thinking_effort", None) not in (None, "off")
+        aligned = (
+            aligned_system_prompt is not None
+            and prepare_result.summarization_input is not None
+        )
+        instruction_message = (
+            prepare_result.summarization_input.instruction
+            if prepare_result.summarization_input is not None
+            else None
+        )
+        request_input_tokens = estimate_compaction_input_tokens(
+            llm,
+            shadowed_tokens=shadowed_tokens,
+            compact_message=compact_message,
+            aligned=aligned,
+            instruction_message=instruction_message,
+            system_prompt=aligned_system_prompt,
+            tools=list(aligned_tools or []),
+        )
+        provider_cap = compaction_provider_output_cap(
+            llm,
+            summary_cap=summary_cap,
+            request_input_tokens=request_input_tokens,
+            thinking_active=thinking_active,
+        )
+        if provider_cap is not None and callable(
+            getattr(base_provider, "with_generation_kwargs", None)
         ):
             try:
-                base_provider = base_provider.with_generation_kwargs(max_tokens=summary_cap)
+                # Tighten every output-budget alias the provider stores (only the
+                # active key is normally present) and preserve loop detection on the
+                # copy.
+                base_provider = with_output_budget_cap(base_provider, provider_cap)
             except Exception:  # noqa: BLE001 — fallback to post-generation cap
                 base_provider = llm.chat_provider
         filtered_provider = _EmptyPartFilteredChatProvider(base_provider)
@@ -673,9 +783,7 @@ class SimpleCompaction:
                 )
             else:
                 # Legacy flattened path (kept for tests/back-compat).
-                system_prompt = (
-                    "You are a helpful assistant that compacts conversation context."
-                )
+                system_prompt = LEGACY_COMPACTION_SYSTEM_PROMPT
                 toolset = EmptyToolset()
                 if recorder is not None:
                     recorder.record(

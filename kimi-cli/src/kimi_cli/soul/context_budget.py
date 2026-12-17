@@ -2,9 +2,14 @@
 
 One concern per knob:
 
-* the **output reserve** is a hard constraint. A request must satisfy
-  ``input + max_output + margin <= window`` or the provider rejects it. It is
-  derived from the live output budget, never configured directly.
+* the **output reserve** is the space kept for the model's completion.  A model's
+  advertised max output (e.g. 384K on a 1M window) is an upper bound, not a fixed
+  per-request reservation: the budget is capped at ``MAX_OUTPUT_RESERVE_RATIO``
+  of the window, and every request clamps its actual output budget to what still
+  fits (``input + max_output + margin <= window``, see
+  :func:`request_output_budget`).  Reserving the full capability number used to
+  push a 1M window's compaction trigger to ~60%, making
+  ``compaction_trigger_ratio`` inert.
 * the **safety margin** absorbs estimation error (the count is provider usage
   plus a ``tiktoken``/heuristic estimate of what was appended since), so it
   scales with the window: a fixed 4K is 2 % of 200K but 0.4 % of 1M.
@@ -41,6 +46,17 @@ MIN_FREE_CONTEXT_RATIO: float = 0.05
 MAX_POLICY_FREE_RATIO: float = 0.25
 """A configured ``reserved_context_size`` cannot claim more than this fraction."""
 
+MAX_OUTPUT_RESERVE_RATIO: float = 0.15
+"""Cap on the output portion of the compaction reserve, as a fraction of the window.
+
+A model's max output capability (for example 384K on a 1M window) is not a
+mandatory per-request reservation: the request path clamps the actual
+``max_tokens`` / ``max_completion_tokens`` to the remaining window
+(:func:`request_output_budget`).  Without this cap the 384K capability alone
+would reserve 38% of a 1M window and trigger compaction at ~60%, ignoring
+``compaction_trigger_ratio``.
+"""
+
 
 def safety_margin_for_window(max_context_size: int) -> int:
     """Return the safety margin for *max_context_size* (absolute floor or ratio)."""
@@ -64,6 +80,35 @@ def resolve_max_output_tokens(max_tokens: int | None, max_context_size: int) -> 
     if max_tokens is not None:
         return max(0, max_tokens)
     return max(0, max_context_size // 4)
+
+
+def output_reserve_for_window(
+    max_tokens: int | None,
+    max_context_size: int,
+    *,
+    max_output_reserve_ratio: float = MAX_OUTPUT_RESERVE_RATIO,
+) -> int:
+    """Return the output portion of the compaction reserve.
+
+    The configured output budget is bounded by *max_output_reserve_ratio* of the
+    window: a capability cap must not starve the conversation of context.  The
+    request path still guarantees legality by clamping the request's actual
+    output budget to what fits (:func:`request_output_budget`).
+    """
+    window = max(0, max_context_size)
+    if window <= 0:
+        return 0
+    configured = resolve_max_output_tokens(max_tokens, window)
+    if configured <= 0:
+        return 0
+    ratio = (
+        float(max_output_reserve_ratio)
+        if isinstance(max_output_reserve_ratio, (int, float))
+        and not isinstance(max_output_reserve_ratio, bool)
+        else MAX_OUTPUT_RESERVE_RATIO
+    )
+    cap = math.ceil(max(0.0, ratio) * window)
+    return min(configured, cap)
 
 
 def context_reserve(
@@ -91,7 +136,7 @@ def context_reserve(
         if safety_margin_tokens is not None
         else safety_margin_for_window(window)
     )
-    output_reserve = resolve_max_output_tokens(max_tokens, window) + margin
+    output_reserve = output_reserve_for_window(max_tokens, window) + margin
     min_free = math.ceil(max(0.0, min_free_context_ratio) * window)
     policy_free = min(
         max(0, reserved_context_size),
@@ -134,12 +179,45 @@ def compaction_threshold(
     return math.floor(min(window * trigger_ratio, window - reserve))
 
 
-def output_budget_is_wasteful(max_tokens: int | None, max_context_size: int) -> bool:
-    """True when the output budget reserves more than half of the window.
+def request_output_budget(
+    max_context_size: int,
+    input_tokens: int,
+    *,
+    max_tokens: int | None = None,
+    safety_margin_tokens: int | None = None,
+) -> int | None:
+    """Return the largest legal output-token budget for one request.
 
-    Such a configuration is legal but gives the conversation less than half the
-    window; a smaller ``max_tokens`` would use the context far better.
+    Providers validate ``input + max_output <= window``; the configured
+    ``max_tokens`` is a capability ceiling, not a promise that every request
+    reserves it.  The returned budget is ``min(configured, window - input -
+    margin)``.  ``None`` means clamping is not applicable (no configured output
+    cap) or the window is already exhausted, in which case the caller should
+    leave the provider untouched and let it report the overflow.
     """
+    window = max(0, max_context_size)
+    if window <= 0:
+        return None
+    configured = resolve_max_output_tokens(max_tokens, window)
+    if configured <= 0:
+        return None
+    margin = (
+        safety_margin_tokens
+        if safety_margin_tokens is not None
+        else safety_margin_for_window(window)
+    )
+    available = window - max(0, input_tokens) - max(0, margin)
+    if available <= 0:
+        return None
+    return min(configured, available)
+
+
+def output_budget_is_wasteful(max_tokens: int | None, max_context_size: int) -> bool:
+    """True when the configured output budget exceeds half of the window.
+
+    The request path clamps the actual budget to what fits, so this is only an
+    informational signal about a very large configured capability (the model's
+    completion budget will be halved for most of the conversation)."""
     window = max(0, max_context_size)
     if window <= 0:
         return False

@@ -240,7 +240,7 @@ async def test_interaction_2_and_3_async_compaction_resets_prefix_and_preserves_
         await soul._context.append_message(Message(role="assistant", content="Done A"))
         started = soul.async_compaction.maybe_start(
             history=soul._context.history,
-            token_count=6_500,
+            token_count=9_500,
             llm=runtime.llm,  # type: ignore[arg-type]
             constraints_loader=soul._render_constraints_for_compaction,
         )

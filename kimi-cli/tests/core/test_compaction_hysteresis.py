@@ -24,7 +24,7 @@ from kimi_cli.soul.context_budget import compaction_threshold
 
 WINDOW = 200_000
 MAX_TOKENS = 64_000
-THRESHOLD = 131_904  # 200K window, 64K output, 75K policy floor
+THRESHOLD = 150_000  # 200K window: 25%-clamped 75K policy floor (output reserve capped)
 
 
 def _soul(loop_control: LoopControl | None = None) -> KimiSoul:
@@ -100,14 +100,14 @@ class TestProgressDetection:
 
     def test_no_reduction_is_no_progress(self):
         soul = _soul()
-        soul._record_auto_compaction(step_no=4, before=140_000, after=139_000, threshold=THRESHOLD)
+        soul._record_auto_compaction(step_no=4, before=160_000, after=159_000, threshold=THRESHOLD)
         assert soul._compaction_no_progress == 1
 
     def test_streak_accumulates(self):
         soul = _soul()
-        for after in (139_000, 138_900, 138_800):
+        for after in (159_000, 158_900, 158_800):
             soul._record_auto_compaction(
-                step_no=4, before=140_000, after=after, threshold=THRESHOLD
+                step_no=4, before=160_000, after=after, threshold=THRESHOLD
             )
         assert soul._compaction_no_progress == 3
 
@@ -126,7 +126,7 @@ class TestCooldownAndSuppression:
         soul = _soul(
             LoopControl(compaction_cooldown_steps=3, compaction_max_attempts_without_progress=2)
         )
-        soul._record_auto_compaction(step_no=10, before=140_000, after=139_000, threshold=THRESHOLD)
+        soul._record_auto_compaction(step_no=10, before=160_000, after=159_000, threshold=THRESHOLD)
         assert soul._auto_compaction_allowed(step_no=11) is False
         assert soul._auto_compaction_allowed(step_no=12) is False
         assert soul._auto_compaction_allowed(step_no=13) is True

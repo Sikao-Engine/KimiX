@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import types
 import uuid
 from collections import Counter, deque
 from collections.abc import AsyncIterator, Sequence
@@ -101,12 +102,33 @@ _OUTPUT_TOKEN_PROVIDERS: frozenset[str] = frozenset({"openai-responses", "google
 All other providers use ``max_tokens``.
 """
 
-_OUTPUT_TOKEN_KWARGS: tuple[str, ...] = ("max_output_tokens", "max_tokens")
-"""Generation-kwarg keys that cap completion tokens, most specific first."""
+_OUTPUT_TOKEN_KWARGS: tuple[str, ...] = (
+    "max_output_tokens",
+    "max_completion_tokens",
+    "max_tokens",
+)
+"""Generation-kwarg keys that cap completion tokens, most specific first.
+
+``max_completion_tokens`` is the modern OpenAI key used for reasoning models;
+``max_output_tokens`` is the Responses/GenAI key; ``max_tokens`` is the legacy
+alias.
+"""
 
 
 def output_token_kwarg_name(chat_provider: ChatProvider) -> str:
-    """Return the generation-kwarg key that caps completion tokens."""
+    """Return the generation-kwarg key that caps completion tokens.
+
+    Prefer the key the provider actually stores in ``_generation_kwargs``:
+    ``openai_legacy`` thinking requests use ``max_completion_tokens`` while
+    non-thinking ones use ``max_tokens``, and adding the other key would make
+    the request carry both aliases (which some OpenAI-compatible endpoints
+    reject). Only fall back to the provider-name convention when no key is set.
+    """
+    generation_kwargs = getattr(chat_provider, "_generation_kwargs", None)
+    if isinstance(generation_kwargs, dict):
+        for key in _OUTPUT_TOKEN_KWARGS:
+            if generation_kwargs.get(key) is not None:
+                return key
     name = getattr(chat_provider, "name", "")
     return "max_output_tokens" if name in _OUTPUT_TOKEN_PROVIDERS else "max_tokens"
 
@@ -119,21 +141,96 @@ def effective_max_output_tokens(chat_provider: ChatProvider) -> int | None:
     ``KimiSoul._before_step_retry_sleep`` raises it (x1.5 per think-only retry)
     without touching the config, and providers inject their own default when no
     budget is configured. Reading the live value keeps the compaction
-    reservation in sync with what the provider is really asked for.
+    reservation and the per-request output clamp in sync with what the provider
+    is really asked for.
 
     Returns ``None`` when the provider exposes no cap at all (callers resolve it
-    with :func:`kimi_cli.soul.compaction.resolve_max_output_tokens`).
+    with :func:`kimi_cli.soul.context_budget.resolve_max_output_tokens`).
     """
     generation_kwargs = getattr(chat_provider, "_generation_kwargs", None)
     if isinstance(generation_kwargs, dict):
         for key in _OUTPUT_TOKEN_KWARGS:
             value = generation_kwargs.get(key)
-            if isinstance(value, int) and value > 0:
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
                 return value
     completion_cap = getattr(chat_provider, "max_completion_tokens", None)
-    if isinstance(completion_cap, int) and completion_cap > 0:
+    if (
+        isinstance(completion_cap, int)
+        and not isinstance(completion_cap, bool)
+        and completion_cap > 0
+    ):
         return completion_cap
     return None
+
+
+def with_output_budget_cap(
+    chat_provider: ChatProvider, max_output_tokens: int | None
+) -> ChatProvider:
+    """Return a provider copy whose request output budget is at most *max_output_tokens*.
+
+    Only caps already present in the provider's generation kwargs are tightened
+    (``max_output_tokens`` / ``max_completion_tokens`` / ``max_tokens``), so
+    provider-specific wire formats stay intact. The original provider is never
+    mutated: multiple subagents and the background compaction task share it.
+    Providers without a configured cap are returned unchanged (their own
+    default still applies; the caller's context estimate already accounts for
+    the safety margin).
+    """
+    if max_output_tokens is None or max_output_tokens <= 0:
+        return chat_provider
+    generation_kwargs = getattr(chat_provider, "_generation_kwargs", None)
+    if not isinstance(generation_kwargs, dict):
+        return chat_provider
+    updates: dict[str, int] = {}
+    for key in _OUTPUT_TOKEN_KWARGS:
+        value = generation_kwargs.get(key)
+        if (
+            isinstance(value, int)
+            and not isinstance(value, bool)
+            and value > max_output_tokens
+        ):
+            updates[key] = max_output_tokens
+    if not updates:
+        return chat_provider
+    with_generation_kwargs = getattr(chat_provider, "with_generation_kwargs", None)
+    if not callable(with_generation_kwargs):
+        return chat_provider
+    try:
+        return clone_provider_with_generation_kwargs(chat_provider, **updates)
+    except Exception:  # noqa: BLE001 — clamping is best-effort; never break the request
+        return chat_provider
+
+
+def clone_provider_with_generation_kwargs(
+    chat_provider: ChatProvider, **kwargs: object
+) -> ChatProvider:
+    """Clone *chat_provider* with updated generation kwargs, preserving loop detection.
+
+    ``_wrap_generate_with_loop_detection`` replaces the instance's ``generate``
+    with a closure over the *original* provider. A shallow copy made by
+    ``with_generation_kwargs`` then carries a ``generate`` that still calls the
+    original provider — silently ignoring the copy's updated kwargs (this broke
+    both the compaction summary cap and the per-request output clamp). Rebind
+    the loop-detection wrapper to the new copy with the copy's class-level
+    ``generate`` implementation.
+    """
+    cloned = chat_provider.with_generation_kwargs(**kwargs)  # type: ignore[attr-defined]
+    state = getattr(chat_provider, "_loop_detection_state", None)
+    if isinstance(state, tuple) and len(state) == 5:
+        original_func, original_bound, char_threshold, word_threshold, word_window = state
+        bound = (
+            types.MethodType(original_func, cloned)
+            if original_func is not None
+            else original_bound
+        )
+        _install_loop_detection_wrapper(
+            cloned,
+            bound,
+            char_threshold=char_threshold,
+            word_threshold=word_threshold,
+            word_window=word_window,
+        )
+    return cloned
 
 
 class LoopDetectedError(ChatProviderError):
@@ -264,17 +361,14 @@ class _LoopDetectedStreamedMessage:
         return self._original.usage
 
 
-def _wrap_generate_with_loop_detection(chat_provider: ChatProvider) -> None:
-    """Wrap a provider instance so its generated stream is monitored for loops."""
-    detector = TextLoopDetector.from_env()
-    if detector is None:
-        return
-
-    char_threshold = detector.char_threshold
-    word_threshold = detector.word_threshold
-    word_window = detector.word_window
-    original_generate = chat_provider.generate
-
+def _install_loop_detection_wrapper(
+    chat_provider: ChatProvider,
+    original_generate: object,
+    *,
+    char_threshold: int,
+    word_threshold: int,
+    word_window: int,
+) -> None:
     async def generate_wrapper(
         system_prompt: str,
         tools: Sequence[Tool],
@@ -285,10 +379,33 @@ def _wrap_generate_with_loop_detection(chat_provider: ChatProvider) -> None:
             word_threshold=word_threshold,
             word_window=word_window,
         )
-        stream = await original_generate(system_prompt, tools, history)
+        stream = await original_generate(system_prompt, tools, history)  # type: ignore[operator]
         return _LoopDetectedStreamedMessage(stream, fresh_detector)
 
-    chat_provider.generate = generate_wrapper
+    chat_provider.generate = generate_wrapper  # type: ignore[method-assign]
+
+
+def _wrap_generate_with_loop_detection(chat_provider: ChatProvider) -> None:
+    """Wrap a provider instance so its generated stream is monitored for loops."""
+    detector = TextLoopDetector.from_env()
+    if detector is None:
+        return
+    original_generate = chat_provider.generate
+    original_func = getattr(original_generate, "__func__", None)
+    chat_provider._loop_detection_state = (  # type: ignore[attr-defined]
+        original_func,
+        original_generate,
+        detector.char_threshold,
+        detector.word_threshold,
+        detector.word_window,
+    )
+    _install_loop_detection_wrapper(
+        chat_provider,
+        original_generate,
+        char_threshold=detector.char_threshold,
+        word_threshold=detector.word_threshold,
+        word_window=detector.word_window,
+    )
 
 
 def model_display_name(model_name: str | None, model: LLMModel | None = None) -> str:
