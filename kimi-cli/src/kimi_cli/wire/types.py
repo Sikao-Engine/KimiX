@@ -96,6 +96,21 @@ class StepRetry(BaseModel):
     """HTTP status code when available."""
 
 
+class ReasoningBegin(BaseModel):
+    """
+    Indicates that the LLM backend has started emitting reasoning content.
+
+    Sent once per response immediately before its first visible ``ThinkPart``.
+    Unlike ``ThinkPart`` (a mergeable part that ``WireSoulSide`` buffers until
+    the reasoning block ends when ``merge_wire_messages=True``), this event is
+    never merged or held back, so UI consumers can open the collapsed
+    ``thinking...`` indicator as soon as reasoning starts instead of waiting
+    for the whole block to finish.
+    """
+
+    pass
+
+
 class CompactionBegin(BaseModel):
     """
     Indicates that a compaction just began.
@@ -618,6 +633,7 @@ type Event = (
     | StepBegin
     | StepInterrupted
     | StepRetry
+    | ReasoningBegin
     | HookTriggered
     | HookResolved
     | CompactionBegin
@@ -781,6 +797,7 @@ __all__ = [
     "StepBegin",
     "StepInterrupted",
     "StepRetry",
+    "ReasoningBegin",
     "CompactionBegin",
     "CompactionEnd",
     "MCPLoadingBegin",

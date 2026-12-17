@@ -949,3 +949,55 @@ def test_real_student_session_exposes_ask_only_with_a_bridge(tmp_path: Path) -> 
     finally:
         utils.close_session(session)
         bridge.close()
+
+
+
+def test_implementation_forwards_main_session_reasoning_display(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, default_session: Any, worker_session: Any
+) -> None:
+    """The implementation Student prints on the supervisor's console.
+
+    It must therefore follow the main session's ``show_thinking_stream``
+    preference (just like ``subagent``), whether disabled (collapsed
+    ``thinking...`` opened live by ``ReasoningBegin``) or enabled (raw stream).
+    """
+    _install_common_mocks(monkeypatch, default_session, worker_session)
+    # Low usage keeps the review stage from trying to compact the SimpleNamespace.
+    default_session.status = SimpleNamespace(context_usage=0.0)
+    monkeypatch.setattr(supervisor, "_schedule_review_compaction", lambda *_a, **_kw: None)
+    monkeypatch.setattr(supervisor, "_commit_background_compaction", lambda *_a, **_kw: None)
+    seen: list[bool | None] = []
+
+    def fake_prompt(prompt_str: str, session: Any, **kwargs: Any) -> None:
+        if session is worker_session:
+            seen.append(kwargs.get("show_thinking_stream"))
+            kwargs["output_function"]("Implemented.\n", MessageType.Text)
+        elif "planning specialist" in prompt_str:
+            _write_plan(tmp_path, "reasoning-display")
+
+    monkeypatch.setattr(utils, "prompt", fake_prompt)
+    directory = supervisor.supervisor_workflow_dir("reasoning-display", tmp_path)
+
+    # Default (unset): collapsed reasoning display.
+    supervisor.run_supervisor("reasoning-display", "implement it", work_dir=tmp_path)
+    assert seen == [False]
+
+    # Main session live Config opts into full reasoning streaming.
+    seen.clear()
+    default_session._cli = SimpleNamespace(
+        soul=SimpleNamespace(
+            agent=SimpleNamespace(
+                runtime=SimpleNamespace(config=SimpleNamespace(show_thinking_stream=True))
+            )
+        )
+    )
+    state = supervisor.SupervisorState(
+        name="reasoning-display",
+        requirement="implement it",
+        stage="implement",
+    )
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "plan").mkdir(exist_ok=True)
+    state.save(directory)
+    supervisor.run_supervisor("reasoning-display", work_dir=tmp_path)
+    assert seen == [True]

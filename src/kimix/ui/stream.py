@@ -36,6 +36,7 @@ from kimi_cli.wire.types import (
     CompactionEnd,
     DiffDisplayBlock,
     DisplayBlock,
+    ReasoningBegin,
     ShellDisplayBlock,
     StepBegin,
     StepInterrupted,
@@ -1600,6 +1601,10 @@ _PRINT_AGENT_JSON_DISPATCH: dict[type, Callable[[Any, Callable[[str, MessageType
     ApprovalRequest: _handle_approval_request,
     StepBegin: _handle_noop,
     StepInterrupted: _handle_noop,
+    # Reasoning-start signal is consumed by ``_ThinkingIndicator``; when the
+    # indicator is off (raw ``[Think]`` streaming or quiet mode) it must not
+    # fall through to ``_handle_other`` and reset the stream state.
+    ReasoningBegin: _handle_noop,
     CompactionEnd: _handle_noop,
     CompactionBegin: _handle_compaction_begin,
     ThinkPart: _handle_think_part,

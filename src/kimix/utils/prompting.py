@@ -14,6 +14,7 @@ from kimi_agent_sdk import Session
 from kosong.chat_provider import APIStatusError
 from kimi_cli.llm import LoopDetectedError, TextLoopDetector
 from kimi_cli.soul import RunCancelled
+from kimi_cli.wire.types import ReasoningBegin
 from kosong.message import ContentPart, TextPart, ThinkPart
 from kimix.ui.printing import Color, MessageType, Style
 from kimix.ui.stream import (
@@ -609,6 +610,11 @@ class _ThinkingIndicator:
     ``.``                  one dot every ``_THINKING_DOT_INTERVAL`` seconds
     `` 1,234 tokens, 56.7 tps``  once, on a single line, when the block ends
 
+    The block opens either on the soul's ``ReasoningBegin`` signal (emitted as
+    soon as the backend starts reasoning, even while ``merge_wire_messages=True``
+    is still buffering the ``ThinkPart`` chunks) or, for streams without that
+    signal, on the first ``ThinkPart``.
+
     so a long reasoning phase still proves the stream is alive, and its cost and
     throughput are reported in one short line — the only place a rate is
     printed.  The rate is measured from the *request* that produced the block
@@ -647,16 +653,30 @@ class _ThinkingIndicator:
         """True while a collapsed reasoning block is open."""
         return self._active
 
+    def start(self) -> None:
+        """Open the indicator as soon as the backend starts reasoning.
+
+        Idempotent while a block is open, and a no-op when the indicator is
+        disabled or the terminal is quiet.
+        """
+        if not self.enabled or base._quiet or self._active:
+            return
+        self._begin()
+
     def absorb(self, message: Any) -> bool:
-        """Collapse *message* when it is reasoning text.
+        """Collapse *message* when it is a reasoning signal or reasoning text.
 
         Returns ``True`` when the message was consumed and must not be rendered;
-        ``False`` means "render it normally".  Any non-reasoning message closes
-        the open block first, so the summary always lands before the next line
-        of output.
+        ``False`` means "render it normally".  ``ReasoningBegin`` opens the
+        block immediately (before any merged ``ThinkPart`` arrives); any other
+        non-reasoning message closes the open block first, so the summary always
+        lands before the next line of output.
         """
         if not self.enabled or base._quiet:
             return False
+        if isinstance(message, ReasoningBegin):
+            self.start()
+            return True
         if not isinstance(message, ThinkPart) or message.encrypted:
             self.finish()
             return False

@@ -254,3 +254,96 @@ async def test_execute_reports_a_failed_save_without_echoing_the_text(tmp_path, 
     assert result.output == "Output could not be saved to a file\nSession ID: child-1"
     assert "final answer" not in result.output
     assert "output_file" not in result.extras
+
+
+async def test_execute_prints_thinking_live_while_merged_wire_buffers_reasoning(
+    tmp_path, monkeypatch
+):
+    """End-to-end through real ``prompt_async``: ``ReasoningBegin`` opens ``thinking...``.
+
+    The subagent keeps ``merge_wire_messages=True`` for ``output_function``, so
+    its ``ThinkPart`` chunks stay buffered until the block ends. The soul's
+    unmerged ``ReasoningBegin`` must still make the CLI print ``thinking...``
+    while the child is actively reasoning, not after it finishes.
+    """
+    import asyncio
+
+    import kimix.base as base
+    import kimix.ui.printing as printing_mod
+    import kimix.ui.stream as stream_mod
+    import kimix.utils as utils
+    import kimix.utils.prompting as prompt_mod
+    from kimi_cli.utils.aioqueue import QueueShutDown
+    from kimi_cli.wire import Wire
+    from kimi_cli.wire.types import ReasoningBegin, StepBegin
+    from kosong.message import TextPart, ThinkPart
+
+    monkeypatch.chdir(tmp_path)
+    chunks: list[str] = []
+
+    def print_func(*values: object, sep: str = " ", end: str = "\n", **_kwargs):
+        chunks.append(sep.join(str(value) for value in values) + end)
+
+    new_stream = base.PrintStream(print_func=print_func)
+    monkeypatch.setattr(base, "_stream", new_stream)
+    monkeypatch.setattr(stream_mod, "_stream", new_stream)
+    monkeypatch.setattr(stream_mod._text_buffer_tls, "buf", None)
+    monkeypatch.setattr(base, "_quiet", False)
+    monkeypatch.setattr(base, "_colorful_print", True)
+    monkeypatch.setattr(prompt_mod, "_print_usage", lambda *a, **kw: None)
+    monkeypatch.setattr(prompt_mod, "_THINKING_DOT_INTERVAL", 0.02)
+
+    wire = Wire()
+    # Subscribe before the soul publishes, mirroring ``KimiCLI.run``'s wire Future.
+    ui = wire.ui_side(merge=True)
+
+    class _ChildSession(_FakeSession):
+        _cancel_event = None
+        _tmp_data: dict = {}
+        status = None
+
+        async def prompt(self, _prompt_str, *, merge_wire_messages: bool = False):
+            assert merge_wire_messages is True
+            try:
+                while True:
+                    yield await ui.receive()
+            except QueueShutDown:
+                return
+
+        def cancel(self):
+            pass
+
+    async def fake_close_session(session):
+        return None
+
+    monkeypatch.setattr(utils, "close_session_async", fake_close_session)
+    parent = _FakeSession(tmp_path)
+    parent.custom_config["show_thinking_stream"] = False
+    tool = Agent(parent)
+    child = _ChildSession(tmp_path, "child-1")
+
+    wire.soul_side.send(StepBegin(n=1))
+    wire.soul_side.send(ReasoningBegin())
+    wire.soul_side.send(ThinkPart(think="pondering the task"))
+
+    task = asyncio.create_task(
+        tool._execute(_prepared(child, SubAgentParams(prompt="do it"), "do it"))
+    )
+    try:
+        await asyncio.sleep(0.08)
+        mid_stream = printing_mod._strip_ansi("".join(chunks))
+        assert "thinking...." in mid_stream
+        assert " tps" not in mid_stream
+        assert not task.done()
+    finally:
+        wire.soul_side.send(TextPart(text="final answer"))
+        wire.shutdown()
+        result = await asyncio.wait_for(task, timeout=5)
+        await asyncio.sleep(0.05)
+
+    assert not result.is_error
+    assert (tmp_path / Path(result.extras["output_file"])).read_text(encoding="utf-8") == (
+        "final answer"
+    )
+    plain = printing_mod._strip_ansi("".join(chunks))
+    assert " tps\n" in plain

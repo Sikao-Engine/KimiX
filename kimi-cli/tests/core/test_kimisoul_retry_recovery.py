@@ -34,7 +34,7 @@ from kimi_cli.soul.kimisoul import (
 )
 from kimi_cli.utils.aioqueue import QueueShutDown
 from kimi_cli.wire import Wire
-from kimi_cli.wire.types import StepBegin, StepRetry
+from kimi_cli.wire.types import ReasoningBegin, StepBegin, StepRetry
 
 import kimi_cli.soul.kimisoul as kimisoul_module
 
@@ -429,6 +429,11 @@ async def test_step_retry_event_after_partial_stream(runtime: Runtime, tmp_path:
         ThinkPart(think="old attempt"),
         ThinkPart(think="new attempt"),
         TextPart(text="done"),
+    ]
+    # Each retry attempt announces its own reasoning start on the merged wire.
+    assert [msg for msg in seen if isinstance(msg, ReasoningBegin)] == [
+        ReasoningBegin(),
+        ReasoningBegin(),
     ]
     assert context.history[-1].extract_text(" ").strip() == "done"
 

@@ -24,8 +24,9 @@ from kosong.chat_provider import (
     APIStatusError,
     APITimeoutError,
     RetryableChatProvider,
+    StreamedMessagePart,
 )
-from kosong.message import Message
+from kosong.message import Message, ThinkPart
 from tenacity import RetryCallState, retry_if_exception, stop_after_attempt
 from tenacity.wait import wait_base
 
@@ -136,6 +137,7 @@ from kimi_cli.wire.types import (
     ContentPart,
     MCPLoadingBegin,
     MCPLoadingEnd,
+    ReasoningBegin,
     StatusUpdate,
     SteerInput,
     StepBegin,
@@ -2583,6 +2585,22 @@ class KimiSoul:
             # argument truncation/dropping (arguments arriving as "{" then
             # cut off, yielding invalid/empty tool args).
             filtered_provider = _EmptyPartFilteredChatProvider(chat_provider)
+            # Reset per attempt: the first visible reasoning chunk of this
+            # response announces ``ReasoningBegin`` on the wire *before* its
+            # ``ThinkPart``. ``ThinkPart`` is mergeable, so a UI consuming
+            # ``merge_wire_messages=True`` (subagent, supervisor worker, ...)
+            # only receives the merged block once reasoning has finished;
+            # ``ReasoningBegin`` is not mergeable and reaches the UI at once,
+            # letting it open the ``thinking...`` indicator live.
+            reasoning_started = False
+
+            def _send_message_part(part: StreamedMessagePart) -> None:
+                nonlocal reasoning_started
+                if not reasoning_started and isinstance(part, ThinkPart) and part.think:
+                    reasoning_started = True
+                    wire_send(ReasoningBegin())
+                wire_send(part)
+
             # Interactive requests hold the gate: any in-flight background
             # compaction is cancelled here, before the request is issued, so it
             # can never occupy the provider slot this turn needs.
@@ -2601,7 +2619,7 @@ class KimiSoul:
                     system_prompt,
                     step_toolset,
                     effective_history,
-                    on_message_part=_make_empty_part_filtering_callback(wire_send),
+                    on_message_part=_make_empty_part_filtering_callback(_send_message_part),
                     on_tool_result=wire_send,
                 )
 

@@ -524,6 +524,7 @@ def _run_implementation(
     bridge: SupervisorAskBridge | None,
 ) -> None:
     from kimix.utils import prompt
+    from kimix.utils.prompting import _resolve_show_thinking_stream
 
     state.implementation_attempts += 1
     state.implementation_session_id = _implementation_session_id(state.name)
@@ -544,6 +545,12 @@ def _run_implementation(
             merge_wire_messages=True,
             ensure_todo_finished=False,
             format_output=True,
+            # The Student prints on the supervisor's console, so it follows
+            # the main session's reasoning-display setting (mirroring the
+            # ``subagent`` tool). With streaming off, the soul's unmerged
+            # ``ReasoningBegin`` signal still opens ``thinking...`` live even
+            # though ``merge_wire_messages=True`` buffers the ``ThinkPart``.
+            show_thinking_stream=_resolve_show_thinking_stream(default_session),
         )
     finally:
         try:

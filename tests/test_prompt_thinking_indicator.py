@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from kimi_cli.config import Config
 from kimi_cli.utils.tokens import count_tokens
-from kimi_cli.wire.types import StatusUpdate, ToolCall, ToolResult
+from kimi_cli.wire.types import ReasoningBegin, StatusUpdate, ToolCall, ToolResult
 from kosong.chat_provider import TokenUsage
 from kosong.message import TextPart, ThinkPart
 from kosong.tooling import ToolReturnValue
@@ -906,3 +906,162 @@ async def test_prompt_keeps_loop_detection_while_reasoning_is_collapsed(
     assert "Loop detected; cancelling session." in plain
     assert plain.count("thinking...") == 1
     assert "again again" not in plain
+
+
+# ---------------------------------------------------------------------------
+# ``ReasoningBegin`` — live start signal under ``merge_wire_messages=True``
+# ---------------------------------------------------------------------------
+
+
+def test_indicator_reasoning_begin_opens_block_before_first_chunk(monkeypatch: Any) -> None:
+    """``ReasoningBegin`` prints ``thinking...`` at once, once per block.
+
+    With ``merge_wire_messages=True`` the ``ThinkPart`` chunks only reach the
+    prompt loop as one merged part *after* reasoning has ended. The unmerged
+    ``ReasoningBegin`` signal opens the indicator at the true start of the
+    block, and the late merged part must neither reprint the header nor reset
+    the request-anchored measurement window.
+    """
+    chunks = _capture_stream(monkeypatch)
+    clock = _FakeTime(100.0)
+    monkeypatch.setattr(prompt_mod, "time", clock)
+    session = _session_with_request_clock(100.0)
+    indicator = prompt_mod._ThinkingIndicator(session, None, enabled=True)
+
+    clock.now = 103.0  # 3 s prefill, then the backend starts reasoning
+    assert indicator.absorb(ReasoningBegin()) is True
+    assert indicator.active is True
+    assert _plain(chunks) == "thinking..."
+
+    # A duplicate signal must not restart the window or print a second header.
+    clock.now = 104.0
+    assert indicator.absorb(ReasoningBegin()) is True
+    assert _plain(chunks) == "thinking..."
+
+    reasoning = "merged thought " * 20
+    clock.now = 110.0
+    assert indicator.absorb(ThinkPart(think=reasoning)) is True
+    assert indicator.absorb(TextPart(text="answer")) is False
+
+    tokens = count_tokens(reasoning)
+    plain = _plain(chunks)
+    assert plain == f"thinking... {tokens:,} tokens, {tokens / 10.0:.1f} tps\n"
+
+
+def test_indicator_reasoning_begin_respects_disabled_and_quiet(monkeypatch: Any) -> None:
+    chunks = _capture_stream(monkeypatch)
+    disabled = prompt_mod._ThinkingIndicator(FakeSession([]), None, enabled=False)
+    assert disabled.absorb(ReasoningBegin()) is False
+    assert disabled.active is False
+    assert chunks == []
+
+    monkeypatch.setattr(base, "_quiet", True)
+    quiet = prompt_mod._ThinkingIndicator(FakeSession([]), None, enabled=True)
+    assert quiet.absorb(ReasoningBegin()) is False
+    assert quiet.active is False
+    assert chunks == []
+
+
+@pytest.mark.asyncio
+async def test_prompt_merged_wire_prints_thinking_before_block_finishes(
+    monkeypatch: Any,
+) -> None:
+    """Reproduces the subagent / supervisor-worker stall with ``merge_wire_messages=True``.
+
+    The soul streams ``ReasoningBegin`` and the ``ThinkPart`` chunks, then keeps
+    thinking. While the merged queue is still holding those chunks, the CLI must
+    already show ``thinking...`` and liveness dots below the previous block —
+    not sit frozen until the provider finishes reasoning.
+    """
+    from kimi_cli.utils.aioqueue import QueueShutDown
+    from kimi_cli.wire import Wire
+    from kimi_cli.wire.types import StepBegin
+
+    chunks = _capture_stream(monkeypatch)
+    monkeypatch.setattr(prompt_mod, "_THINKING_DOT_INTERVAL", 0.02)
+    wire = Wire()
+    # Subscribe before the soul publishes, mirroring ``KimiCLI.run``'s wire Future.
+    ui = wire.ui_side(merge=True)
+    base_session = FakeSession([], show_thinking_stream=False)
+    received: list[tuple[str, MessageType]] = []
+
+    class _WireSession:
+        status = base_session.status
+        _cancel_event = asyncio.Event()
+        _tmp_data: dict[str, Any] = {}
+
+        async def prompt(self, _prompt_str: str, *, merge_wire_messages: bool = False):
+            assert merge_wire_messages is True
+            try:
+                while True:
+                    yield await ui.receive()
+            except QueueShutDown:
+                return
+
+        def cancel(self) -> None:
+            pass
+
+    reasoning = "deep reasoning " * 30
+    wire.soul_side.send(StepBegin(n=1))
+    wire.soul_side.send(TextPart(text="previous step output"))
+    wire.soul_side.send(ReasoningBegin())
+    wire.soul_side.send(ThinkPart(think=reasoning[:80]))
+    wire.soul_side.send(ThinkPart(think=reasoning[80:]))
+
+    task = asyncio.create_task(
+        prompt_mod._run_prompt_attempts(
+            _WireSession(),
+            "hi",
+            output_function=lambda text, msg_type: received.append((text, msg_type)),
+            cancel_callable=None,
+            merge_wire_messages=True,
+            info_print=False,
+            format_output=False,
+            deadline=None,
+        )
+    )
+    try:
+        # The provider has not sent its closing TextPart yet, so the merged
+        # ThinkPart is still buffered inside WireSoulSide.
+        assert wire.soul_side._merge_buffer == ThinkPart(think=reasoning)
+        await asyncio.sleep(0.08)
+        mid_stream = _plain(chunks)
+        assert "previous step output" in mid_stream
+        assert mid_stream.index("previous step output") < mid_stream.index("thinking...")
+        assert "thinking...." in mid_stream  # header + at least one liveness dot
+        assert " tps" not in mid_stream
+        assert not task.done()
+    finally:
+        wire.soul_side.send(TextPart(text="final answer"))
+        wire.shutdown()
+        await asyncio.wait_for(task, timeout=5)
+        await asyncio.sleep(0.05)
+
+    plain = _plain(chunks)
+    assert "thinking..." in plain
+    assert f" {count_tokens(reasoning):,} tokens, " in plain
+    assert " tps\n" in plain
+    assert "final answer" in plain
+    assert [t for t, ty in received if ty == MessageType.Thinking] == [reasoning]
+
+
+@pytest.mark.asyncio
+async def test_print_agent_json_reasoning_begin_keeps_thinking_stream_state(
+    monkeypatch: Any,
+) -> None:
+    """With raw streaming on, ``ReasoningBegin`` must not reset ``[Think]`` state."""
+    chunks = _capture_stream(monkeypatch)
+    session = FakeSession([], show_thinking_stream=True)
+
+    await stream_mod.print_agent_json(ReasoningBegin(), session, None)
+    assert chunks == []
+
+    await stream_mod.print_agent_json(ThinkPart(think="first "), session, None)
+    assert stream_mod._stream._state == stream_mod.StreamPrintState.Thinking
+    await stream_mod.print_agent_json(ReasoningBegin(), session, None)
+    assert stream_mod._stream._state == stream_mod.StreamPrintState.Thinking
+    await stream_mod.print_agent_json(ThinkPart(think="second"), session, None)
+
+    plain = _plain(chunks)
+    assert plain.count("[Think]") == 1
+    assert "first second" in plain

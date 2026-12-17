@@ -22,6 +22,7 @@ from kimi_cli.wire.types import (
     QuestionOption,
     QuestionRequest,
     QuestionResponse,
+    ReasoningBegin,
     StatusUpdate,
     SteerInput,
     StepBegin,
@@ -119,6 +120,14 @@ async def test_wire_message_serde():
     msg = StepInterrupted()
     assert serialize_wire_message(msg) == snapshot({"type": "StepInterrupted", "payload": {}})
     _test_serde(msg)
+
+    msg = ReasoningBegin()
+    assert serialize_wire_message(msg) == snapshot({"type": "ReasoningBegin", "payload": {}})
+    _test_serde(msg)
+    assert is_wire_message(msg)
+    assert is_event(msg)
+    assert not is_request(msg)
+    assert not is_observability(msg)
 
     msg = StepRetry(
         n=1,
@@ -787,5 +796,36 @@ def test_wire_message_type_alias():
 
     for type_ in wire_message_types:
         assert type_ in module._WIRE_MESSAGE_TYPES
+
+
+async def test_merged_wire_delivers_reasoning_begin_before_merged_think_part():
+    """``ReasoningBegin`` bypasses merging while ``ThinkPart`` chunks stay buffered.
+
+    Callers such as ``subagent`` and the supervisor implementation step consume
+    ``wire.ui_side(merge=True)``: without an unmerged start signal, they would
+    not see anything until the whole reasoning block finished.
+    """
+    import asyncio
+
+    from kimi_cli.utils.aioqueue import QueueShutDown
+    from kimi_cli.wire import Wire
+
+    wire = Wire()
+    ui = wire.ui_side(merge=True)
+    wire.soul_side.send(StepBegin(n=1))
+    wire.soul_side.send(ReasoningBegin())
+    wire.soul_side.send(TextPart(text="chunk 1"))
+    wire.soul_side.send(TextPart(text="chunk 2"))
+
+    assert await asyncio.wait_for(ui.receive(), timeout=1) == StepBegin(n=1)
+    assert await asyncio.wait_for(ui.receive(), timeout=1) == ReasoningBegin()
+    # The content chunks are still merged in the background, not yet emitted.
+    wire.soul_side.send(TurnEnd())
+    assert await asyncio.wait_for(ui.receive(), timeout=1) == TextPart(text="chunk 1chunk 2")
+    assert await asyncio.wait_for(ui.receive(), timeout=1) == TurnEnd()
+
+    wire.shutdown()
+    with pytest.raises(QueueShutDown):
+        await ui.receive()
 
 
