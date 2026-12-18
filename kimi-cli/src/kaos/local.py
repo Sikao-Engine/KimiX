@@ -5,6 +5,7 @@ import contextlib
 import errno
 import itertools
 import os
+import sys
 import time
 from asyncio.subprocess import Process as AsyncioProcess
 from collections.abc import AsyncGenerator, Callable, Generator
@@ -32,10 +33,70 @@ if TYPE_CHECKING:
         _: Kaos = local
 
 
+# Native acceleration: kimix_native.fs atomic whole-file publish (optional).
+# The import is lazy so kaos never depends on kimi_cli / the loader at import
+# time; a positive module is cached, native_active() is evaluated on every
+# call (honours KIMIX_NATIVE_FS in-process), and a missing shim falls back to
+# the pure-Python body below unchanged.  There is no negative cache, so a
+# later call retries once the shim becomes importable.
+_NATIVE_FS = None
+
+
+def _drop_discovered_shim() -> None:
+    """Undo a shim import made before the loader staged its search path.
+
+    ``from kimix_native import fs`` can resolve an inactive wheel copy in
+    site-packages when the loader has not inserted ``bin/`` yet.  Leaving that
+    package in ``sys.modules`` would shadow the staged shim for the rest of the
+    process (native would stay disabled), so only an import that we started and
+    that did not yield an active FS kernel is rolled back.
+    """
+    for name in list(sys.modules):
+        if name == "kimix_native" or name.startswith("kimix_native."):
+            sys.modules.pop(name, None)
+
+
+def _native_fs_active():
+    """Return the kimix_native.fs shim module when the FS kernel is active."""
+    global _NATIVE_FS
+    # A test/caller that replaces the pure-Python retry seam exercises the
+    # Python body below and must not be bypassed by the native leaf.
+    if _replace_with_retry is not _REPLACE_WITH_RETRY_IMPL:
+        return None
+    mod = _NATIVE_FS
+    loaded_here = False
+    if mod is None:
+        loader = sys.modules.get("kimi_cli.native_loader")
+        if loader is not None and not getattr(loader, "NATIVE_AVAILABLE", False):
+            # The loader already resolved the process-wide gate; anything we
+            # could import now would be an unstaged/stale shim.
+            return None
+        had_pkg = "kimix_native" in sys.modules
+        try:
+            from kimix_native import fs as mod  # noqa: PLC0415
+        except Exception:
+            if not had_pkg:
+                _drop_discovered_shim()
+            return None
+        loaded_here = not had_pkg
+    try:
+        active = bool(mod.native_active())
+    except Exception:
+        active = False
+    if not active:
+        if loaded_here:
+            _drop_discovered_shim()
+        return None
+    if _NATIVE_FS is None:
+        _NATIVE_FS = mod
+    return mod
+
+
 # Bounded retry policy for `os.replace` on Windows sharing violations (another
 # process holds the target open). ~0.6s total wait before giving up.
 _REPLACE_ATTEMPTS = 5
 _REPLACE_BASE_DELAY = 0.02
+_REPLACE_WITH_RETRY_IMPL = None  # set right after _replace_with_retry is defined
 
 
 def _is_sharing_violation(exc: OSError) -> bool:
@@ -66,6 +127,9 @@ def _replace_with_retry(
             delay *= 2
 
 
+_REPLACE_WITH_RETRY_IMPL = _replace_with_retry
+
+
 def _atomic_write_bytes_sync(local_path: Path, data: bytes) -> int:
     """Write *data* to *local_path* via a temp sibling and ``os.replace``.
 
@@ -73,6 +137,9 @@ def _atomic_write_bytes_sync(local_path: Path, data: bytes) -> int:
     the worker to finish before releasing its path lock: no thread is left
     running that could still publish a temp file after the lock is released.
     """
+    mod = _native_fs_active()
+    if mod is not None:
+        return mod.atomic_write_bytes(str(local_path), data, preserve_mode=True)
     import tempfile
 
     fd, tmp_name = tempfile.mkstemp(

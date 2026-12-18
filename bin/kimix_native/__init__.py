@@ -17,7 +17,7 @@ native. This implements the report's ``--native`` / ``--python`` conformance
 strategy: every kernel must have a bit-identical Python fallback (mirrored in
 ``_compat`` modules) so ``use_native(kernel) is False`` yields identical
 behavior. Kernel names: ``TEXT``, ``INDEX``, ``SEARCH``, ``PARSE``, ``TOOLS``,
-``STREAM``, ``CODEC``, ``DIFF``, ``GLOB``, ``GREP``, ``BASH_FIX`` (the
+``STREAM``, ``CODEC``, ``DIFF``, ``GLOB``, ``GREP``, ``FS``, ``BASH_FIX`` (the
 Windows Git Bash scanner, ``runtime_py.bash_fix``, used by
 ``kimix_native._shell_compat``), ``SOUL`` (the arena-backed history, prune
 elision, compaction, request-builder and export kernels,
@@ -32,6 +32,12 @@ the optional ``runtime_py.grep`` submodule, so the gate additionally requires
 without the submodule behaves like ``KIMIX_NATIVE_GREP=0`` and routes to the
 shim's pure-Python engine mirror. Use ``kimix_native.grep.native_active()``
 to query the effective gate (it re-reads the env toggles on every call).
+
+The ``FS`` kernel (``kimix_native.fs``: canonical path keys + atomic
+whole-file write/append/read) uses the same pattern: the effective gate
+additionally requires the optional ``runtime_py.fs`` submodule, so a stale
+``runtime_py`` build without it behaves like ``KIMIX_NATIVE_FS=0``. Use
+``kimix_native.fs.native_active()`` to query the effective gate.
 
 Version gate: the compiled module is only used when the version it reports
 (``runtime_py.version()``, e.g. ``kimix-runtime 1.0.0``) matches the repo-root

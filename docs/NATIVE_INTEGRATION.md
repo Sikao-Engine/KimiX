@@ -98,7 +98,8 @@ new hoisted call-site pattern ≈ 0.15 µs (~2×).
 | `KIMIX_NATIVE=0` | pure Python everywhere (never imports the native extension) |
 | `KIMIX_NATIVE=1` | **require** native; `ImportError` if the extension (`.pyd`/`.so`) is missing |
 | `KIMIX_NATIVE=auto` (default) | native when importable, Python fallback otherwise |
-| `KIMIX_NATIVE_<KERNEL>=0` | disable one kernel (TEXT / INDEX / SEARCH / PARSE / TOOLS / STREAM / CODEC / DIFF / GLOB) |
+| `KIMIX_NATIVE_<KERNEL>=0` | disable one kernel (TEXT / INDEX / SEARCH / PARSE / TOOLS / STREAM / CODEC / DIFF / GLOB / GREP / FS) |
+| `KIMIX_NATIVE_FS=0` | disable only the FS file-I/O kernel (canonical keys + atomic write/append); the effective gate also requires the `runtime_py.fs` submodule, so a stale extension behaves like `FS=0` |
 | `KIMIX_BASE=<dir>` | kimix-base repo root for the dev-only fallback & `sync_native.py` (default: the `kimix-base` sibling of this checkout) |
 
 Per-kernel toggles make every kernel switchable and reversible without code
@@ -137,6 +138,7 @@ behavior-equivalence tests:
 | GLOB | `kimi_cli/tools/file/glob.py` gitignore parsing / single-source-dir matching | `glob.parse_gitignore` / `glob.is_ignored` | — |
 | DIFF | `kimi_cli/utils/diff.py` `format_unified_diff`/`_build_diff_blocks_sync` | `diff.unified_diff`/`diff_hunks` | — |
 | CODEC | `kimi_cli/wire/server.py` `_frame_jsonrpc` (JSON-RPC framing); `kimi_cli/wire/file.py` `_dump_line` (jsonl record) | `codec.JsonRpcFrameWriter`/`JsonlRecorder` | — |
+| FS | `kimi_cli/utils/io.py` `atomic_write_bytes`/`atomic_write_text`; `kaos/local.py` `_atomic_write_bytes_sync` (LocalKaos overwrite) | `fs.atomic_write_bytes`/`atomic_write_text`/`atomic_append_bytes`/`atomic_append_text`/`canonical_key`/`file_lock_keys`/`read_bytes`/`read_text` | — |
 | SEARCH (hybrid tokenizer) | `src/kimix/retrieval.py` `HybridWordCjkTokenizer.tokenize` / `porter_stem` | `search.hybrid_tokenize` / `search.porter_stem` / `search.is_cjk_cp` | 120 KB mixed CJK/English **2.0x** |
 | SEARCH (JSONL search) | `kimi_cli/soul/jsonl_search.py` `tokenize` / `InvertedSearchIndex` | `search.jsonl_tokenize` / `search.JsonlSearchIndex` | 1 MB tokenize **3.3x**; 500-turn index **2.5x**; 200 queries **6.1x** |
 | TOOLS (browser snapshot) | `kimi_cli/tools/browser_use/backend.py` `render_compact_snapshot` | `tools.render_compact_snapshot` | 200-element snapshot **2.1x** |

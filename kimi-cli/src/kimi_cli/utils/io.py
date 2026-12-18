@@ -12,6 +12,40 @@ from typing import Any
 
 import orjson
 
+# ---------------------------------------------------------------------------
+# Native acceleration: kimix_native.fs (atomic whole-file publish).
+#
+# The native path is optional: a missing shim, a stale extension without
+# runtime_py.fs, or KIMIX_NATIVE_FS=0 selects the original pure-Python bodies
+# below unchanged.  Only pre-call availability checks choose the fallback; an
+# error raised once the native call starts propagates (never replayed here).
+# ---------------------------------------------------------------------------
+from kimi_cli.native_loader import get_module as _native_get_module
+from kimi_cli.native_loader import use_native as _native_use_native
+
+_NATIVE_FS = _native_get_module("fs")
+
+
+# Snapshot of the pure-Python retry seam: a test/caller that replaces
+# ``os.replace`` (the existing retry tests do) exercises the pure-Python body
+# below and must not be bypassed by the native leaf.
+_ORIGINAL_OS_REPLACE = os.replace
+
+
+def _fs_native_active() -> bool:
+    """True when the native atomic-write leaf should be used."""
+    if _NATIVE_FS is None:
+        return False
+    if os.replace is not _ORIGINAL_OS_REPLACE:
+        return False
+    if not _native_use_native("FS"):
+        return False
+    try:
+        return bool(_NATIVE_FS.native_active())
+    except Exception:
+        return False
+
+
 # Bounded retry policy for `os.replace` on Windows sharing violations (another
 # process has the target open).  Total wait ~= 0.6s before giving up.
 _REPLACE_ATTEMPTS = 5
@@ -54,6 +88,9 @@ def atomic_write_bytes(path: Path, data: bytes, *, preserve_mode: bool = True) -
     caller; the temp file is created next to the target (same filesystem) and
     removed on any failure.
     """
+    if _fs_native_active():
+        _NATIVE_FS.atomic_write_bytes(path, data, preserve_mode=preserve_mode)
+        return None
     path = Path(path)
     fd, tmp_name = tempfile.mkstemp(
         dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
@@ -91,6 +128,11 @@ def atomic_write_text(
     Encoding happens before any file is touched so an encoding error leaves
     the target and the directory completely untouched.
     """
+    if _fs_native_active():
+        _NATIVE_FS.atomic_write_text(
+            path, text, encoding=encoding, errors=errors, preserve_mode=preserve_mode
+        )
+        return None
     data = text.encode(encoding, errors)
     atomic_write_bytes(Path(path), data, preserve_mode=preserve_mode)
 

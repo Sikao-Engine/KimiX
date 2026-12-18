@@ -25,6 +25,7 @@ KERNEL_PROBES = {
     "STREAM": "n.use_native('STREAM')",
     "CODEC": "n.use_native('CODEC')",
     "GLOB": "n.use_native('GLOB')",
+    "FS": "n.use_native('FS')",
 }
 
 ALL_KERNELS = list(KERNEL_PROBES)

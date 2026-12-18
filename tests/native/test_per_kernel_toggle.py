@@ -25,6 +25,7 @@ ALL_KERNELS = [
     "STREAM",
     "CODEC",
     "GLOB",
+    "FS",
 ]
 
 
