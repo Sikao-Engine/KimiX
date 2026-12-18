@@ -15,6 +15,7 @@ from pydantic import AliasChoices, BaseModel, Field
 from kaos.path import KaosPath
 from kimi_cli.config import Config
 from kimi_cli.session import Session
+from kimi_cli.soul.agent import Runtime
 from kimi_cli.tools import SkipThisTool
 from kimi_cli.tools.common import _create_script_file, _display_temp_path
 from kimi_cli.utils.io import atomic_write_text
@@ -631,6 +632,42 @@ class _AgentConversationCollector:
         return "".join(output_parts)
 
 
+def _looks_like_soul(candidate: Any) -> bool:
+    """Whether *candidate* is a usable soul double (not a ``MagicMock``)."""
+    if candidate is None:
+        return False
+    if type(candidate).__module__.startswith("unittest.mock"):
+        return False
+    return callable(getattr(candidate, "is_running", None))
+
+
+def _parent_soul_from(session: Any, runtime: Runtime | None) -> Any:
+    """Resolve the parent/main agent's ``KimiSoul`` for a subagent ``ask`` bridge.
+
+    ``runtime.soul`` is set by :class:`KimiSoul` on construction and is the
+    authoritative reference.  Older/test sessions built without a ``Runtime``
+    dependency fall back to the live SDK session registry, then to a soul
+    attribute on the session object itself.  Returns ``None`` when no soul can
+    be found (callers then fall back to prompting the parent session).
+    """
+    if runtime is not None:
+        candidate = getattr(runtime, "soul", None)
+        if _looks_like_soul(candidate):
+            return candidate
+    parent_id = _cli_session_id(session)
+    if parent_id:
+        sdk_session = _sdk_session_by_id(parent_id)
+        if sdk_session is not None:
+            candidate = getattr(getattr(sdk_session, "_cli", None), "soul", None)
+            if _looks_like_soul(candidate):
+                return candidate
+    for name in ("soul", "_soul"):
+        candidate = getattr(session, name, None)
+        if _looks_like_soul(candidate):
+            return candidate
+    return None
+
+
 def _weaker_provider(session: Any, role: str = "sub_agent") -> bool:
     """True when the child for *role* runs a different LLM than *session* itself.
 
@@ -729,7 +766,12 @@ class Agent(CallableTool2):
                        )
     params: type[SubAgentParams] = SubAgentParams
 
-    def __init__(self, session: Session, config: Config | None = None):
+    def __init__(
+        self,
+        session: Session,
+        config: Config | None = None,
+        runtime: Runtime | None = None,
+    ):
         super().__init__()
         _skip_if_subagent_disabled(session, config)
         self._session = session
@@ -738,6 +780,14 @@ class Agent(CallableTool2):
         # ``show_thinking_stream`` — which every sub-agent run must follow: the
         # child prints on the parent's console.
         self._config = config
+        # Owning parent runtime, used to resolve the parent soul for the
+        # sub-agent ``ask`` bridge.  Optional so direct instantiation in tests
+        # keeps working; the toolset injects it from the Runtime dependency.
+        self._runtime = runtime
+        # One bridge per parent tool instance: lazy and runtime-only, so it is
+        # only created when a sub-agent session is actually prepared and shared
+        # (serialized) by sibling sub-agents of the same parent.
+        self._ask_bridge: Any | None = None
         self._semaphore = asyncio.Semaphore(8)
         # Pristine definition (the class description) plus, once the config says
         # the child runs on a weaker provider, a cached copy carrying the
@@ -1107,6 +1157,7 @@ class Agent(CallableTool2):
                 entry.last_accessed = time.time()
                 _register_entry(params.session_id, entry)
                 self._register_agent_sessions(entry.session, params.session_id)
+                self._refresh_reused_ask_bridge(entry.session)
                 return entry.session, params.session_id, True
 
         session_id = params.session_id or str(uuid.uuid4())
@@ -1159,6 +1210,10 @@ class Agent(CallableTool2):
             # cheaper model: tell the child in its prompt to give up on tasks
             # beyond it and to hand back its doubts for review.
             weaker_provider=_weaker_provider(self._session),
+            # The ask tool is loaded from agent_subagent.json and gated by a
+            # runtime-only bridge in custom_data: inject it before the child
+            # toolset is built so the sub-agent can ask the parent/main agent.
+            custom_data=self._ask_bridge_custom_data(),
         )
 
         sub_custom_config = session.get_custom_config()
@@ -1175,6 +1230,57 @@ class Agent(CallableTool2):
         self._register_agent_sessions(session, session_id)
 
         return session, session_id, False
+
+    def _ask_bridge_custom_data(self) -> dict[str, Any]:
+        """Build the child session's ``custom_data`` enabling the ``ask`` tool.
+
+        A parent that already carries a bridge (the supervisor workflow's
+        Student session) passes that exact bridge down, so a Student's nested
+        sub-agent asks the supervisor rather than the Student.  Otherwise the
+        parent/main agent gets one :class:`MainAgentAskBridge` shared by this
+        tool instance's sub-agents.
+        """
+        from kimi_cli.tools.ask import BRIDGE_CUSTOM_DATA_KEY, MainAgentAskBridge
+
+        session_data = getattr(self._session, "custom_data", None)
+        if isinstance(session_data, dict):
+            existing = session_data.get(BRIDGE_CUSTOM_DATA_KEY)
+            if existing is not None:
+                return {BRIDGE_CUSTOM_DATA_KEY: existing}
+        parent_soul = _parent_soul_from(self._session, self._runtime)
+        if self._ask_bridge is None:
+            self._ask_bridge = MainAgentAskBridge(self._session, parent_soul)
+        else:
+            # The tool instance can be shared across a temporary soul (e.g.
+            # ``/init``) or its runtime soul can be replaced; never keep
+            # answering from a stale parent when the current one is known.
+            if parent_soul is None:
+                parent_soul = self._ask_bridge.parent_soul
+            self._ask_bridge.rebind(self._session, parent_soul)
+        return {BRIDGE_CUSTOM_DATA_KEY: self._ask_bridge}
+
+    def _refresh_reused_ask_bridge(self, session: Any) -> None:
+        """Re-point a resumed child's bridge at the current parent tool's state.
+
+        ``Ask`` captured the bridge object when the child toolset was built, so
+        mutating that shared bridge is enough to update an already-resumed
+        session after an SDK auto-restart or a temporary ``/init`` parent soul.
+        Supervisor bridges are not ours and are left untouched.
+        """
+        session_data = getattr(session, "custom_data", None)
+        if not isinstance(session_data, dict):
+            return
+        from kimi_cli.tools.ask import BRIDGE_CUSTOM_DATA_KEY, MainAgentAskBridge
+
+        bridge = session_data.get(BRIDGE_CUSTOM_DATA_KEY)
+        if not isinstance(bridge, MainAgentAskBridge):
+            return
+        parent_soul = _parent_soul_from(self._session, self._runtime)
+        if parent_soul is None:
+            parent_soul = bridge.parent_soul
+        bridge.rebind(self._session, parent_soul)
+        if self._ask_bridge is None:
+            self._ask_bridge = bridge
 
     async def _inherit_parent_context(self, target_session_id: str) -> None:
         """Copy the parent session's context into *target_session_id*.

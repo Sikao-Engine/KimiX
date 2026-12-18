@@ -661,6 +661,11 @@ class KimiSoul:
         """
         self._agent = agent
         self._runtime = agent.runtime
+        # Tools (e.g. the subagent ``ask`` bridge) may need the owning soul to
+        # answer a question from the main agent while its turn is suspended in
+        # a tool call.  The runtime is passed to tool constructors; attach the
+        # back-reference here, at the single point both are paired.
+        self._runtime.soul = self
         self._anonymous = anonymous
         self._approval = agent.runtime.approval
         self._loop_control = agent.runtime.config.loop_control

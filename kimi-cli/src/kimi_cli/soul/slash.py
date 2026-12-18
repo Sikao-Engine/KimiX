@@ -9,6 +9,7 @@ wire/ACP clients discover the available commands via :func:`list_command_infos`.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -89,8 +90,24 @@ async def cmd_init(soul: KimiSoul, args: str):
 
     with tempfile.TemporaryDirectory() as temp_dir:
         tmp_context = Context(file_backend=Path(temp_dir) / "context.jsonl")
-        tmp_soul = KimiSoul(soul.agent, context=tmp_context)
-        await tmp_soul.run(prompts.INIT)
+        # The temporary soul reuses the main agent and therefore its Runtime.
+        # Restore the runtime hooks it temporarily overwrites and release its
+        # JSONL handles before the temporary directory is removed (Windows
+        # cannot delete files that are still open).
+        previous_soul = getattr(soul.runtime, "soul", None)
+        previous_history_index = getattr(soul.runtime, "history_index", None)
+        tmp_soul: KimiSoul | None = None
+        try:
+            tmp_soul = KimiSoul(soul.agent, context=tmp_context)
+            await tmp_soul.run(prompts.INIT)
+        finally:
+            if tmp_soul is not None:
+                with contextlib.suppress(Exception):
+                    tmp_soul._history_index.close()
+            with contextlib.suppress(Exception):
+                await tmp_context.close()
+            soul.runtime.soul = previous_soul
+            soul.runtime.history_index = previous_history_index
 
     agents_md = await load_agents_md(soul.runtime.builtin_args.KIMI_WORK_DIR)
     system_message = system(

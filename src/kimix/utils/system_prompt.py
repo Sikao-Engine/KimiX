@@ -95,7 +95,7 @@ _WORKER_OPTIONAL_CLAUSES: dict[str, str] = {
         'Sub-Agent: deliver a self-contained final result — the parent sees only '
         'your result, not your transcript.\n'
     ),
-    'TRIVIAL': 'Need clarification? Make your final output the question and stop; the parent answers by resuming your session.',
+    'TRIVIAL': 'Need clarification? Call `ask` with a self-contained question when available; otherwise output the question and stop — the parent answers by resuming your session.',
 }
 
 # Todo-tracking clause per worker flavor: a regular worker tracks its own

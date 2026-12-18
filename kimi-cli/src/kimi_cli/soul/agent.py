@@ -120,12 +120,18 @@ class Runtime:
     """Callback invoked when dynamic skill discovery detects mid-session changes."""
     llm_request_gate: Any = None
     """Shared foreground/background LLM request gate (see ``request_gate``).
-
     One gate per conversation tree: the root session and every subagent runtime
     copy share it, so a subagent's background compaction can never steal the
     provider slot from an interactive request.
     """
+    soul: Any = None
+    """The ``KimiSoul`` owning this runtime, set when the soul is constructed.
 
+    Tools that answer a question from the parent/main agent while that agent
+    is suspended in a tool call (the subagent ``ask`` bridge) need the owning
+    soul's context and provider; the runtime carries them without importing
+    ``KimiSoul`` (which imports this module).
+    """
     def __post_init__(self) -> None:
         if self.subagent_store is None:
             self.subagent_store = SubagentStore(self.session)

@@ -1,11 +1,12 @@
-"""Tests for the supervisor-workflow ``ask`` tool and its bridge.
+"""Tests for the ``ask`` tool and its session-local bridges.
 
-``ask`` is enabled only by a session-local ``SupervisorAskBridge`` injected into
-``Session.custom_data`` by ``kimix.utils.supervisor``. Other sessions loading the
-manifests that register it (``agent_worker.json`` for the Student, and
-``agent_subagent.json`` for sub-agents) must therefore never see it, and the
-bridge's single worker thread is what serializes context compaction and
-questions on the supervisor session.
+``ask`` is enabled only by a bridge injected into ``Session.custom_data`` before
+the toolset is built: ``kimix.utils.supervisor`` injects a
+``SupervisorAskBridge`` for its Student (a single worker thread serializes the
+review-stage compaction and questions on the supervisor session), while the
+``subagent`` tool injects a ``MainAgentAskBridge`` for sub-agents (or propagates
+the parent's supervisor bridge). Sessions without a bridge still never see the
+tool at all.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from kimi_cli.tools.ask import (
     BRIDGE_CUSTOM_DATA_KEY,
     Ask,
     AskParams,
+    MainAgentAskBridge,
     SupervisorAskBridge,
 )
 
@@ -417,3 +419,86 @@ class TestCancellation:
 
         # The queued question was cancelled before it ever ran on the worker.
         assert questions == []
+
+class _FakeSoul:
+    """Duck-typed soul double for the main-agent ask bridge."""
+
+    context = object()
+    _runtime = object()
+
+    def __init__(self, *, running: bool) -> None:
+        self._running = running
+
+    def is_running(self) -> bool:
+        return self._running
+
+
+class TestMainAgentBridge:
+    def test_running_parent_answers_as_a_side_question(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import kimi_cli.soul.btw as btw
+
+        soul = _FakeSoul(running=True)
+        seen: list[tuple[Any, str]] = []
+
+        async def fake_side_question(parent: Any, question: str):
+            seen.append((parent, question))
+            return "banana", None
+
+        monkeypatch.setattr(btw, "execute_side_question", fake_side_question)
+        bridge = MainAgentAskBridge(_session(), soul)
+        tool = Ask(_session(**{BRIDGE_CUSTOM_DATA_KEY: bridge}))
+        result = asyncio.run(tool(AskParams(prompt="Which fruit?")))
+
+        assert not result.is_error
+        assert result.output == "banana"
+        assert seen == [(soul, "Which fruit?")]
+
+    def test_side_question_failure_becomes_a_tool_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import kimi_cli.soul.btw as btw
+
+        async def failing_side_question(parent: Any, question: str):
+            return None, "parent provider unavailable"
+
+        monkeypatch.setattr(btw, "execute_side_question", failing_side_question)
+        bridge = MainAgentAskBridge(_session(), _FakeSoul(running=True))
+        tool = Ask(_session(**{BRIDGE_CUSTOM_DATA_KEY: bridge}))
+        result = asyncio.run(tool(AskParams(prompt="Are you there?")))
+
+        assert result.is_error
+        assert "parent provider unavailable" in result.message
+
+    def test_idle_parent_session_falls_back_to_a_normal_prompt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import kimix.utils as utils
+        from kimix.ui.printing import MessageType
+
+        parent_session = SimpleNamespace(name="parent")
+        seen: dict[str, Any] = {}
+
+        def fake_prompt(prompt_str: str, session: Any, **kwargs: Any) -> None:
+            seen["prompt"] = prompt_str
+            seen["session"] = session
+            kwargs["output_function"]("answer text", MessageType.Text)
+
+        monkeypatch.setattr(utils, "prompt", fake_prompt)
+        bridge = MainAgentAskBridge(parent_session, _FakeSoul(running=False))
+        tool = Ask(_session(**{BRIDGE_CUSTOM_DATA_KEY: bridge}))
+        result = asyncio.run(tool(AskParams(prompt="Question?")))
+
+        assert not result.is_error
+        assert result.output == "answer text"
+        assert seen == {"prompt": "Question?", "session": parent_session}
+
+    def test_closed_bridge_rejects_new_questions(self):
+        bridge = MainAgentAskBridge(_session())
+        bridge.close()
+        tool = Ask(_session(**{BRIDGE_CUSTOM_DATA_KEY: bridge}))
+        result = asyncio.run(tool(AskParams(prompt="too late")))
+
+        assert result.is_error
+        assert "closed" in result.message

@@ -1,19 +1,28 @@
-"""The ``ask`` tool: a supervised Student asks its supervisor one question.
+"""The ``ask`` tool: a delegated agent asks its supervisor/main agent one question.
 
-Only the supervisor workflow's implementation session receives this tool. The
-workflow (``kimix.utils.supervisor``) injects a :class:`SupervisorAskBridge`
-into that session's ``custom_data`` when the session is created; a session
-without a bridge raises :class:`SkipThisTool`, so every other session sharing
-the manifests that register ``ask`` (``agent_worker.json`` and
-``agent_subagent.json``) never sees the tool at all.
+The tool is enabled per session by a runtime-only bridge object injected into
+``Session.custom_data`` under :data:`BRIDGE_CUSTOM_DATA_KEY` before the session's
+toolset is built; a session without a bridge raises :class:`SkipThisTool`, so an
+ordinary session sharing the manifests that register ``ask``
+(``agent_worker.json`` and ``agent_subagent.json``) never sees the tool at all.
 
-The bridge owns **one** worker thread dedicated to the *default* (supervisor)
-session. The workflow submits the review-stage context compaction first and
-``ask`` questions afterwards, so both are serialized on that thread while the
-Student's own turn — and its independent provider — keeps running on the main
-workflow thread. Compaction and a question can therefore never mutate the
-supervisor session concurrently, and the Student only waits when it actually
-needs the answer.
+Two bridges exist:
+
+* :class:`SupervisorAskBridge` — the supervisor workflow
+  (``kimix.utils.supervisor``) injects this into the implementation Student's
+  session. Its bridge owns **one** worker thread dedicated to the *default*
+  (supervisor) session, serializing the review-stage context compaction and
+  ``ask`` questions on that thread while the Student's turn keeps running on
+  the workflow thread.
+* :class:`MainAgentAskBridge` — the ``subagent`` tool injects this into each
+  sub-agent session it spawns/resumes (and propagates a parent's existing
+  supervisor bridge, so a Student's delegated sub-agent asks the supervisor).
+  During a foreground sub-agent run the parent's turn is suspended inside the
+  ``subagent`` tool call, so the parent session cannot be prompted through the
+  normal entry point (``Session.prompt`` rejects a running session). Instead
+  the question is answered from the parent soul as a side question: same
+  provider, system prompt and history snapshot, with tools denied and the
+  parent context left untouched.
 
 ``kimi_cli`` must not import ``kimix`` at module load (``kimix`` depends on
 ``kimi_cli``, and the SDK imports ``kimi_cli.app``, which would form a cycle);
@@ -188,6 +197,144 @@ class SupervisorAskBridge:
                 self._drained.set()
 
 
+def _soul_is_running(soul: Any) -> bool:
+    """Whether *soul* is inside an active turn (never raises)."""
+    try:
+        return bool(soul.is_running())
+    except Exception:
+        return False
+
+
+async def _ask_main_agent_side_question(soul: Any, question: str) -> str:
+    """Answer *question* from the parent soul without disturbing its turn.
+
+    The parent turn is suspended awaiting the subagent tool call, so its
+    session cannot be prompted normally.  The side-question path reuses the
+    parent's provider, system prompt and history snapshot with tools denied,
+    which is safe while the parent turn is paused and leaves its context
+    untouched.
+    """
+    from kimi_cli.soul.btw import execute_side_question
+
+    response, error = await execute_side_question(soul, question)
+    if response is None:
+        raise RuntimeError(error or "The main agent produced no text answer.")
+    return response
+
+
+def _ask_parent_session_sync(session: Any, question: str) -> str:
+    """Prompt an idle parent session and close the worker thread's loop."""
+    try:
+        return _ask_default_session(session, question)
+    finally:
+        with contextlib.suppress(Exception):
+            _close_worker_event_loop()
+
+
+def _promptable_parent_session(session: Any) -> Any:
+    """Return an SDK-style promptable session for *session* when one is live.
+
+    The ``subagent`` tool receives the CLI session (``kimi_cli.session.Session``),
+    which has no ``prompt()`` method; ``kimix.utils.prompt`` needs the async SDK
+    wrapper tracked under the same id.  Existing SDK sessions (and test doubles)
+    are returned unchanged.
+    """
+    if callable(getattr(session, "prompt", None)):
+        return session
+    session_id = getattr(session, "id", None)
+    if session_id:
+        try:
+            from kimix.utils import _globals as session_globals
+
+            for candidate in list(session_globals._live_sessions):
+                try:
+                    if str(candidate.id) == str(session_id):
+                        return candidate
+                except Exception:
+                    continue
+        except Exception:
+            pass
+    return session
+
+
+async def _ask_parent_session(session: Any, question: str) -> str:
+    """Run the fallback parent-session prompt off the child's event loop."""
+    from kimix.utils.event_loop import run_in_daemon_thread
+
+    prompt_session = _promptable_parent_session(session)
+    return await run_in_daemon_thread(_ask_parent_session_sync, prompt_session, question)
+
+
+class MainAgentAskBridge:
+    """Answer a sub-agent's ``ask`` calls from its parent/main agent.
+
+    The ``subagent`` tool installs one bridge per parent session before the
+    child session's toolset is built.  While a foreground sub-agent run is in
+    progress the parent turn is suspended inside the ``subagent`` tool call,
+    so the parent session cannot be prompted through the normal entry point
+    (``Session.prompt`` rejects an already-running session and the active
+    context must not be mutated concurrently).  When the parent soul is
+    available and running, the question is answered as a side question over
+    the parent's own provider/system prompt/history snapshot with tools
+    denied; otherwise it falls back to a normal prompt of the idle parent
+    session (like :class:`SupervisorAskBridge`), which also keeps session-only
+    test doubles working.
+
+    The bridge is runtime-only (stored in ``Session.custom_data`` and never
+    serialized).  It owns no worker thread in the normal sub-agent path, so it
+    needs no shutdown; questions are serialized with an ``asyncio.Lock``.
+    """
+
+    def __init__(self, parent_session: Any, parent_soul: Any = None) -> None:
+        self._parent_session = parent_session
+        self._parent_soul = parent_soul
+        self._lock = asyncio.Lock()
+        self._closed = False
+
+    @property
+    def parent_session(self) -> Any:
+        """The exact parent/main session this bridge answers for."""
+        return self._parent_session
+
+    @property
+    def default_session(self) -> Any:
+        """Compatibility alias matching :class:`SupervisorAskBridge`."""
+        return self._parent_session
+
+    @property
+    def parent_soul(self) -> Any:
+        """The owning parent soul when available, else ``None``."""
+        return self._parent_soul
+
+    def rebind(self, parent_session: Any, parent_soul: Any = None) -> None:
+        """Point this bridge at the parent session/soul that is live now.
+
+        The same child session (and its already-built ``Ask`` tool) can outlive
+        a temporary parent soul or an SDK session auto-restart; refreshing the
+        shared bridge keeps those calls aimed at the current parent.
+        """
+        self._parent_session = parent_session
+        self._parent_soul = parent_soul
+
+    def submit_question(self, prompt: str) -> asyncio.Future[str]:
+        """Queue one self-contained question; returns its answer future."""
+        if self._closed:
+            raise RuntimeError("The main agent ask bridge is already closed.")
+        loop = asyncio.get_running_loop()
+        return loop.create_task(self._answer(prompt))
+
+    async def _answer(self, prompt: str) -> str:
+        async with self._lock:
+            soul = self._parent_soul
+            if soul is not None and _soul_is_running(soul):
+                return await _ask_main_agent_side_question(soul, prompt)
+            return await _ask_parent_session(self._parent_session, prompt)
+
+    def close(self) -> None:
+        """Stop accepting questions (idempotent; no owned thread to drain)."""
+        self._closed = True
+
+
 class AskParams(BaseModel):
     """The ``ask`` arguments: exactly one self-contained question."""
 
@@ -210,14 +357,15 @@ class AskParams(BaseModel):
 
 
 class Ask(CallableTool2[AskParams]):
-    """Ask the supervisor (the workflow's default session) a question."""
+    """Ask the supervisor/main agent a question."""
 
     name: str = "ask"
     description: str = (
-        "Ask the supervisor a self-contained question and receive its answer. "
-        "Use this when you are uncertain about a requirement, decision, or "
-        "assumption instead of guessing; the supervisor owns the request and "
-        "sees the answer become part of the session it reviews."
+        "Ask the supervisor (or, for a subagent, the parent/main agent) a "
+        "self-contained question and receive its answer. Use this when you are "
+        "uncertain about a requirement, decision, or assumption instead of "
+        "guessing; the supervisor/main agent owns the request and the answer "
+        "becomes part of your context."
     )
     params: type[AskParams] = AskParams
 
@@ -226,9 +374,11 @@ class Ask(CallableTool2[AskParams]):
         bridge = session.custom_data.get(BRIDGE_CUSTOM_DATA_KEY)
         if bridge is None:
             # The worker and sub-agent manifests both register `ask`, but only
-            # a session the supervisor workflow injected a bridge into gets it.
+            # a session whose creator injected a bridge (the supervisor
+            # workflow for its Student, or the subagent tool for a child)
+            # gets it.
             raise SkipThisTool()
-        self._bridge: SupervisorAskBridge = bridge
+        self._bridge: Any = bridge
 
     @override
     async def __call__(self, params: AskParams) -> ToolReturnValue:
