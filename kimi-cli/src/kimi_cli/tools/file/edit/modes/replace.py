@@ -10,6 +10,11 @@ from typing import Any
 import pendulum
 from rapidfuzz import fuzz, process
 
+from kimi_cli.tools.concurrency import (
+    file_lock_keys,
+    is_last_tool_file_write,
+    record_tool_file_write,
+)
 from kimi_cli.tools.display import DisplayBlock
 from kimi_cli.tools.file import FileActions
 from kimi_cli.tools.file.auto_generated import assert_editable_file_content
@@ -26,6 +31,7 @@ from kimi_cli.tools.file.snapshot_store import (
     record_content_snapshot,
 )
 from kimi_cli.utils.diff import build_diff_blocks
+from kimi_cli.utils.keyed_lock import keyed_locks
 from kimi_cli.utils.logging import logger
 from kimi_cli.utils.path import is_within_directory, kaos_path_from_tool_input
 from kosong.tooling import ToolError, ToolReturnValue
@@ -328,201 +334,211 @@ class ReplaceModeExecutor:
 
             p = await tool._resolve_for_write(resolved_input)
 
-            try:
-                st = await p.stat()
-                if not S_ISREG(st.st_mode):
+            # Hold the canonical path lock across the whole read-modify-write
+            # (reads, thread work, approval, snapshots, parse guards and
+            # automatic repair) so concurrent edits serialize or fail cleanly.
+            async with keyed_locks(file_lock_keys(logical_path, p)):
+                try:
+                    st = await p.stat()
+                    if not S_ISREG(st.st_mode):
+                        return ToolError(
+                            message=f"{tool._out_prefix(_outside)}`{display_logical_path}` is not a file.",
+                            brief="Invalid path",
+                        )
+                except FileNotFoundError:
                     return ToolError(
-                        message=f"{tool._out_prefix(_outside)}`{display_logical_path}` is not a file.",
-                        brief="Invalid path",
+                        message=f"{tool._out_prefix(_outside)}`{display_logical_path}` does not exist.",
+                        brief="File not found",
                     )
-            except FileNotFoundError:
-                return ToolError(
-                    message=f"{tool._out_prefix(_outside)}`{display_logical_path}` does not exist.",
-                    brief="File not found",
+
+                content = await tool._read_text(p)
+                original_content = content
+
+                # Plan 24: register any existing conflict blocks so edit/history
+                # ids match the ids surfaced by `read`.
+                history = get_conflict_history(tool._session)
+                original_blocks = scan_conflict_lines(
+                    original_content.replace("\r\n", "\n").splitlines(), 1
+                )
+                for block in original_blocks:
+                  history.register(
+                      absolute_path=str(p),
+                      display_path=display_logical_path,
+                      block=block,
+                  )
+                # Plan 25: auto-generated guard (content-based; the file exists
+                # by construction).  Refuses before any edit work or approval.
+                if not params.allow_auto_generated:
+                  gen_err = assert_editable_file_content(
+                      content, display_logical_path, session=tool._session
+                  )
+                  if gen_err:
+                      return gen_err
+                # Plan 25: record the pre-edit version (dedup no-op when the
+                # model's read already recorded the same content).
+                with contextlib.suppress(Exception):
+                  record_content_snapshot(
+                      tool._session, str(p), content, seen_lines=None
+                    )
+
+                def _work() -> tuple[str, int, str | None]:
+                    text = content
+                    total = 0
+                    last_suggestion = None
+                    for edit in replace_edits:
+                        text, n, suggestion = self._apply_edit(text, edit)
+                        total += n
+                        if suggestion:
+                            last_suggestion = suggestion
+                    return text, total, last_suggestion
+
+                new_content, total_replacements, suggestion = await asyncio.to_thread(_work)
+                recovery_note = ""
+                if new_content == original_content:
+                    # Plan 25 M4: stale-anchor recovery — when the live file
+                    # drifted since the model's read, try applying the edits
+                    # against the recorded snapshot head before giving up.
+                    # Stale-anchor snapshot recovery must not clobber content
+                    # that another serialized tool write just published: in that
+                    # case the caller gets the normal no-replacements error.
+                    recovery = None
+                    if not is_last_tool_file_write(p, content):
+                        recovery = await asyncio.to_thread(
+                            self._try_snapshot_recovery,
+                            tool._session,
+                            str(p),
+                            content,
+                            replace_edits,
+                        )
+                    if recovery is not None:
+                        new_content, total_replacements, rec_time = recovery
+                        recovery_note = (
+                            " Note: file changed since read — applied against the "
+                            f"version read at {rec_time}; re-read."
+                        )
+                    else:
+                        msg = f"{tool._out_prefix(_outside)}No replacements were made: the old string was not found."
+                        if suggestion:
+                            msg += f"\n\nDid you mean:\n  {suggestion}"
+                        return ToolError(
+                            message=msg,
+                            brief="No replacements made",
+                        )
+
+                result_msg_parts = [
+                    f"{tool._out_prefix(_outside)}File successfully edited. "
+                    f"Applied {len(replace_edits)} edit(s) with {total_replacements} total replacement(s)."
+                ]
+                if suggestion and "fuzzy-matched" in suggestion:
+                    result_msg_parts.append(f" ({suggestion})")
+                if recovery_note:
+                    result_msg_parts.append(recovery_note)
+
+                diff_blocks: list[DisplayBlock] = await build_diff_blocks(
+                    str(logical_path), original_content, new_content
                 )
 
-            content = await tool._read_text(p)
-            original_content = content
-
-            # Plan 24: register any existing conflict blocks so edit/history
-            # ids match the ids surfaced by `read`.
-            history = get_conflict_history(tool._session)
-            original_blocks = scan_conflict_lines(
-                original_content.replace("\r\n", "\n").splitlines(), 1
-            )
-            for block in original_blocks:
-              history.register(
-                  absolute_path=str(p),
-                  display_path=display_logical_path,
-                  block=block,
-              )
-            # Plan 25: auto-generated guard (content-based; the file exists
-            # by construction).  Refuses before any edit work or approval.
-            if not params.allow_auto_generated:
-              gen_err = assert_editable_file_content(
-                  content, display_logical_path, session=tool._session
-              )
-              if gen_err:
-                  return gen_err
-            # Plan 25: record the pre-edit version (dedup no-op when the
-            # model's read already recorded the same content).
-            with contextlib.suppress(Exception):
-              record_content_snapshot(
-                  tool._session, str(p), content, seen_lines=None
+                action = FileActions.EDIT if tool._is_within_workspace(p) else FileActions.EDIT_OUTSIDE
+                approval_error = await tool.approve_write(
+                    "edit",
+                    action,
+                    f"Edit file `{display_logical_path}`"
+                    + (f" — {params.justification}" if params.justification else ""),
+                    diff_blocks,
                 )
+                if approval_error is not None:
+                    return approval_error
 
-            def _work() -> tuple[str, int, str | None]:
-                text = content
-                total = 0
-                last_suggestion = None
-                for edit in replace_edits:
-                    text, n, suggestion = self._apply_edit(text, edit)
-                    total += n
-                    if suggestion:
-                        last_suggestion = suggestion
-                return text, total, last_suggestion
+                file_path_str = str(logical_path)
+                fmt_error, is_json = await tool._check_format(file_path_str, new_content)
 
-            new_content, total_replacements, suggestion = await asyncio.to_thread(_work)
-            recovery_note = ""
-            if new_content == original_content:
-                # Plan 25 M4: stale-anchor recovery — when the live file
-                # drifted since the model's read, try applying the edits
-                # against the recorded snapshot head before giving up.
-                recovery = await asyncio.to_thread(
-                    self._try_snapshot_recovery,
+                if is_json and fmt_error:
+                    repaired = await tool._try_repair_json(new_content)
+                    if repaired is not None:
+                        new_content = repaired
+                        fmt_error = None
+                        diff_blocks = await build_diff_blocks(
+                            str(logical_path), original_content, new_content
+                        )
+
+                conflict_err = await tool._check_conflicts(
+                    display_logical_path, original_content, allow_conflicts=params.allow_conflicts
+                )
+                if conflict_err:
+                    return conflict_err
+
+                # Plan 25 M2: establish the FileMTime write baseline BEFORE the
+                # write (after the write the mtime reflects our own change and
+                # mark_dirty would always report drift).  False means the file
+                # drifted since the last read; the edit proceeds (already approved)
+                # but gains a drift note; the snapshot keeps drift recoverable.
+                try:
+                    if not tool._session.file_mtime.mark_dirty(str(p)):
+                        result_msg_parts.append(
+                            " Note: file changed since last read; snapshot recorded."
+                        )
+                except Exception:
+                    pass
+
+                await tool._write_text(p, new_content)
+                record_tool_file_write(p, new_content)
+                if tool.cache_only:
+                    # Report artifacts are the point of the cache-only mode: always
+                    # report the sandbox path so the parent agent can read it.
+                    tool.record_cache_write(cache_rel)
+                    result_msg_parts.append(tool.cache_note(cache_rel))
+                # Plan 25 M2: record the post-write version + bust FS-scan caches.
+                with contextlib.suppress(Exception):
+                    record_content_snapshot(
+                        tool._session, str(p), new_content, seen_lines=None
+                    )
+                with contextlib.suppress(Exception):
+                    invalidate_fs_scan_after_write(str(p))
+
+                # Plan 24: post-apply conflict bookkeeping.
+                new_blocks = scan_conflict_lines(
+                    new_content.replace("\r\n", "\n").splitlines(), 1
+                )
+                if original_blocks and not new_blocks:
+                    # The edit removed every marker block — it resolved them.
+                    history.invalidate_path(str(p))
+                if len(new_blocks) > len(original_blocks):
+                    introduced = len(new_blocks) - len(original_blocks)
+                    lines_desc = ", ".join(
+                        f"L{b.start_line}-{b.end_line}" for b in new_blocks
+                    )
+                    result_msg_parts.append(
+                        f" Note: the edit introduced {introduced} conflict marker block(s)"
+                        f" at {lines_desc}."
+                    )
+
+                guard = create_edit_parse_guard(
                     tool._session,
-                    str(p),
-                    content,
-                    replace_edits,
+                    variant="replace",
+                    arg=params.model_dump(),
                 )
-                if recovery is not None:
-                    new_content, total_replacements, rec_time = recovery
-                    recovery_note = (
-                        " Note: file changed since read — applied against the "
-                        f"version read at {rec_time}; re-read."
-                    )
-                else:
-                    msg = f"{tool._out_prefix(_outside)}No replacements were made: the old string was not found."
-                    if suggestion:
-                        msg += f"\n\nDid you mean:\n  {suggestion}"
+                await guard.observe_applied(str(logical_path), original_content, new_content)
+                notes = await guard.finish()
+
+                if fmt_error:
+                    msg = f"{tool._out_prefix(_outside)}File successfully edited, but {fmt_error}"
+                    if notes:
+                        msg += "\n\n" + "\n\n".join(notes)
                     return ToolError(
                         message=msg,
-                        brief="No replacements made",
+                        brief="Format validation failed",
                     )
 
-            result_msg_parts = [
-                f"{tool._out_prefix(_outside)}File successfully edited. "
-                f"Applied {len(replace_edits)} edit(s) with {total_replacements} total replacement(s)."
-            ]
-            if suggestion and "fuzzy-matched" in suggestion:
-                result_msg_parts.append(f" ({suggestion})")
-            if recovery_note:
-                result_msg_parts.append(recovery_note)
-
-            diff_blocks: list[DisplayBlock] = await build_diff_blocks(
-                str(logical_path), original_content, new_content
-            )
-
-            action = FileActions.EDIT if tool._is_within_workspace(p) else FileActions.EDIT_OUTSIDE
-            approval_error = await tool.approve_write(
-                "edit",
-                action,
-                f"Edit file `{display_logical_path}`"
-                + (f" — {params.justification}" if params.justification else ""),
-                diff_blocks,
-            )
-            if approval_error is not None:
-                return approval_error
-
-            file_path_str = str(logical_path)
-            fmt_error, is_json = await tool._check_format(file_path_str, new_content)
-
-            if is_json and fmt_error:
-                repaired = await tool._try_repair_json(new_content)
-                if repaired is not None:
-                    new_content = repaired
-                    fmt_error = None
-                    diff_blocks = await build_diff_blocks(
-                        str(logical_path), original_content, new_content
-                    )
-
-            conflict_err = await tool._check_conflicts(
-                display_logical_path, original_content, allow_conflicts=params.allow_conflicts
-            )
-            if conflict_err:
-                return conflict_err
-
-            # Plan 25 M2: establish the FileMTime write baseline BEFORE the
-            # write (after the write the mtime reflects our own change and
-            # mark_dirty would always report drift).  False means the file
-            # drifted since the last read; the edit proceeds (already approved)
-            # but gains a drift note; the snapshot keeps drift recoverable.
-            try:
-                if not tool._session.file_mtime.mark_dirty(str(p)):
-                    result_msg_parts.append(
-                        " Note: file changed since last read; snapshot recorded."
-                    )
-            except Exception:
-                pass
-
-            await tool._write_text(p, new_content)
-            if tool.cache_only:
-                # Report artifacts are the point of the cache-only mode: always
-                # report the sandbox path so the parent agent can read it.
-                tool.record_cache_write(cache_rel)
-                result_msg_parts.append(tool.cache_note(cache_rel))
-            # Plan 25 M2: record the post-write version + bust FS-scan caches.
-            with contextlib.suppress(Exception):
-                record_content_snapshot(
-                    tool._session, str(p), new_content, seen_lines=None
-                )
-            with contextlib.suppress(Exception):
-                invalidate_fs_scan_after_write(str(p))
-
-            # Plan 24: post-apply conflict bookkeeping.
-            new_blocks = scan_conflict_lines(
-                new_content.replace("\r\n", "\n").splitlines(), 1
-            )
-            if original_blocks and not new_blocks:
-                # The edit removed every marker block — it resolved them.
-                history.invalidate_path(str(p))
-            if len(new_blocks) > len(original_blocks):
-                introduced = len(new_blocks) - len(original_blocks)
-                lines_desc = ", ".join(
-                    f"L{b.start_line}-{b.end_line}" for b in new_blocks
-                )
-                result_msg_parts.append(
-                    f" Note: the edit introduced {introduced} conflict marker block(s)"
-                    f" at {lines_desc}."
-                )
-
-            guard = create_edit_parse_guard(
-                tool._session,
-                variant="replace",
-                arg=params.model_dump(),
-            )
-            await guard.observe_applied(str(logical_path), original_content, new_content)
-            notes = await guard.finish()
-
-            if fmt_error:
-                msg = f"{tool._out_prefix(_outside)}File successfully edited, but {fmt_error}"
                 if notes:
-                    msg += "\n\n" + "\n\n".join(notes)
-                return ToolError(
-                    message=msg,
-                    brief="Format validation failed",
+                    result_msg_parts.append("")
+                    result_msg_parts.extend(notes)
+
+                return ToolReturnValue(
+                    is_error=False,
+                    output="",
+                    message="".join(result_msg_parts),
+                    display=[],
                 )
-
-            if notes:
-                result_msg_parts.append("")
-                result_msg_parts.extend(notes)
-
-            return ToolReturnValue(
-                is_error=False,
-                output="",
-                message="".join(result_msg_parts),
-                display=[],
-            )
 
         except (OSError, ValueError, RuntimeError) as e:
             logger.warning("edit failed: {path}: {error}", path=file_path, error=e)

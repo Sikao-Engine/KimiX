@@ -13,6 +13,8 @@ from urllib.parse import urlparse
 
 import regex as re
 
+from kimi_cli.utils.io import atomic_write_text
+
 if TYPE_CHECKING:
     from kimi_cli.config import Config
 
@@ -33,6 +35,7 @@ __all__ = (
     "truncate_with_footer",
     "get_extract_char_limit",
 )
+
 
 
 def convert_base64_images_to_links(text: str) -> str:
@@ -97,7 +100,7 @@ def store_full_text(url: str, content: str) -> str | None:
                 + f"\n\n[... stored copy truncated at {MAX_STORED_TEXT_CHARS:,} chars "
                 f"of {len(content):,}; re-extract a more specific URL for the rest ...]"
             )
-        path.write_text(content, encoding="utf-8")
+        atomic_write_text(path, content, encoding="utf-8")
         return str(path)
     except Exception:
         # Storage is best-effort; the truncated model text is still usable.

@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import threading
 from collections.abc import Generator
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
+import kaos.local as local_mod
 from kaos import reset_current_kaos, set_current_kaos
 from kaos.local import LocalKaos
 from kaos.path import KaosPath
@@ -240,6 +242,50 @@ async def test_writebytes_is_atomic(local_kaos: LocalKaos):
     assert await local_kaos.readbytes(file_path) == b"new-bytes"
     leftovers = [p.name async for p in local_kaos.iterdir(tmp_path)]
     assert leftovers == ["data.bin"]
+
+async def test_writebytes_cancel_waits_for_inflight_replace(
+    local_kaos: LocalKaos, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancellation waits for the worker thread before returning."""
+    file_path = tmp_path / "cancel.txt"
+    await local_kaos.writebytes(file_path, b"old")
+    started = threading.Event()
+    proceed = threading.Event()
+    finished = threading.Event()
+    real_replace = local_mod._replace_with_retry
+
+    def blocking_replace(src: Path, dst: Path, **kwargs: object) -> None:
+        started.set()
+        assert proceed.wait(5)
+        real_replace(src, dst, **kwargs)  # type: ignore[arg-type]
+        finished.set()
+
+    monkeypatch.setattr(local_mod, "_replace_with_retry", blocking_replace)
+    task = asyncio.create_task(local_kaos.writebytes(file_path, b"new"))
+    assert await asyncio.to_thread(started.wait, 5)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    # The task must stay pending until the replace worker has finished.
+    assert not task.done()
+    proceed.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert finished.is_set()
+    assert await local_kaos.readbytes(file_path) == b"new"
+    leftovers = [p.name async for p in local_kaos.iterdir(tmp_path)]
+    assert leftovers == ["cancel.txt"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+async def test_writetext_preserves_existing_mode(
+    local_kaos: LocalKaos, tmp_path: Path
+) -> None:
+    file_path = tmp_path / "mode.sh"
+    file_path.write_text("old", encoding="utf-8")
+    file_path.chmod(0o640)
+    await local_kaos.writetext(file_path, "new")
+    assert await local_kaos.readtext(file_path) == "new"
+    assert (file_path.stat().st_mode & 0o777) == 0o640
 
 
 async def test_writetext_non_utf8_encoding_roundtrip(local_kaos: LocalKaos):

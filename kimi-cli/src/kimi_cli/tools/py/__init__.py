@@ -9,13 +9,13 @@ from pathlib import Path
 import tempfile
 from typing import TYPE_CHECKING, Any, Literal
 
-import anyio
 import regex as re
 from kimi_cli.session import Session
 from kimi_cli.share import get_share_dir
 from pydantic import AliasChoices, BaseModel, Field, model_validator
 
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
+from kimi_cli.tools.concurrency import locked_atomic_write_text
 from kimi_cli.tools.common import (
     ProcessTask,
     _append_elapsed,
@@ -752,8 +752,12 @@ class python(CallableTool2[Params]):  # noqa: N801
 
         # Handle output_path parameter if provided
         if params.output_path:
-            async with await anyio.open_file(params.output_path, 'w', encoding='utf-8', errors='replace') as f:
-                await f.write(output)
+            await locked_atomic_write_text(
+                params.output_path,
+                output,
+                encoding="utf-8",
+                errors="replace",
+            )
             display_path = params.output_path.replace("\\", "/")
             output = f'output exported to: {display_path}'
             # Use plain output for legacy output_path — skip structured block

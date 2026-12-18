@@ -13,6 +13,7 @@ from typing import ClassVar, Literal
 
 from kimi_cli.session import Session
 from kimi_cli.tools import SkipThisTool
+from kimi_cli.utils.io import atomic_write_bytes_async
 from pydantic import BaseModel, Field, model_validator
 
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
@@ -526,7 +527,7 @@ async def _resolve_subagent_session(
         cache_dir = Path(".kimix_cache")
         cache_dir.mkdir(parents=True, exist_ok=True)
         temp_path = cache_dir / f"prompt_{uuid.uuid4().hex}.md"
-        temp_path.write_bytes(prompt_bytes)
+        await atomic_write_bytes_async(temp_path, prompt_bytes)
         task_prompt = f"Please read the task from `{temp_path}` and execute it."
     else:
         task_prompt = task.prompt

@@ -32,6 +32,7 @@ from kimi_cli.tools.computer_use.windows import (
     ComputerBackendError,
     WindowsComputerBackend,
 )
+from kimi_cli.utils.keyed_lock import keyed_lock
 from kosong.tooling import CallableTool2, ToolOk, ToolReturnValue
 
 ComputerAction = Literal[
@@ -292,7 +293,7 @@ class ComputerUse(CallableTool2[Params]):
         self._approval = approval
         self._session = session
         self._backend = backend if backend is not None else WindowsComputerBackend()
-        self._lock = asyncio.Lock()
+        self._lock_key = "device:computer_use"
         self._activity_count = 0
         self._last_window_list: list[dict[str, Any]] | None = None
         self._last_window_list_activity = 0
@@ -544,7 +545,7 @@ class ComputerUse(CallableTool2[Params]):
 
     async def __call__(self, params: Params) -> ToolReturnValue:
         if params.action == "wait":
-            async with self._lock:
+            async with keyed_lock(self._lock_key):
                 await asyncio.sleep(params.seconds)
                 self._activity_count += 1
             return ToolOk(
@@ -553,7 +554,7 @@ class ComputerUse(CallableTool2[Params]):
                 ),
                 brief="Wait complete",
             )
-        async with self._lock:
+        async with keyed_lock(self._lock_key):
             rejected = await self._approve(params)
             if rejected is not None:
                 return rejected

@@ -392,6 +392,8 @@ async def attempt_edit_auto_repair(
 
     try:
         await KaosPath(path).write_text(repair.content, encoding="utf-8")
+        from kimi_cli.tools.concurrency import record_tool_file_write as _record
+        _record(path, repair.content)
     except Exception:
         return None
 

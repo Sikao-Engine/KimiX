@@ -6,6 +6,9 @@ from pydantic import BaseModel, Field
 
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 from kimi_cli.tools.common import _maybe_export_output
+from kimi_cli.tools.concurrency import canonical_file_key
+from kimi_cli.utils.io import atomic_write_text_async
+from kimi_cli.utils.keyed_lock import keyed_lock
 lazy from kimi_cli.tools.web.web_fetcher import fetch_to_markdown
 
 
@@ -40,8 +43,13 @@ class fetch_url(CallableTool2[Params]):  # noqa: N801
         if params.output_path:
             try:
                 output_file = Path(params.output_path)
-                output_file.parent.mkdir(parents=True, exist_ok=True)
-                await asyncio.to_thread(output_file.write_text, markdown, encoding="utf-8")
+                async with keyed_lock(canonical_file_key(output_file)):
+                    await asyncio.to_thread(
+                        output_file.parent.mkdir, parents=True, exist_ok=True
+                    )
+                    await atomic_write_text_async(
+                        output_file, markdown, encoding="utf-8"
+                    )
                 display_path = params.output_path.replace("\\", "/")
                 return ToolOk(
                     output=f"Content saved to {display_path} ({len(markdown)} characters).",

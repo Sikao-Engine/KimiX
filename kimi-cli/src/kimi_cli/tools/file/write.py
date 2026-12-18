@@ -9,6 +9,7 @@ from kimi_cli import logger
 from kimi_cli.session import Session
 from kimi_cli.soul.agent import Runtime
 from kimi_cli.soul.approval import Approval
+from kimi_cli.tools.concurrency import file_lock_keys, record_tool_file_write
 from kimi_cli.tools.display import DiffDisplayBlock
 from kimi_cli.tools.file import FileActions
 from kimi_cli.tools.file.check_fmt import (
@@ -26,6 +27,7 @@ from kimi_cli.utils.path import (
     kaos_path_from_tool_input,
     kaos_path_from_user_input,
 )
+from kimi_cli.utils.keyed_lock import keyed_locks
 from kimi_cli.vfs import VFS
 from kosong.tooling import CallableTool2, DisplayBlock, ToolError, ToolReturnValue, alias_note
 
@@ -299,269 +301,25 @@ class WriteFile(CallableTool2[Params]):
 
             p = await resolve_vfs(params.file_path, self._vfs, for_write=True, work_dir=self._work_dir)
             display_p = str(p).replace("\\", "/")
-
-            if await p.is_dir():
-                return ToolError(
-                    message=f"{'[out of work-dir] ' if _outside else ''}`{display_p}` is a directory, not a file.",
-                    brief="Path is a directory",
+            # Serialize the whole read-modify-write on the canonical target
+            # path.  The path lock is held across directory creation, target
+            # reads, approval, the atomic write, post-write verification and
+            # the parse guard's automatic repair so concurrent calls cannot
+            # lose updates, observe torn files, or race the size check.
+            keys = file_lock_keys(logical_path, p)
+            async with keyed_locks(keys):
+                return await self._apply_write(
+                    params=params,
+                    p=p,
+                    logical_path=logical_path,
+                    display_path=display_path,
+                    display_logical_path=display_logical_path,
+                    display_p=display_p,
+                    cache_only=cache_only,
+                    cache_rel=cache_rel,
+                    _outside=_outside,
+                    path_is_inside=path_is_inside,
                 )
-
-            # Create parent directories (or fail if mkdir=False)
-            parent = p.parent
-            if not await parent.exists():
-                if params.mkdir:
-                    try:
-                        await parent.mkdir(parents=True, exist_ok=True)
-                    except OSError as e:
-                        return ToolError(
-                            message=f"{'[out of work-dir] ' if _outside else ''}Failed to create parent directory for {display_p}: {e}",
-                            brief="Parent directory not found",
-                        )
-                else:
-                    return ToolError(
-                        message=f"{'[out of work-dir] ' if _outside else ''}Parent directory does not exist: {parent}. Set mkdir=True to create it.",
-                        brief="Directory not found",
-                    )
-
-            old_text = ""
-            file_existed = False
-            try:
-                old_text = await p.read_text(encoding="utf-8", errors="strict")
-                file_existed = True
-            except FileNotFoundError:
-                pass
-            # Plan 25: auto-generated guard — refuse to modify files that
-            # appear machine-generated (overwrite AND append) unless opted out.
-            # Refusal happens before approval (no diff shown for refused writes).
-            if file_existed and not params.allow_auto_generated:
-                gen_err = await assert_editable_file(
-                    str(p), display_path=display_p, session=self._session
-                )
-                if gen_err:
-                    return gen_err
-            # Plan 25: pre-overwrite safety snapshot — a mistaken overwrite
-            # stays recoverable within the session via the snapshot store.
-            if params.mode == "overwrite" and file_existed:
-                with contextlib.suppress(Exception):
-                    record_content_snapshot(
-                        self._session, str(p), old_text, seen_lines=None
-                    )
-
-            new_text = params.content if params.mode == "overwrite" else old_text + params.content
-
-            # In-memory format validation & fix (before any write)
-            fmt_error = None
-            file_path_str = str(logical_path)
-            is_json = file_path_str.lower().endswith(".json")
-            if is_json:
-                fmt_error = check_json_text(new_text)
-            elif file_path_str.lower().endswith((".yaml", ".yml")):
-                fmt_error = check_yaml_text(new_text)
-            elif file_path_str.lower().endswith(".toml"):
-                fmt_error = check_toml_text(new_text)
-            elif file_path_str.lower().endswith(".xml"):
-                fmt_error = check_xml_text(new_text)
-
-            # Try to repair broken JSON before building diff (if auto_fix_json is enabled)
-            _repair_diff: str | None = None
-            if is_json and fmt_error and params.auto_fix_json:
-                try:
-                    repaired_text = json_repair.repair_json(new_text, return_objects=False)
-                    if repaired_text and repaired_text != new_text:
-                        _repair_diff = format_unified_diff(
-                            new_text, repaired_text, file_path_str
-                        )
-                        new_text = repaired_text
-                        fmt_error = None
-                except Exception:
-                    pass
-                # else: auto_fix_json=False — leave fmt_error as-is, error reported below
-
-            # Build diff blocks
-            diff_blocks: list[DisplayBlock]
-            if params.mode == "append" and file_existed:
-                # Fast path: synthetic diff for append
-                old_lines = old_text.splitlines()
-                old_start = max(1, len(old_lines) - 2)
-                old_context = "\n".join(old_lines[old_start - 1 :]) if old_lines else ""
-                new_context = (
-                    (old_context + "\n" if old_context else "") + params.content
-                ).rstrip("\n")
-                diff_blocks = [
-                    DiffDisplayBlock(
-                        path=file_path_str,
-                        old_text=old_context,
-                        new_text=new_context,
-                        old_start=old_start,
-                        new_start=old_start,
-                    )
-                ]
-            else:
-                diff_blocks = await build_diff_blocks(
-                    file_path_str,
-                    old_text,
-                    new_text,
-                )
-
-            action = (
-                FileActions.EDIT
-                if path_is_inside
-                else FileActions.EDIT_OUTSIDE
-            )
-
-            # Request approval
-            approval_text = f"Write file `{display_logical_path}`"
-            if params.justification:
-                approval_text += f" — {params.justification}"
-            if not cache_only:
-                # Cache-only writes are confined to the session's own scratch
-                # sandbox and the researcher child has no user to ask, so the
-                # request is skipped instead of hanging on an unanswerable prompt.
-                result = await self._approval.request(
-                    self.name,
-                    action,
-                    approval_text,
-                    display=diff_blocks,
-                )
-                if not result:
-                    return result.rejection_error()
-
-            # Write content to file (plan 24: mode-aware conflict guard).
-            conflict_err, conflict_note, old_had_blocks = await self._conflict_guard(
-                display_p,
-                old_text,
-                params.content,
-                params.mode,
-                file_existed=file_existed,
-                allow_conflicts=params.allow_conflicts,
-            )
-            if conflict_err:
-                return conflict_err
-            # Plan 25: establish the FileMTime write baseline. mark_dirty
-            # returns False when the file changed externally since the last
-            # read (or was already written since) — the write proceeds
-            # (it already passed approval) but the result gains a drift note
-            # and the snapshot keeps the drift recoverable.
-            _drift_note: str | None = None
-            try:
-                if not self._session.file_mtime.mark_dirty(params.file_path):
-                    _drift_note = (
-                        "Note: file changed since last read; snapshot recorded."
-                    )
-            except Exception:
-                pass
-            if params.mode == "append" and file_existed:
-                await p.append_text(params.content, encoding="utf-8", errors="strict")
-                expected_size = len(old_text.encode("utf-8")) + len(
-                    params.content.encode("utf-8")
-                )
-            else:
-                await p.write_text(new_text, encoding="utf-8", errors="strict")
-                expected_size = len(new_text.encode("utf-8"))
-
-            # Post-write size verification
-            try:
-                actual_size = (await p.stat()).st_size
-            except Exception as e:
-                logger.warning(
-                    "write verification failed: {path}: {error}", path=params.file_path, error=e
-                )
-                return ToolError(
-                    message=(
-                        f"{'[out of work-dir] ' if _outside else ''}Write verification failed "
-                        f"for {display_p}: {e}."
-                    ),
-                    brief="Verification failed",
-                )
-            if actual_size != expected_size:
-                return ToolError(
-                    message=(
-                        f"{'[out of work-dir] ' if _outside else ''}Write verification failed "
-                        "(size mismatch): "
-                        f"expected {expected_size} bytes, got {actual_size} bytes. "
-                        f"Path: {display_path}"
-                    ),
-                    brief="Verification failed",
-                )
-
-            # Compute file size in-memory
-            file_size = expected_size
-            # Plan 25: post-write snapshot (empty seen-lines: authoring
-            # content is not knowing line numbers) + FS-cache invalidation.
-            with contextlib.suppress(Exception):
-                record_content_snapshot(
-                    self._session, str(p), new_text, seen_lines=None
-                )
-            with contextlib.suppress(Exception):
-                invalidate_fs_scan_after_write(str(p))
-            action_desc = "overwritten" if params.mode == "overwrite" else "appended to"
-
-            guard = create_edit_parse_guard(
-                self._session,
-                variant="write",
-                arg=params.model_dump(),
-                enabled_for_write=True,
-            )
-            await guard.observe_applied(str(logical_path), old_text, new_text)
-            notes = await guard.finish()
-
-            if fmt_error:
-                msg = f"{'[out of work-dir] ' if _outside else ''}File successfully {action_desc}, but {fmt_error} Path: {display_path}"
-                if notes:
-                    msg += "\n\n" + "\n\n".join(notes)
-                return ToolError(
-                    message=msg,
-                    brief="Format validation failed",
-                )
-
-            # Build result output
-            result_parts: list[str] = []
-            if params.show_diff:
-                # Include diff in output if requested
-                diff_text = format_unified_diff(old_text, new_text, file_path_str)
-                if diff_text:
-                    result_parts.append(f"Diff:\n{diff_text}\n")
-            if _repair_diff:
-                result_parts.append(f"JSON auto-repair diff:\n{_repair_diff}")
-
-            result_output = "\n".join(result_parts)
-            if result_output:
-                result_output = result_output.rstrip("\n") + "\n"
-
-            if (
-                params.mode == "overwrite"
-                and file_existed
-                and old_had_blocks
-                and not conflict_note
-            ):
-                # Clean overwrite of a conflicted file resolves every block in it.
-                get_conflict_history(self._session).invalidate_path(str(p))
-
-            message_parts = [
-                f"{'[out of work-dir] ' if _outside else ''}File successfully {action_desc}. "
-                f"Current size: {file_size} bytes. Path: {display_path}",
-                " Verified: size matches.",
-            ]
-            if cache_only and cache_rel:
-                # Report artifacts are the whole point of the cache-only mode:
-                # record the path so ``research`` can hand it to the parent.
-                record_cache_written(self._session, cache_rel)
-                message_parts.append(cache_scope_note(cache_rel))
-            if conflict_note:
-                message_parts.append(conflict_note)
-            if _drift_note:
-                message_parts.append(f" {_drift_note}")
-            if _repair_diff:
-                message_parts.append(" JSON was auto-repaired.")
-            if notes:
-                message_parts.append("\n\n" + "\n\n".join(notes))
-
-            return ToolReturnValue(
-                is_error=False,
-                output=result_output,
-                message="".join(message_parts),
-                display=[],
-            )
 
         except Exception as e:
             logger.warning(
@@ -578,6 +336,282 @@ class WriteFile(CallableTool2[Params]):
                 message=f"{'[out of work-dir] ' if _outside_ex else ''}Failed to write to {display_path}: {e}.",
                 brief="Failed to write file",
             )
+
+    async def _apply_write(
+        self,
+        *,
+        params: Params,
+        p: KaosPath,
+        logical_path: KaosPath,
+        display_path: str,
+        display_logical_path: str,
+        display_p: str,
+        cache_only: bool,
+        cache_rel: str | None,
+        _outside: bool,
+        path_is_inside: bool,
+    ) -> ToolReturnValue:
+        if await p.is_dir():
+            return ToolError(
+                message=f"{'[out of work-dir] ' if _outside else ''}`{display_p}` is a directory, not a file.",
+                brief="Path is a directory",
+            )
+
+        # Create parent directories (or fail if mkdir=False)
+        parent = p.parent
+        if not await parent.exists():
+            if params.mkdir:
+                try:
+                    await parent.mkdir(parents=True, exist_ok=True)
+                except OSError as e:
+                    return ToolError(
+                        message=f"{'[out of work-dir] ' if _outside else ''}Failed to create parent directory for {display_p}: {e}",
+                        brief="Parent directory not found",
+                    )
+            else:
+                return ToolError(
+                    message=f"{'[out of work-dir] ' if _outside else ''}Parent directory does not exist: {parent}. Set mkdir=True to create it.",
+                    brief="Directory not found",
+                )
+
+        old_text = ""
+        file_existed = False
+        try:
+            old_text = await p.read_text(encoding="utf-8", errors="strict")
+            file_existed = True
+        except FileNotFoundError:
+            pass
+        # Plan 25: auto-generated guard — refuse to modify files that
+        # appear machine-generated (overwrite AND append) unless opted out.
+        # Refusal happens before approval (no diff shown for refused writes).
+        if file_existed and not params.allow_auto_generated:
+            gen_err = await assert_editable_file(
+                str(p), display_path=display_p, session=self._session
+            )
+            if gen_err:
+                return gen_err
+        # Plan 25: pre-overwrite safety snapshot — a mistaken overwrite
+        # stays recoverable within the session via the snapshot store.
+        if params.mode == "overwrite" and file_existed:
+            with contextlib.suppress(Exception):
+                record_content_snapshot(
+                    self._session, str(p), old_text, seen_lines=None
+                )
+
+        new_text = params.content if params.mode == "overwrite" else old_text + params.content
+
+        # In-memory format validation & fix (before any write)
+        fmt_error = None
+        file_path_str = str(logical_path)
+        is_json = file_path_str.lower().endswith(".json")
+        if is_json:
+            fmt_error = check_json_text(new_text)
+        elif file_path_str.lower().endswith((".yaml", ".yml")):
+            fmt_error = check_yaml_text(new_text)
+        elif file_path_str.lower().endswith(".toml"):
+            fmt_error = check_toml_text(new_text)
+        elif file_path_str.lower().endswith(".xml"):
+            fmt_error = check_xml_text(new_text)
+
+        # Try to repair broken JSON before building diff (if auto_fix_json is enabled)
+        _repair_diff: str | None = None
+        if is_json and fmt_error and params.auto_fix_json:
+            try:
+                repaired_text = json_repair.repair_json(new_text, return_objects=False)
+                if repaired_text and repaired_text != new_text:
+                    _repair_diff = format_unified_diff(
+                        new_text, repaired_text, file_path_str
+                    )
+                    new_text = repaired_text
+                    fmt_error = None
+            except Exception:
+                pass
+            # else: auto_fix_json=False — leave fmt_error as-is, error reported below
+
+        # Build diff blocks
+        diff_blocks: list[DisplayBlock]
+        if params.mode == "append" and file_existed:
+            # Fast path: synthetic diff for append
+            old_lines = old_text.splitlines()
+            old_start = max(1, len(old_lines) - 2)
+            old_context = "\n".join(old_lines[old_start - 1 :]) if old_lines else ""
+            new_context = (
+                (old_context + "\n" if old_context else "") + params.content
+            ).rstrip("\n")
+            diff_blocks = [
+                DiffDisplayBlock(
+                    path=file_path_str,
+                    old_text=old_context,
+                    new_text=new_context,
+                    old_start=old_start,
+                    new_start=old_start,
+                )
+            ]
+        else:
+            diff_blocks = await build_diff_blocks(
+                file_path_str,
+                old_text,
+                new_text,
+            )
+
+        action = (
+            FileActions.EDIT
+            if path_is_inside
+            else FileActions.EDIT_OUTSIDE
+        )
+
+        # Request approval
+        approval_text = f"Write file `{display_logical_path}`"
+        if params.justification:
+            approval_text += f" — {params.justification}"
+        if not cache_only:
+            # Cache-only writes are confined to the session's own scratch
+            # sandbox and the researcher child has no user to ask, so the
+            # request is skipped instead of hanging on an unanswerable prompt.
+            result = await self._approval.request(
+                self.name,
+                action,
+                approval_text,
+                display=diff_blocks,
+            )
+            if not result:
+                return result.rejection_error()
+
+        # Write content to file (plan 24: mode-aware conflict guard).
+        conflict_err, conflict_note, old_had_blocks = await self._conflict_guard(
+            display_p,
+            old_text,
+            params.content,
+            params.mode,
+            file_existed=file_existed,
+            allow_conflicts=params.allow_conflicts,
+        )
+        if conflict_err:
+            return conflict_err
+        # Plan 25: establish the FileMTime write baseline. mark_dirty
+        # returns False when the file changed externally since the last
+        # read (or was already written since) — the write proceeds
+        # (it already passed approval) but the result gains a drift note
+        # and the snapshot keeps the drift recoverable.
+        _drift_note: str | None = None
+        try:
+            if not self._session.file_mtime.mark_dirty(params.file_path):
+                _drift_note = (
+                    "Note: file changed since last read; snapshot recorded."
+                )
+        except Exception:
+            pass
+        # Append is realized as a full-file atomic rewrite under the path
+        # lock: OS append mode would let readers observe a half-appended tail
+        # and made size verification racy against concurrent writers.
+        await p.write_text(new_text, encoding="utf-8", errors="strict")
+        record_tool_file_write(p, new_text)
+        expected_size = len(new_text.encode("utf-8"))
+
+        # Post-write size verification
+        try:
+            actual_size = (await p.stat()).st_size
+        except Exception as e:
+            logger.warning(
+                "write verification failed: {path}: {error}", path=params.file_path, error=e
+            )
+            return ToolError(
+                message=(
+                    f"{'[out of work-dir] ' if _outside else ''}Write verification failed "
+                    f"for {display_p}: {e}."
+                ),
+                brief="Verification failed",
+            )
+        if actual_size != expected_size:
+            return ToolError(
+                message=(
+                    f"{'[out of work-dir] ' if _outside else ''}Write verification failed "
+                    "(size mismatch): "
+                    f"expected {expected_size} bytes, got {actual_size} bytes. "
+                    f"Path: {display_path}"
+                ),
+                brief="Verification failed",
+            )
+
+        # Compute file size in-memory
+        file_size = expected_size
+        # Plan 25: post-write snapshot (empty seen-lines: authoring
+        # content is not knowing line numbers) + FS-cache invalidation.
+        with contextlib.suppress(Exception):
+            record_content_snapshot(
+                self._session, str(p), new_text, seen_lines=None
+            )
+        with contextlib.suppress(Exception):
+            invalidate_fs_scan_after_write(str(p))
+        action_desc = "overwritten" if params.mode == "overwrite" else "appended to"
+
+        guard = create_edit_parse_guard(
+            self._session,
+            variant="write",
+            arg=params.model_dump(),
+            enabled_for_write=True,
+        )
+        await guard.observe_applied(str(logical_path), old_text, new_text)
+        notes = await guard.finish()
+
+        if fmt_error:
+            msg = f"{'[out of work-dir] ' if _outside else ''}File successfully {action_desc}, but {fmt_error} Path: {display_path}"
+            if notes:
+                msg += "\n\n" + "\n\n".join(notes)
+            return ToolError(
+                message=msg,
+                brief="Format validation failed",
+            )
+
+        # Build result output
+        result_parts: list[str] = []
+        if params.show_diff:
+            # Include diff in output if requested
+            diff_text = format_unified_diff(old_text, new_text, file_path_str)
+            if diff_text:
+                result_parts.append(f"Diff:\n{diff_text}\n")
+        if _repair_diff:
+            result_parts.append(f"JSON auto-repair diff:\n{_repair_diff}")
+
+        result_output = "\n".join(result_parts)
+        if result_output:
+            result_output = result_output.rstrip("\n") + "\n"
+
+        if (
+            params.mode == "overwrite"
+            and file_existed
+            and old_had_blocks
+            and not conflict_note
+        ):
+            # Clean overwrite of a conflicted file resolves every block in it.
+            get_conflict_history(self._session).invalidate_path(str(p))
+
+        message_parts = [
+            f"{'[out of work-dir] ' if _outside else ''}File successfully {action_desc}. "
+            f"Current size: {file_size} bytes. Path: {display_path}",
+            " Verified: size matches.",
+        ]
+        if cache_only and cache_rel:
+            # Report artifacts are the whole point of the cache-only mode:
+            # record the path so ``research`` can hand it to the parent.
+            record_cache_written(self._session, cache_rel)
+            message_parts.append(cache_scope_note(cache_rel))
+        if conflict_note:
+            message_parts.append(conflict_note)
+        if _drift_note:
+            message_parts.append(f" {_drift_note}")
+        if _repair_diff:
+            message_parts.append(" JSON was auto-repaired.")
+        if notes:
+            message_parts.append("\n\n" + "\n\n".join(notes))
+
+        return ToolReturnValue(
+            is_error=False,
+            output=result_output,
+            message="".join(message_parts),
+            display=[],
+        )
+
 
     async def _conflict_guard(
         self,
@@ -713,65 +747,70 @@ class WriteFile(CallableTool2[Params]):
                 ),
                 brief="Conflict not found",
             )
-        try:
-            expanded = expand_content_tokens(content, entry)
-        except ConflictError as e:
-            return ToolError(message=e.message, brief="Token expansion failed")
-        try:
-            p = KaosPath(entry.absolute_path)
-            original_text = await p.read_text(encoding="utf-8", errors="replace")
-        except Exception as e:
-            return ToolError(
-                message=f"Cannot read {entry.display_path}: {e}",
-                brief="Read failed",
-            )
-        try:
-            splice = splice_conflict(original_text, entry, expanded)
-        except ConflictError as e:
-            return ToolError(message=e.message, brief="Conflict splice failed")
-        try:
-            await p.write_text(splice.text, encoding="utf-8")
-        except Exception as e:
-            return ToolError(
-                message=f"Failed to write {entry.display_path}: {e}",
-                brief="Write failed",
-            )
-        # Plan 25: conflict-resolution writes share the regular success path
-        # hooks — post-write snapshot + FS-cache invalidation.
-        with contextlib.suppress(Exception):
-            record_content_snapshot(
-                self._session, str(p), splice.text, seen_lines=None
-            )
-        with contextlib.suppress(Exception):
-            invalidate_fs_scan_after_write(str(p))
-          # Invalidate the resolved entry and stale duplicate registrations.
-        history.invalidate(entry.id)
-        for other in list(history.entries()):
-            if (
-                other.absolute_path == entry.absolute_path
-                and other.id != entry.id
-                and conflict_regions_equal(other, entry)
-                and not conflict_region_present(splice.text, other)
-            ):
-                history.invalidate(other.id)
-        self._session.file_mtime.clean_file(entry.absolute_path)
+        p = KaosPath(entry.absolute_path)
+        # The conflict-resolution write is a read-modify-write of a real file:
+        # hold the same canonical path lock as write/edit for the whole
+        # read -> splice -> write -> bookkeeping sequence.
+        async with keyed_locks(file_lock_keys(p)):
+            try:
+                expanded = expand_content_tokens(content, entry)
+            except ConflictError as e:
+                return ToolError(message=e.message, brief="Token expansion failed")
+            try:
+                original_text = await p.read_text(encoding="utf-8", errors="replace")
+            except Exception as e:
+                return ToolError(
+                    message=f"Cannot read {entry.display_path}: {e}",
+                    brief="Read failed",
+                )
+            try:
+                splice = splice_conflict(original_text, entry, expanded)
+            except ConflictError as e:
+                return ToolError(message=e.message, brief="Conflict splice failed")
+            try:
+                await p.write_text(splice.text, encoding="utf-8")
+                record_tool_file_write(p, splice.text)
+            except Exception as e:
+                return ToolError(
+                    message=f"Failed to write {entry.display_path}: {e}",
+                    brief="Write failed",
+                )
+            # Plan 25: conflict-resolution writes share the regular success path
+            # hooks — post-write snapshot + FS-cache invalidation.
+            with contextlib.suppress(Exception):
+                record_content_snapshot(
+                    self._session, str(p), splice.text, seen_lines=None
+                )
+            with contextlib.suppress(Exception):
+                invalidate_fs_scan_after_write(str(p))
+            # Invalidate the resolved entry and stale duplicate registrations.
+            history.invalidate(entry.id)
+            for other in list(history.entries()):
+                if (
+                    other.absolute_path == entry.absolute_path
+                    and other.id != entry.id
+                    and conflict_regions_equal(other, entry)
+                    and not conflict_region_present(splice.text, other)
+                ):
+                    history.invalidate(other.id)
+            self._session.file_mtime.clean_file(entry.absolute_path)
 
-        message = (
-            f"Resolved conflict #{conflict_id} at line(s) L{entry.start_line}-"
-            f"{entry.end_line} in {entry.display_path}."
-        )
-        trimmed = splice.trimmed_leading + splice.trimmed_trailing
-        if trimmed:
-            message += (
-                f" Note: dropped {trimmed} line(s) duplicating code adjacent to "
-                "the conflict region (boundary-echo repair)."
+            message = (
+                f"Resolved conflict #{conflict_id} at line(s) L{entry.start_line}-"
+                f"{entry.end_line} in {entry.display_path}."
             )
-        return ToolReturnValue(
-            is_error=False,
-            output="",
-            message=message,
-            display=[],
-        )
+            trimmed = splice.trimmed_leading + splice.trimmed_trailing
+            if trimmed:
+                message += (
+                    f" Note: dropped {trimmed} line(s) duplicating code adjacent to "
+                    "the conflict region (boundary-echo repair)."
+                )
+            return ToolReturnValue(
+                is_error=False,
+                output="",
+                message=message,
+                display=[],
+            )
 
     async def _resolve_all_conflicts(self, content: str) -> ToolReturnValue:
         history = get_conflict_history(self._session)
@@ -811,39 +850,43 @@ class WriteFile(CallableTool2[Params]):
         remaining: list[int] = []
         for absolute_path, file_entries in by_path.items():
             file_entries.sort(key=lambda e: e.start_line, reverse=True)
-            try:
-                p = KaosPath(absolute_path)
-                text = await p.read_text(encoding="utf-8", errors="replace")
-                for entry in file_entries:
-                    side = directives.get(entry.id) if directives else None
-                    block_content = (
-                        f"@{side}" if directives and side else content
-                    )
-                    expanded = expand_content_tokens(block_content, entry)
-                    splice = splice_conflict(text, entry, expanded)
-                    text = splice.text
-                    resolved_ids.append(entry.id)
-                await p.write_text(text, encoding="utf-8")
-                self._session.file_mtime.clean_file(absolute_path)
-                # Plan 25: same hooks as the regular write success path.
-                with contextlib.suppress(Exception):
-                    record_content_snapshot(
-                        self._session, absolute_path, text, seen_lines=None
-                    )
-                with contextlib.suppress(Exception):
-                    invalidate_fs_scan_after_write(absolute_path)
-            except ConflictError as e:
-                failures.append(f"{absolute_path}: {e.message}")
-                resolved_ids = [
-                    rid for rid in resolved_ids if rid not in {x.id for x in file_entries}
-                ]
-                remaining.extend(entry.id for entry in file_entries)
-            except Exception as e:
-                failures.append(f"{absolute_path}: {e}")
-                resolved_ids = [
-                    rid for rid in resolved_ids if rid not in {x.id for x in file_entries}
-                ]
-                remaining.extend(entry.id for entry in file_entries)
+            # Per-file lock (one at a time) around that file's
+            # read -> splice -> write -> bookkeeping.
+            async with keyed_locks(file_lock_keys(KaosPath(absolute_path))):
+                try:
+                    p = KaosPath(absolute_path)
+                    text = await p.read_text(encoding="utf-8", errors="replace")
+                    for entry in file_entries:
+                        side = directives.get(entry.id) if directives else None
+                        block_content = (
+                            f"@{side}" if directives and side else content
+                        )
+                        expanded = expand_content_tokens(block_content, entry)
+                        splice = splice_conflict(text, entry, expanded)
+                        text = splice.text
+                        resolved_ids.append(entry.id)
+                    await p.write_text(text, encoding="utf-8")
+                    record_tool_file_write(p, text)
+                    self._session.file_mtime.clean_file(absolute_path)
+                    # Plan 25: same hooks as the regular write success path.
+                    with contextlib.suppress(Exception):
+                        record_content_snapshot(
+                            self._session, absolute_path, text, seen_lines=None
+                        )
+                    with contextlib.suppress(Exception):
+                        invalidate_fs_scan_after_write(absolute_path)
+                except ConflictError as e:
+                    failures.append(f"{absolute_path}: {e.message}")
+                    resolved_ids = [
+                        rid for rid in resolved_ids if rid not in {x.id for x in file_entries}
+                    ]
+                    remaining.extend(entry.id for entry in file_entries)
+                except Exception as e:
+                    failures.append(f"{absolute_path}: {e}")
+                    resolved_ids = [
+                        rid for rid in resolved_ids if rid not in {x.id for x in file_entries}
+                    ]
+                    remaining.extend(entry.id for entry in file_entries)
 
         for rid in resolved_ids:
             history.invalidate(rid)
@@ -852,9 +895,10 @@ class WriteFile(CallableTool2[Params]):
         try:
             disk_texts: dict[str, str] = {}
             for absolute_path in by_path:
-                disk_texts[absolute_path] = await KaosPath(absolute_path).read_text(
-                    encoding="utf-8", errors="replace"
-                )
+                async with keyed_locks(file_lock_keys(KaosPath(absolute_path))):
+                    disk_texts[absolute_path] = await KaosPath(absolute_path).read_text(
+                        encoding="utf-8", errors="replace"
+                    )
             for entry in list(history.entries()):
                 disk = disk_texts.get(entry.absolute_path)
                 if disk is None or entry.id in remaining:

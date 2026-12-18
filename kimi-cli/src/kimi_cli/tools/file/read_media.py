@@ -32,6 +32,7 @@ channel has no kosong equivalent, so it maps to the model-facing
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, override
 
@@ -41,8 +42,11 @@ from kaos.path import KaosPath
 from kimi_cli.soul.agent import Runtime
 from kimi_cli.tools import SkipThisTool
 from kimi_cli.tools.file.session_bridge import before_tool, merge_message
+from kimi_cli.tools.concurrency import file_lock_keys
 from kimi_cli.tools.file.utils import MEDIA_SNIFF_BYTES, FileType, detect_file_type
 from kimi_cli.tools.utils import load_desc
+from kimi_cli.utils.io import atomic_write_bytes_async
+from kimi_cli.utils.keyed_lock import keyed_locks
 from kimi_cli.utils.image_compress import (
     IMAGE_BYTE_BUDGET,
     MAX_IMAGE_DECODE_BYTES,
@@ -538,6 +542,7 @@ class ReadMediaFile(CallableTool2[Params]):
                 brief="Empty file path",
             )
 
+        exit_stack = contextlib.AsyncExitStack()
         try:
             p = kaos_path_from_tool_input(params.file_path, self._work_dir)
             if err := await self._validate_path(p, params.file_path):
@@ -594,23 +599,29 @@ class ReadMediaFile(CallableTool2[Params]):
                 file_type.mime_type
             ):
                 if params.auto_convert:
-                    # Auto-convert unsupported format to PNG
+                    # Auto-convert unsupported format to PNG.  The converted
+                    # file has a fixed sibling name, so concurrent reads of the
+                    # same source (or a direct tool operation on the derived
+                    # path) serialize on the shared path lock and publish the
+                    # PNG atomically.  The lock is held until the read finishes
+                    # so the converted bytes cannot be replaced underneath us.
                     import io
 
                     from PIL import Image as PILImage
+
+                    converted_path_str = str(p) + ".converted.png"
+                    keys = file_lock_keys(p, converted_path_str)
+                    await exit_stack.enter_async_context(keyed_locks(keys))
                     try:
                         full_data = await p.read_bytes()
                         pil_image = PILImage.open(io.BytesIO(full_data))
                         converted_buf = io.BytesIO()
                         pil_image.save(converted_buf, format="PNG")
-                        # Write converted data to a temp file next to the original
-                        converted_path_str = str(p) + ".converted.png"
-                        import anyio
-                        async with await anyio.open_file(converted_path_str, 'wb') as f:
-                            await f.write(converted_buf.getvalue())
+                        await atomic_write_bytes_async(
+                            Path(converted_path_str), converted_buf.getvalue()
+                        )
                         p = KaosPath(converted_path_str)
-                        file_type.mime_type = "image/png"
-                        file_type.kind = "image"
+                        file_type = FileType(kind="image", mime_type="image/png")
                     except Exception as conv_e:
                         return ToolError(
                             message=f"Failed to convert `{params.file_path}` to PNG: {conv_e}. "
@@ -687,3 +698,5 @@ class ReadMediaFile(CallableTool2[Params]):
                 message=f"Failed to read {params.file_path}. Error: {e}",
                 brief="Failed to read file",
             )
+        finally:
+            await exit_stack.aclose()

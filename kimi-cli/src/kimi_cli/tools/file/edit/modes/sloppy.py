@@ -8,10 +8,12 @@ import regex as re
 from rapidfuzz import fuzz
 
 from kaos.path import KaosPath
+from kimi_cli.tools.concurrency import file_lock_keys, record_tool_file_write
 from kimi_cli.tools.file import FileActions
 from kimi_cli.tools.file.edit.params import EditMode, EditParams
 from kimi_cli.tools.file.edit_safety import create_edit_parse_guard
 from kimi_cli.utils.diff import build_diff_blocks
+from kimi_cli.utils.keyed_lock import keyed_locks
 from kosong.tooling import ToolError, ToolReturnValue
 
 from ..base import BaseEditTool
@@ -39,6 +41,7 @@ class SloppyOp:
 @dataclass
 class _SloppyPrepared:
     op: SloppyOp
+    logical_p: KaosPath
     p: KaosPath
     cache_rel: str | None
     display_path: str
@@ -256,124 +259,145 @@ class SloppyModeExecutor:
         except ValueError as e:
             return ToolError(message=f"Failed to parse sloppy input: {e}", brief="Parse error")
 
-        # Resolve every path up front (atomic preflight).
+        # Resolve + validate every path up front (atomic preflight). File
+        # contents are read under the shared path lock below.
         prepared: list[_SloppyPrepared] = []
         seen_paths: set[str] = set()
         for op in ops:
-            p, cache_rel, path_error = tool.resolve_tool_path(op.path)
+            logical_p, cache_rel, path_error = tool.resolve_tool_path(op.path)
             if path_error is not None:
                 return ToolError(message=path_error, brief="Invalid cache path")
-            assert p is not None
-            display_path = tool.display_for(p, cache_rel)
-            err, _ = await tool._validate_path(p, op.path)
+            assert logical_p is not None
+            display_path = tool.display_for(logical_p, cache_rel)
+            resolved_input = str(logical_p) if tool.cache_only else op.path
+            err, _ = await tool._validate_path(logical_p, resolved_input)
             if err:
                 return ToolError(
                     message=f"Invalid path `{display_path}`: {err.message}",
                     brief="Invalid path",
                 )
-            canonical = str(p.canonical()).replace("\\", "/")
+            # VFS-aware target: writes/reads go to the resolved physical path,
+            # while logical_p remains the session-visible spelling.
+            p = await tool._resolve_for_write(resolved_input)
+            canonical = str(logical_p.canonical()).replace("\\", "/")
             if canonical in seen_paths and not op.all_match:
                 pass
             seen_paths.add(canonical)
-            try:
-                content = await tool._read_text(p)
-            except FileNotFoundError:
-                return ToolError(
-                    message=f"`{display_path}` does not exist.",
-                    brief="File not found",
-                )
             prepared.append(
                 _SloppyPrepared(
                     op=op,
+                    logical_p=logical_p,
                     p=p,
                     cache_rel=cache_rel,
                     display_path=display_path,
-                    content=content,
+                    content="",
                 )
             )
 
-        # Apply all ops atomically: parse + locate first, then compute new contents.
-        new_contents: dict[int, tuple[_SloppyPrepared, str]] = {}
-        for prep in prepared:
-            try:
-                if prep.op.rewrite_lines is not None:
-                    new_content = _apply_block_op(prep.content, prep.op)
-                else:
-                    new_content = _apply_inline_op(prep.content, prep.op)
-            except ValueError as e:
-                return ToolError(
-                    message=(
-                        f"Sloppy edit failed for `{prep.display_path}`: {e}\n\n"
-                        "Corrected payload (re-issue verbatim):\n"
-                        f"{params.input}"
-                    ),
-                    brief="Sloppy edit failed",
-                )
-            new_contents[id(prep)] = (prep, new_content)
-
-        # Write all files after every op succeeded.
-        results: list[str] = []
-        for prep, new_content in new_contents.values():
-            if new_content == prep.content:
-                return ToolError(
-                    message=(
-                        f"Sloppy edit for `{prep.display_path}` produced no change: "
-                        "the anchor already reads as the desired text."
-                    ),
-                    brief="No change",
-                )
-
-            diff_blocks = await build_diff_blocks(prep.display_path, prep.content, new_content)
-            action = FileActions.EDIT if tool._is_within_workspace(prep.p) else FileActions.EDIT_OUTSIDE
-            approval_error = await tool.approve_write(
-                "edit",
-                action,
-                f"Edit file `{prep.display_path}`"
-                + (f" — {params.justification}" if params.justification else ""),
-                diff_blocks,
-            )
-            if approval_error is not None:
-                return approval_error
-
-            if params.allow_conflicts:
-                pass
-            else:
-                markers = ["<<<<<<<", "=======", ">>>>>>>"]
-                for i, line in enumerate(prep.content.replace("\r\n", "\n").splitlines(), 1):
-                    stripped = line.strip()
-                    if stripped in markers or stripped.startswith("<<<<<<< ") or stripped.startswith(">>>>>>> "):
-                        return ToolError(
-                            message=f"Conflict markers detected in `{prep.display_path}` at line {i}; refusing to edit.",
-                            brief="Conflict markers detected",
-                        )
-
-            if not tool._session.file_mtime.mark_dirty(str(prep.p)):
-                return ToolError(
-                    message=(
-                        f"`{prep.display_path}` changed externally or was written after the last read. "
-                        "Re-read it, then re-issue the edit."
-                    ),
-                    brief="Stale file",
-                )
-
-            await tool._write_text(prep.p, new_content)
-            if tool.cache_only:
-                tool.record_cache_write(prep.cache_rel)
-            results.append(f"Edited `{prep.display_path}`.")
-
-            guard = create_edit_parse_guard(
-                tool._session,
-                variant="sloppy",
-                arg=params.model_dump(),
-            )
-            await guard.observe_applied(str(prep.p), prep.content, new_content)
-            notes = await guard.finish()
-            if notes:
-                results[-1] += "\n" + "\n".join(notes)
-
-        return ToolReturnValue(
-            is_error=False,
-            output="",
-            message="\n".join(results),
-            display=[],
+        # Deduplicate + sort every target key so concurrent sloppy edits (or
+        # sloppy vs write/edit) touching the same files in opposite orders
+        # acquire locks in one canonical order and cannot deadlock.  All locks
+        # are held until the last file's parse guard has finished.
+        lock_keys = sorted(
+            {
+                key
+                for prep in prepared
+                for key in file_lock_keys(prep.logical_p, prep.p)
+            }
         )
+        async with keyed_locks(lock_keys):
+            for prep in prepared:
+                try:
+                    prep.content = await tool._read_text(prep.p)
+                except FileNotFoundError:
+                    return ToolError(
+                        message=f"`{prep.display_path}` does not exist.",
+                        brief="File not found",
+                    )
+
+            # Apply all ops atomically: parse + locate first, then compute new contents.
+            new_contents: dict[int, tuple[_SloppyPrepared, str]] = {}
+            for prep in prepared:
+                try:
+                    if prep.op.rewrite_lines is not None:
+                        new_content = _apply_block_op(prep.content, prep.op)
+                    else:
+                        new_content = _apply_inline_op(prep.content, prep.op)
+                except ValueError as e:
+                    return ToolError(
+                        message=(
+                            f"Sloppy edit failed for `{prep.display_path}`: {e}\n\n"
+                            "Corrected payload (re-issue verbatim):\n"
+                            f"{params.input}"
+                        ),
+                        brief="Sloppy edit failed",
+                    )
+                new_contents[id(prep)] = (prep, new_content)
+
+            # Write all files after every op succeeded.
+            results: list[str] = []
+            for prep, new_content in new_contents.values():
+                if new_content == prep.content:
+                    return ToolError(
+                        message=(
+                            f"Sloppy edit for `{prep.display_path}` produced no change: "
+                            "the anchor already reads as the desired text."
+                        ),
+                        brief="No change",
+                    )
+
+                diff_blocks = await build_diff_blocks(prep.display_path, prep.content, new_content)
+                action = FileActions.EDIT if tool._is_within_workspace(prep.p) else FileActions.EDIT_OUTSIDE
+                approval_error = await tool.approve_write(
+                    "edit",
+                    action,
+                    f"Edit file `{prep.display_path}`"
+                    + (f" — {params.justification}" if params.justification else ""),
+                    diff_blocks,
+                )
+                if approval_error is not None:
+                    return approval_error
+
+                if params.allow_conflicts:
+                    pass
+                else:
+                    markers = ["<<<<<<<", "=======", ">>>>>>>"]
+                    for i, line in enumerate(prep.content.replace("\r\n", "\n").splitlines(), 1):
+                        stripped = line.strip()
+                        if stripped in markers or stripped.startswith("<<<<<<< ") or stripped.startswith(">>>>>>> "):
+                            return ToolError(
+                                message=f"Conflict markers detected in `{prep.display_path}` at line {i}; refusing to edit.",
+                                brief="Conflict markers detected",
+                            )
+
+                if not tool._session.file_mtime.mark_dirty(str(prep.p)):
+                    return ToolError(
+                        message=(
+                            f"`{prep.display_path}` changed externally or was written after the last read. "
+                            "Re-read it, then re-issue the edit."
+                        ),
+                        brief="Stale file",
+                    )
+
+                await tool._write_text(prep.p, new_content)
+                record_tool_file_write(prep.p, new_content)
+                if tool.cache_only:
+                    tool.record_cache_write(prep.cache_rel)
+                results.append(f"Edited `{prep.display_path}`.")
+
+                guard = create_edit_parse_guard(
+                    tool._session,
+                    variant="sloppy",
+                    arg=params.model_dump(),
+                )
+                await guard.observe_applied(str(prep.p), prep.content, new_content)
+                notes = await guard.finish()
+                if notes:
+                    results[-1] += "\n" + "\n".join(notes)
+
+            return ToolReturnValue(
+                is_error=False,
+                output="",
+                message="\n".join(results),
+                display=[],
+            )

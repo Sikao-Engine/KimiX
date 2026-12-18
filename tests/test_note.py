@@ -120,7 +120,10 @@ class TestWritePlanCall:
     ) -> None:
         mock_session.custom_data["plan_writing_path"] = plan_path
         tool = write_plan(session=mock_session)
-        with patch("anyio.open_file", side_effect=PermissionError("access denied")):
+        with patch(
+            "kimi_cli.tools.note.atomic_write_text_async",
+            side_effect=PermissionError("access denied"),
+        ):
             result = await tool(WritePlanParams(content="x"))
         assert isinstance(result, ToolError)
         assert "access denied" in result.message

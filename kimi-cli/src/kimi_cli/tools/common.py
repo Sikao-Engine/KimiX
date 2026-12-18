@@ -24,6 +24,9 @@ from kimi_cli.native_loader import (
 from kimi_cli.native_loader import (
     use_native as _native_use_native,
 )
+from kimi_cli.tools.concurrency import canonical_file_key
+from kimi_cli.utils.io import atomic_write_text, atomic_write_text_async
+from kimi_cli.utils.keyed_lock import keyed_lock
 from kimi_cli.utils.subprocess_cleanup import close_pipe_transports
 
 from kosong.tooling import ToolReturnValue
@@ -615,6 +618,11 @@ _temp_folder_abs = _temp_folder.resolve()
 _temp_folder.mkdir(parents=True, exist_ok=True)
 _temp_idx = 0
 _temp_set: dict[Path, int] = dict()
+# Guards _temp_idx/_temp_set allocations across session worker threads.
+_TEMP_LOCK = threading.Lock()
+# Per-temp-path locks used by the synchronous keyed-append export path.
+_SYNC_TEMP_LOCKS_GUARD = threading.Lock()
+_SYNC_TEMP_LOCKS: dict[str, threading.Lock] = {}
 
 
 # ── Temp folder lifecycle ──────────────────────────────────────────────────
@@ -767,62 +775,112 @@ atexit.register(cleanup_temp_folder)
 
 
 
-def _create_temp_file_name(ext: str = '.md') -> str:
+def _allocate_temp_file_locked(ext: str, key: Path | None) -> tuple[Path, bool]:
+    """Allocate/resolve a temp path.  Caller must hold ``_TEMP_LOCK``."""
     global _temp_idx
+    if key is not None:
+        existing = _temp_set.get(key)
+        if existing is not None:
+            return _temp_folder / (str(existing) + ext), False
     id = _temp_idx
     _temp_idx += 1
+    if key is not None:
+        _temp_set[key] = id
+        # A recycled PID can leave files from a previous process under the
+        # same tmp_<pid> folder.  A newly allocated id must start empty so
+        # its first export overwrites rather than appends to stale content.
+        for stale in _temp_folder.glob(f"{id}.*"):
+            with contextlib.suppress(OSError):
+                stale.unlink(missing_ok=True)
+    return _temp_folder / (str(id) + ext), True
+
+
+def _sync_temp_path_lock(name: Path) -> threading.Lock:
+    key = canonical_file_key(name)
+    with _SYNC_TEMP_LOCKS_GUARD:
+        lock = _SYNC_TEMP_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _SYNC_TEMP_LOCKS[key] = lock
+        return lock
+
+
+def _read_existing_temp_text(name: Path) -> str:
+    try:
+        return name.read_text(encoding="utf-8", errors="surrogateescape")
+    except FileNotFoundError:
+        return ""
+
+
+def _create_temp_file_name(ext: str = '.md') -> str:
+    global _temp_idx
+    with _TEMP_LOCK:
+        id = _temp_idx
+        _temp_idx += 1
     return str(_temp_folder / (str(id) + ext))
 
 
 def _export_to_temp_file(key: Path | None, content: str, ext: str = '.txt') -> tuple[str, bool]:
-    global _temp_idx
     """Export content to a temporary file and return the file path."""
-    id = _temp_idx
-    new_id = True
-    if key:
-        v = _temp_set.get(key)
-        if v is not None:
-            id = v
-            new_id = False
-        else:
-            # Add key to _temp_set with the new id
-            _temp_set[key] = id
-    if new_id:
-        _temp_idx += 1
+    with _TEMP_LOCK:
+        name, new_id = _allocate_temp_file_locked(ext, key)
     _temp_folder.mkdir(parents=True, exist_ok=True)
-    name = str(_temp_folder / (str(id) + ext))
-    # Append content if key exists, otherwise overwrite/create
-    mode = 'a' if not new_id else 'w'
-    with open(name, mode, encoding='utf-8') as f:
-        f.write(content)
-    return name, new_id
+    if key is None:
+        # A fresh id is only reachable through this call, so no lock registry
+        # entry is needed (and none accumulates over the process lifetime).
+        atomic_write_text(
+            name,
+            content,
+            encoding='utf-8',
+            errors='surrogateescape',
+        )
+        return str(name), new_id
+    lock = _sync_temp_path_lock(name)
+    with lock:
+        # Always read+append under the path lock: a concurrent same-key call
+        # (new_id=False) may enter the lock before the allocating call, and its
+        # chunk must be retained regardless of acquisition order.
+        combined = _read_existing_temp_text(name) + content
+        atomic_write_text(
+            name,
+            combined,
+            encoding='utf-8',
+            errors='surrogateescape',
+        )
+    return str(name), new_id
 
 
 async def _export_to_temp_file_async(key: Path | None, content: str, ext: str = '.txt') -> tuple[str, bool]:
-    global _temp_idx
     """Async version: Export content to a temporary file and return the file path."""
-    import anyio
-    id = _temp_idx
-    new_id = True
-    if key:
-        v = _temp_set.get(key)
-        if v is not None:
-            id = v
-            new_id = False
-        else:
-            # Add key to _temp_set with the new id
-            _temp_set[key] = id
-    if new_id:
-        _temp_idx += 1
+    with _TEMP_LOCK:
+        name, new_id = _allocate_temp_file_locked(ext, key)
     # Keep the async path consistent with the sync variant above: the temp
     # folder may not exist yet when the process cwd changed since import
     # (e.g. a tool ran with a different working directory).
     _temp_folder.mkdir(parents=True, exist_ok=True)
-    name = _temp_folder / (str(id) + ext)
-    # Append content if key exists, otherwise overwrite/create
-    mode = 'a' if not new_id else 'w'
-    async with await anyio.open_file(name, mode, encoding='utf-8') as f:
-        await f.write(content)
+    if key is None:
+        # A fresh id is only reachable through this call; atomic publish is
+        # enough and no path-lock registry entry is needed.
+        await atomic_write_text_async(
+            name,
+            content,
+            encoding='utf-8',
+            errors='surrogateescape',
+        )
+        return str(name), new_id
+    # Same-key exports append to one file: serialize across loops/threads and
+    # publish the combined content atomically so no chunk is lost or torn.
+    async with keyed_lock(canonical_file_key(name)):
+        # Always read+append under the path lock: a concurrent same-key call
+        # (new_id=False) may enter the lock before the allocating call, and its
+        # chunk must be retained regardless of acquisition order.
+        existing = await asyncio.to_thread(_read_existing_temp_text, name)
+        await atomic_write_text_async(
+            name,
+            existing + content,
+            encoding='utf-8',
+            errors='surrogateescape',
+        )
     return str(name), new_id
 
 
@@ -840,13 +898,13 @@ def _create_script_file(content: str, ext: str = '.py') -> str:
     return messages.
     """
     global _temp_idx
+    with _TEMP_LOCK:
+        id = _temp_idx
+        _temp_idx += 1
     _temp_folder.mkdir(parents=True, exist_ok=True)
-    id = _temp_idx
-    _temp_idx += 1
     name = _temp_folder / (str(id) + ext)
-    name.write_text(content, encoding='utf-8')
+    atomic_write_text(name, content, encoding='utf-8')
     return str(name.resolve())
-
 
 def _display_temp_path(path: str | Path) -> str:
     """Return a short, forward-slashed display form of *path*.

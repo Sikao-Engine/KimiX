@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import itertools
 import os
+import time
 from asyncio.subprocess import Process as AsyncioProcess
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Callable, Generator
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 if os.name == "nt":
     import ntpath as pathmodule
@@ -28,6 +30,99 @@ if TYPE_CHECKING:
 
     def type_check(local: LocalKaos) -> None:
         _: Kaos = local
+
+
+# Bounded retry policy for `os.replace` on Windows sharing violations (another
+# process holds the target open). ~0.6s total wait before giving up.
+_REPLACE_ATTEMPTS = 5
+_REPLACE_BASE_DELAY = 0.02
+
+
+def _is_sharing_violation(exc: OSError) -> bool:
+    """True when *exc* looks like a transient Windows sharing violation."""
+    winerror = getattr(exc, "winerror", None)
+    if winerror in (5, 32, 33):
+        return True
+    return exc.errno in (errno.EACCES, errno.EPERM, errno.EBUSY)
+
+
+def _replace_with_retry(
+    src: Path,
+    dst: Path,
+    *,
+    attempts: int = _REPLACE_ATTEMPTS,
+    base_delay: float = _REPLACE_BASE_DELAY,
+) -> None:
+    """``os.replace`` with bounded backoff on transient sharing violations."""
+    delay = base_delay
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if attempt + 1 >= attempts or not _is_sharing_violation(exc):
+                raise
+            time.sleep(delay)
+            delay *= 2
+
+
+def _atomic_write_bytes_sync(local_path: Path, data: bytes) -> int:
+    """Write *data* to *local_path* via a temp sibling and ``os.replace``.
+
+    Runs entirely inside one worker thread so a cancelled caller can wait for
+    the worker to finish before releasing its path lock: no thread is left
+    running that could still publish a temp file after the lock is released.
+    """
+    import tempfile
+
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(local_path.parent),
+        prefix=local_path.name + ".",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        # Keep an existing target's permission bits across the replace (the
+        # previous append path preserved them by writing in place).
+        with contextlib.suppress(OSError):
+            mode = os.stat(local_path).st_mode & 0o7777
+            os.chmod(tmp_path, mode)
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            written = f.write(data)
+            f.flush()
+        _replace_with_retry(tmp_path, local_path)
+        return written
+    except BaseException:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
+async def _run_blocking_cancellation_safe[T](fn: Callable[..., T], *args: Any) -> T:
+    """Run *fn* in a thread and wait for it before propagating cancellation."""
+    task = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        if not task.done():
+            with contextlib.suppress(BaseException):
+                await task
+        # Retrieve any worker exception so asyncio does not warn about it;
+        # cancellation wins.
+        with contextlib.suppress(BaseException):
+            task.result()
+        raise
 
 
 class LocalKaos:
@@ -155,25 +250,12 @@ class LocalKaos:
         return await self._atomic_write_bytes(local_path, data)
 
     async def _atomic_write_bytes(self, local_path: Path, data: bytes) -> int:
-        import tempfile
-
-        fd, tmp_name = await asyncio.to_thread(
-            tempfile.mkstemp,
-            dir=str(local_path.parent),
-            prefix=local_path.name + ".",
-            suffix=".tmp",
+        # Wait for the worker thread to finish publishing/cleaning up before
+        # returning or propagating cancellation; callers hold path locks around
+        # this call and must not release them mid-replace.
+        return await _run_blocking_cancellation_safe(
+            _atomic_write_bytes_sync, local_path, data
         )
-        tmp_path = Path(tmp_name)
-        try:
-            async with aiofiles.open(fd, mode="wb") as f:
-                written = await f.write(data)
-            await asyncio.to_thread(os.replace, tmp_path, local_path)
-            return written
-        except BaseException:
-            # Never leave the temp file behind; the original target is intact.
-            with contextlib.suppress(OSError):
-                await asyncio.to_thread(os.unlink, tmp_path)
-            raise
 
     async def writetext(
         self,

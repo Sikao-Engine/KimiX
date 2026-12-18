@@ -4,6 +4,7 @@ import asyncio
 import fnmatch
 import os
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import override
@@ -81,6 +82,8 @@ WINDOWS_PATH_HINT = (
 # Key: root directory path (str)
 # Value: _GitignoreCacheEntry
 _GITIGNORE_CACHE: dict[str, _GitignoreCacheEntry] = {}
+# Guards cache reads/refreshes/invalidations across worker threads.
+_GITIGNORE_CACHE_LOCK = threading.RLock()
 
 
 @dataclass
@@ -350,7 +353,7 @@ def _load_gitignore_rules(root: Path) -> tuple[list[Path], list[_GitignoreRule],
     return gitignore_paths, rules, mtimes
 
 
-def _get_gitignore_rules(root: Path) -> list[_GitignoreRule]:
+def _get_gitignore_rules_unlocked(root: Path) -> list[_GitignoreRule]:
     """Get cached gitignore rules for a root directory, refreshing if needed."""
     global _GITIGNORE_CACHE
     root_str = str(root.resolve())
@@ -390,7 +393,7 @@ def _get_gitignore_rules(root: Path) -> list[_GitignoreRule]:
     return cache.rules
 
 
-def invalidate_gitignore_cache(path: str) -> None:
+def _invalidate_gitignore_cache_unlocked(path: str) -> None:
     """Drop cached gitignore rule sets affected by a change at *path*.
 
     Called by ``fs_cache`` after a ``.gitignore`` is written/created/deleted.
@@ -420,6 +423,23 @@ def invalidate_gitignore_cache(path: str) -> None:
     for root_str in stale_roots:
         _GITIGNORE_CACHE.pop(root_str, None)
 
+
+
+def _get_gitignore_rules(root: Path) -> list[_GitignoreRule]:
+    """Get cached gitignore rules for a root directory, refreshing if needed.
+
+    Holds the process-wide cache lock across lookup/refresh/invalidate so
+    concurrent tool calls (and threads) never see a partially published cache
+    or race a dict resize.
+    """
+    with _GITIGNORE_CACHE_LOCK:
+        return _get_gitignore_rules_unlocked(root)
+
+
+def invalidate_gitignore_cache(path: str) -> None:
+    """Drop cached gitignore rule sets affected by a change at *path*."""
+    with _GITIGNORE_CACHE_LOCK:
+        _invalidate_gitignore_cache_unlocked(path)
 
 class Params(BaseModel):
     model_config = {"populate_by_name": True}

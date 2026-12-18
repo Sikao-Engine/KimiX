@@ -31,6 +31,13 @@ from pathlib import Path
 
 import anyio
 
+from kimi_cli.tools.concurrency import canonical_file_key
+from kimi_cli.utils.io import (
+    _run_blocking_cancellation_safe,
+    atomic_write_bytes,
+)
+from kimi_cli.utils.keyed_lock import keyed_lock
+
 # ---------------------------------------------------------------------------
 # Types
 # ---------------------------------------------------------------------------
@@ -215,40 +222,99 @@ def collect_diff(worker_path: Path, kind: str, before_snapshot: dict[str, bytes]
     return "".join(chunks)
 
 
+def _worktree_changed_names(worker_dir: Path) -> list[str]:
+    """Changed + untracked file names of a worktree worker."""
+    changed = subprocess.run(
+        ["git", "diff", "--name-only", "HEAD"],
+        cwd=str(worker_dir),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    names = [n.strip() for n in (changed.stdout or "").splitlines() if n.strip()]
+    untracked = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=str(worker_dir),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    names += [n.strip() for n in (untracked.stdout or "").splitlines() if n.strip()]
+    return names
+
+
+def _iter_copy_files(root: Path) -> list[tuple[Path, str]]:
+    """List ``(source_path, relative_path)`` files copied back in copy mode.
+
+    Applies the same ignore patterns as the previous ``shutil.copytree`` call
+    so ignored directories/files stay skipped.
+    """
+    files: list[tuple[Path, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        ignored = set(_COPY_IGNORE(dirpath, list(dirnames) + list(filenames)))
+        dirnames[:] = [d for d in dirnames if d not in ignored]
+        for filename in filenames:
+            if filename in ignored:
+                continue
+            full = Path(dirpath) / filename
+            rel = str(full.relative_to(root))
+            files.append((full, rel))
+    return files
+
+
+def _copy_file_atomic(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_bytes(dst, src.read_bytes())
+
+
+def _delete_file_if_exists(path: Path) -> None:
+    path.unlink(missing_ok=True)
+
+
 def apply_diff_to_workspace(winner: SampleCandidate, main_work_dir: Path, kind: str) -> None:
     """Apply the winning candidate's changes onto the main workspace.
 
     For copy-mode workers the worker tree (minus ignored dirs) is copied
     back over the main workspace. For worktree mode the worker's changed
     files are copied back (deletions applied too).
+
+    Synchronous compatibility helper (unit tests); tool call paths use
+    :func:`apply_diff_to_workspace_async`, which holds the shared per-file
+    path lock while atomically publishing each file.
     """
     if kind == "worktree":
-        changed = subprocess.run(
-            ["git", "diff", "--name-only", "HEAD"],
-            cwd=str(winner.work_dir),
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        names = [n.strip() for n in (changed.stdout or "").splitlines() if n.strip()]
-        untracked = subprocess.run(
-            ["git", "ls-files", "--others", "--exclude-standard"],
-            cwd=str(winner.work_dir),
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        names += [n.strip() for n in (untracked.stdout or "").splitlines() if n.strip()]
-        for rel in names:
+        for rel in _worktree_changed_names(winner.work_dir):
             src = winner.work_dir / rel
             dst = main_work_dir / rel
             if src.exists():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src, dst)
+                _copy_file_atomic(src, dst)
             elif dst.exists():
                 dst.unlink()
         return
-    shutil.copytree(winner.work_dir, main_work_dir, dirs_exist_ok=True, ignore=_COPY_IGNORE)
+    for src, rel in _iter_copy_files(winner.work_dir):
+        _copy_file_atomic(src, main_work_dir / rel)
+
+
+async def apply_diff_to_workspace_async(
+    winner: SampleCandidate, main_work_dir: Path, kind: str
+) -> None:
+    """Apply the winning candidate's changes one file at a time under locks."""
+    if kind == "worktree":
+        names = await asyncio.to_thread(_worktree_changed_names, winner.work_dir)
+        for rel in names:
+            src = winner.work_dir / rel
+            dst = main_work_dir / rel
+            async with keyed_lock(canonical_file_key(dst)):
+                if await asyncio.to_thread(src.exists):
+                    await _run_blocking_cancellation_safe(_copy_file_atomic, src, dst)
+                elif await asyncio.to_thread(dst.exists):
+                    await _run_blocking_cancellation_safe(_delete_file_if_exists, dst)
+        return
+    files = await asyncio.to_thread(_iter_copy_files, winner.work_dir)
+    for src, rel in files:
+        dst = main_work_dir / rel
+        async with keyed_lock(canonical_file_key(dst)):
+            await _run_blocking_cancellation_safe(_copy_file_atomic, src, dst)
 
 
 # ---------------------------------------------------------------------------
@@ -412,7 +478,7 @@ async def best_of_n(
     winner = next(c for c in candidates if c.index == winner_index)
 
     kind = "worktree" if winner.diff.startswith("[workspace:worktree]") else "copy"
-    await anyio.to_thread.run_sync(apply_diff_to_workspace, winner, work_dir, kind)
+    await apply_diff_to_workspace_async(winner, work_dir, kind)
 
     verified = False
     verify_detail = ""

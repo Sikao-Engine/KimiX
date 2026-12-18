@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from kimi_cli.config import Config
 from kimi_cli.session import Session
 from kimi_cli.tools import SkipThisTool
 from kimi_cli.tools.common import _create_script_file, _display_temp_path
+from kimi_cli.utils.io import atomic_write_text
 from kimi_cli.tools.prompt_common import accepts_alias_text
 
 # NOTE: ``kimi_cli`` must not import ``kimix``/``kimi_agent_sdk`` at module load
@@ -33,6 +35,13 @@ from .store import AgentSessionEntry, AgentSessionStore, ConversationTurn
 # Module-level registry mapping sub-agent session id -> its store entry.
 _agent_entries: dict[str, AgentSessionEntry] = {}
 
+# Guards every module-global registry below.  Sessions may live on separate
+# worker threads/event loops (the server starts one thread per session), so
+# a plain dict without a lock is not enough for compound operations such as
+# claim check-then-set, child-registry pop loops, and close cascades.  Short
+# synchronous critical sections only: never hold this across an await.
+_REGISTRY_LOCK = threading.RLock()
+
 # Sub-agent session id -> token of the run currently driving that session.
 #
 # One sub-agent session can only be prompted by one run at a time: the SDK
@@ -44,8 +53,9 @@ _agent_entries: dict[str, AgentSessionEntry] = {}
 # prepared (before any prompt starts) and released when it finishes, so a
 # parallel dispatch through several concurrent ``subagent`` tool calls that
 # targets one session id twice fails fast with a clear message instead of
-# corrupting both runs.  A plain dict is enough: every claim/release happens on
-# the single event loop without an intervening await.
+# corrupting both runs.  Claims can arrive from concurrent tool calls on one
+# loop or from different sessions on separate worker threads, so the
+# check-then-set runs under ``_REGISTRY_LOCK``.
 _active_runs: dict[str, object] = {}
 
 
@@ -55,14 +65,15 @@ def _claim_session_run(session_id: str) -> object:
     Raises ``RuntimeError`` when another run already drives that session, which
     ``_prepare_run`` surfaces as a ``ToolError`` naming the conflict.
     """
-    if session_id in _active_runs:
-        raise RuntimeError(
-            f"Sub-agent '{session_id}' is currently running; wait for it to "
-            "finish before resuming it with more work."
-        )
-    token = object()
-    _active_runs[session_id] = token
-    return token
+    with _REGISTRY_LOCK:
+        if session_id in _active_runs:
+            raise RuntimeError(
+                f"Sub-agent '{session_id}' is currently running; wait for it to "
+                "finish before resuming it with more work."
+            )
+        token = object()
+        _active_runs[session_id] = token
+        return token
 
 
 def _release_session_run(session_id: str, token: object) -> None:
@@ -71,8 +82,9 @@ def _release_session_run(session_id: str, token: object) -> None:
     The token comparison makes a late release from a superseded run a no-op, so
     a newer run's claim is never dropped by an older one finishing late.
     """
-    if _active_runs.get(session_id) is token:
-        _active_runs.pop(session_id, None)
+    with _REGISTRY_LOCK:
+        if _active_runs.get(session_id) is token:
+            _active_runs.pop(session_id, None)
 
 
 def _session_is_closed(session: Any) -> bool:
@@ -114,7 +126,8 @@ _agent_sessions: dict[str, SdkSession] = {}
 
 def _register_agent_session(session_id: str, session: SdkSession | None) -> None:
     if session_id and session is not None:
-        _agent_sessions[session_id] = session
+        with _REGISTRY_LOCK:
+            _agent_sessions[session_id] = session
 
 
 # Parent session id -> ids of the sub-agent sessions it spawned that are still
@@ -135,44 +148,49 @@ def _register_child_session(parent_id: str, child_id: str) -> None:
     if not parent_id or not child_id:
         return
     _ensure_close_hook_registered()
-    _children_by_parent.setdefault(parent_id, set()).add(child_id)
-    _child_parent[child_id] = parent_id
+    with _REGISTRY_LOCK:
+        _children_by_parent.setdefault(parent_id, set()).add(child_id)
+        _child_parent[child_id] = parent_id
 
 
 def _forget_child_session(child_id: str) -> None:
     """Drop *child_id* from its parent's registry (it is closed/forgotten)."""
-    parent_id = _child_parent.pop(child_id, None)
-    if parent_id is None:
-        return
-    siblings = _children_by_parent.get(parent_id)
-    if siblings is None:
-        return
-    siblings.discard(child_id)
-    if not siblings:
-        _children_by_parent.pop(parent_id, None)
+    with _REGISTRY_LOCK:
+        parent_id = _child_parent.pop(child_id, None)
+        if parent_id is None:
+            return
+        siblings = _children_by_parent.get(parent_id)
+        if siblings is None:
+            return
+        siblings.discard(child_id)
+        if not siblings:
+            _children_by_parent.pop(parent_id, None)
 
 
 def _take_child_sessions(parent_id: str) -> list[str]:
     """Pop and return the sub-agent session ids registered for *parent_id*."""
     if not parent_id:
         return []
-    child_ids = sorted(_children_by_parent.pop(parent_id, set()))
-    for child_id in child_ids:
-        _child_parent.pop(child_id, None)
-    return child_ids
+    with _REGISTRY_LOCK:
+        child_ids = sorted(_children_by_parent.pop(parent_id, set()))
+        for child_id in child_ids:
+            _child_parent.pop(child_id, None)
+        return child_ids
 
 
 def _forget_child_session_record(child_id: str) -> None:
     """Drop every bookkeeping record of *child_id* (its session is gone)."""
-    _unregister_entry(child_id)
-    _unregister_agent_session(child_id)
-    _forget_child_session(child_id)
+    with _REGISTRY_LOCK:
+        _unregister_entry(child_id)
+        _unregister_agent_session(child_id)
+        _forget_child_session(child_id)
 
 
 def _release_child_session(child_id: str) -> SdkSession | None:
     """Forget *child_id* and return the live session that has to be closed."""
-    session = _agent_sessions.get(child_id)
-    _forget_child_session_record(child_id)
+    with _REGISTRY_LOCK:
+        session = _agent_sessions.get(child_id)
+        _forget_child_session_record(child_id)
     return session if session is not None else _sdk_session_by_id(child_id)
 
 
@@ -200,7 +218,11 @@ async def _destroy_child_sessions_async(parent_id: str) -> list[str]:
 async def _on_parent_session_closed(session: Any) -> list[str]:
     """Session close hook: tear down the sub-agents of the closing session."""
     parent_id = _cli_session_id(session)
-    if not parent_id or parent_id not in _children_by_parent:
+    if not parent_id:
+        return []
+    with _REGISTRY_LOCK:
+        known = parent_id in _children_by_parent
+    if not known:
         return []
     return await _destroy_child_sessions_async(parent_id)
 
@@ -217,22 +239,25 @@ _close_hook_registered = False
 
 def _ensure_close_hook_registered() -> None:
     global _close_hook_registered
-    if _close_hook_registered:
-        return
-    from kimix.utils.session import register_session_close_hook
+    with _REGISTRY_LOCK:
+        if _close_hook_registered:
+            return
+        from kimix.utils.session import register_session_close_hook
 
-    register_session_close_hook(_on_parent_session_closed)
-    _close_hook_registered = True
+        register_session_close_hook(_on_parent_session_closed)
+        _close_hook_registered = True
 
 
 def _get_agent_session(session_id: str) -> SdkSession | None:
     if not session_id:
         return None
-    return _agent_sessions.get(session_id)
+    with _REGISTRY_LOCK:
+        return _agent_sessions.get(session_id)
 
 
 def _unregister_agent_session(session_id: str) -> None:
-    _agent_sessions.pop(session_id, None)
+    with _REGISTRY_LOCK:
+        _agent_sessions.pop(session_id, None)
 
 
 def _cli_session_id(session: Any) -> str:
@@ -304,11 +329,13 @@ def _sdk_session_by_id(session_id: str) -> SdkSession | None:
 
 
 def _register_entry(session_id: str, entry: AgentSessionEntry) -> None:
-    _agent_entries[session_id] = entry
+    with _REGISTRY_LOCK:
+        _agent_entries[session_id] = entry
 
 
 def _unregister_entry(session_id: str) -> None:
-    _agent_entries.pop(session_id, None)
+    with _REGISTRY_LOCK:
+        _agent_entries.pop(session_id, None)
 
 
 def _resolve_prompt(prompt: str, base_dir: Path | None) -> str:
@@ -396,7 +423,7 @@ def _write_subagent_output(session: Any, session_id: str, content: str) -> str:
         work_dir = _session_work_dir(session) or KaosPath(".")
         path = _sdk_sessions_dir(work_dir) / _output_file_name(session_id)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        atomic_write_text(path, content, encoding="utf-8")
     except Exception:
         pass
     else:
@@ -500,6 +527,11 @@ class _PreparedRun:
     claim: object
 
 
+def _is_session_run_active(session_id: str) -> bool:
+    with _REGISTRY_LOCK:
+        return session_id in _active_runs
+
+
 def _get_store(session: Session) -> AgentSessionStore:
     store = session.custom_data.get("agent_conversation_store")
     if store is None:
@@ -509,7 +541,7 @@ def _get_store(session: Session) -> AgentSessionStore:
         # run is currently driving.
         store = AgentSessionStore(
             on_close=_forget_child_session_record,
-            is_busy=lambda session_id: session_id in _active_runs,
+            is_busy=_is_session_run_active,
         )
         session.custom_data["agent_conversation_store"] = store
     return store

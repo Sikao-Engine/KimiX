@@ -16,7 +16,9 @@ from kimi_cli.soul.agent import Runtime
 from kimi_cli.tools.file.session_bridge import before_tool, merge_message
 from kimi_cli.tools.file.utils import MEDIA_SNIFF_BYTES, detect_file_type
 from kimi_cli.tools.utils import load_desc, truncate_line
+from kimi_cli.tools.concurrency import file_lock_keys
 from kimi_cli.utils.logging import logger
+from kimi_cli.utils.keyed_lock import keyed_locks
 from kimi_cli.utils.path import (
     kaos_path_from_tool_input,
 )
@@ -815,193 +817,197 @@ class ReadFile(CallableTool2[Params]):
                 return err
 
             p = await resolve_vfs(raw_path, self._vfs, for_write=False, work_dir=self._work_dir)
-
-            if is_sensitive_file(str(logical_path)):
-                return ToolError(
-                    message=(
-                        f"`{display_path}` matches a protected private-data file pattern. "
-                        "Reading it is blocked to keep stored account data private."
-                    ),
-                    brief="Protected file",
-                )
-
-            if not await p.exists():
-                suggestions = await self._similar_file_suggestions(p)
-                message = f"`{display_path}` does not exist."
-                if suggestions:
-                    message += "\n\nDid you mean:\n  " + "\n  ".join(suggestions)
-                return ToolError(
-                    message=message,
-                    brief="File not found",
-                )
-            if not await p.is_file():
-                return ToolError(message=f"`{display_path}` is not a file.", brief="Invalid path")
-
-            header = await p.read_bytes(MEDIA_SNIFF_BYTES)
-            file_type = detect_file_type(str(logical_path), header=header)
-            if file_type.kind in ("image", "video"):
-                return ToolError(
-                    message=(
-                        f"`{display_path}` is a {file_type.kind} file. "
-                        "Use other appropriate tools to read image or video files."
-                    ),
-                    brief="Unsupported file type",
-                )
-
-            rich_result = await self._read_rich_format(
-                p,
-                logical_path,
-                raw_path,
-                display_path,
-                line_offset,
-                n_lines,
-                char_offset,
-                max_char,
-                show_line_numbers,
-                params,
-            )
-            if rich_result is not None:
-                return rich_result
-
-            if is_extractable_document(str(logical_path)):
-                suffix = Path(str(logical_path)).suffix.lower()
-                try:
-                    stat_result = await p.stat()
-                except Exception:
-                    stat_result = None
-                if stat_result is not None and stat_result.st_size > MAX_EXTRACT_BYTES:
+            # Lock the canonical path for the whole single-file read,
+            # snapshot and mtime-baseline update so the read cannot observe
+            # a torn in-process write or hold a handle against os.replace.
+            keys = file_lock_keys(logical_path, p)
+            async with keyed_locks(keys):
+                if is_sensitive_file(str(logical_path)):
                     return ToolError(
                         message=(
-                            f"`{display_path}` is a {suffix} document larger than "
-                            f"{MAX_EXTRACT_BYTES} bytes and cannot be extracted as text."
+                            f"`{display_path}` matches a protected private-data file pattern. "
+                            "Reading it is blocked to keep stored account data private."
                         ),
-                        brief="File not readable",
+                        brief="Protected file",
                     )
-                try:
-                    if params.render_markdown:
-                        extracted = await asyncio.to_thread(extract_document_markdown, str(p))
-                    else:
-                        extracted = await asyncio.to_thread(extract_document_text, str(p))
-                except ExtractionError as e:
+
+                if not await p.exists():
+                    suggestions = await self._similar_file_suggestions(p)
+                    message = f"`{display_path}` does not exist."
+                    if suggestions:
+                        message += "\n\nDid you mean:\n  " + "\n  ".join(suggestions)
+                    return ToolError(
+                        message=message,
+                        brief="File not found",
+                    )
+                if not await p.is_file():
+                    return ToolError(message=f"`{display_path}` is not a file.", brief="Invalid path")
+
+                header = await p.read_bytes(MEDIA_SNIFF_BYTES)
+                file_type = detect_file_type(str(logical_path), header=header)
+                if file_type.kind in ("image", "video"):
                     return ToolError(
                         message=(
-                            f"`{display_path}` is a {suffix} document but could not "
-                            f"be extracted: {e}"
+                            f"`{display_path}` is a {file_type.kind} file. "
+                            "Use other appropriate tools to read image or video files."
                         ),
-                        brief="Document extraction failed",
+                        brief="Unsupported file type",
                     )
-                result = await self._read_content(
-                    extracted,
+
+                rich_result = await self._read_rich_format(
+                    p,
+                    logical_path,
+                    raw_path,
                     display_path,
                     line_offset,
                     n_lines,
                     char_offset,
                     max_char,
-                    show_line_numbers=show_line_numbers,
-                    suffix=suffix,
+                    show_line_numbers,
+                    params,
                 )
-                if isinstance(result, ToolOk):
-                    self._session.file_mtime.clean_file(raw_path)
-                return result
+                if rich_result is not None:
+                    return rich_result
 
-            suffix = Path(str(logical_path)).suffix.lower()
-            if params.render_markdown and (is_markdown_document(path_str) or is_html_document(path_str)):
-                try:
-                    if is_markdown_document(path_str):
-                        text = await p.read_text(errors="replace")
-                        converted = markdown_to_text(text)
-                    else:
-                        text = await p.read_text(errors="replace")
-                        converted = html_to_text(text)
-                except Exception as e:
-                    return ToolError(
-                        message=f"Failed to convert `{display_path}`: {e}",
-                        brief="Conversion failed",
-                    )
-                result = await self._read_content(
-                    converted,
-                    display_path,
-                    line_offset,
-                    n_lines,
-                    char_offset,
-                    max_char,
-                    show_line_numbers=show_line_numbers,
-                    suffix=suffix,
-                )
-                if isinstance(result, ToolOk):
-                    self._session.file_mtime.clean_file(raw_path)
-                return result
-
-            if file_type.kind == "unknown":
-                # Some extensions (e.g. .db, .sqlite, archive suffixes) are
-                # conservatively marked unknown. If the rich-format sniff/open
-                # fell through without explicit params, try reading as plain
-                # text; it may be a misnamed or empty file.
-                if is_sqlite_path(path_str) or is_archive_path(path_str):
-                    return await self._read_as_text(
-                        p,
+                if is_extractable_document(str(logical_path)):
+                    suffix = Path(str(logical_path)).suffix.lower()
+                    try:
+                        stat_result = await p.stat()
+                    except Exception:
+                        stat_result = None
+                    if stat_result is not None and stat_result.st_size > MAX_EXTRACT_BYTES:
+                        return ToolError(
+                            message=(
+                                f"`{display_path}` is a {suffix} document larger than "
+                                f"{MAX_EXTRACT_BYTES} bytes and cannot be extracted as text."
+                            ),
+                            brief="File not readable",
+                        )
+                    try:
+                        if params.render_markdown:
+                            extracted = await asyncio.to_thread(extract_document_markdown, str(p))
+                        else:
+                            extracted = await asyncio.to_thread(extract_document_text, str(p))
+                    except ExtractionError as e:
+                        return ToolError(
+                            message=(
+                                f"`{display_path}` is a {suffix} document but could not "
+                                f"be extracted: {e}"
+                            ),
+                            brief="Document extraction failed",
+                        )
+                    result = await self._read_content(
+                        extracted,
                         display_path,
                         line_offset,
                         n_lines,
                         char_offset,
                         max_char,
-                        show_line_numbers,
-                        raw_path,
+                        show_line_numbers=show_line_numbers,
+                        suffix=suffix,
                     )
-                return ToolError(
-                    message=(
-                        f"`{display_path}` seems not readable. "
-                        "You may need to read it with proper shell commands, Python tools "
-                        "or MCP tools if available. "
-                        "If you read/operate it with Python, you MUST ensure that any "
-                        "third-party packages are installed in a virtual environment (venv)."
-                    ),
-                    brief="File not readable",
-                )
+                    if isinstance(result, ToolOk):
+                        self._session.file_mtime.clean_file(raw_path)
+                    return result
 
-            assert n_lines >= 1
-            assert line_offset != 0
+                suffix = Path(str(logical_path)).suffix.lower()
+                if params.render_markdown and (is_markdown_document(path_str) or is_html_document(path_str)):
+                    try:
+                        if is_markdown_document(path_str):
+                            text = await p.read_text(errors="replace")
+                            converted = markdown_to_text(text)
+                        else:
+                            text = await p.read_text(errors="replace")
+                            converted = html_to_text(text)
+                    except Exception as e:
+                        return ToolError(
+                            message=f"Failed to convert `{display_path}`: {e}",
+                            brief="Conversion failed",
+                        )
+                    result = await self._read_content(
+                        converted,
+                        display_path,
+                        line_offset,
+                        n_lines,
+                        char_offset,
+                        max_char,
+                        show_line_numbers=show_line_numbers,
+                        suffix=suffix,
+                    )
+                    if isinstance(result, ToolOk):
+                        self._session.file_mtime.clean_file(raw_path)
+                    return result
 
-            if line_offset < 0:
-                result, window_lines, window_start = await self._read_tail(
-                    p,
+                if file_type.kind == "unknown":
+                    # Some extensions (e.g. .db, .sqlite, archive suffixes) are
+                    # conservatively marked unknown. If the rich-format sniff/open
+                    # fell through without explicit params, try reading as plain
+                    # text; it may be a misnamed or empty file.
+                    if is_sqlite_path(path_str) or is_archive_path(path_str):
+                        return await self._read_as_text(
+                            p,
+                            display_path,
+                            line_offset,
+                            n_lines,
+                            char_offset,
+                            max_char,
+                            show_line_numbers,
+                            raw_path,
+                        )
+                    return ToolError(
+                        message=(
+                            f"`{display_path}` seems not readable. "
+                            "You may need to read it with proper shell commands, Python tools "
+                            "or MCP tools if available. "
+                            "If you read/operate it with Python, you MUST ensure that any "
+                            "third-party packages are installed in a virtual environment (venv)."
+                        ),
+                        brief="File not readable",
+                    )
+
+                assert n_lines >= 1
+                assert line_offset != 0
+
+                if line_offset < 0:
+                    result, window_lines, window_start = await self._read_tail(
+                        p,
+                        display_path,
+                        line_offset,
+                        n_lines,
+                        show_line_numbers=show_line_numbers,
+                        char_offset=char_offset,
+                        max_char=max_char,
+                    )
+                else:
+                    result, window_lines, window_start = await self._read_forward(
+                        p,
+                        display_path,
+                        line_offset,
+                        n_lines,
+                        show_line_numbers=show_line_numbers,
+                        char_offset=char_offset,
+                        max_char=max_char,
+                    )
+
+                result = await self._apply_conflict_footer(
+                    result,
                     display_path,
-                    line_offset,
-                    n_lines,
-                    show_line_numbers=show_line_numbers,
-                    char_offset=char_offset,
-                    max_char=max_char,
+                    str(p),
+                    window_lines,
+                    window_start,
                 )
-            else:
-                result, window_lines, window_start = await self._read_forward(
-                    p,
-                    display_path,
-                    line_offset,
-                    n_lines,
-                    show_line_numbers=show_line_numbers,
-                    char_offset=char_offset,
-                    max_char=max_char,
-                )
-
-            result = await self._apply_conflict_footer(
-                result,
-                display_path,
-                str(p),
-                window_lines,
-                window_start,
-            )
-              # Plan 25 M3: record a whole-file snapshot of what the model saw
-              # (best-effort; provenance = displayed window lines).  A partial
-              # read still mints a full-file tag, mirroring oh-my-pi.
-            with suppress(Exception):
-                  seen = list(
-                      range(window_start, window_start + len(window_lines))
-                  )
-                  await record_file_snapshot(
-                      self._session, str(p), seen_lines=seen or None
-                  )
-            self._session.file_mtime.clean_file(raw_path)
-            return result
+                  # Plan 25 M3: record a whole-file snapshot of what the model saw
+                  # (best-effort; provenance = displayed window lines).  A partial
+                  # read still mints a full-file tag, mirroring oh-my-pi.
+                with suppress(Exception):
+                      seen = list(
+                          range(window_start, window_start + len(window_lines))
+                      )
+                      await record_file_snapshot(
+                          self._session, str(p), seen_lines=seen or None
+                      )
+                self._session.file_mtime.clean_file(raw_path)
+                return result
         except Exception as e:
             logger.warning("read failed: {path}: {error}", path=raw_path, error=e)
             return ToolError(

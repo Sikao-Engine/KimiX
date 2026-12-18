@@ -4,6 +4,7 @@ from __future__ import annotations
 from kimi_cli.soul import get_current_soul_or_none
 from kimi_cli.soul.compaction import CompactMode
 from kimi_cli.soul.kimisoul import KimiSoul
+from kimi_cli.utils.keyed_lock import keyed_lock
 from pydantic import BaseModel, Field, model_validator
 
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
@@ -68,55 +69,63 @@ class compact(CallableTool2):  # noqa: N801
                 brief="No active soul",
             )
 
-        # Hard floor: refuse to compact while context usage is not high enough.
-        usage = soul.status.context_usage
-        if usage < MIN_CONTEXT_USAGE:
-            return ToolError(
-                message=(
-                    f"Context usage is only {usage:.0%}, not high enough to compact "
-                    f"(min {MIN_CONTEXT_USAGE:.0%}). Skip until usage grows."
-                ),
-                output="",
-                brief="Usage too low to compact",
-            )
+        # Serialize the whole check -> compact -> cooldown-update sequence per
+        # soul/session so two concurrent tool calls cannot both pass the
+        # cooldown check and compact the same context at once.
+        runtime = getattr(soul, "_runtime", None)
+        session = getattr(runtime, "session", None) if runtime is not None else None
+        session_id = getattr(session, "id", None) if session is not None else None
+        lock_key = f"compact:{session_id}" if session_id else f"compact:soul:{id(soul)}"
+        async with keyed_lock(lock_key):
+            # Hard floor: refuse to compact while context usage is not high enough.
+            usage = soul.status.context_usage
+            if usage < MIN_CONTEXT_USAGE:
+                return ToolError(
+                    message=(
+                        f"Context usage is only {usage:.0%}, not high enough to compact "
+                        f"(min {MIN_CONTEXT_USAGE:.0%}). Skip until usage grows."
+                    ),
+                    output="",
+                    brief="Usage too low to compact",
+                )
 
-        # Cooldown check
-        current_step = soul.status.step_count if hasattr(soul.status, "step_count") else 0
-        last_compact = soul.custom_data.get("last_compact_step", 0) if hasattr(soul, "custom_data") else 0
-        if hasattr(soul, "custom_data") and current_step - last_compact < 5:
-            return ToolError(
-                message=(
-                    f"Compact called too soon ({current_step - last_compact} steps ago). "
-                    "Wait at least 5 steps between compactions."
-                ),
-                brief="Compaction too frequent",
-            )
+            # Cooldown check
+            current_step = soul.status.step_count if hasattr(soul.status, "step_count") else 0
+            last_compact = soul.custom_data.get("last_compact_step", 0) if hasattr(soul, "custom_data") else 0
+            if hasattr(soul, "custom_data") and current_step - last_compact < 5:
+                return ToolError(
+                    message=(
+                        f"Compact called too soon ({current_step - last_compact} steps ago). "
+                        "Wait at least 5 steps between compactions."
+                    ),
+                    brief="Compaction too frequent",
+                )
 
-        # Resolve mode string to CompactMode enum
-        mode_map = {
-            "retentive": CompactMode.RETENTIVE,
-            "balanced": CompactMode.BALANCED,
-            "aggressive": CompactMode.AGGRESSIVE,
-            "technical": CompactMode.TECHNICAL,
-        }
-        resolved_mode = mode_map.get(params.mode, CompactMode.RETENTIVE)
+            # Resolve mode string to CompactMode enum
+            mode_map = {
+                "retentive": CompactMode.RETENTIVE,
+                "balanced": CompactMode.BALANCED,
+                "aggressive": CompactMode.AGGRESSIVE,
+                "technical": CompactMode.TECHNICAL,
+            }
+            resolved_mode = mode_map.get(params.mode, CompactMode.RETENTIVE)
 
-        try:
-            await soul.compact_context(
-                manual=True,
-                custom_instruction=params.instruction or "",
-                avoid_cascade=True,
-                mode=resolved_mode,
-            )
-            # Update cooldown
-            if hasattr(soul, "custom_data"):
-                soul.custom_data["last_compact_step"] = current_step
-        except Exception as exc:
-            return ToolError(
-                message=str(exc),
-                output="",
-                brief="Compaction failed",
-            )
+            try:
+                await soul.compact_context(
+                    manual=True,
+                    custom_instruction=params.instruction or "",
+                    avoid_cascade=True,
+                    mode=resolved_mode,
+                )
+                # Update cooldown
+                if hasattr(soul, "custom_data"):
+                    soul.custom_data["last_compact_step"] = current_step
+            except Exception as exc:
+                return ToolError(
+                    message=str(exc),
+                    output="",
+                    brief="Compaction failed",
+                )
 
         return ToolOk(
             output="Compaction completed.",

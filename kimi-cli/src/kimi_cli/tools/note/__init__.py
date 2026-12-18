@@ -6,12 +6,15 @@ from typing import Literal
 import anyio
 from kimi_cli.session import Session
 from kimi_cli.tools import SkipThisTool
+from kimi_cli.tools.concurrency import file_lock_keys
 from kimi_cli.tools.utils import truncate_line
 from pydantic import BaseModel, Field, model_validator
 from rapidfuzz import fuzz, process
 
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 from kimi_cli.tools.prompt_common import accepts_alias_text
+from kimi_cli.utils.io import atomic_write_text_async
+from kimi_cli.utils.keyed_lock import keyed_locks
 
 MAX_LINES = 1000
 MAX_LINE_LENGTH = 2000
@@ -61,14 +64,26 @@ class write_plan(CallableTool2):  # noqa: N801
                 brief="invalid tool.",
             )
         try:
-            await anyio.to_thread.run_sync(lambda: path.parent.mkdir(parents=True, exist_ok=True))
-            if params.mode == "overwrite":
-                async with await anyio.open_file(path, 'w', encoding='utf-8') as f:
-                    await f.write(params.content)
-            else:
-                async with await anyio.open_file(path, 'a', encoding='utf-8') as f:
-                    await f.write(params.content)
-            self._session.custom_data['plan_called'] = True
+            # Serialize on the canonical plan path: overwrite is an atomic
+            # replace and append is a locked read + atomic full-file rewrite.
+            async with keyed_locks(file_lock_keys(path)):
+                await anyio.to_thread.run_sync(
+                    lambda: path.parent.mkdir(parents=True, exist_ok=True)
+                )
+                if params.mode == "overwrite":
+                    await atomic_write_text_async(path, params.content, encoding="utf-8")
+                else:
+                    def _read_existing() -> str:
+                        try:
+                            return path.read_text(encoding="utf-8")
+                        except FileNotFoundError:
+                            return ""
+
+                    old_text = await anyio.to_thread.run_sync(_read_existing)
+                    await atomic_write_text_async(
+                        path, old_text + params.content, encoding="utf-8"
+                    )
+                self._session.custom_data['plan_called'] = True
             action = "written to" if params.mode == "overwrite" else "appended to"
             return ToolOk(output=f"Plan {action} {path}")
         except Exception as exc:
@@ -77,7 +92,6 @@ class write_plan(CallableTool2):  # noqa: N801
                 message=str(exc),
                 brief="Failed to write plan",
             )
-
 
 # --- read_plan ---
 
@@ -136,31 +150,33 @@ class read_plan(CallableTool2):  # noqa: N801
                 brief="invalid tool.",
             )
         try:
-            if not await anyio.to_thread.run_sync(lambda: path.exists()):
-                return ToolError(
-                    message=f"Plan file `{path}` does not exist.",
-                    brief="File not found",
-                )
-            if not await anyio.to_thread.run_sync(lambda: path.is_file()):
-                return ToolError(
-                    message=f"`{path}` is not a file.",
-                    brief="Invalid path",
-                )
+            # Read under the same canonical path lock as write_plan/edit_plan
+            # so a concurrent atomic replace never races the streamed read.
+            async with keyed_locks(file_lock_keys(path)):
+                if not await anyio.to_thread.run_sync(lambda: path.exists()):
+                    return ToolError(
+                        message=f"Plan file `{path}` does not exist.",
+                        brief="File not found",
+                    )
+                if not await anyio.to_thread.run_sync(lambda: path.is_file()):
+                    return ToolError(
+                        message=f"`{path}` is not a file.",
+                        brief="Invalid path",
+                    )
 
-            if params.line_offset < 0:
-                result = await self._read_tail(path, params)
-            else:
-                result = await self._read_forward(path, params)
+                if params.line_offset < 0:
+                    result = await self._read_tail(path, params)
+                else:
+                    result = await self._read_forward(path, params)
 
-            if isinstance(result, ToolOk) and isinstance(result.output, str):
-                result.output = result.output[params.char_offset:params.max_char]
-            return result
+                if isinstance(result, ToolOk) and isinstance(result.output, str):
+                    result.output = result.output[params.char_offset:params.max_char]
+                return result
         except Exception as exc:
             return ToolError(
                 message=f"Failed to read plan: {exc}",
                 brief="Failed to read plan",
             )
-
     async def _read_forward(self, path: Path, params: ReadPlanParams) -> ToolReturnValue:
         """Read file from a positive line_offset."""
         lines_with_no: list[str] = []
@@ -494,53 +510,53 @@ class edit_plan(CallableTool2):  # noqa: N801
             )
 
         try:
-            if not await anyio.to_thread.run_sync(lambda: path.exists()):
-                return ToolError(
-                    message=f"Plan file `{path}` does not exist.",
-                    brief="File not found",
+            # Hold the canonical plan path lock across read -> compute -> atomic
+            # replace so concurrent edits never lose an update.
+            async with keyed_locks(file_lock_keys(path)):
+                if not await anyio.to_thread.run_sync(lambda: path.exists()):
+                    return ToolError(
+                        message=f"Plan file `{path}` does not exist.",
+                        brief="File not found",
+                    )
+
+                content = await anyio.to_thread.run_sync(
+                    lambda: path.read_text(encoding='utf-8', errors='replace')
                 )
 
-            content = await anyio.to_thread.run_sync(
-                lambda: path.read_text(encoding='utf-8', errors='replace')
-            )
+                original_content = content
+                edits = [params.edit] if isinstance(params.edit, Edit) else params.edit
 
-            original_content = content
-            edits = [params.edit] if isinstance(params.edit, Edit) else params.edit
+                text = content
+                total = 0
+                last_suggestion = None
+                for edit in edits:
+                    text, n, suggestion = self._apply_edit(text, edit)
+                    total += n
+                    if suggestion:
+                        last_suggestion = suggestion
 
-            text = content
-            total = 0
-            last_suggestion = None
-            for edit in edits:
-                text, n, suggestion = self._apply_edit(text, edit)
-                total += n
-                if suggestion:
-                    last_suggestion = suggestion
+                new_content = text
 
-            new_content = text
+                if new_content == original_content:
+                    msg = "No replacements were made. The old string was not found in the plan file."
+                    if last_suggestion:
+                        msg += f"\n\nDid you mean:\n  {last_suggestion}"
+                    return ToolError(
+                        message=msg,
+                        brief="No replacements made",
+                    )
 
-            if new_content == original_content:
-                msg = "No replacements were made. The old string was not found in the plan file."
-                if last_suggestion:
-                    msg += f"\n\nDid you mean:\n  {last_suggestion}"
-                return ToolError(
-                    message=msg,
-                    brief="No replacements made",
+                await atomic_write_text_async(path, new_content, encoding='utf-8')
+
+                return ToolOk(
+                    output="",
+                    message=f"Edited plan: {len(edits)} edit(s), {total} replacement(s).",
                 )
-
-            await anyio.to_thread.run_sync(
-                lambda: path.write_text(new_content, encoding='utf-8')
-            )
-
-            return ToolOk(
-                output="",
-                message=f"Edited plan: {len(edits)} edit(s), {total} replacement(s).",
-            )
         except Exception as exc:
             return ToolError(
                 message=f"Failed to edit plan: {exc}",
                 brief="Failed to edit plan",
             )
-
 
 # --- Legacy aliases ---
 # Old CamelCase tool names (used by agent manifests, prompt text and sessions

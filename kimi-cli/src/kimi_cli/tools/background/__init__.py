@@ -14,6 +14,7 @@ from kimi_cli.tools.common import (
     _maybe_export_rtk_original_async,
     _original_saved_message,
 )
+from kimi_cli.tools.concurrency import locked_atomic_write_text
 from kimi_cli.tools.display import BackgroundTaskDisplayBlock
 from kimi_cli.tools.prompt_common import (
     accepts_alias_text,
@@ -79,6 +80,15 @@ def _exception_message(exc: BaseException) -> str:
     text = str(exc).strip()
     name = type(exc).__name__
     return f"{name}: {text}" if text else f"{name} while reading the job output."
+
+
+async def _export_output_path(path_str: str, content: str) -> str:
+    """Atomically write *content* to a user output path under the shared lock."""
+    from pathlib import Path
+
+    path = Path(path_str)
+    await locked_atomic_write_text(path, content, encoding="utf-8")
+    return str(path).replace("\\", "/")
 
 
 class TaskOutputParams(BaseModel):
@@ -354,13 +364,7 @@ class TaskOutput(CallableTool2):
             wait_matched = pattern.search(record.output) is not None
 
         if params.output_path:
-            from pathlib import Path
-
-            import anyio
-            path = Path(params.output_path)
-            async with await anyio.open_file(path, 'w', encoding='utf-8') as f:
-                await f.write(record.output)
-            display_path = str(path).replace("\\", "/")
+            display_path = await _export_output_path(params.output_path, record.output)
             output_text = f"output exported to file `{display_path}`"
         else:
             output_text = record.processed if record.processed else "(no output)"
@@ -491,13 +495,9 @@ class TaskOutput(CallableTool2):
             remove_task_id(self._session, job_id)
             if not success:
                 if params.output_path:
-                    from pathlib import Path
-
-                    import anyio
-                    path = Path(params.output_path)
-                    async with await anyio.open_file(path, 'w', encoding='utf-8') as f:
-                        await f.write(output)
-                    display_path = str(path).replace("\\", "/")
+                    display_path = await _export_output_path(
+                        params.output_path, output
+                    )
                     output_text = f"output exported to file `{display_path}`"
                 else:
                     output_text = processed if processed else "(no output)"
@@ -523,13 +523,7 @@ class TaskOutput(CallableTool2):
                     original_path = rtk_original_path
 
         if params.output_path:
-            from pathlib import Path
-
-            import anyio
-            path = Path(params.output_path)
-            async with await anyio.open_file(path, 'w', encoding='utf-8') as f:
-                await f.write(output)
-            display_path = str(path).replace("\\", "/")
+            display_path = await _export_output_path(params.output_path, output)
             output_text = f"{f'`{params.job_id}` is still running, call `job_output` again, ' if task_alive else ''}output exported to file `{display_path}`"
         else:
             output_text = processed if processed else "(no output)"
