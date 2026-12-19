@@ -11,6 +11,7 @@ Emits opencode-style SSE events that match the protocol specification:
 
 from __future__ import annotations
 import asyncio
+import contextlib
 import logging
 import os
 import threading
@@ -43,6 +44,140 @@ logger = logging.getLogger(__name__)
 
 _id_counter_lock = threading.Lock()
 _id_counter = 0
+
+
+class _ApiKeyRecovered(Exception):
+    """Internal signal: another api key on the same endpoint recovered the turn.
+
+    Raised out of the failover block so the surrounding ``except Exception``
+    does not turn a successful retry into an error message.  It never escapes
+    ``prompt``: the failover block catches it immediately below.
+    """
+
+
+def _record_active_key_usage(wire_msg: Any, sdk_session: Any = None) -> None:
+    """Append a ``StatusUpdate``'s provider-reported usage to the active key's ledger.
+
+    The server path bypasses ``kimix.utils.prompting``, which owns the CLI's
+    usage accounting, so it needs the same hook: without it ``/usage`` would
+    report zero spend for every account used through ``kimix serve``.
+
+    Attribution follows the *session's* live provider (which a backup failover
+    or a per-session ``provider_dict`` override may have changed), falling back
+    to the process-wide default only when the session exposes neither.
+
+    Never raises: usage accounting is observability, never control flow.
+    """
+    token_usage = getattr(wire_msg, "token_usage", None)
+    if token_usage is None:
+        return
+    try:
+        from kimix.utils.api_usage import record_token_usage
+        from kimix.utils.prompting import _get_active_provider_dict
+
+        provider_dict = (
+            _get_active_provider_dict(sdk_session) if sdk_session is not None else None
+        )
+        if not isinstance(provider_dict, dict):
+            import kimix.base as base
+
+            provider_dict = base._default_provider
+        if not isinstance(provider_dict, dict):
+            return
+        record_token_usage(
+            provider_dict,
+            token_usage=token_usage,
+            stream_seconds=getattr(wire_msg, "stream_seconds", None),
+            tokens_per_second=getattr(wire_msg, "tokens_per_second", None),
+        )
+    except Exception:  # pragma: no cover - ledger I/O must never break a turn
+        pass
+
+
+async def _rotate_api_key_and_retry(
+    sdk_session: Any,
+    primary_exc: BaseException,
+    consume_wire_stream: Any,
+    emit_part: Any,
+    session_id: str,
+    asst_msg_id: str,
+    flush_reasoning: Any,
+    flush_text: Any,
+) -> tuple[bool, BaseException]:
+    """Retry the turn with another account of the *same* endpoint.
+
+    Called once the account behind this URL has exhausted its retries.  A second
+    account keeps model, context window and tool schemas identical, so it is a
+    far cheaper failover than a ``backup`` provider on a different model.
+
+    Only rotates for failures another account can actually fix
+    (:func:`kimix.utils.api_keys.should_rotate_api_key`): a deterministic 400
+    fails identically on every account, so rotating there would just burn the
+    whole key list.
+
+    Returns ``(succeeded, last_error)``.  ``last_error`` is the most recent
+    failure, so a caller that gives up reports the rotated attempt's error
+    rather than the original one.
+    """
+    from kimix.utils.api_keys import (
+        api_key_count,
+        resolve_index,
+        rotate_api_key,
+        should_rotate_api_key,
+    )
+    from kimix.utils.prompting import _get_active_provider_dict
+
+    if not should_rotate_api_key(primary_exc):
+        return False, primary_exc
+    provider_dict = _get_active_provider_dict(sdk_session)
+    if not isinstance(provider_dict, dict) or api_key_count(provider_dict) < 2:
+        return False, primary_exc
+
+    # Per-turn budget, mirroring the CLI path (prompting._reset_tried_api_keys):
+    # an account that failed during a *previous* turn may be healthy again, so the
+    # exclusion set must never outlive the turn that built it.  A fresh set is
+    # therefore built here -- never read back off the session, which would let a
+    # long-lived server session permanently exclude an account that has since
+    # recovered.
+    tried_keys: set[int] = {resolve_index(provider_dict)}
+
+    # The *latest* failure is what the caller must report when every account is
+    # exhausted; keeping the first one would hide the rotated attempt's error.
+    error: BaseException = primary_exc
+    while True:
+        new_index = await rotate_api_key(sdk_session, exclude=tried_keys)
+        if new_index is None:
+            return False, error
+        tried_keys.add(new_index)
+        logger.warning(
+            "[SessionManager] Retries exhausted; switching to API key #%s "
+            "on the same endpoint after error: %s",
+            new_index,
+            error,
+        )
+        flush_reasoning()
+        flush_text()
+        notice = f"\nRetries exhausted; switching to API key #{new_index}\n"
+        emit_part(
+            MessagePart(
+                id=_gen_id("prt"),
+                type="text",
+                text=notice,
+                sessionID=session_id,
+                messageID=asst_msg_id,
+                time={"start": _now_ms(), "end": _now_ms()},
+            ),
+            delta=notice,
+        )
+        try:
+            await consume_wire_stream()
+            return True, error
+        except (asyncio.CancelledError, RunCancelled):
+            raise
+        except Exception as key_exc:
+            error = key_exc
+            if not should_rotate_api_key(key_exc):
+                return False, error
 
 
 def _gen_id(prefix: str) -> str:
@@ -1126,6 +1261,7 @@ class SessionManager:
                     nonlocal total_input_tokens, total_output_tokens, total_reasoning_tokens
                     nonlocal total_cache_read, total_cache_write, total_cost
                     async for wire_msg in sdk_session.prompt(text, merge_wire_messages=True):
+                        _record_active_key_usage(wire_msg, sdk_session)
                         # ── ApprovalRequest: auto-approve in server mode ─
                         if isinstance(wire_msg, ApprovalRequest):
                             logger.info(
@@ -1359,9 +1495,29 @@ class SessionManager:
                 except (asyncio.CancelledError, RunCancelled):
                     raise
                 except Exception as primary_exc:
-                    backups = get_backup_providers()
+                    # ── Another api key on the SAME endpoint first ──
+                    # The account behind this URL exhausted its retries (HTTP error /
+                    # quota / dead connection).  Another account of the same URL keeps
+                    # model + context window + tool schemas identical, so it is a far
+                    # cheaper failover than a backup provider on a different model.
+                    # A deterministic client error (400) fails identically on every
+                    # account, so _rotate_api_key_and_retry declines to rotate there.
+                    key_succeeded, primary_exc = await _rotate_api_key_and_retry(
+                        sdk_session,
+                        primary_exc,
+                        _consume_wire_stream,
+                        _emit_part,
+                        session_id,
+                        asst_msg_id,
+                        _flush_reasoning,
+                        _flush_text,
+                    )
+                    backups = [] if key_succeeded else get_backup_providers()
                     if not backups:
-                        raise
+                        if key_succeeded:
+                            # Another account of the same endpoint recovered the turn.
+                            raise _ApiKeyRecovered()
+                        raise primary_exc
                     active_key = _provider_key(_get_active_provider_dict(sdk_session) or {})
                     last_exc: Exception = primary_exc
                     succeeded = False
@@ -1418,6 +1574,10 @@ class SessionManager:
             _flush_reasoning()
         except (asyncio.CancelledError, RunCancelled):
             error_msg = "cancelled"
+        except _ApiKeyRecovered:
+            # Another account of the same endpoint completed the turn: not an
+            # error, and there is no message to report.
+            pass
         except Exception as exc:
             error_msg = str(exc)
             logger.error(

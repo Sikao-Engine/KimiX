@@ -385,6 +385,29 @@ def _install_loop_detection_wrapper(
     chat_provider.generate = generate_wrapper  # type: ignore[method-assign]
 
 
+def _wrap_generate_with_api_key_rotation(
+    chat_provider: ChatProvider, provider: LLMProvider
+) -> ChatProvider:
+    """Wrap *chat_provider* so it can switch accounts mid-step.
+
+    The rotation guard lives in ``kimix.utils.api_key_guard`` because it needs
+    the provider *dict* (the ``api_key`` array plus ``_cached_index``), which
+    the core ``LLMProvider`` schema does not carry.  Importing it here keeps
+    ``kimi_cli`` free of a hard dependency on ``kimix``: when kimix is not
+    installed, or the provider has a single key, the provider is returned
+    unchanged and behaviour is identical to before this feature.
+    """
+    try:
+        from kimix.utils.api_key_guard import wrap_chat_provider
+    except Exception:  # pragma: no cover - kimix absent (plain kimi-cli install)
+        return chat_provider
+    provider_dict = getattr(provider, "_kimix_provider_dict", None)
+    if not isinstance(provider_dict, dict):
+        return chat_provider
+    wrapped = wrap_chat_provider(chat_provider, provider_dict)
+    return wrapped if wrapped is not None else chat_provider
+
+
 def _wrap_generate_with_loop_detection(chat_provider: ChatProvider) -> None:
     """Wrap a provider instance so its generated stream is monitored for loops."""
     detector = TextLoopDetector.from_env()
@@ -1084,6 +1107,14 @@ def create_llm(
     # so scripted repetition used in tests does not trip the detector.
     if chat_provider is not None and provider.type not in {"_echo", "_scripted_echo"}:
         _wrap_generate_with_loop_detection(chat_provider)
+
+    # Wrap with multi-account rotation *after* loop detection: the guard sits at
+    # the outermost layer so a switch is retried by the loop-detection wrapper
+    # rather than re-entering it. ``kimix`` installs the guard on every provider
+    # it builds (main, sub-agent, planner, supervisor, compaction), which is
+    # what makes a mid-session account switch invisible to the caller.
+    if chat_provider is not None and provider.type not in {"_echo", "_scripted_echo"}:
+        chat_provider = _wrap_generate_with_api_key_rotation(chat_provider, provider)
 
     return LLM(
         chat_provider=chat_provider,

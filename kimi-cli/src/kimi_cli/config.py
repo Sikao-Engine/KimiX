@@ -3,7 +3,7 @@ from __future__ import annotations
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 import orjson
 import regex as re
@@ -14,6 +14,7 @@ from pydantic import (
     AliasChoices,
     BaseModel,
     Field,
+    PrivateAttr,
     SecretStr,
     ValidationError,
     field_serializer,
@@ -86,6 +87,14 @@ class LLMProvider(BaseModel):
     type is ``openai_legacy``."""
     oauth: OAuthRef | None = None
     """OAuth credential reference (do not store tokens here)."""
+    _kimix_provider_dict: dict[str, Any] | None = PrivateAttr(default=None)
+    """The raw provider dict this model was built from, when the caller kept it.
+
+    ``kimix`` sets this so multi-account rotation can reach the ``api_key``
+    array and ``_cached_index`` that the flattened ``LLMProvider`` schema
+    cannot represent.  It is a private attribute: never serialized, never
+    logged, and ``None`` for configs that came from a plain file.
+    """
 
     @field_serializer("api_key", when_used="json")
     def dump_secret(self, v: SecretStr):

@@ -63,8 +63,12 @@ _ROLE_PROVIDER_FALLBACKS: dict[str, tuple[str, ...]] = {
 
 
 # Keys that identify a specific provider entry and must never be inherited
-# from the top-level config into sub-providers.
-_SUB_PROVIDER_NO_INHERIT_KEYS: frozenset[str] = frozenset({"model", "model_name", "name", "role"})
+# from the top-level config into sub-providers.  The api-key bookkeeping keys
+# are included: inheriting ``_source_path``/``_source_root`` would make an
+# inline sub-provider's rotation persist into the *root* provider's JSON file.
+_SUB_PROVIDER_NO_INHERIT_KEYS: frozenset[str] = frozenset(
+    {"model", "model_name", "name", "role", "_source_path", "_source_root"}
+)
 
 # Provider-specific auth/transport keys that must not be inherited when a
 # sub-provider explicitly declares a different ``type`` than the root config.
@@ -222,6 +226,16 @@ def _pick_main_from_sub_providers(
         for k, v in picked.items():
             if k != "role":
                 config_data[k] = v
+        # An inline sub-provider shares the root's JSON file, so writing the root
+        # ``_cached_index`` would rotate an account selector that the next load
+        # overwrites from the still-present inline entry.  A linked entry carries
+        # its own ``_source_path`` and is safe to persist into.  Record which case
+        # this is, so ``_mark_root_provider_source`` can refuse the inline one.
+        from kimix.utils.api_keys import SOURCE_PATH_KEY
+
+        if not str(picked.get(SOURCE_PATH_KEY) or "").strip():
+            config_data.pop(SOURCE_PATH_KEY, None)
+            config_data["_promoted_inline"] = True
         print_debug(
             f"Picked sub_provider (role='{picked.get('role', '')}') "
             f"as main provider (no 'model' in root)."
@@ -423,10 +437,19 @@ def _expand_sub_provider_links(entries: list[Any], origin_dir: Path) -> list[Any
     return expanded
 
 
+def _has_multiple_api_keys(entry: dict[str, Any]) -> bool:
+    """Whether *entry* declares more than one api key (i.e. can rotate)."""
+    from kimix.utils.api_keys import api_key_count
+
+    return api_key_count(entry) > 1
+
+
 def _linked_config_to_entry(
     linked: dict[str, Any],
     link_entry: dict[str, Any],
     origin: Path | None = None,
+    *,
+    mark_source: bool = False,
 ) -> dict[str, Any]:
     """Turn a linked JSON config into the single sub-provider entry it declares.
 
@@ -435,8 +458,15 @@ def _linked_config_to_entry(
     dropped, because links do not recurse. Keys on *link_entry* other than
     ``json`` / ``role`` override the linked root fields, and ``role`` on the
     link entry overrides the linked file's role.
+
+    With ``mark_source=True`` the entry is tagged as an api-key *root* provider
+    of *origin* (a ``sub_providers`` link never is — see
+    :func:`_mark_root_provider_source`); a CLI ``--<role>=x.json`` override is
+    the one case where the linked file's own ``_cached_index`` belongs to it.
     """
     from kimix.ui.printing import print_debug
+
+    from kimix.utils.api_keys import BOOKKEEPING_KEYS, SOURCE_PATH_KEY
 
     ignored = [key for key in ("sub_provider", "sub_providers") if linked.get(key)]
     if ignored:
@@ -446,13 +476,29 @@ def _linked_config_to_entry(
             f"sub_provider json links are not recursive"
         )
 
-    entry = {key: value for key, value in linked.items() if key not in _LINKED_CONFIG_DROP_KEYS}
+    entry = {
+        key: value
+        for key, value in linked.items()
+        if key not in _LINKED_CONFIG_DROP_KEYS and key not in BOOKKEEPING_KEYS
+    }
     for key, value in link_entry.items():
         if key not in (_SUB_PROVIDER_LINK_KEY, "role"):
             entry[key] = value
     role = link_entry.get("role")
     if role:
         entry["role"] = role
+    if mark_source:
+        _mark_root_provider_source(entry, origin)
+    elif origin is not None and _has_multiple_api_keys(entry):
+        # A ``sub_providers`` link contributes a provider whose api_key *array*
+        # lives in *origin*, not in the declaring file.  Record that origin so
+        # ``_pick_main_from_sub_providers`` can attribute a promoted entry to the
+        # file its keys came from instead of the root's.
+        #
+        # Only multi-key providers are tagged: a single-key linked entry keeps the
+        # documented shape "exactly the linked file's root fields", and it has no
+        # rotation index to persist anyway.
+        entry[SOURCE_PATH_KEY] = str(origin)
     return entry
 
 
@@ -670,6 +716,7 @@ def _load_and_set_provider(
         origin_dir = resolved_config_path.parent
         print_debug(f"Config dir: {origin_dir} ({resolved_config_path.name})")
     else:
+        resolved_config_path = None
         origin_dir = Path.cwd()
     _expand_config_sub_provider_links(config_data, origin_dir)
 
@@ -678,6 +725,7 @@ def _load_and_set_provider(
     _inherit_sub_provider_defaults(config_data, sub_provider, sub_providers)
     normalized_providers = _normalize_sub_providers(sub_provider, sub_providers)
     _pick_main_from_sub_providers(config_data, sub_provider, sub_providers)
+    _mark_root_provider_source(config_data, resolved_config_path)
     base.set_default_provider(config_data)
     print_debug(f"Provider model: {config_data.get('model', 'None')}")
     # Always replace the sub-provider list so a config without sub-providers
@@ -689,6 +737,46 @@ def _load_and_set_provider(
 
 
 # ── CLI role-specific sub-provider overrides ───────────────────────────────
+
+
+def _mark_root_provider_source(
+    config_data: dict[str, Any],
+    config_path: Path | None,
+) -> None:
+    """Tag ``config_data`` with the JSON file it came from (api-key rotation).
+
+    ``kimix.utils.api_keys.persist_cached_index`` writes ``_cached_index`` back
+    into that exact file, so the next process starts on the account that last
+    worked.  Only the *root* provider is tagged: an inline ``sub_providers``
+    entry shares the same file, and persisting its index would overwrite the
+    root's.  An in-memory ``--config-json`` provider stays untagged and rotates
+    in memory only.
+    """
+    from kimix.utils.api_keys import SOURCE_PATH_KEY, SOURCE_ROOT_KEY
+
+    # An entry that already carries the file its ``api_key`` array came from keeps
+    # it: a sub-provider promoted to main provider (``_pick_main_from_sub_providers``)
+    # or a ``{"json": ...}`` link must persist its index into *that* file, not into
+    # the root file that merely declared the link.
+    if config_path is None:
+        # In-memory provider (``--config-json``): rotates in memory only.
+        config_data.pop(SOURCE_PATH_KEY, None)
+        config_data.pop(SOURCE_ROOT_KEY, None)
+        config_data.pop("_promoted_inline", None)
+        return
+    if config_data.pop("_promoted_inline", False):
+        # Keys came from an inline entry in this very file: the file's
+        # ``_cached_index`` would be shadowed on reload, so do not pretend to
+        # persist one.
+        config_data.pop(SOURCE_PATH_KEY, None)
+        config_data.pop(SOURCE_ROOT_KEY, None)
+        return
+    own_origin = config_data.get(SOURCE_PATH_KEY)
+    if isinstance(own_origin, str) and own_origin.strip():
+        config_data[SOURCE_ROOT_KEY] = True
+        return
+    config_data[SOURCE_PATH_KEY] = str(config_path)
+    config_data[SOURCE_ROOT_KEY] = True
 
 
 def _load_cli_sub_provider(role: str, config_path: str | Path) -> dict[str, Any] | None:
@@ -715,7 +803,7 @@ def _load_cli_sub_provider(role: str, config_path: str | Path) -> dict[str, Any]
         return None
 
     print_debug(f"CLI --{role} config resolved: {str(config_path)} -> {str(resolved)}")
-    entry = _linked_config_to_entry(linked, {"role": role}, resolved)
+    entry = _linked_config_to_entry(linked, {"role": role}, resolved, mark_source=True)
     _inherit_sub_provider_defaults(base._default_provider or {}, entry, None)
     normalized = _normalize_sub_providers(entry, None)
     return normalized[0] if normalized else None
@@ -872,8 +960,18 @@ def init(
 
 
 def _resolve_api_key(provider_dict: dict[str, Any]) -> str:
-    """Resolve the API key from the provider dict or environment variables."""
-    api_key = provider_dict.get("api_key")
+    """Resolve the API key from the provider dict or environment variables.
+
+    ``api_key`` may be a single string (historic shape) or an **array** of keys,
+    one per account.  For an array the active element is
+    ``_cached_index % len(api_key)`` (see :mod:`kimix.utils.api_keys`), so a
+    rotation performed by the retry layer is picked up here on the next LLM
+    build without any further plumbing.
+    """
+    from kimix.utils.api_keys import active_api_key
+
+    api_keys = active_api_key(provider_dict)
+    api_key = api_keys
     if not api_key:
         api_key = os.environ.get("KIMI_API_KEY")
     if not api_key:
@@ -941,7 +1039,17 @@ def _get_config_recognized_keys() -> set[str]:
         set(Config.model_fields.keys())
         | set(LLMModel.model_fields.keys())
         | set(LLMProvider.model_fields.keys())
-        | {"url", "model_name", "name", "role"}
+        | {
+            "url",
+            "model_name",
+            "name",
+            "role",
+            # Multi-account bookkeeping (see kimix.utils.api_keys): the array
+            # shape of ``api_key`` plus the persisted active-index marker.
+            "_cached_index",
+            "_source_path",
+            "_source_root",
+        }
     )
 
 
@@ -991,6 +1099,17 @@ def _create_config(provider_dict: dict[str, Any] | None = None) -> tuple[Config,
         config_data["provider"] = _build_llm_provider(provider_dict)
 
         cfg = Config.model_validate(config_data)
+
+    # Hand the raw provider dict to the provider model so multi-account
+    # rotation can reach the ``api_key`` array and ``_cached_index``: the
+    # flattened ``LLMProvider`` schema only ever carries one resolved key.
+    # ``create_llm`` reads this to install the bottom-of-loop rotation guard,
+    # which is what makes a mid-session account switch invisible to callers.
+    if cfg.provider is not None:
+        try:
+            cfg.provider._kimix_provider_dict = provider_dict
+        except Exception:
+            pass
 
         # Warn about unrecognized keys.
         unrecognized_keys = [k for k in provider_dict if k not in _get_config_recognized_keys()]

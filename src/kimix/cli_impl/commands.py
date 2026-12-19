@@ -469,6 +469,169 @@ def _cmd_context(task_split: list[str], text_arr: list[str]) -> tuple[None, bool
 
 
 
+def _active_provider_for_api_keys() -> dict[str, Any] | None:
+    """The provider dict api-key commands operate on.
+
+    Resolution order mirrors the retry layer: the default session's live
+    provider (which may already have failed over to a backup), then the
+    process-wide default provider.  Both may be ``None`` before a config loads.
+    """
+    session = get_default_session()
+    if session is not None:
+        try:
+            from kimix.utils.prompting import _get_active_provider_dict
+
+            active = _get_active_provider_dict(session)
+            if isinstance(active, dict):
+                return active
+        except Exception:
+            pass
+    return base._default_provider if isinstance(base._default_provider, dict) else None
+
+
+def _parse_api_key_number(raw: str | None) -> int | None:
+    """Parse the ``<number>`` of ``/api:<n>`` / ``/usage:<n>``.
+
+    The number is the 0-based index the CLI itself prints (``#0`` … ``#N-1``),
+    so what ``/usage`` shows can be typed straight back into ``/api:<n>``.
+    Out-of-range values are reduced modulo the key count by
+    :mod:`kimix.utils.api_keys`, so they can never index out of bounds.
+    """
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        value = int(text, 10)
+    except ValueError:
+        return None
+    if value < 0:
+        return None
+    return value
+
+
+def _cmd_api(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
+    """Show or switch the active api key: /api or /api:<number>."""
+    from kimix.utils.api_keys import (
+        activate_api_key,
+        active_api_key,
+        api_key_count,
+        cached_index,
+        mask_api_key,
+        resolve_index,
+        set_cached_index,
+    )
+
+    provider_dict = _active_provider_for_api_keys()
+    if provider_dict is None:
+        print_error('No provider config loaded. Use /config:<path.json> first.')
+        return None, False
+
+    count = api_key_count(provider_dict)
+    if count <= 1:
+        print_warning(
+            'The current provider declares a single api key. Add an array to '
+            '"api_key" in the config JSON to switch accounts.'
+        )
+        return None, False
+
+    if len(task_split) < 2 or not task_split[1].strip():
+        index = resolve_index(provider_dict)
+        # ``active_api_key`` works off the *normalized* key list (blank and
+        # non-string entries dropped), which is what ``resolve_index`` indexes
+        # into -- indexing the raw array here would print the wrong account
+        # whenever the config contains an empty slot.
+        print_info(
+            f'Current api key: #{index} of {count}  {mask_api_key(active_api_key(provider_dict))}'
+            f'  (_cached_index={cached_index(provider_dict)})'
+        )
+        print_info('Switch with /api:<number>; see /usage for every account.')
+        return None, False
+
+    requested = _parse_api_key_number(':'.join(task_split[1:]))
+    if requested is None:
+        print_error('Command must be /api:<number>, a non-negative integer')
+        return None, False
+
+    previous = resolve_index(provider_dict)
+    target = requested % count
+    if target == previous:
+        print_info(f'Api key #{target} is already active.')
+        return None, False
+
+    session = get_default_session()
+    # ``activate_api_key`` owns the whole transition: it sets the index, rebuilds
+    # the live LLM on the same provider, persists the new index into the config
+    # file, and rolls back when the rebuild fails.  Do NOT pre-set the index here
+    # -- it reads the current index as its rollback anchor, so a pre-set value
+    # would make it see "already active" and refuse to switch.
+    if session is not None:
+        applied = run_on_event_loop(activate_api_key(session, target))
+    else:
+        # No live session yet: only the persisted index changes; the next
+        # session build picks it up through _resolve_api_key.
+        from kimix.utils.api_keys import persist_cached_index
+
+        set_cached_index(provider_dict, target)
+        applied = persist_cached_index(provider_dict)
+    if not applied:
+        # The live LLM could not be rebuilt (e.g. a --config-json provider with
+        # no backing file) or the file write failed.  Restore the index so the
+        # printed state matches reality.
+        set_cached_index(provider_dict, previous)
+        print_error(
+            f'Could not switch to api key #{target}: the running session cannot be '
+            'rebuilt on this provider, or the config file is not writable. '
+            'Use /config:<path.json> and try again.'
+        )
+        return None, False
+
+    print_success(f'Switched to api key #{target} of {count}.')
+    return None, False
+
+
+def _cmd_usage(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
+    """Report per-account token usage: /usage or /usage:<number>."""
+    from kimix.utils.api_usage import collect_api_key_usage, format_usage_report
+
+    provider_dict = _active_provider_for_api_keys()
+    if provider_dict is None:
+        print_error('No provider config loaded. Use /config:<path.json> first.')
+        return None, False
+
+    indexes: list[int] | None = None
+    if len(task_split) >= 2 and task_split[1].strip():
+        requested = _parse_api_key_number(':'.join(task_split[1:]))
+        if requested is None:
+            print_error('Command must be /usage or /usage:<number>')
+            return None, False
+        indexes = [requested]
+
+    try:
+        report = run_on_event_loop(collect_api_key_usage(provider_dict, indexes=indexes))
+    except Exception as exc:
+        # A probe failure must never hide the local ledger, which needs no
+        # network at all.
+        print_warning(f'Usage probe failed ({exc}); reporting local usage only.')
+        try:
+            report = run_on_event_loop(
+                collect_api_key_usage(provider_dict, indexes=indexes, probe=False)
+            )
+        except Exception as exc2:
+            print_error(f'Could not read api key usage: {exc2}')
+            return None, False
+
+    title = None
+    if indexes is not None:
+        # The requested number is reduced modulo the key count, so report the
+        # index that was actually resolved rather than the one typed in.
+        resolved = report[0].index if report else indexes[0]
+        title = f'Usage of api key #{resolved}'
+    print(format_usage_report(report, title=title))
+    return None, False
+
+
 def _cmd_cmd(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
     if len(task_split) < 2:
         print_error('Command must be /cmd:xx yy')
@@ -3672,7 +3835,9 @@ _command_map = {
     'init': _cmd_init,
     'config': _cmd_config,
     'todo': _cmd_todo,
-    'code': _cmd_code
+    'code': _cmd_code,
+    'api': _cmd_api,
+    'usage': _cmd_usage
 }
 # The generic /reflection_<tool>:<path> commands are generated from the spec table
 # so every builtin tool shares one implementation and one document skeleton.

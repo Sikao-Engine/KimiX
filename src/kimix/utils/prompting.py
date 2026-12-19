@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import os
 import subprocess
 import sys
@@ -333,6 +334,86 @@ def _provider_key(provider_dict: dict[str, Any]) -> tuple:
         provider_dict.get("model"),
         provider_dict.get("url") or provider_dict.get("base_url"),
     )
+
+
+def _record_step_usage(session: Session, message: Any) -> None:
+    """Append a step's provider-reported usage to the active api key's ledger.
+
+    ``StatusUpdate`` carries the exact ``TokenUsage`` of the LLM call (input,
+    cached input, output) plus the stream throughput measured inside
+    ``kosong.generate``.  Accounting runs for every wire message before any
+    display handling, so ``/usage`` stays accurate even when a turn is later
+    cancelled or a provider fails mid-stream.
+
+    Never raises: usage accounting is observability, never control flow.
+    """
+    token_usage = getattr(message, "token_usage", None)
+    if token_usage is None:
+        return
+    provider_dict = _get_active_provider_dict(session)
+    if not provider_dict:
+        return
+    try:
+        from kimix.utils.api_usage import record_token_usage
+
+        record_token_usage(
+            provider_dict,
+            token_usage=token_usage,
+            stream_seconds=getattr(message, "stream_seconds", None),
+            tokens_per_second=getattr(message, "tokens_per_second", None),
+        )
+    except Exception:  # pragma: no cover - ledger I/O must never break a turn
+        pass
+
+
+async def _rotate_api_key_after_failure(session: Session, error: BaseException | None) -> bool:
+    """Switch the session to the next account of the same URL, if it helps.
+
+    Called once the current account has exhausted its retries with a retryable
+    HTTP/connection failure.  A second account on the *same* endpoint is a much
+    cheaper failover than a different ``backup`` provider (same model, same
+    context window, same tool schema), so it is tried first.
+
+    Returns True when a usable new account is now active.
+    """
+    if not _switches_api_key(error):
+        return False
+    try:
+        from kimix.utils.api_keys import api_key_count, resolve_index, rotate_api_key
+
+        provider_dict = _get_active_provider_dict(session)
+        if not provider_dict or api_key_count(provider_dict) < 2:
+            return False
+        tried = getattr(session, "_kimix_tried_api_keys", None)
+        if not isinstance(tried, set):
+            tried = set()
+            with contextlib.suppress(Exception):
+                session._kimix_tried_api_keys = tried
+        tried.add(resolve_index(provider_dict))
+        new_index = await rotate_api_key(session, exclude=tried)
+        if new_index is None:
+            return False
+        tried.add(new_index)
+        base._stream.colorful_print_word(
+            f"Switching to API key #{new_index} on the same endpoint\n",
+            fg=Color.BRIGHT_YELLOW, styles=[Style.BOLD], require_new_line=True,
+        )
+        return True
+    except Exception:  # pragma: no cover - rotation must never mask the real error
+        return False
+
+
+def _switches_api_key(error: BaseException | None) -> bool:
+    """Whether *error* is the kind that another account can fix."""
+    from kimix.utils.api_keys import should_rotate_api_key
+
+    return should_rotate_api_key(error)
+
+
+def _reset_tried_api_keys(session: Session) -> None:
+    """Forget the accounts tried during the previous prompt (fresh turn)."""
+    with contextlib.suppress(Exception):
+        session._kimix_tried_api_keys = set()
 
 
 def _get_active_provider_dict(session: Session) -> dict[str, Any] | None:
@@ -831,6 +912,10 @@ async def _run_prompt_attempts(
                 if cancel_callable is not None and cancel_callable():
                     session.cancel()
                     break
+                # Provider-reported usage of this step: append it to the active
+                # api key's ledger before any other handling, so ``/usage``
+                # accounts for failed/partial turns too.
+                _record_step_usage(session, message)
                 if detector is not None:
                     loop_text = None
                     if isinstance(message, TextPart):
@@ -967,6 +1052,11 @@ async def _run_single_prompt(
     if info_print:
         base._stream.colorful_print_word(f"{label}\n", fg=base.Color.BRIGHT_CYAN, require_new_line=True)
 
+    # A new prompt invocation starts a fresh failover budget: accounts that
+    # failed during the *previous* turn may be healthy again, so never let them
+    # stay excluded for the rest of the process.
+    _reset_tried_api_keys(session)
+
     # Compute the overall deadline (shared across primary + backups)
     deadline: float | None = None
     if timeout is not None:
@@ -995,8 +1085,32 @@ async def _run_single_prompt(
         primary_exc = te
         # Fall through to backup providers
     except Exception as exc:
-        # Active provider failed — fall through to backup providers
+        # Active provider failed — fall through to another account / backup provider
         primary_exc = exc
+
+    # ── Phase A2: Another api key on the SAME endpoint ──
+    # The account behind this URL exhausted its retries (HTTP error, quota or a
+    # dead connection).  Another account of the same URL keeps the model, the
+    # context window and the tool schemas identical, so it is a far cheaper
+    # failover than switching to a different ``backup`` provider — try it first.
+    while await _rotate_api_key_after_failure(session, primary_exc):
+        try:
+            await _run_prompt_attempts(
+                session, prompt_str, output_function, cancel_callable,
+                merge_wire_messages, info_print, format_output, deadline, label,
+                show_thinking_stream=show_thinking_stream,
+            )
+            return True  # new account works — the session stays on it
+        except KeyboardInterrupt:
+            return False
+        except RunCancelled:
+            return False
+        except (asyncio.TimeoutError, TimeoutError) as te:
+            primary_exc = te
+            if deadline is not None and (deadline - time.monotonic()) <= 0:
+                raise
+        except Exception as exc:
+            primary_exc = exc
 
     # ── Phase B: Try backup providers ──
     from kimix.utils.config import get_backup_providers

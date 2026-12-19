@@ -66,6 +66,8 @@ Available commands:
   {colorful_text('/plan', fg=Color.YELLOW)} - Plan a long-term task, step-by-step, then execute
   {colorful_text('/cmd:<command>', fg=Color.YELLOW)}  - Execute system command
   {colorful_text('/code:<path> [args...]', fg=Color.YELLOW)}  - Run a script file with optional arguments
+  {colorful_text('/usage[:<number>]', fg=Color.YELLOW)} - Report token usage of every api key (or one account)
+  {colorful_text('/api[:<number>]', fg=Color.YELLOW)} - Show or switch the active api key (multi-account providers)
 
 Or enter any prompt to send to the agent.
 
