@@ -18,18 +18,27 @@ from . import constants
 from .utils import _input, _split_text
 
 
+#: Inputs that finish multi-line entry; ``/e`` is the short alias for
+#: ``/end``.
+_END_INPUT_TOKENS = ('/end', '/e')
+#: Inputs that cancel multi-line entry; ``/cl`` is the short alias for
+#: ``/cancel``.
+_CANCEL_INPUT_TOKENS = ('/cancel', '/cl')
+
+
 def _read_multi_line(text_arr: list[str], *, allow_cancel: bool = True) -> tuple[list[str], bool]:
-    """Read multi-line input until /end or /cancel.
+    """Read multi-line input until /end (or /e) or /cancel (or /cl).
 
     Returns (lines, cancelled) where lines are the text lines collected
-    (empty if /cancel was entered) and cancelled is True if /cancel was entered.
+    (empty if /cancel or /cl was entered) and cancelled is True if /cancel
+    or /cl was entered.
     """
     lines: list[str] = []
     while True:
         s = _input('', text_arr)
-        if s.strip() == '/end':
+        if s.strip() in _END_INPUT_TOKENS:
             break
-        if allow_cancel and s.strip() == '/cancel':
+        if allow_cancel and s.strip() in _CANCEL_INPUT_TOKENS:
             return [], True
         lines.append(s)
     return lines, False
@@ -671,8 +680,10 @@ def _cmd_plan(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
         cache_dir.mkdir(parents=True, exist_ok=True)
         file_path = str(cache_dir / f'plan_{secrets.token_hex(8)}.md')
     print(
-        f'\n>>>> Start input requirement for plan, end with {colorful_text("/end", Color.YELLOW)}, '
-        f'cancel with {colorful_text("/cancel", Color.YELLOW)}')
+        f'\n>>>> Start input requirement for plan, end with {colorful_text("/end", Color.YELLOW)} '
+        f'(or {colorful_text("/e", Color.YELLOW)}), '
+        f'cancel with {colorful_text("/cancel", Color.YELLOW)} '
+        f'(or {colorful_text("/cl", Color.YELLOW)})')
     text, _ = _read_multi_line(text_arr)
     requirement = '\n'.join(text).strip()
     if not requirement:
@@ -684,7 +695,9 @@ def _cmd_plan(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
 
 def _cmd_txt(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
     print(
-        f'\n>>>> Start input multiple-lines, end with {colorful_text('/end', Color.YELLOW)}, cancel with {colorful_text('/cancel', Color.YELLOW)}')
+        f'\n>>>> Start input multiple-lines, end with {colorful_text('/end', Color.YELLOW)} '
+        f'(or {colorful_text('/e', Color.YELLOW)}), cancel with {colorful_text('/cancel', Color.YELLOW)} '
+        f'(or {colorful_text('/cl', Color.YELLOW)})')
     text, _ = _read_multi_line(text_arr)
     for i in _split_text(text, _command_map_keys):
         text_arr.append(i)
@@ -816,8 +829,10 @@ def _cmd_supervisor(task_split: list[str], text_arr: list[str]) -> tuple[None, b
         print_debug(f'Resuming supervisor workflow {name}...')
     else:
         print(
-            f'\n>>>> Start input for supervisor {name}, end with {colorful_text("/end", Color.YELLOW)}, '
-            f'cancel with {colorful_text("/cancel", Color.YELLOW)}')
+            f'\n>>>> Start input for supervisor {name}, end with {colorful_text("/end", Color.YELLOW)} '
+            f'(or {colorful_text("/e", Color.YELLOW)}), '
+            f'cancel with {colorful_text("/cancel", Color.YELLOW)} '
+            f'(or {colorful_text("/cl", Color.YELLOW)})')
         text, cancelled = _read_multi_line(text_arr)
         if cancelled:
             return None, False
@@ -845,8 +860,10 @@ def _cmd_supervisor(task_split: list[str], text_arr: list[str]) -> tuple[None, b
 def _cmd_swarm(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
     """Start a swarm session with multi-line input text."""
     print(
-        f'\n>>>> Start input for swarm, end with {colorful_text("/end", Color.YELLOW)}, '
-        f'cancel with {colorful_text("/cancel", Color.YELLOW)}')
+        f'\n>>>> Start input for swarm, end with {colorful_text("/end", Color.YELLOW)} '
+        f'(or {colorful_text("/e", Color.YELLOW)}), '
+        f'cancel with {colorful_text("/cancel", Color.YELLOW)} '
+        f'(or {colorful_text("/cl", Color.YELLOW)})')
     text, cancelled = _read_multi_line(text_arr)
     if cancelled:
         return None, False
@@ -3842,6 +3859,15 @@ _command_map = {
 # The generic /reflection_<tool>:<path> commands are generated from the spec table
 # so every builtin tool shares one implementation and one document skeleton.
 _command_map.update(_REFLECTION_COMMANDS)
+# Short aliases for frequently typed commands. Registered in ``_command_map`` so
+# dispatch, /txt parsing and Tab completion all recognize them.
+_command_aliases: dict[str, str] = {
+    't': 'txt',
+    'super': 'supervisor',
+}
+_command_map.update(
+    {alias: _command_map[canonical] for alias, canonical in _command_aliases.items()}
+)
 _command_map_keys = set(_command_map.keys())
 
 # Argument-type categories used by the readline Tab completer in utils.py.
