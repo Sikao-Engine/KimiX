@@ -13,7 +13,7 @@ import kimix.base as base
 from kaos.path import KaosPath
 from kimi_agent_sdk import Session
 from kosong.chat_provider import APIStatusError
-from kimi_cli.llm import LoopDetectedError, TextLoopDetector
+from kimi_cli.llm import LoopDetectedError, TextLoopDetector, format_loop_fallback_text
 from kimi_cli.soul import RunCancelled
 from kimi_cli.wire.types import ReasoningBegin
 from kosong.message import ContentPart, TextPart, ThinkPart
@@ -918,20 +918,18 @@ async def _run_prompt_attempts(
                 _record_step_usage(session, message)
                 if detector is not None:
                     loop_text = None
+                    loop_channel = ""
                     if isinstance(message, TextPart):
                         loop_text = message.text
+                        loop_channel = "text"
                     elif isinstance(message, ThinkPart) and not message.encrypted:
                         loop_text = message.think
+                        loop_channel = "reasoning"
                     if loop_text is not None and detector.feed(loop_text):
-                        indicator.finish()
-                        base._stream.colorful_print_word(
-                            "Loop detected; cancelling session.",
-                            fg=Color.BRIGHT_RED,
-                            styles=[Style.BOLD],
-                            require_new_line=True,
+                        reason = detector.last_reason or "excessive repetition"
+                        raise LoopDetectedError(
+                            f"LLM provider loop detected in {loop_channel} stream: {reason}"
                         )
-                        session.cancel()
-                        break
                 if indicator.absorb(message):
                     continue
                 # The resolved switch travels with the message: the indicator
@@ -945,15 +943,17 @@ async def _run_prompt_attempts(
                     format_output=format_output,
                     show_thinking_stream=effective_show_thinking_stream,
                 )
-        except LoopDetectedError:
+        except LoopDetectedError as exc:
             indicator.finish()
             base._stream.colorful_print_word(
-                "Loop detected; cancelling session.",
-                fg=Color.BRIGHT_RED,
+                f"Loop detected ({exc}); discarded repeated output.",
+                fg=Color.BRIGHT_YELLOW,
                 styles=[Style.BOLD],
                 require_new_line=True,
             )
-            session.cancel()
+            with contextlib.suppress(Exception):
+                session._loop_stopped = True
+            raise
         finally:
             indicator.finish()
 
@@ -987,11 +987,11 @@ async def _run_prompt_attempts(
             if session:
                 session.cancel()
             raise
-        except RunCancelled:
+        except (RunCancelled, LoopDetectedError):
             # Cancellation (user interrupt, ``interrupt_agent`` closing the
-            # session, loop-detector cancel) is not a transient failure.
-            # Retrying here used to re-enter ``session.prompt()`` on the
-            # already-closed session, which raised
+            # session) or a provider infinite repetition loop is never a
+            # transient failure. Retrying here used to re-enter
+            # ``session.prompt()`` on the already-closed session, which raised
             # ``SessionStateError("Session is closed")`` twice more (with a
             # 1 s sleep between) and surfaced a confusing doubled
             # "Session is closed" + "prompt failed." spam.  Propagate as-is.
@@ -1077,6 +1077,12 @@ async def _run_single_prompt(
         # Cancelled mid-turn (interrupt_agent / user cancel): not a failure,
         # so no backup-provider failover - mirror the KeyboardInterrupt path.
         return False
+    except LoopDetectedError as exc:
+        # In-soul nudge recovery was already exhausted. A decoding loop is a
+        # model/provider bug, so fail over to a *different* backup model if
+        # one is configured (same-URL account rotation rarely changes the
+        # model weights and is skipped below).
+        primary_exc = exc
     except (asyncio.TimeoutError, TimeoutError) as te:
         # Timeout: if a deadline was set and we still have time, backups
         # may help; if the overall deadline passed, propagate.
@@ -1093,7 +1099,10 @@ async def _run_single_prompt(
     # dead connection).  Another account of the same URL keeps the model, the
     # context window and the tool schemas identical, so it is a far cheaper
     # failover than switching to a different ``backup`` provider — try it first.
-    while await _rotate_api_key_after_failure(session, primary_exc):
+    while (
+        not isinstance(primary_exc, LoopDetectedError)
+        and await _rotate_api_key_after_failure(session, primary_exc)
+    ):
         try:
             await _run_prompt_attempts(
                 session, prompt_str, output_function, cancel_callable,
@@ -1105,6 +1114,9 @@ async def _run_single_prompt(
             return False
         except RunCancelled:
             return False
+        except LoopDetectedError as exc:
+            primary_exc = exc
+            break
         except (asyncio.TimeoutError, TimeoutError) as te:
             primary_exc = te
             if deadline is not None and (deadline - time.monotonic()) <= 0:
@@ -1117,6 +1129,16 @@ async def _run_single_prompt(
 
     backups = get_backup_providers()
     if not backups:
+        if isinstance(primary_exc, LoopDetectedError):
+            with contextlib.suppress(Exception):
+                session._loop_stopped = True
+            base._stream.colorful_print_word(
+                format_loop_fallback_text(prompt_str),
+                fg=Color.BRIGHT_YELLOW,
+                styles=[Style.BOLD],
+                require_new_line=True,
+            )
+            return False
         # No backups configured — propagate the primary failure.
         if primary_exc is not None:
             raise primary_exc
@@ -1159,6 +1181,9 @@ async def _run_single_prompt(
             return False
         except RunCancelled:
             return False
+        except LoopDetectedError as exc:
+            last_error = exc
+            continue  # this backup also looped — try the next backup model
         except (asyncio.TimeoutError, TimeoutError) as te:
             last_error = te
             # This backup timed out — try the next backup if deadline allows
@@ -1170,6 +1195,16 @@ async def _run_single_prompt(
             continue  # try next backup
 
     # ── All providers exhausted ──
+    if isinstance(last_error or primary_exc, LoopDetectedError):
+        with contextlib.suppress(Exception):
+            session._loop_stopped = True
+        base._stream.colorful_print_word(
+            format_loop_fallback_text(prompt_str),
+            fg=Color.BRIGHT_YELLOW,
+            styles=[Style.BOLD],
+            require_new_line=True,
+        )
+        return False
     if last_error is not None:
         raise last_error
     if primary_exc is not None:
@@ -1331,7 +1366,12 @@ async def prompt_async(
                         require_new_line=True,
                     )
                     break
-        elif not prompt_success and not cancelled_by_close:
+        elif (
+            not prompt_success
+            and not cancelled_by_close
+            and not getattr(session, "loop_stopped", False)
+            and not getattr(session, "_loop_stopped", False)
+        ):
             base._stream.colorful_print_word("prompt failed.", fg=Color.BRIGHT_RED, styles=[Style.BOLD], require_new_line=True)
 
     finally:

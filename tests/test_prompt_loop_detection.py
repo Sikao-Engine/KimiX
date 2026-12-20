@@ -80,8 +80,9 @@ def _suppress_output(monkeypatch: Any) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_run_prompt_iter_cancels_on_word_loop(monkeypatch: Any) -> None:
-    """A high-level word loop should cancel the session and print a warning."""
+async def test_run_prompt_iter_handles_word_loop_without_retries(monkeypatch: Any) -> None:
+    """A high-level word loop discards the output and ends gracefully without
+    transient retries or cancelling/closing the session."""
     monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
     monkeypatch.setenv("KIMIX_LOOP_WORD_THRESHOLD", "5")
     printed = _suppress_output(monkeypatch)
@@ -90,20 +91,21 @@ async def test_run_prompt_iter_cancels_on_word_loop(monkeypatch: Any) -> None:
     parts = [TextPart(text="loop ")] * 60
     session = FakeSession(parts=parts)
 
-    await prompt_mod._run_single_prompt(
+    result = await prompt_mod._run_single_prompt(
         session, "hi", output_function=None, cancel_callable=None,
         merge_wire_messages=False, info_print=False,
     )
 
-    assert session.cancelled
+    assert result is False
+    assert not session.cancelled
     assert any("Loop detected" in text for text in printed)
-    # Loop detection should not be retried as a transient failure.
+    assert any("session and prior progress are intact" in text for text in printed)
     assert _prompt_sleeps(sleeps) == []
 
 
 @pytest.mark.asyncio
-async def test_run_prompt_iter_cancels_on_low_level_loop_detected_error(monkeypatch: Any) -> None:
-    """A LoopDetectedError raised inside the stream should cancel gracefully."""
+async def test_run_prompt_iter_handles_low_level_loop_detected_error(monkeypatch: Any) -> None:
+    """A LoopDetectedError raised inside the stream ends gracefully without retries."""
     monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
     printed = _suppress_output(monkeypatch)
     sleeps = _record_sleeps(monkeypatch)
@@ -111,11 +113,248 @@ async def test_run_prompt_iter_cancels_on_low_level_loop_detected_error(monkeypa
     parts = [TextPart(text="hello ")] * 10
     session = FakeSession(parts=parts, raises_at=5)
 
-    await prompt_mod._run_single_prompt(
+    result = await prompt_mod._run_single_prompt(
         session, "hi", output_function=None, cancel_callable=None,
         merge_wire_messages=False, info_print=False,
     )
 
-    assert session.cancelled
+    assert result is False
+    assert not session.cancelled
     assert any("Loop detected" in text for text in printed)
+    assert any("session and prior progress are intact" in text for text in printed)
     assert _prompt_sleeps(sleeps) == []
+
+
+@pytest.mark.asyncio
+async def test_run_single_prompt_reasoning_loop_fails_over_to_backup_model(
+    monkeypatch: Any,
+) -> None:
+    """When in-soul nudges fail, a reasoning loop (>1000 repeats) fails over to
+    a configured *backup model* so the session continues, skipping same-URL
+    account rotation and transient retry sleeps."""
+    from unittest.mock import AsyncMock
+
+    from kosong.message import ThinkPart
+
+    import kimix.base as base
+
+    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
+    printed = _suppress_output(monkeypatch)
+    sleeps = _record_sleeps(monkeypatch)
+    monkeypatch.setattr(prompt_mod, "print_agent_json", AsyncMock())
+
+    backups = [
+        {
+            "role": "backup",
+            "model": "backup-model",
+            "type": "openai_legacy",
+            "url": "https://backup.example/v1",
+            "api_key": "sk-backup",
+        }
+    ]
+    monkeypatch.setattr(base, "_default_sub_providers", backups)
+    switch_provider = AsyncMock(return_value=True)
+    rotate_key = AsyncMock(return_value=True)
+    monkeypatch.setattr(prompt_mod, "_switch_session_provider", switch_provider)
+    monkeypatch.setattr(prompt_mod, "_rotate_api_key_after_failure", rotate_key)
+
+    looping_part = ThinkPart(think="Wait, let me check that again. " * 1000)
+
+    class _RecoveringOnBackupSession(FakeSession):
+        async def prompt(self, prompt_str: str, *, merge_wire_messages: bool = False) -> Any:
+            if prompt_str == "hi" and not getattr(self, "_on_backup", False):
+                yield looping_part
+                return
+            yield TextPart(text="Answered on backup model.")
+
+    session = _RecoveringOnBackupSession()
+
+    async def _switch(sess: Any, provider_dict: dict[str, Any]) -> bool:
+        sess._on_backup = True
+        return True
+
+    switch_provider.side_effect = _switch
+    result = await prompt_mod._run_single_prompt(
+        session, "hi", output_function=None, cancel_callable=None,
+        merge_wire_messages=False, info_print=False,
+    )
+
+    assert result is True
+    assert not session.cancelled
+    assert _prompt_sleeps(sleeps) == []
+    switch_provider.assert_awaited_once()
+    assert switch_provider.await_args.args[1]["model"] == "backup-model"
+    rotate_key.assert_not_called()
+    assert any("Switching to backup provider: backup-model" in t for t in printed)
+    assert not any("stopping session." in t for t in printed)
+
+
+@pytest.mark.asyncio
+async def test_prompt_async_skips_todo_reminders_and_failure_spam_after_loop(
+    monkeypatch: Any,
+) -> None:
+    """When no backup recovers a loop, ``prompt_async`` prints the graceful
+    continuation message, skips todo reminders, and suppresses 'prompt failed.'."""
+    from unittest.mock import AsyncMock
+
+    import kimix.base as base
+
+    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
+    monkeypatch.setattr(base, "_default_sub_providers", [])
+    printed = _suppress_output(monkeypatch)
+    monkeypatch.setattr(prompt_mod, "print_agent_json", AsyncMock())
+    monkeypatch.setattr(prompt_mod, "print_agent_json_flush_text", lambda *a, **k: None)
+    reminder_spy = AsyncMock(return_value="Todo review...")
+    monkeypatch.setattr(prompt_mod, "_maybe_build_todo_reminder", reminder_spy)
+    monkeypatch.setattr(prompt_mod, "_reset_tried_api_keys", lambda session: None)
+    clear_todos = AsyncMock()
+    monkeypatch.setattr(prompt_mod, "_clear_session_todos", clear_todos)
+
+    session = FakeSession(parts=[TextPart(text="same sentence. " * 1000)])
+
+    await prompt_mod.prompt_async(
+        "hi",
+        session=session,
+        info_print=False,
+        ensure_todo_finished=True,
+    )
+
+    reminder_spy.assert_not_called()
+    clear_todos.assert_awaited_once()
+    assert not session.cancelled
+    assert any("Loop detected" in text for text in printed)
+    assert any("session and prior progress are intact" in text for text in printed)
+    assert not any("prompt failed." in text for text in printed)
+    assert not any("Todo review" in text for text in printed)
+
+
+@pytest.mark.asyncio
+async def test_session_manager_loop_without_backup_ends_gracefully_and_continues(
+    tmp_path: Any,
+    monkeypatch: Any,
+) -> None:
+    """``SessionManager.prompt`` emits a graceful assistant fallback when a loop
+    cannot be recovered, returns to ``idle``, and accepts the next prompt on
+    the same session."""
+    from unittest.mock import AsyncMock
+
+    import kimix.base as base
+    from kimix.server.session_manager import SessionManager
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(base, "_default_sub_providers", [])
+    rotate_key = AsyncMock(return_value=None)
+    monkeypatch.setattr("kimix.utils.api_keys.rotate_api_key", rotate_key)
+
+    calls = 0
+
+    class _LoopOnceSession:
+        _cancel_event = None
+        _loop_stopped = False
+        status = FakeStatus()
+
+        async def prompt(self, prompt_str: str, *, merge_wire_messages: bool = False) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                self._loop_stopped = True
+                raise LoopDetectedError(
+                    "LLM provider loop detected in reasoning stream: sentence repeated 1000 times"
+                )
+            yield TextPart(text="Continued on the next turn.")
+
+        def cancel(self) -> None:
+            pass
+
+    sdk_session = _LoopOnceSession()
+    monkeypatch.setattr(
+        "kimix.server.session_manager._create_session_async",
+        AsyncMock(return_value=sdk_session),
+    )
+    manager = SessionManager()
+    info = await manager.create_session(title="Loop graceful test")
+
+    result = await manager.prompt(info.id, "hello")
+
+    assert calls == 1
+    rotate_key.assert_not_called()
+    finish_parts = [p for p in result["parts"] if p.get("type") == "step-finish"]
+    assert finish_parts and finish_parts[-1]["reason"] == "stop"
+    text_parts = [p["text"] for p in result["parts"] if p.get("type") == "text"]
+    assert any("session and prior progress are intact" in t for t in text_parts)
+    assert manager._get_entry(info.id).status.type == "idle"
+
+    # The session is NOT dead: the next user prompt continues normally.
+    result2 = await manager.prompt(info.id, "try again")
+    assert calls == 2
+    text_parts2 = [p["text"] for p in result2["parts"] if p.get("type") == "text"]
+    assert any("Continued on the next turn." in t for t in text_parts2)
+    assert manager._get_entry(info.id).status.type == "idle"
+
+
+@pytest.mark.asyncio
+async def test_session_manager_loop_fails_over_to_backup_provider(
+    tmp_path: Any,
+    monkeypatch: Any,
+) -> None:
+    """When the primary model keeps looping after in-soul nudges, the web
+    SessionManager switches to a configured backup model and finishes the turn."""
+    from unittest.mock import AsyncMock
+
+    import kimix.base as base
+    from kimix.server.session_manager import SessionManager
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        base,
+        "_default_sub_providers",
+        [
+            {
+                "role": "backup",
+                "model": "backup-srv",
+                "type": "openai_legacy",
+                "url": "https://backup.example/v1",
+                "max_context_size": 128000,
+                "api_key": "sk-backup",
+            }
+        ],
+    )
+    on_backup = False
+
+    async def _fake_switch(session: Any, provider_dict: dict[str, Any]) -> bool:
+        nonlocal on_backup
+        on_backup = True
+        return True
+
+    monkeypatch.setattr("kimix.utils.prompting._switch_session_provider", _fake_switch)
+
+    class _LoopPrimarySession:
+        _cancel_event = None
+        _loop_stopped = False
+        status = FakeStatus()
+
+        async def prompt(self, prompt_str: str, *, merge_wire_messages: bool = False) -> Any:
+            if not on_backup:
+                raise LoopDetectedError(
+                    "LLM provider loop detected in reasoning stream: sentence repeated 1000 times"
+                )
+            yield TextPart(text="Recovered via backup-srv")
+
+        def cancel(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        "kimix.server.session_manager._create_session_async",
+        AsyncMock(return_value=_LoopPrimarySession()),
+    )
+    manager = SessionManager()
+    info = await manager.create_session(title="Loop failover test")
+
+    result = await manager.prompt(info.id, "hello")
+
+    assert on_backup is True
+    finish_parts = [p for p in result["parts"] if p.get("type") == "step-finish"]
+    assert finish_parts and finish_parts[-1]["reason"] == "stop"
+    text_parts = [p["text"] for p in result["parts"] if p.get("type") == "text"]
+    assert any("Recovered via backup-srv" in t for t in text_parts)
+    assert manager._get_entry(info.id).status.type == "idle"

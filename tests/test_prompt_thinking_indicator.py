@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 from kimi_cli.config import Config
+from kimi_cli.llm import LoopDetectedError
 from kimi_cli.utils.tokens import count_tokens
 from kimi_cli.wire.types import ReasoningBegin, StatusUpdate, ToolCall, ToolResult
 from kosong.chat_provider import TokenUsage
@@ -899,11 +900,15 @@ async def test_prompt_keeps_loop_detection_while_reasoning_is_collapsed(
         show_thinking_stream=False,
     )
 
-    await _run_attempts(session)
+    with pytest.raises(LoopDetectedError, match="reasoning stream"):
+        await _run_attempts(session)
 
     plain = _plain(chunks)
-    assert session.cancelled
-    assert "Loop detected; cancelling session." in plain
+    # The looping stream is aborted without cancelling/closing the session,
+    # so the caller can still recover in-turn or fail over to a backup model.
+    assert not session.cancelled
+    assert "Loop detected" in plain
+    assert "discarded repeated output." in plain
     assert plain.count("thinking...") == 1
     assert "again again" not in plain
 

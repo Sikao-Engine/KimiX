@@ -33,6 +33,7 @@ from tenacity.wait import wait_base
 from kimi_cli.background import build_active_task_snapshot
 from kimi_cli.hooks.engine import HookEngine
 from kimi_cli.llm import (
+    LoopDetectedError,
     ModelCapability,
     effective_max_output_tokens,
     output_token_kwarg_name,
@@ -227,6 +228,29 @@ def _make_loop_recovery_prompt(
     if loop_tool:
         lines.insert(2, f"Repeated tool: {loop_tool}.")
     return "\n".join(lines)
+
+
+def _make_stream_loop_recovery_prompt(
+    user_requirement: str,
+    attempt: int,
+    max_attempts: int,
+) -> str:
+    """Build a plain-user recovery prompt after an LLM output repetition loop.
+
+    Returned as a real user message (never ``<system-reminder>``) so
+    ``strip_system_reminders`` cannot remove it before the next LLM step.
+    """
+    return "\n".join(
+        [
+            f"{_LOOP_RECOVERY_TEXT_MARKER} Your previous response was interrupted "
+            "because the output entered an infinite repetition loop (a provider-side "
+            "bug). The repeated output was discarded.",
+            f"Original task: {user_requirement}",
+            "Next: do not repeat earlier text. Continue the task with a different "
+            "approach, or stop and give a concise plain-text summary/answer now.",
+            f"(recovery {attempt}/{max_attempts})",
+        ]
+    )
 
 
 def _synthesize_loop_recovery_text(user_requirement: str) -> str:
@@ -1996,6 +2020,7 @@ class KimiSoul:
         self._current_step_no = 0
         continuation_rounds = 0
         loop_recovery_rounds = 0
+        stream_loop_recovery_rounds = 0
         while True:
             step_no += 1
 
@@ -2159,6 +2184,57 @@ class KimiSoul:
                     await self._consume_pending_steers()
                     wire_send(StepInterrupted())
                     continue
+
+            except LoopDetectedError as e:
+                # ── 2e-i-b. Graceful stream-loop recovery ──────────────────
+                # The provider entered an infinite repetition loop in reasoning
+                # or text. The stream wrapper already aborted the HTTP stream
+                # and ``kosong.generate`` discarded the partial message, so the
+                # repeated garbage never entered ``self._context.history``.
+                # Nudge the model with a real user message (bounded budget) so
+                # the turn can continue; if it keeps looping, propagate to the
+                # caller so it can fail over to a backup provider/model.
+                max_stream_rounds = self._loop_control.stream_loop_recovery_rounds
+                wire_send(StepInterrupted())
+                if stream_loop_recovery_rounds < max_stream_rounds:
+                    stream_loop_recovery_rounds += 1
+                    logger.warning(
+                        "LLM stream loop at step {step_no}; recovery {round}/{max_rounds}: {error}",
+                        step_no=step_no,
+                        round=stream_loop_recovery_rounds,
+                        max_rounds=max_stream_rounds,
+                        error=e,
+                    )
+                    wire_send(
+                        TextPart(
+                            text=(
+                                "\n[Recovering from LLM repetition loop "
+                                f"({stream_loop_recovery_rounds}/{max_stream_rounds})...]\n"
+                            )
+                        )
+                    )
+                    await self._context.append_message(
+                        Message(
+                            role="user",
+                            content=[
+                                TextPart(
+                                    text=_make_stream_loop_recovery_prompt(
+                                        self._current_turn_user_text
+                                        or "<original user request is not available in this context>",
+                                        stream_loop_recovery_rounds,
+                                        max_stream_rounds,
+                                    )
+                                )
+                            ],
+                        )
+                    )
+                    continue
+                logger.warning(
+                    "LLM stream loop recovery exhausted at step {step_no}; "
+                    "propagating for provider failover",
+                    step_no=step_no,
+                )
+                raise
 
             except SessionRestartRequired:
                 # ── 2e-i. Session restart signal ─────────────────────────────
@@ -3467,6 +3543,8 @@ class KimiSoul:
 
     @staticmethod
     def _is_retryable_error(exception: BaseException) -> bool:
+        if isinstance(exception, LoopDetectedError):
+            return False
         if isinstance(exception, (APIConnectionError, APITimeoutError)):
             return not bool(getattr(exception, "_kimi_recovery_exhausted", False))
         if isinstance(exception, APIEmptyResponseError):

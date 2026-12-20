@@ -26,6 +26,7 @@ import orjson
 import xxhash
 from kimi_agent_sdk import Session
 from kaos.path import KaosPath
+from kimi_cli.llm import LoopDetectedError, format_loop_fallback_text
 from kimi_cli.soul import RunCancelled
 
 from kimix.server.bus import bus, BusEvent
@@ -1578,6 +1579,26 @@ class SessionManager:
             # Another account of the same endpoint completed the turn: not an
             # error, and there is no message to report.
             pass
+        except LoopDetectedError as exc:
+            # In-soul recovery and every configured backup model still looped.
+            # End the turn gracefully with an assistant explanation so the web
+            # session stays healthy and ready for the user's next message.
+            logger.warning("[SessionManager] Stream loop unrecovered: %s", exc)
+            _flush_reasoning()
+            _flush_text()
+            fallback = format_loop_fallback_text(text)
+            _emit_part(
+                MessagePart(
+                    id=_gen_part_id(),
+                    type="text",
+                    text=fallback,
+                    sessionID=session_id,
+                    messageID=asst_msg_id,
+                    time={"start": _now_ms(), "end": _now_ms()},
+                ),
+                delta=fallback,
+            )
+            step_finish_reason = "stop"
         except Exception as exc:
             error_msg = str(exc)
             logger.error(

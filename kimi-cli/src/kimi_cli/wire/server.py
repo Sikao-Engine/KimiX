@@ -13,6 +13,7 @@ from kosong.utils.typing import JsonType
 
 from kimi_cli.approval_runtime import ApprovalRuntime
 from kimi_cli.constant import USER_AGENT
+from kimi_cli.llm import LoopDetectedError
 from kimi_cli.native_loader import (
     get_module as _native_get_module,
     use_native as _native_use_native,
@@ -703,6 +704,13 @@ class WireServer:
                         ),
                     ),
                 )
+            return JSONRPCErrorResponse(
+                id=msg.id,
+                error=JSONRPCErrorObject(code=ErrorCodes.CHAT_PROVIDER_ERROR, message=str(e)),
+            )
+        except LoopDetectedError as e:
+            # Provider infinite repetition loop: stop the turn, never restart.
+            self._cancel_event.set()
             return JSONRPCErrorResponse(
                 id=msg.id,
                 error=JSONRPCErrorObject(code=ErrorCodes.CHAT_PROVIDER_ERROR, message=str(e)),

@@ -762,3 +762,154 @@ def test_rate_limit_wait_honors_retry_after_down_the_cause_chain() -> None:
     wrapper.__cause__ = cause
     state = _FakeRetryState(attempt_number=1, exception=wrapper)
     assert _RETRY_WAIT(state) == 7.0
+
+
+class _LoopThenRecoverProvider:
+    """Loops on the first ``loop_times`` calls, then answers cleanly."""
+
+    name = "loop-then-recover"
+
+    def __init__(self, loop_times: int = 1) -> None:
+        self.generate_attempts = 0
+        self.loop_times = loop_times
+        self.histories: list[list[Message]] = []
+
+    @property
+    def model_name(self) -> str:
+        return "loop-then-recover"
+
+    @property
+    def thinking_effort(self) -> ThinkingEffort | None:
+        return None
+
+    async def generate(
+        self,
+        system_prompt: str,
+        tools: Sequence[Tool],
+        history: Sequence[Message],
+    ) -> StaticStreamedMessage:
+        self.generate_attempts += 1
+        self.histories.append(list(history))
+        if self.generate_attempts <= self.loop_times:
+            return StaticStreamedMessage(
+                [ThinkPart(think="Wait, let me check the same thing again. ")] * 1500
+            )
+        return StaticStreamedMessage([TextPart(text="Recovered cleanly.")])
+
+    def with_thinking(self, effort: ThinkingEffort) -> Self:
+        return self
+
+
+@pytest.mark.asyncio
+async def test_step_reasoning_loop_recovers_in_turn_and_continues(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A >1000x reasoning loop aborts the bad stream, discards the garbage, and
+    nudges the model so the same session turn completes normally."""
+    from kimi_cli.llm import _wrap_generate_with_loop_detection
+
+    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
+    runtime.config.loop_control.max_retries_per_step = 5
+    provider = _LoopThenRecoverProvider(loop_times=1)
+    _wrap_generate_with_loop_detection(provider)  # type: ignore[arg-type]
+    llm = LLM(
+        chat_provider=provider,  # type: ignore[arg-type]
+        max_context_size=100_000,
+        capabilities=set(),
+    )
+    soul, context = _make_soul(runtime, llm, tmp_path)
+    seen: list[object] = []
+
+    await run_soul(
+        soul,
+        "trigger reasoning loop",
+        lambda wire: _collect_ui_messages(wire, seen),
+        asyncio.Event(),
+    )
+
+    assert provider.generate_attempts == 2
+    assert context.history[-1].role == "assistant"
+    assert context.history[-1].extract_text(" ").strip() == "Recovered cleanly."
+    # The 1500x repeated reasoning never entered the persisted context.
+    assert "Wait, let me check the same thing again." not in "".join(
+        m.extract_text(" ") for m in context.history
+    )
+    # The recovery nudge reached the provider as a real user message.
+    second_history = provider.histories[1]
+    assert second_history[-1].role == "user"
+    assert "[loop-recovery]" in second_history[-1].extract_text(" ")
+    notices = [
+        msg.text for msg in seen
+        if isinstance(msg, TextPart) and "Recovering from LLM repetition loop" in msg.text
+    ]
+    assert notices == ["\n[Recovering from LLM repetition loop (1/2)...]\n"]
+
+
+@pytest.mark.asyncio
+async def test_step_reasoning_loop_exhausts_nudges_without_step_retries(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the provider keeps looping after the bounded nudges, raise
+    ``LoopDetectedError`` (never tenacity step retries or session restart) so
+    outer layers can fail over to a backup model."""
+    from kimi_cli.llm import LoopDetectedError, _wrap_generate_with_loop_detection
+
+    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
+    runtime.config.loop_control.max_retries_per_step = 5
+    provider = _LoopThenRecoverProvider(loop_times=99)
+    _wrap_generate_with_loop_detection(provider)  # type: ignore[arg-type]
+    llm = LLM(
+        chat_provider=provider,  # type: ignore[arg-type]
+        max_context_size=100_000,
+        capabilities=set(),
+    )
+    soul, _ = _make_soul(runtime, llm, tmp_path)
+    seen: list[object] = []
+
+    with pytest.raises(LoopDetectedError, match="reasoning stream"):
+        await run_soul(
+            soul,
+            "trigger reasoning loop",
+            lambda wire: _collect_ui_messages(wire, seen),
+            asyncio.Event(),
+        )
+
+    assert provider.generate_attempts == 3  # initial + 2 recovery nudges
+    assert not any(isinstance(msg, StepRetry) for msg in seen)
+    notices = [
+        msg.text for msg in seen
+        if isinstance(msg, TextPart) and "Recovering from LLM repetition loop" in msg.text
+    ]
+    assert notices == [
+        "\n[Recovering from LLM repetition loop (1/2)...]\n",
+        "\n[Recovering from LLM repetition loop (2/2)...]\n",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_step_reasoning_loop_recovery_disabled(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``stream_loop_recovery_rounds = 0`` restores immediate fail-fast."""
+    from kimi_cli.llm import LoopDetectedError, _wrap_generate_with_loop_detection
+
+    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
+    runtime.config.loop_control.stream_loop_recovery_rounds = 0
+    provider = _LoopThenRecoverProvider(loop_times=99)
+    _wrap_generate_with_loop_detection(provider)  # type: ignore[arg-type]
+    llm = LLM(
+        chat_provider=provider,  # type: ignore[arg-type]
+        max_context_size=100_000,
+        capabilities=set(),
+    )
+    soul, _ = _make_soul(runtime, llm, tmp_path)
+
+    with pytest.raises(LoopDetectedError):
+        await run_soul(
+            soul,
+            "trigger reasoning loop",
+            _drain_ui_messages,
+            asyncio.Event(),
+        )
+
+    assert provider.generate_attempts == 1

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from kaos.path import KaosPath
 from kimi_cli.app import KimiCLI
 from kimi_cli.config import Config
-from kimi_cli.llm import LLM
+from kimi_cli.llm import LLM, LoopDetectedError
 from kimi_cli.safety_check import sanitize_for_tokenizer
 from kimi_cli.session import KIMIX_CACHE_DIR_NAME, Session as CliSession
 from kimi_cli.soul import SessionRestartRequired, StatusSnapshot
@@ -48,6 +48,10 @@ def _is_restartable_error(original_error: BaseException | None) -> bool:
         # No original error attached (e.g. recovery/compaction failure) —
         # keep the traditional restart behavior.
         return True
+    if isinstance(original_error, LoopDetectedError):
+        # Provider-side infinite repetition loop: restarting re-sends the
+        # same context to the same buggy model. Stop the session instead.
+        return False
     if isinstance(original_error, APIStatusError):
         if original_error.status_code in _RESTARTABLE_STATUS_CODES:
             return True
@@ -260,6 +264,9 @@ class Session:
         # server completed the turn); False while a stream is running or when it
         # was interrupted (cancel / restart / error).
         self._done: bool = False
+        # True when the last run was aborted because the LLM provider entered
+        # an infinite repetition loop in its reasoning/text output.
+        self._loop_stopped: bool = False
         self._create_kwargs: dict[str, Any] = {}
         self._tmp_data: dict[str, Any] = {}
         self._anonymous = False
@@ -875,6 +882,11 @@ class Session:
         """Current status snapshot (context usage, yolo state, etc.)."""
         return self._cli.soul.status
 
+    @property
+    def loop_stopped(self) -> bool:
+        """Whether the most recent run was stopped by LLM loop detection."""
+        return self._loop_stopped
+
     def get_custom_data(self) -> dict[str, Any] | None:
         # Return the custom data dictionary from the underlying CLI session. Always reset in 'clear'
         if self._cli is not None and self._cli.session is not None:
@@ -1014,6 +1026,7 @@ class Session:
             Callers must handle ApprovalRequest manually unless yolo=True.
         """
         self._tmp_data.clear()
+        self._loop_stopped = False
         if isinstance(user_input, str):
             user_input = sanitize_for_tokenizer(user_input).strip()
             if not user_input:
@@ -1069,7 +1082,18 @@ class Session:
                         yield msg
                 self._done = True  # remote server finished the stream (not interrupted)
                 break  # success — exit the restart loop
+            except LoopDetectedError:
+                # Provider infinite repetition loop: stop the run immediately.
+                # Never auto-restart, rotate accounts, or re-send the prompt.
+                self._loop_stopped = True
+                cancel_event.set()
+                logger.warning("Session stopped: LLM provider repetition loop detected")
+                raise
             except SessionRestartRequired as e:
+                if isinstance(e.original_error, LoopDetectedError):
+                    self._loop_stopped = True
+                    cancel_event.set()
+                    raise e.original_error from e
                 if not _is_restartable_error(e.original_error):
                     # Deterministic client error (e.g. 400): restarting would
                     # re-send the identical request and fail the same way.

@@ -58,6 +58,7 @@ import asyncio
 import logging
 from typing import Any
 
+from kimi_cli.llm import LoopDetectedError
 from kimix.utils.api_keys import (
     api_key_count,
     api_keys,
@@ -76,7 +77,12 @@ logger = logging.getLogger(__name__)
 
 #: Exceptions that are control flow, not failures: rotating on a cancellation
 #: would burn every account and persist a key that was never proven to work.
-_NON_ROTATABLE = (asyncio.CancelledError, KeyboardInterrupt, GeneratorExit)
+_NON_ROTATABLE = (
+    asyncio.CancelledError,
+    KeyboardInterrupt,
+    GeneratorExit,
+    LoopDetectedError,
+)
 
 
 class ApiKeyRotationGuard:

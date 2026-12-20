@@ -203,3 +203,26 @@ async def test_restart_without_original_error_keeps_restarting(
 
     assert _FakeCLI.calls == 2
     assert any("Connection lost" in t for t in texts)
+
+
+@pytest.mark.asyncio
+async def test_loop_detected_error_fails_fast_without_session_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A provider infinite repetition loop is a provider bug: never restart the
+    session and re-send the same context to the same broken model."""
+    from kimi_cli.llm import LoopDetectedError
+
+    _FakeCLI.calls = 0
+    _FakeCLI.original_error = LoopDetectedError(
+        "LLM provider loop detected in reasoning stream: sentence repeated 1000 times"
+    )
+    session = _make_session(tmp_path, monkeypatch)
+
+    with pytest.raises(LoopDetectedError):
+        async for _ in session.prompt("hello", max_restarts=3):
+            pass
+
+    assert _FakeCLI.calls == 1, "must not auto-restart on a provider loop"
+    assert session.loop_stopped is True
+    assert session._done is False

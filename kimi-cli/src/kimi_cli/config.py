@@ -365,6 +365,12 @@ Default is 3."""
     successful prompt. The soul-layer verification gate is the primary
     mechanism; this is the CLI fallback. 0 disables the CLI fallback.
     Default is 1."""
+    stream_loop_recovery_rounds: int = Field(default=2, ge=0, le=5)
+    """Maximum in-turn recovery nudges after the LLM output (reasoning or text)
+    enters an infinite repetition loop. The looping stream is aborted and its
+    partial output discarded before each nudge; if the model still loops after
+    this budget, the error propagates so callers can fail over to a backup
+    provider. 0 disables in-turn recovery. Default is 2."""
 
     compaction_decision_section_enabled: bool = Field(default=True)
     """When true, compaction summaries must include `## Decisions &

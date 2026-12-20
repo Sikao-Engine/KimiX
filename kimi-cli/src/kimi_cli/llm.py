@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import types
 import uuid
@@ -216,8 +217,9 @@ def clone_provider_with_generation_kwargs(
     """
     cloned = chat_provider.with_generation_kwargs(**kwargs)  # type: ignore[attr-defined]
     state = getattr(chat_provider, "_loop_detection_state", None)
-    if isinstance(state, tuple) and len(state) == 5:
-        original_func, original_bound, char_threshold, word_threshold, word_window = state
+    if isinstance(state, tuple) and len(state) in (5, 6):
+        original_func, original_bound, char_threshold, word_threshold, word_window = state[:5]
+        phrase_threshold = state[5] if len(state) == 6 else _DEFAULT_PHRASE_THRESHOLD
         bound = (
             types.MethodType(original_func, cloned)
             if original_func is not None
@@ -229,21 +231,63 @@ def clone_provider_with_generation_kwargs(
             char_threshold=char_threshold,
             word_threshold=word_threshold,
             word_window=word_window,
+            phrase_threshold=phrase_threshold,
         )
     return cloned
 
 
+_DEFAULT_PHRASE_THRESHOLD = 1000
+_DEFAULT_MAX_PHRASE_CHARS = 512
+_MAX_TRACKED_SENTENCES = 4096
+_SENTENCE_END_CHARS = frozenset("\n.!?。！？；;")
+_BLOCK_ANCHOR_CHARS = 12
+
+
 class LoopDetectedError(ChatProviderError):
-    """Raised when the LLM stream repeats a single character or word too many times."""
+    """Raised when the LLM stream repeats a character, word, or sentence too many times.
+
+    An infinite repetition loop is an LLM provider-side decoding bug. The
+    looping stream is aborted immediately (without step retries or session
+    restarts); callers can then recover in-turn with a nudge or fail over to a
+    backup provider while keeping the session alive.
+    """
+
+
+def format_loop_fallback_text(user_requirement: str = "") -> str:
+    """Graceful user-facing message when loop recovery and failover are exhausted.
+
+    Ends the turn cleanly so the session stays open and ready for the user's
+    next instruction instead of surfacing a raw provider crash.
+    """
+    lines = [
+        "The model provider got stuck in an infinite repetition loop, so I stopped "
+        "that response and discarded the repeated output."
+    ]
+    if user_requirement.strip():
+        lines.append(f"\nOriginal request: {user_requirement.strip()}")
+    lines.append(
+        "\nYour session and prior progress are intact. Rephrase or narrow the request, "
+        "or switch to another model/provider, and I can continue."
+    )
+    return "\n".join(lines)
 
 
 class TextLoopDetector:
-    """Detect single-character or single-word loops in streamed text.
+    """Detect character, word, and sentence/phrase loops in streamed text.
 
-    The detector keeps O(1) bounded state: it tracks a single-character run,
-    a small pending word fragment, and a sliding word window of fixed size.
-    It never stores the full response, so memory usage is independent of
-    response length.
+    Covers four complementary shapes of provider runaway loops:
+
+    1. A single non-whitespace character repeated ``char_threshold`` times.
+    2. A single token repeated ``word_threshold`` times inside a sliding window.
+    3. The same normalized sentence/line repeated ``phrase_threshold`` times
+       (consecutively, or scattered across the same reasoning/text block).
+    4. Any consecutive repeating character block (a word, a phrase, a
+       multi-sentence cycle, or delimiter-less CJK text) of length
+       ``2..max_phrase_chars`` repeated ``phrase_threshold`` times.
+
+    All state is bounded: a sliding word window, a bounded sentence counter,
+    and a ``2 * max_phrase_chars`` tail buffer. Memory never grows with the
+    total length of the response.
     """
 
     def __init__(
@@ -251,15 +295,29 @@ class TextLoopDetector:
         char_threshold: int = 500,
         word_threshold: int = 500,
         word_window: int = 10,
+        phrase_threshold: int = _DEFAULT_PHRASE_THRESHOLD,
+        max_phrase_chars: int = _DEFAULT_MAX_PHRASE_CHARS,
     ) -> None:
         self.char_threshold = char_threshold
         self.word_threshold = word_threshold
         self.word_window = word_window
+        self.phrase_threshold = phrase_threshold
+        self.max_phrase_chars = max_phrase_chars
+        self.last_reason: str = ""
         self._char_run_char: str = ""
         self._char_run_length: int = 0
         self._pending: str = ""
         self._window: deque[str] = deque(maxlen=word_window)
-        self._counts: Counter = Counter()
+        self._counts: Counter[str] = Counter()
+        self._last_word: str = ""
+        self._word_streak: int = 0
+        self._sentence_buf: str = ""
+        self._last_sentence: str = ""
+        self._sentence_streak: int = 0
+        self._sentence_counts: Counter[str] = Counter()
+        self._block_buf: str = ""
+        self._unit: str = ""
+        self._unit_matched: int = 0
 
     @classmethod
     def from_env(cls) -> TextLoopDetector | None:
@@ -270,7 +328,19 @@ class TextLoopDetector:
         char_threshold = int(os.getenv("KIMIX_LOOP_CHAR_THRESHOLD", "500"))
         word_threshold = int(os.getenv("KIMIX_LOOP_WORD_THRESHOLD", "500"))
         word_window = int(os.getenv("KIMIX_LOOP_WORD_WINDOW", "10"))
-        return cls(char_threshold, word_threshold, word_window)
+        phrase_threshold = int(
+            os.getenv("KIMIX_LOOP_PHRASE_THRESHOLD", str(_DEFAULT_PHRASE_THRESHOLD))
+        )
+        max_phrase_chars = int(
+            os.getenv("KIMIX_LOOP_MAX_PHRASE_CHARS", str(_DEFAULT_MAX_PHRASE_CHARS))
+        )
+        return cls(
+            char_threshold=char_threshold,
+            word_threshold=word_threshold,
+            word_window=word_window,
+            phrase_threshold=phrase_threshold,
+            max_phrase_chars=max_phrase_chars,
+        )
 
     def feed(self, text: str) -> bool:
         """Return ``True`` as soon as a loop is detected in *text*."""
@@ -285,6 +355,10 @@ class TextLoopDetector:
             elif char == self._char_run_char:
                 self._char_run_length += 1
                 if self._char_run_length >= self.char_threshold:
+                    self.last_reason = (
+                        f"character {self._char_run_char!r} repeated "
+                        f"{self._char_run_length} times consecutively"
+                    )
                     return True
             else:
                 self._char_run_char = char
@@ -315,9 +389,25 @@ class TextLoopDetector:
                 return True
 
         self._pending = new_pending
-        return False
+
+        # 3. Sentence/line loop: same normalized sentence repeated >= threshold.
+        if self._feed_sentences(text):
+            return True
+
+        # 4. Phrase / block loop: consecutive repeating character block.
+        return self._feed_blocks(text)
 
     def _add_word(self, word: str) -> bool:
+        if word == self._last_word:
+            self._word_streak += 1
+        else:
+            self._last_word = word
+            self._word_streak = 1
+        if self._word_streak >= self.phrase_threshold:
+            self.last_reason = (
+                f"word {word[:80]!r} repeated {self._word_streak} times consecutively"
+            )
+            return True
         if len(self._window) == self.word_window:
             oldest = self._window.popleft()
             self._counts[oldest] -= 1
@@ -325,32 +415,188 @@ class TextLoopDetector:
                 del self._counts[oldest]
         self._window.append(word)
         self._counts[word] += 1
-        return self._counts[word] >= self.word_threshold
+        if self._counts[word] >= self.word_threshold:
+            self.last_reason = (
+                f"word {word[:80]!r} appeared {self._counts[word]} times "
+                f"within {self.word_window} words"
+            )
+            return True
+        return False
+
+    def _feed_sentences(self, text: str) -> bool:
+        for char in text:
+            self._sentence_buf += char
+            if len(self._sentence_buf) > self.max_phrase_chars:
+                # Run-on segment without punctuation: leave it to the block
+                # detector rather than buffering unbounded text.
+                self._sentence_buf = ""
+                continue
+            if char in _SENTENCE_END_CHARS:
+                sentence = " ".join(self._sentence_buf.split())
+                self._sentence_buf = ""
+                if sentence and self._record_sentence(sentence):
+                    return True
+        return False
+
+    def _record_sentence(self, sentence: str) -> bool:
+        if sentence == self._last_sentence:
+            self._sentence_streak += 1
+        else:
+            self._last_sentence = sentence
+            self._sentence_streak = 1
+        if self._sentence_streak >= self.phrase_threshold:
+            self.last_reason = (
+                f"sentence repeated {self._sentence_streak} times consecutively: "
+                f"{sentence[:120]!r}"
+            )
+            return True
+        if sentence in self._sentence_counts or len(self._sentence_counts) < _MAX_TRACKED_SENTENCES:
+            count = self._sentence_counts[sentence] + 1
+            self._sentence_counts[sentence] = count
+            if count >= self.phrase_threshold:
+                self.last_reason = (
+                    f"sentence repeated {count} times in stream: {sentence[:120]!r}"
+                )
+                return True
+        return False
+
+    def _feed_blocks(self, text: str) -> bool:
+        if self.max_phrase_chars < 1 or self.phrase_threshold < 2:
+            return False
+        # 1-to-1 whitespace folding keeps indices aligned with the raw stream.
+        normalized = "".join(" " if ch.isspace() else ch for ch in text)
+        capacity = 2 * self.max_phrase_chars
+        # Count repeats against the *untrimmed* buffer first so a single large
+        # (buffered/non-streaming) chunk still accumulates its full repeat count;
+        # trim back to the bounded window afterwards.
+        self._block_buf += normalized
+        try:
+            if self._unit and self._extend_unit(normalized):
+                return True
+            if not self._unit and len(self._block_buf) >= 2:
+                return self._detect_unit()
+            return False
+        finally:
+            if len(self._block_buf) > capacity:
+                self._block_buf = self._block_buf[-capacity:]
+
+    def _extend_unit(self, chunk: str) -> bool:
+        unit = self._unit
+        period = len(unit)
+        pos = self._unit_matched % period
+        idx = 0
+        total = len(chunk)
+        while idx < total:
+            take = min(total - idx, period - pos)
+            if chunk[idx:idx + take] != unit[pos:pos + take]:
+                break
+            idx += take
+            pos = (pos + take) % period
+        self._unit_matched += idx
+        repeats = self._unit_matched // period
+        if repeats >= self.phrase_threshold:
+            self.last_reason = (
+                f"phrase/block of {period} chars repeated {repeats} times "
+                f"consecutively: {unit[:120]!r}"
+            )
+            return True
+        if idx < total:
+            self._unit = ""
+        return False
+
+    def _detect_unit(self) -> bool:
+        buf = self._block_buf
+        limit = min(self.max_phrase_chars, len(buf) // 2)
+        if len(buf) >= 2 * _BLOCK_ANCHOR_CHARS:
+            anchor = buf[-_BLOCK_ANCHOR_CHARS:]
+            # Allow the candidate occurrence to overlap the tail anchor so
+            # periods shorter than ``_BLOCK_ANCHOR_CHARS`` are still found.
+            idx = buf.rfind(anchor, 0, len(buf) - 1)
+            for _ in range(32):
+                if idx == -1:
+                    break
+                period = len(buf) - _BLOCK_ANCHOR_CHARS - idx
+                if period > limit:
+                    break
+                if buf[-period:] == buf[-2 * period:-period]:
+                    return self._start_unit(buf[-period:])
+                idx = buf.rfind(anchor, 0, idx)
+            return False
+        for period in range(1, limit + 1):
+            if buf[-period:] == buf[-2 * period:-period]:
+                return self._start_unit(buf[-period:])
+        return False
+
+    def _start_unit(self, unit: str) -> bool:
+        buf = self._block_buf
+        period = len(unit)
+        repeats = 2
+        pos = len(buf) - 3 * period
+        while (
+            pos >= 0
+            and repeats < self.phrase_threshold
+            and buf[pos:pos + period] == unit
+        ):
+            repeats += 1
+            pos -= period
+        self._unit = unit
+        self._unit_matched = repeats * period
+        if repeats >= self.phrase_threshold:
+            self.last_reason = (
+                f"phrase/block of {period} chars repeated {repeats} times "
+                f"consecutively: {unit[:120]!r}"
+            )
+            return True
+        return False
+
+
+async def _close_stream_quietly(stream: object) -> None:
+    """Best-effort immediate close of a provider stream and its inner iterators."""
+    targets = [stream]
+    for attr in ("_timeout_iter", "_iter"):
+        inner = getattr(stream, attr, None)
+        if inner is not None and inner is not stream:
+            targets.append(inner)
+    for target in targets:
+        aclose = getattr(target, "aclose", None)
+        if callable(aclose):
+            with contextlib.suppress(Exception):
+                await aclose()
 
 
 class _LoopDetectedStreamedMessage:
     """Wrap a provider stream and raise :class:`LoopDetectedError` on loops."""
 
-    def __init__(self, original: StreamedMessage, detector: TextLoopDetector) -> None:
+    def __init__(self, original: StreamedMessage, detector_factory: object) -> None:
         self._original = original
-        self._detector = detector
+        self._detector_factory = detector_factory
+        self._detectors: dict[str, TextLoopDetector] = {}
 
     def __aiter__(self) -> AsyncIterator[StreamedMessagePart]:
         return self._iter()
 
+    async def _check(self, channel: str, text: str) -> None:
+        detector = self._detectors.get(channel)
+        if detector is None:
+            detector = self._detector_factory()  # type: ignore[operator]
+            self._detectors[channel] = detector
+        if detector.feed(text):
+            reason = detector.last_reason or "excessive repetition"
+            message = f"LLM provider loop detected in {channel} stream: {reason}"
+            logger.warning("{message}; aborting provider stream", message=message)
+            await _close_stream_quietly(self._original)
+            raise LoopDetectedError(message)
+
     async def _iter(self) -> AsyncIterator[StreamedMessagePart]:
         async for part in self._original:
             if isinstance(part, TextPart):
-                if self._detector.feed(part.text):
-                    raise LoopDetectedError(
-                        "Repeated single character or word detected in LLM stream."
-                    )
+                await self._check("text", part.text)
             elif isinstance(part, ThinkPart) and not part.encrypted:
-                if self._detector.feed(part.think):
-                    raise LoopDetectedError(
-                        "Repeated single character or word detected in LLM stream."
-                    )
+                await self._check("reasoning", part.think)
             yield part
+
+    async def aclose(self) -> None:
+        await _close_stream_quietly(self._original)
 
     @property
     def id(self) -> str | None:
@@ -360,6 +606,9 @@ class _LoopDetectedStreamedMessage:
     def usage(self) -> TokenUsage | None:
         return self._original.usage
 
+    def __getattr__(self, name: str) -> object:
+        return getattr(object.__getattribute__(self, "_original"), name)
+
 
 def _install_loop_detection_wrapper(
     chat_provider: ChatProvider,
@@ -368,19 +617,23 @@ def _install_loop_detection_wrapper(
     char_threshold: int,
     word_threshold: int,
     word_window: int,
+    phrase_threshold: int = _DEFAULT_PHRASE_THRESHOLD,
 ) -> None:
+    def _make_detector() -> TextLoopDetector:
+        return TextLoopDetector(
+            char_threshold=char_threshold,
+            word_threshold=word_threshold,
+            word_window=word_window,
+            phrase_threshold=phrase_threshold,
+        )
+
     async def generate_wrapper(
         system_prompt: str,
         tools: Sequence[Tool],
         history: Sequence[Message],
     ) -> _LoopDetectedStreamedMessage:
-        fresh_detector = TextLoopDetector(
-            char_threshold=char_threshold,
-            word_threshold=word_threshold,
-            word_window=word_window,
-        )
         stream = await original_generate(system_prompt, tools, history)  # type: ignore[operator]
-        return _LoopDetectedStreamedMessage(stream, fresh_detector)
+        return _LoopDetectedStreamedMessage(stream, _make_detector)
 
     chat_provider.generate = generate_wrapper  # type: ignore[method-assign]
 
@@ -421,6 +674,7 @@ def _wrap_generate_with_loop_detection(chat_provider: ChatProvider) -> None:
         detector.char_threshold,
         detector.word_threshold,
         detector.word_window,
+        detector.phrase_threshold,
     )
     _install_loop_detection_wrapper(
         chat_provider,
@@ -428,6 +682,7 @@ def _wrap_generate_with_loop_detection(chat_provider: ChatProvider) -> None:
         char_threshold=detector.char_threshold,
         word_threshold=detector.word_threshold,
         word_window=detector.word_window,
+        phrase_threshold=detector.phrase_threshold,
     )
 
 

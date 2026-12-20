@@ -14,6 +14,7 @@ from kimi_cli.approval_runtime import (
     reset_current_approval_source,
     set_current_approval_source,
 )
+from kimi_cli.llm import LoopDetectedError
 from kimi_cli.soul import MaxStepsReached, RunCancelled, UILoopFn, get_wire_or_none, run_soul
 from kimi_cli.soul.kimisoul import KimiSoul
 from kimi_cli.soul.toolset import get_current_tool_call_or_none
@@ -112,6 +113,16 @@ async def run_soul_checked(
         return SoulRunFailure(
             message=f"LLM API error (HTTP {exc.status_code}) when {phase}: {exc}",
             brief=f"API error ({exc.status_code})",
+        )
+    except LoopDetectedError as exc:
+        logger.warning(
+            "Subagent stopped on LLM provider repetition loop when {phase}: {error}",
+            phase=phase,
+            error=exc,
+        )
+        return SoulRunFailure(
+            message=f"LLM provider repetition loop detected when {phase}: {exc}",
+            brief="LLM provider loop detected",
         )
     except ChatProviderError as exc:
         logger.warning(
