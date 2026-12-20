@@ -47,6 +47,7 @@ Kimi-CLI-X 在原版 Kimi-CLI 基础上，围绕**提示词效率**、**工具�
 | **脚本系统** | 将提示词与 Python 逻辑结合，编排复杂任务。 |
 | **增强网页抓取 (fetch_url)** | 基于无头浏览器输出 Markdown（而非纯文本），支持 `output_path` 直接落盘与超长内容自动截断；零外部服务依赖，更稳更轻。 |
 | **Best-of-N 采样（`AgentSwarm` `parallel_sample` 模式）** | 将同一任务在隔离工作区（git worktree / 临时拷贝）中并行跑 N 次，通过 `self_eval` 或 `majority` 策略选出最佳结果，应用胜出 diff 并执行验证——绝不静默接受失败。 |
+| **Middle-End 多 Provider 中转** | 通过 `kimix --middle --config=middle.json` 启动独立的 OpenAI Chat Completions 端点，聚合 N 个 `openai_legacy` 上游 provider，支持环队列轮换、会话 pin、冷却、流式热切换和持久化 auto 状态；与多 API Key 轮换完全独立。详见 [教程 8](docs/tutorials/8_middle.md)。 |
 
 
 ### 脚本化工作流（核心优势）
@@ -133,12 +134,15 @@ Kimi-CLI-X 在 `KimiSoul` 核心循环中内建了一套**自动上下文记忆�
 | [`docs/tutorials/5_server.md`](docs/tutorials/5_server.md) | **JSON-RPC 服务端教程**。介绍基于 TCP 的 JSON-RPC 2.0 协议格式、错误码、服务端接口、WebSocket 桥接及命令行启动参数。 |
 | [`docs/tutorials/6_multi_provider.md`](docs/tutorials/6_multi_provider.md) | **多 Provider 配置**。通过带 `role` 标签的 `sub_providers` 将子代理和 Planner 路由到不同 LLM Provider。 |
 | [`docs/tutorials/7_builtin_tool_injection.md`](docs/tutorials/7_builtin_tool_injection.md) | **内置工具注入**。通过 `.kimix/config.json` 声明的 per-session JSON-RPC 服务器扩展 `read`/`write`/`edit`，附 `tools/kimix_lsp.py` 参考实现详解。 |
+| [`docs/tutorials/8_middle.md`](docs/tutorials/8_middle.md) | **Middle-End 多 Provider 中转**。介绍如何用 `kimix --middle` 把 N 个 `openai_legacy` Provider 聚合为一个 OpenAI 兼容端点，涵盖配置、轮换、流式热切换、状态持久化、管理接口与远程安全。 |
 
 ### 配置参考
 
 | 文件 | 简介 |
 |------|------|
 | [`docs/config.json`](docs/config.json) | 模型配置示例文件，包含 `model`、`url`、`api_key`、`capabilities` 等字段，可供编写自定义配置时参考。 |
+| [`docs/middle.json`](docs/middle.json) | Middle-End 配置示例：由别名到 Provider 的映射与 `_middle` 全局设置组成，用于 `kimix --middle --config=middle.json`。 |
+| [`docs/middle_frontend.json`](docs/middle_frontend.json) | 指向本地 Middle-End 的前端配置示例（`model: "auto"`、回环 URL + `port`，回环地址可省略 `api_key`）。 |
 | [`docs/sub_provider_link.json`](docs/sub_provider_link.json) | 通过 `{"role": "sub_agent", "json": "subagent.json"}` 从其他 JSON 文件引入子 Provider 的示例配置（会向上逐级查找父目录；链接不递归）。 |
 | [`docs/subagent.json`](docs/subagent.json) | 被 `docs/sub_provider_link.json` 引用的子 Provider 配置文件（其根级字段作为一个子 Provider；文件内部声明的 sub_provider 会被忽略）。 |
 | [`.kimix/config.json`](.kimix/config.json) | 工作区行为配置文件，包含 `protected_write_paths`、`protected_read_paths`、`forbidden_commands` 等字段，可限制当前工作目录下 Agent 的读写与执行权限。 |

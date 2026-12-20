@@ -141,6 +141,12 @@ kimix --config=<path>
 | `--planner` | JSON config path for the `planner` sub-provider (same lookup and inheritance rules as `--sub_agent`) |
 | `--researcher` | JSON config path for the `researcher` sub-provider (same lookup and inheritance rules as `--sub_agent`) |
 | `--connect[=PID]` | Forward stdin to another running Kimix CLI instead of starting a new agent |
+| `--middle` | Run the standalone middle-end OpenAI relay instead of the interactive agent; requires a middle config via `--config` (see [tutorial 8](8_middle_en.md)) |
+| `--host` / `--port` | Middle listen address; override `_middle.host` / `_middle.port` (defaults `127.0.0.1:4098`) |
+| `--token` | Require `Authorization: Bearer <token>` on middle requests |
+| `--allow-remote` | Allow binding middle to a non-loopback address (also requires `--token`) |
+| `--doctor` | Probe a running middle from its config and verify version/port/config hash |
+| `--reset-state` | Delete the middle state cache before starting |
 
 > **Auto-loading skill directories**: On startup, Kimix also reads `.kimix/skill.json` in the current directory. If it contains a `skill_dir` field (string or array of strings) and the directories exist, they are automatically appended to the default skill search paths.
 

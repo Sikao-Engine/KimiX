@@ -216,6 +216,12 @@ Kimix 通过 JSON 配置文件初始化 LLM Provider。若启动时未通过 `--
 | `--planner` | 指定 `planner` 子 Provider 的 JSON 配置文件路径（查找与继承规则同 `--sub_agent`） |
 | `--researcher` | 指定 `researcher` 子 Provider 的 JSON 配置文件路径（查找与继承规则同 `--sub_agent`） |
 | `--connect[=PID]` | 将标准输入转发给另一个正在运行的 Kimix CLI，而不是启动新的 Agent |
+| `--middle` | 启动独立的 Middle-End OpenAI 中转层而不是交互式 Agent；需要通过 `--config` 指定 middle 配置（详见 [教程 8](8_middle.md)） |
+| `--host` / `--port` | Middle 监听地址与端口；覆盖 `_middle.host` / `_middle.port`（默认 `127.0.0.1:4098`） |
+| `--token` | 要求 middle 请求携带 `Authorization: Bearer <token>` |
+| `--allow-remote` | 允许 middle 绑定到非回环地址（同时必须提供 `--token`） |
+| `--doctor` | 根据配置探测已运行的 middle，检查版本、端口与配置哈希 |
+| `--reset-state` | 启动前删除 middle 状态缓存 |
 
 **示例：**
 

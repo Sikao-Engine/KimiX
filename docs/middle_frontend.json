@@ -1,0 +1,7 @@
+{
+    "model": "auto",
+    "capabilities": ["thinking"],
+    "url": "http://127.0.0.1/v1",
+    "port": 4098,
+    "type": "openai_legacy"
+}

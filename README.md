@@ -54,6 +54,7 @@ Kimi-CLI-X is a deep optimization of the original Kimi-CLI, focusing on **prompt
 | **Script system** | Combines prompts with Python logic to orchestrate complex tasks. |
 | **Enhanced web fetch (fetch_url)** | Headless-browser-based Markdown output (not plain text), supports `output_path` and auto-truncation for超长 content; zero external service dependency. |
 | **Best-of-N sampling (`AgentSwarm` `parallel_sample`)** | Run the SAME task N times in isolated workspaces (git worktree / temp copy), pick the winner via `self_eval` or `majority` selection, then apply and verify the winning diff — never a silent accept. |
+| **Middle-end multi-provider relay** | Run `kimix --middle --config=middle.json` as a standalone OpenAI Chat Completions endpoint in front of N `openai_legacy` upstreams, with ring rotation, session pinning, cooldowns, streaming hot-switch, and persistent auto state. Independent from multi-API-key rotation. See [tutorial 8](docs/tutorials/8_middle_en.md). |
 
 ### Scriptable Workflows (Core Advantage)
 
@@ -134,13 +135,16 @@ The `todo_list` tool tracks multi-step plans — one tool, one item shape:
 | [`docs/tutorials/4_skills_en.md`](docs/tutorials/4_skills_en.md) | Custom skill authoring: design principles, directory structure, `SKILL.md` spec, resource organization, testing, packaging, and installation. |
 | [`docs/tutorials/5_server_en.md`](docs/tutorials/5_server_en.md) | HTTP server tutorial: FastAPI + SSE, OpenCode-compatible REST API, session management, event streaming, SSE CLI debugger, dummy mode, and client implementation. |
 | [`docs/tutorials/6_multi_provider_en.md`](docs/tutorials/6_multi_provider_en.md) | Multi-provider configuration: route sub-agents and planner to different LLM providers with role-tagged `sub_providers`. |
-| [`docs/tutorials/7_builtin_tool_injection_en.md`](docs/tutorials/7_builtin_tool_injection_en.md) | Built-in tool injection: extend `read`/`write`/`edit` via per-session JSON-RPC servers declared in `.kimix/config.json`, with `tools/kimix_lsp.py` as the reference implementation. |
+| [`docs/tutorials/7_builtin_tool_injection_en.md`](docs/tutorials/7_builtin_tool_injection_en.md) | Built-in tool injection: extend read/write/edit via per-session JSON-RPC servers declared in `.kimix/config.json`, with `tools/kimix_lsp.py` as the reference implementation. |
+| [`docs/tutorials/8_middle_en.md`](docs/tutorials/8_middle_en.md) | Middle-end multi-provider relay: run `kimix --middle` as an OpenAI-compatible gateway over N `openai_legacy` providers, covering config, routing, streaming hot-switch, persistence, admin endpoints, and remote security. |
 
 ### Config Reference
 
 | File | Description |
 |------|-------------|
 | [`docs/config.json`](docs/config.json) | Sample model config with `model`, `url`, `api_key`, `capabilities`, etc. |
+| [`docs/middle.json`](docs/middle.json) | Sample middle-end config: an alias-to-provider map plus `_middle` settings for `kimix --middle --config=middle.json`. |
+| [`docs/middle_frontend.json`](docs/middle_frontend.json) | Sample frontend config pointing at a local middle-end (`model: "auto"`, loopback URL + `port`, no `api_key` needed on loopback). |
 | [`docs/sub_provider_link.json`](docs/sub_provider_link.json) | Sample config that registers a sub-provider from another JSON file via `{"role": "sub_agent", "json": "subagent.json"}` (searched up the parent directories; links are not recursive). |
 | [`docs/subagent.json`](docs/subagent.json) | Linked sub-provider config referenced by `docs/sub_provider_link.json` (its root fields become one sub-provider; any sub-providers it declares itself are ignored). |
 | [`.kimix/config.json`](.kimix/config.json) | Workspace behavior config: `protected_write_paths`, `protected_read_paths`, `forbidden_commands`, etc. |

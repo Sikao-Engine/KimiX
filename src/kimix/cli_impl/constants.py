@@ -37,6 +37,12 @@ def _build_help_str() -> str:
   --sub_agent - Specify a JSON config file for the sub_agent sub-provider
   --planner - Specify a JSON config file for the planner sub-provider
   --researcher - Specify a JSON config file for the researcher sub-provider
+  --middle - Run the Kimix middle-end (multi-provider OpenAI relay; requires --config)
+  --host <host> / --port <port> - Middle bind address (override _middle.host/port)
+  --token <token> - Require Authorization: Bearer <token>
+  --allow-remote - Allow non-loopback bind (also requires --token)
+  --doctor - Probe a running middle from the config and print version/port
+  --reset-state - Delete middle state cache before start
 
 Available commands:
   {colorful_text('/file:<path>', fg=Color.YELLOW)} - Load a file and execute its content line by line

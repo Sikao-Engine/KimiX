@@ -318,6 +318,12 @@ def _run_cli() -> None:
     with startup_profile.span("set_arg"):
         subcmd, args = set_arg()
 
+    if subcmd == "middle":
+        from kimix.middle.serve import middle_cli
+
+        middle_cli(args)
+        return
+
     with startup_profile.span("check_native"):
         _check_native()
 

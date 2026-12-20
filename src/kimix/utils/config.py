@@ -959,6 +959,252 @@ def init(
 # ── Generic config construction from a provider dict ───────────────────────
 
 
+# ── Middle-end frontend tolerances (§9.1–§9.3) ──────────────────────────────
+
+_LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+_LOOPBACK_PORT_WARNED: set[tuple[str]] = set()
+
+_MIDDLE_PROBE_TIMEOUT_S = 1.5
+_MIDDLE_FALLBACK_CONTEXT_SIZE = 128000
+_MIDDLE_FALLBACK_MAX_TOKENS = 32000
+_MIDDLE_MODELS_CACHE: dict[tuple[str, str], tuple[int, int] | None] = {}
+_MIDDLE_PROBE_WARNED: set[tuple[str, str]] = set()
+_MIDDLE_PROBE_HEADER_WARNED: set[tuple[str, str]] = set()
+
+
+def clear_middle_model_probe_cache() -> None:
+    """Test hook: clear the in-process /models probe cache and warning sets."""
+    _MIDDLE_MODELS_CACHE.clear()
+    _MIDDLE_PROBE_WARNED.clear()
+    _MIDDLE_PROBE_HEADER_WARNED.clear()
+    _LOOPBACK_PORT_WARNED.clear()
+
+
+def _is_loopback_hostname(host: str | None) -> bool:
+    if not host:
+        return False
+    return host.strip().lower().strip("[]") in _LOOPBACK_HOSTNAMES
+
+
+def _is_loopback_url(url: str | None) -> bool:
+    if not url:
+        return False
+    try:
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(str(url))
+    except ValueError:
+        return False
+    return _is_loopback_hostname(parsed.hostname)
+
+
+def _compose_base_url(provider_dict: dict[str, Any]) -> str | None:
+    """Synthesize ``LLMProvider.base_url`` from ``url``/``base_url`` + ``port``.
+
+    Implements the §3.2 table: an explicit ``port`` fills a missing URL port,
+    a matching URL port is accepted unchanged, and a conflicting URL port
+    raises ``ValueError`` (caller prints a clean error and exits).
+    """
+    from urllib.parse import urlsplit, urlunsplit
+
+    raw_url = provider_dict.get("base_url") or provider_dict.get("url")
+    if not raw_url:
+        return None
+    if not isinstance(raw_url, str):
+        raw_url = str(raw_url)
+
+    port = provider_dict.get("port")
+    if port is None:
+        try:
+            parsed = urlsplit(raw_url)
+        except ValueError:
+            return raw_url
+        try:
+            parsed_port = parsed.port
+        except ValueError:
+            parsed_port = None
+        if (
+            parsed.scheme in ("http", "https")
+            and _is_loopback_url(raw_url)
+            and parsed_port is None
+        ):
+            key = (raw_url,)
+            if key not in _LOOPBACK_PORT_WARNED:
+                _LOOPBACK_PORT_WARNED.add(key)
+                from kimix.ui.printing import print_warning
+
+                print_warning(
+                    f"loopback URL '{raw_url}' has no explicit port and will use the "
+                    "default port 80/443; kimix middle listens on port 4098 by default — "
+                    'add "port": 4098 to your provider config.'
+                )
+        return raw_url
+
+    if isinstance(port, bool):
+        raise ValueError(f"invalid port {port!r}: must be an integer in 1..65535")
+    if isinstance(port, int):
+        numeric_port = port
+    elif isinstance(port, str):
+        try:
+            numeric_port = int(port.strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid port {port!r}: must be an integer in 1..65535"
+            ) from exc
+    else:
+        raise ValueError(f"invalid port {port!r}: must be an integer in 1..65535")
+    if not 1 <= numeric_port <= 65535:
+        raise ValueError(f"invalid port {port!r}: must be an integer in 1..65535")
+
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError as exc:
+        raise ValueError(f"invalid url {raw_url!r}: {exc}") from exc
+    try:
+        existing_port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid port in url {raw_url!r}") from exc
+
+    if existing_port is not None:
+        if existing_port == numeric_port:
+            return raw_url
+        raise ValueError(
+            f'port mismatch for {raw_url}: url uses {existing_port} but "port" is {numeric_port}'
+        )
+
+    hostname = parsed.hostname
+    if not parsed.scheme or not hostname:
+        raise ValueError(f"invalid url {raw_url!r} for port synthesis")
+    host_part = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+    userinfo = ""
+    if "@" in parsed.netloc:
+        userinfo = parsed.netloc.rsplit("@", 1)[0] + "@"
+    new_netloc = f"{userinfo}{host_part}:{numeric_port}"
+    return urlunsplit((parsed.scheme, new_netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def _raw_key_candidate(provider_dict: dict[str, Any]) -> str | None:
+    api_key = provider_dict.get("api_key")
+    if isinstance(api_key, str) and api_key.strip():
+        return api_key
+    if isinstance(api_key, (list, tuple)):
+        for item in api_key:
+            if isinstance(item, str) and item.strip():
+                return item
+    candidate = os.environ.get("KIMI_API_KEY") or os.environ.get("KIMIX_API_KEY")
+    return candidate if candidate else None
+
+
+def _warn_probe_fallback_once(base_url: str, model_name: str) -> None:
+    key = (base_url.rstrip("/"), model_name)
+    if key in _MIDDLE_PROBE_WARNED:
+        return
+    _MIDDLE_PROBE_WARNED.add(key)
+    from kimix.ui.printing import print_warning
+    from urllib.parse import urlsplit
+
+    try:
+        parsed = urlsplit(base_url)
+        host_port = parsed.netloc or base_url
+    except ValueError:
+        host_port = base_url
+    print_warning(
+        f"Could not determine max_context_size for model '{model_name}' from "
+        f"{base_url.rstrip('/')}/models; using conservative defaults "
+        f"{_MIDDLE_FALLBACK_CONTEXT_SIZE} / {_MIDDLE_FALLBACK_MAX_TOKENS}. "
+        f'Is "kimix --middle" running on {host_port}? '
+        "(plain http://127.0.0.1 without a port hits port 80)"
+    )
+
+
+def _probe_middle_models(
+    base_url: str, model_name: str, api_key: str | None
+) -> tuple[int, int] | None:
+    """Probe ``GET {base_url}/models`` for the requested model's window.
+
+    Results (including failures) are cached per ``(base_url, model)`` so a
+    down middle costs at most one 1.5 s stall per process.
+    """
+    if not base_url or not model_name:
+        return None
+    key = (base_url.rstrip("/"), model_name)
+    if key in _MIDDLE_MODELS_CACHE:
+        return _MIDDLE_MODELS_CACHE[key]
+
+    cache_value: tuple[int, int] | None = None
+    try:
+        import httpx
+        from urllib.parse import urlsplit
+
+        url = base_url.rstrip("/") + "/models"
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        with httpx.Client(timeout=_MIDDLE_PROBE_TIMEOUT_S, follow_redirects=False) as client:
+            response = client.get(url, headers=headers)
+            if 200 <= response.status_code < 300:
+                header_present = response.headers.get("x-kimix-middle") is not None
+                if not header_present:
+                    if key not in _MIDDLE_PROBE_HEADER_WARNED:
+                        _MIDDLE_PROBE_HEADER_WARNED.add(key)
+                        from kimix.ui.printing import print_warning
+
+                        print_warning(
+                            f"endpoint {base_url} did not identify as kimix middle "
+                            "(missing X-Kimix-Middle header)."
+                        )
+                else:
+                    try:
+                        parsed_base = urlsplit(base_url)
+                        root = f"{parsed_base.scheme}://{parsed_base.netloc}"
+                        version_response = client.get(root + "/middle/version", headers=headers)
+                        if 200 <= version_response.status_code < 300:
+                            version_data = orjson.loads(version_response.content)
+                            peer_port = (
+                                version_data.get("port")
+                                if isinstance(version_data, dict)
+                                else None
+                            )
+                            try:
+                                configured_port = parsed_base.port
+                            except ValueError:
+                                configured_port = None
+                            if (
+                                isinstance(peer_port, int)
+                                and not isinstance(peer_port, bool)
+                                and configured_port is not None
+                                and peer_port != configured_port
+                            ):
+                                from kimix.ui.printing import print_debug
+
+                                print_debug(
+                                    f"kimix middle /middle/version reports port {peer_port} "
+                                    f"but base_url uses port {configured_port}"
+                                )
+                    except Exception:
+                        pass
+                data = orjson.loads(response.content)
+                entries = data.get("data") if isinstance(data, dict) else None
+                if isinstance(entries, list):
+                    for entry in entries:
+                        if not isinstance(entry, dict) or entry.get("id") != model_name:
+                            continue
+                        ctx = entry.get("context_length")
+                        out = entry.get("max_output_tokens")
+                        if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
+                            if not (
+                                isinstance(out, int)
+                                and not isinstance(out, bool)
+                                and out > 0
+                            ):
+                                out = ctx // 4
+                            cache_value = (ctx, out)
+                        break
+    except Exception:
+        cache_value = None
+
+    _MIDDLE_MODELS_CACHE[key] = cache_value
+    return cache_value
+
+
 def _resolve_api_key(provider_dict: dict[str, Any]) -> str:
     """Resolve the API key from the provider dict or environment variables.
 
@@ -977,6 +1223,12 @@ def _resolve_api_key(provider_dict: dict[str, Any]) -> str:
     if not api_key:
         api_key = os.environ.get("KIMIX_API_KEY")
     if not api_key:
+        base_url = provider_dict.get("base_url") or provider_dict.get("url")
+        if _is_loopback_url(base_url):
+            from kimix.ui.printing import print_debug
+
+            print_debug("api_key missing for local endpoint; using placeholder 'local'")
+            return "local"
         from kimix.ui.printing import print_warning
 
         print_warning(
@@ -992,10 +1244,42 @@ def _build_llm_model(provider_dict: dict[str, Any]) -> "LLMModel":
     Any key that is a declared field of ``LLMModel`` is extracted from
     ``provider_dict`` and passed to the constructor.
     """
-    from kimi_cli.config import LLMModel
+    from kimi_cli.config import LLMModel, _resolve_model_defaults
 
     model_data = {key: provider_dict[key] for key in LLMModel.model_fields if key in provider_dict}
-    model_data["max_context_size"] = int(model_data["max_context_size"])
+    model_name = model_data.get("model") or ""
+    if model_data.get("max_context_size") is None:
+        resolved = _resolve_model_defaults(model_name) if model_name else None
+        if resolved is not None:
+            # Known model name: let LLMModel._derive_defaults fill the values.
+            pass
+        else:
+            try:
+                base_url = _compose_base_url(provider_dict)
+            except ValueError as exc:
+                from kimix.ui.printing import print_error
+
+                print_error(str(exc))
+                sys.exit(1)
+            if _is_loopback_url(base_url) and base_url:
+                info = _probe_middle_models(
+                    base_url, model_name, _raw_key_candidate(provider_dict)
+                )
+                if info is not None:
+                    model_data["max_context_size"] = info[0]
+                    if model_data.get("max_tokens") is None:
+                        model_data["max_tokens"] = info[1]
+                else:
+                    model_data["max_context_size"] = _MIDDLE_FALLBACK_CONTEXT_SIZE
+                    if model_data.get("max_tokens") is None:
+                        model_data["max_tokens"] = _MIDDLE_FALLBACK_MAX_TOKENS
+                    _warn_probe_fallback_once(base_url, model_name)
+            # Non-loopback unknown model: leave max_context_size unset so the
+            # LLMModel validator reports the error and exits (existing behavior).
+    if "max_context_size" in model_data and model_data["max_context_size"] is not None:
+        model_data["max_context_size"] = int(model_data["max_context_size"])
+    if model_data.get("max_tokens") is not None:
+        model_data["max_tokens"] = int(model_data["max_tokens"])
     return LLMModel(**model_data)
 
 
@@ -1008,10 +1292,18 @@ def _build_llm_provider(provider_dict: dict[str, Any]) -> "LLMProvider":
     """
     from kimi_cli.config import LLMProvider
 
+    try:
+        composed_base_url = _compose_base_url(provider_dict)
+    except ValueError as exc:
+        from kimix.ui.printing import print_error
+
+        print_error(str(exc))
+        sys.exit(1)
+
     provider_data: dict[str, Any] = {}
     for key in LLMProvider.model_fields:
         if key == "base_url":
-            provider_data[key] = provider_dict.get("base_url") or provider_dict.get("url")
+            provider_data[key] = composed_base_url
         elif key == "api_key":
             provider_data[key] = SecretStr(_resolve_api_key(provider_dict))
         elif key == "oauth":
@@ -1049,6 +1341,7 @@ def _get_config_recognized_keys() -> set[str]:
             "_cached_index",
             "_source_path",
             "_source_root",
+            "port",
         }
     )
 
@@ -1077,7 +1370,6 @@ def _create_config(provider_dict: dict[str, Any] | None = None) -> tuple[Config,
 
         # Validate required provider/model keys.
         assert provider_dict.get("type") is not None, "`provider_type` must be provided in config"
-        assert provider_dict.get("max_context_size") is not None, "`max_context_size` must be provided in config"
         assert isinstance(provider_dict.get("model"), str), "model(str) must be provided in config"
         assert provider_dict.get("url") is not None or provider_dict.get("base_url") is not None, "url must be provided in config"
 

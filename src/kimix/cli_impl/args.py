@@ -263,6 +263,48 @@ def set_arg() -> tuple[str | None, argparse.Namespace]:
         default=None,
         help="Specify custom skill directory(s)",
     )
+    parser.add_argument(
+        "--middle",
+        action="store_true",
+        default=False,
+        help="Run Kimix middle-end (multi-provider OpenAI relay)",
+    )
+    parser.add_argument(
+        "--host",
+        type=str,
+        default=argparse.SUPPRESS,
+        help="Middle bind host (overrides _middle.host)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=argparse.SUPPRESS,
+        help="Middle bind port (overrides _middle.port)",
+    )
+    parser.add_argument(
+        "--token",
+        type=str,
+        default=None,
+        help="Require Authorization: Bearer TOKEN on middle requests",
+    )
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        default=False,
+        help="Allow binding middle to a non-loopback address",
+    )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        default=False,
+        help="Probe an already-running middle from the config and exit",
+    )
+    parser.add_argument(
+        "--reset-state",
+        action="store_true",
+        default=False,
+        help="Delete the middle state cache before starting",
+    )
 
     # Parse args using parse_known_args first so we can detect a subcommand,
     # then re-parse with the appropriate subparser so subcommand-specific
@@ -303,6 +345,10 @@ def set_arg() -> tuple[str | None, argparse.Namespace]:
     # already set (handles the case where they appear after the subcommand)
     if getattr(args, "config", None) is None:
         _extract_config_from_remaining(args, remaining)
+
+    if getattr(args, "middle", False):
+        # Middle has its own alias-map config; never pass it to kimix_init/_create_config.
+        return "middle", args
 
     with startup_profile.span("load_project_mcp_config"):
         args.mcp_config = _load_project_mcp_config()

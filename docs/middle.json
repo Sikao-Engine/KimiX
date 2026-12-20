@@ -1,0 +1,50 @@
+{
+    "first_model": {
+        "type": "openai_legacy",
+        "model": "deepseek-v4.1-flash",
+        "url": "https://api.example.com/v1",
+        "api_key": "sk-xxx-first",
+        "max_context_size": 1000000,
+        "max_tokens": 384000,
+        "capabilities": ["thinking", "image_in"],
+        "thinking_effort": "high",
+        "reasoning_key": "reasoning_content",
+        "reasoning_echo": "auto",
+        "token_field": "auto",
+        "fallback": false,
+        "weight": 1
+    },
+    "second_model": {
+        "type": "openai_legacy",
+        "model": "kimi-k2.6",
+        "url": "https://api.example.net/v1",
+        "api_key": "sk-xxx-second",
+        "max_context_size": 262144,
+        "max_tokens": 65536,
+        "capabilities": ["thinking"],
+        "thinking_style": "toggle",
+        "reasoning_key": "reasoning_content",
+        "reasoning_echo": "auto",
+        "token_field": "max_completion_tokens",
+        "fallback": true,
+        "weight": 1
+    },
+    "_middle": {
+        "host": "127.0.0.1",
+        "port": 4098,
+        "ring": "round_robin",
+        "session_pinning": true,
+        "pin_ttl_s": 3600,
+        "cooldown_base_s": 30,
+        "cooldown_max_s": 600,
+        "first_byte_timeout_s": 180,
+        "idle_timeout_s": 0,
+        "persist_state": true,
+        "state_path": ".kimix_cache/middle_state.json",
+        "state_flush_ms": 1000,
+        "pin_max_entries": 4096,
+        "default_context_size": 128000,
+        "auto_rotate_on": ["auth", "quota", "rate_limit", "server", "network", "timeout"],
+        "error_detail": true
+    }
+}
