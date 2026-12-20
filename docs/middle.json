@@ -6,7 +6,7 @@
         "api_key": "sk-xxx-first",
         "max_context_size": 1000000,
         "max_tokens": 384000,
-        "capabilities": ["thinking", "image_in"],
+        "capabilities": ["thinking", "image_in", "video_in", "audio_in"],
         "thinking_effort": "high",
         "reasoning_key": "reasoning_content",
         "reasoning_echo": "auto",

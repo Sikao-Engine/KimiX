@@ -120,7 +120,7 @@ Every top-level key other than `_middle` is a provider alias. Rules:
 | `api_key` | — | Single string Bearer key (or loopback placeholder `local`). |
 | `max_context_size` | inferred / `128000` | Context window reported by `/v1/models` and used for defaults. |
 | `max_tokens` | inferred / `ctx // 4` | Output limit reported by `/v1/models`. |
-| `capabilities` | `[]` | Supported inputs. `thinking` enables thinking translation; `image_in` allows `image_url` content parts (otherwise 400 `capability_mismatch`). |
+| `capabilities` | `[]` | Supported inputs: `thinking`, `image_in` (`image_url` / `input_image`), `video_in` (`video_url` / `input_video` / `video`), `audio_in` (`input_audio` / `audio_url` / `audio`). Missing input capabilities fail locally with `400 capability_mismatch`. |
 | `thinking_effort` | `null` | Provider default reasoning level when the client gives no hint (`low`, `medium`, `high`, `xhigh`, `max`, `no_think`, ...). |
 | `reasoning_key` | `reasoning_content` | Field used for reasoning text in responses and echoed history; empty string disables it. |
 | `reasoning_echo` | `auto` | `auto`, `always`, or `never`. Controls whether assistant history carries reasoning text. `auto` guesses from provider/model and learns from upstream 400 hints. |
@@ -184,6 +184,7 @@ Notes:
 ## Selection, Rotation, and Failure Behavior
 
 - **`auto` mode** picks the next non-cooling provider from the ring. If all remaining candidates are cooling, it picks the one whose cooldown expires earliest.
+- Multimodal routing: requests containing image, video, or audio content parts require the matching provider capability (`image_in`, `video_in`, `audio_in`). In `auto` mode (or explicit `fallback: true`), providers missing a required capability are skipped locally without an upstream call or cooldown, and the next capable provider is used (including during a mid-stream hot switch). If no enabled provider supports the modality, the middle returns 400 `capability_mismatch` with zero upstream calls; explicit aliases with `fallback: false` fail immediately without trying other providers. Content parts (URLs, `data:` base64 URIs, `detail`, `format`, etc.) are forwarded verbatim. Top-level output-audio fields (`audio`, `modalities`) are dropped in v1.
 - **Session pinning** keeps a session on the provider that last served it. The key is derived in order from: `body.user` → headers `x-kimix-session`, `x-session-id`, `x-opencode-session` → xxhash fingerprint of system prompt + first user message. Pins expire after `pin_ttl_s`; raw session ids and prompts are not stored in state.
 - **Explicit alias mode** pins to that provider first (even if cooling on the first attempt). If `fallback: false`, failures are returned without trying other providers; with `fallback: true`, the ring continues from the failed provider.
 - **Cooldowns**: auth/quota use `cooldown_max_s`; rate-limit uses `Retry-After` when valid, otherwise `cooldown_base_s`; server/network/timeout use exponential backoff `base × 2^n` capped at `cooldown_max_s`. A success clears that provider's cooldown and consecutive-failure count.
@@ -213,7 +214,7 @@ Errors are OpenAI-shaped. With `error_detail: true` (default), `error.middle` in
 | Method | Path | Purpose |
 |--------|------|---------|
 | `POST` | `/v1/chat/completions`, `/chat/completions` | Chat completions (streaming and non-streaming). |
-| `GET` | `/v1/models`, `/models` | OpenAI model list: `auto` plus each alias with `context_length` / `max_output_tokens`. `auto` uses the minimum context/output across providers. |
+| `GET` | `/v1/models`, `/models` | OpenAI model list: `auto` plus each alias with `context_length` / `max_output_tokens` and `capabilities`. `auto` uses the minimum context/output across providers and the union of enabled providers' capabilities. |
 | `POST` | `/v1/completions` | `501 not_implemented` (use chat completions). |
 | `POST` | `/v1/responses`, `/v1/messages`, `/v1/embeddings` | `404 not_supported`. Other `/v1/*` paths also return `404`. |
 | `GET` | `/health`, `/middle/health` | Liveness, version, config hash, per-provider cooldown summary. |

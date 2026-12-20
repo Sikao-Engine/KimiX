@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hmac
 import logging
 import time
@@ -23,19 +22,22 @@ from starlette.datastructures import MutableHeaders
 from . import __version__
 from .config import MiddleConfig, MiddleSettings, ProviderConfig
 from .errors import (
+    ROTATE_KINDS,
     AttemptRecord,
     ClassifiedError,
     FailKind,
-    ROTATE_KINDS,
     TerminalError,
-    UpstreamIdleTimeout,
-    classify_exception,
     map_terminal_error,
-    mask_key,
     openai_error_payload,
     redact,
 )
-from .ring import PinEntry, ProviderRing, RingPick, Selection, UnknownModelError, extract_session_key
+from .ring import (
+    ProviderRing,
+    RingPick,
+    Selection,
+    UnknownModelError,
+    extract_session_key,
+)
 from .state import StateStore
 from .streaming import build_streaming_response
 from .translate import (
@@ -347,28 +349,31 @@ class MiddleRuntime:
             retry_after_s=classified.retry_after_s,
         )
         self.schedule_persist()
-        pick = self.ring.next_candidate(ctx.selection, ctx.tried)
-        if pick is None:
-            return None
         record.rotated = True
-        provider = pick.provider
-        ctx.tried.add(provider.alias)
-        ctx.attempt_started[provider.alias] = time.monotonic()
-        try:
-            upstream_body = self.build_upstream_body(provider, ctx.body, stream=True)
-        except CapabilityMismatchError as exc:
-            cap_error = ClassifiedError(
-                kind=FailKind.DETERMINISTIC,
-                status=400,
-                code="capability_mismatch",
-                type="invalid_request_error",
-                message=str(exc),
-                excerpt=str(exc),
-            )
-            self.record_stream_attempt(
-                ctx, provider, cap_error, rotated=False, emitted=emitted
-            )
-            return None
+        while True:
+            pick = self.ring.next_candidate(ctx.selection, ctx.tried)
+            if pick is None:
+                return None
+            provider = pick.provider
+            ctx.tried.add(provider.alias)
+            ctx.attempt_started[provider.alias] = time.monotonic()
+            try:
+                upstream_body = self.build_upstream_body(provider, ctx.body, stream=True)
+                break
+            except CapabilityMismatchError as exc:
+                # Local capability mismatch: no upstream call was made, so do
+                # not cool the provider down; try the next capable candidate.
+                cap_error = ClassifiedError(
+                    kind=FailKind.DETERMINISTIC,
+                    status=400,
+                    code="capability_mismatch",
+                    type="invalid_request_error",
+                    message=str(exc),
+                    excerpt=str(exc),
+                )
+                self.record_stream_attempt(
+                    ctx, provider, cap_error, rotated=True, emitted=emitted
+                )
         opened = await self.upstream.open_chat(
             provider,
             upstream_body,
@@ -536,7 +541,6 @@ def create_app(
             runtime.token = token or None
         runtime.allow_remote = allow_remote
 
-    settings = runtime.settings
     host_is_loopback = host.strip().lower().strip("[]") in _LOCALHOST_HOSTNAMES
     enforce_localhost = host_is_loopback and not runtime.allow_remote
 
@@ -812,7 +816,23 @@ async def _handle_chat(runtime: MiddleRuntime, request: Request) -> Any:
                     message=str(exc),
                     excerpt=str(exc),
                 )
-                outcome = ("failure", classified, 400, None)
+                # A provider that lacks a required input modality (image/video/
+                # audio) never receives an upstream call and is not cooled down.
+                # In auto mode (or explicit fallback=true), route to the next
+                # capable provider instead of failing the whole request.
+                can_fallback = not ctx.explicit_fallback_false
+                runtime.record_attempt(
+                    ctx,
+                    provider,
+                    classified,
+                    rotated=can_fallback,
+                    emitted=False,
+                    ms=0,
+                )
+                if not can_fallback:
+                    terminal = runtime.terminal_error(ctx)
+                    return runtime.error_response(terminal, ctx)
+                outcome = None
                 break
 
             opened = await runtime.upstream.open_chat(
@@ -894,7 +914,10 @@ async def _handle_chat(runtime: MiddleRuntime, request: Request) -> Any:
             outcome = ("json", opened, payload)
             break
 
-        assert outcome is not None
+        if outcome is None:
+            # Skipped locally due to capability mismatch; try next candidate.
+            continue
+
         tag = outcome[0]
 
         if tag in ("stream", "json"):

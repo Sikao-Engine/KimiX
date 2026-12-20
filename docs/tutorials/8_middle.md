@@ -120,7 +120,7 @@ kimix --middle --config=middle.json \
 | `api_key` | — | 单个字符串 Bearer key（回环地址可用占位符 `local`）。 |
 | `max_context_size` | 推导 / `128000` | `/v1/models` 展示的上下文长度，并用于默认值。 |
 | `max_tokens` | 推导 / `ctx // 4` | `/v1/models` 展示的输出上限。 |
-| `capabilities` | `[]` | 能力列表。`thinking` 启用思考翻译；`image_in` 允许 `image_url` 内容块，否则返回 400 `capability_mismatch`。 |
+| `capabilities` | `[]` | 输入能力列表：`thinking`、`image_in`（`image_url` / `input_image`）、`video_in`（`video_url` / `input_video` / `video`）、`audio_in`（`input_audio` / `audio_url` / `audio`）。缺少对应输入能力时本地返回 `400 capability_mismatch`。 |
 | `thinking_effort` | `null` | 客户端未给思考提示时的默认等级（`low`、`medium`、`high`、`xhigh`、`max`、`no_think` 等）。 |
 | `reasoning_key` | `reasoning_content` | 响应中思考文本的字段名，也用于回显历史；空字符串表示禁用。 |
 | `reasoning_echo` | `auto` | `auto` / `always` / `never`，控制 assistant 历史是否携带思考文本。`auto` 会按模型/URL 猜测，并从上游 400 提示中学习。 |
@@ -184,6 +184,7 @@ kimix --middle --config=middle.json \
 ## 选择、轮换与失败处理
 
 - **`auto` 模式**：从环中选择下一个未冷却的 provider；如果剩余候选都在冷却，则选择冷却最早结束的那个。
+- 多模态路由：包含图片、视频或音频内容块的请求需要 provider 具备对应能力（`image_in`、`video_in`、`audio_in`）。在 `auto` 模式（或显式 `fallback: true`）下，缺少所需能力的 provider 会在本地直接跳过（不发起上游请求、不计冷却），继续使用下一个具备能力的 provider（流式热切换时同样适用）。如果所有启用的 provider 都不支持该模态，则返回 400 `capability_mismatch` 且不会调用上游；显式指定别名且 `fallback: false` 时直接返回错误，不尝试其它 provider。内容块（URL、`data:` base64 URI、`detail`、`format` 等）原样透传；顶层输出音频字段（`audio`、`modalities`）在 v1 中仍会丢弃。
 - **会话 pin**：让同一会话尽量留在上次成功服务的 provider 上。会话 key 按顺序取：`body.user` → 请求头 `x-kimix-session`、`x-session-id`、`x-opencode-session` → system 提示词与首条 user 消息的 xxhash 指纹。pin 在 `pin_ttl_s` 后过期，状态中不保存原始 session id 或提示词。
 - **显式别名模式**：先固定尝试该 provider（首次尝试即使正在冷却也照常尝试）。`fallback: false` 时失败直接返回，不尝试其它 provider；`fallback: true` 时沿环继续。
 - **冷却**：auth/quota 使用 `cooldown_max_s`；rate-limit 优先使用上游 `Retry-After`，否则用 `cooldown_base_s`；server/network/timeout 使用 `base × 2^n` 指数退避并受 `cooldown_max_s` 限制。成功后清除该 provider 的冷却与连续失败计数。
@@ -213,7 +214,7 @@ kimix --middle --config=middle.json \
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | `POST` | `/v1/chat/completions`、`/chat/completions` | Chat Completions（流式与非流式）。 |
-| `GET` | `/v1/models`、`/models` | OpenAI 模型列表：`auto` 加上所有别名，附带 `context_length` / `max_output_tokens`；`auto` 取所有 provider 的最小值。 |
+| `GET` | `/v1/models`、`/models` | OpenAI 模型列表：`auto` 加上所有别名，附带 `context_length` / `max_output_tokens` 与 `capabilities`；`auto` 取所有 provider 的上下文/输出最小值与启用 provider 的能力并集。 |
 | `POST` | `/v1/completions` | `501 not_implemented`（请使用 chat completions）。 |
 | `POST` | `/v1/responses`、`/v1/messages`、`/v1/embeddings` | `404 not_supported`；其它未实现的 `/v1/*` 路径同样返回 404。 |
 | `GET` | `/health`、`/middle/health` | 存活、版本、配置哈希、各 provider 冷却摘要。 |

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import time
-
 import orjson
 import pytest
 import xxhash
@@ -13,9 +11,10 @@ from kimix.middle.translate import (
     ThinkingSplitState,
     UpstreamProtocolError,
     is_emitted_chunk,
+    messages_have_image_url,
     normalize_finish_reason,
-    normalize_messages,
     normalize_usage,
+    required_media_capabilities,
     resolve_desired_thinking,
     translate_non_stream_response,
     translate_request,
@@ -262,6 +261,154 @@ def test_capability_image_url() -> None:
         _translate(body, provider=make_provider(capabilities=["thinking"]))
     out, _ = _translate(body, provider=make_provider(capabilities=["image_in"]))
     assert out["messages"][0]["content"][1]["type"] == "image_url"
+
+
+@pytest.mark.parametrize(
+    ("part", "capability"),
+    [
+        (
+            {"type": "image_url", "image_url": {"url": "https://x/img.png", "detail": "high"}},
+            "image_in",
+        ),
+        (
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            "image_in",
+        ),
+        ({"type": "input_image", "image_url": "https://x/img.png"}, "image_in"),
+        (
+            {"type": "video_url", "video_url": {"url": "https://x/clip.mp4", "id": "v1"}},
+            "video_in",
+        ),
+        (
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAIGZ0eXA="}},
+            "video_in",
+        ),
+        ({"type": "input_video", "input_video": {"url": "https://x/clip.mp4"}}, "video_in"),
+        ({"type": "video", "video": "https://x/clip.mp4"}, "video_in"),
+        (
+            {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+            "audio_in",
+        ),
+        (
+            {"type": "audio_url", "audio_url": {"url": "data:audio/mpeg;base64,SUQz", "id": "a1"}},
+            "audio_in",
+        ),
+        ({"type": "audio_url", "audio_url": {"url": "https://x/voice.mp3"}}, "audio_in"),
+        ({"type": "audio", "audio": {"url": "https://x/voice.mp3"}}, "audio_in"),
+    ],
+)
+def test_media_parts_capability_gate_and_verbatim_passthrough(
+    part: dict, capability: str
+) -> None:
+    body = _body(
+        [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "inspect this"}, part],
+            }
+        ]
+    )
+    with pytest.raises(CapabilityMismatchError, match=capability):
+        _translate(body, provider=make_provider(capabilities=["thinking"]))
+
+    # Having a *different* media capability does not satisfy the requirement.
+    other_cap = "audio_in" if capability != "audio_in" else "image_in"
+    with pytest.raises(CapabilityMismatchError, match=capability):
+        _translate(body, provider=make_provider(capabilities=[other_cap]))
+
+    out, warnings = _translate(
+        body, provider=make_provider(capabilities=["thinking", capability])
+    )
+    assert warnings == []
+    assert out["messages"][0]["content"] == [
+        {"type": "text", "text": "inspect this"},
+        part,
+    ]
+
+
+def test_media_parts_detected_across_roles_and_legacy_message_image_url() -> None:
+    messages = [
+        {
+            "role": "assistant",
+            "content": [{"type": "video_url", "video_url": {"url": "https://x/v.mp4"}}],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [{"type": "input_audio", "input_audio": {"data": "AAA=", "format": "mp3"}}],
+        },
+    ]
+    assert required_media_capabilities(messages) == {"video_in", "audio_in"}
+    with pytest.raises(CapabilityMismatchError, match="video_in"):
+        _translate(_body(messages), provider=make_provider(capabilities=["audio_in"]))
+
+    legacy = [{"role": "user", "content": "hi", "image_url": {"url": "https://x/i.png"}}]
+    assert messages_have_image_url(legacy)
+    with pytest.raises(CapabilityMismatchError, match="image_in"):
+        _translate(_body(legacy), provider=make_provider(capabilities=[]))
+
+
+def test_media_preserved_when_tool_message_missing_tool_call_id() -> None:
+    image_part = {"type": "image_url", "image_url": {"url": "https://x/i.png"}}
+    video_part = {"type": "video_url", "video_url": {"url": "https://x/v.mp4"}}
+    body = _body(
+        [
+            {
+                "role": "tool",
+                "content": [
+                    {"type": "text", "text": "captured"},
+                    image_part,
+                    video_part,
+                ],
+            }
+        ]
+    )
+    out, warnings = _translate(
+        body, provider=make_provider(capabilities=["image_in", "video_in"])
+    )
+    assert any("missing tool_call_id" in w for w in warnings)
+    msg = out["messages"][0]
+    assert msg["role"] == "user"
+    assert msg["content"][0]["type"] == "text"
+    assert "captured" in msg["content"][0]["text"]
+    assert msg["content"][1:] == [image_part, video_part]
+
+
+def test_system_only_start_preserves_media_parts() -> None:
+    image_part = {"type": "image_url", "image_url": {"url": "https://x/sys.png"}}
+    body = _body(
+        [
+            {"role": "system", "content": "first"},
+            {"role": "user", "content": "u"},
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": "second"}, image_part],
+            },
+        ]
+    )
+    out, _ = _translate(
+        body, provider=make_provider(capabilities=["image_in"], system_only_start=True)
+    )
+    assert [m["role"] for m in out["messages"]] == ["system", "user"]
+    content = out["messages"][0]["content"]
+    assert isinstance(content, list)
+    assert content[0] == {"type": "text", "text": "first"}
+    assert content[-1] == image_part
+
+
+def test_input_audio_forwarded_while_output_audio_fields_dropped() -> None:
+    audio_part = {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+    body = _body(
+        [{"role": "user", "content": [audio_part]}],
+        audio={"voice": "alloy", "format": "mp3"},
+        modalities=["text", "audio"],
+    )
+    out, warnings = _translate(body, provider=make_provider(capabilities=["audio_in"]))
+    assert out["messages"][0]["content"] == [audio_part]
+    assert "audio" not in out
+    assert "modalities" not in out
+    assert any("dropped unsupported field 'audio'" in w for w in warnings)
+    assert any("dropped unsupported field 'modalities'" in w for w in warnings)
 
 
 def test_stream_field_and_stream_options() -> None:

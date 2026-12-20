@@ -176,7 +176,9 @@ class MiddleConfig:
     def models_payload(self) -> dict[str, Any]:
         entries: list[dict[str, Any]] = []
 
-        def model_entry(model_id: str, ctx: int, out: int) -> dict[str, Any]:
+        def model_entry(
+            model_id: str, ctx: int, out: int, capabilities: list[str]
+        ) -> dict[str, Any]:
             return {
                 "id": model_id,
                 "object": "model",
@@ -184,19 +186,24 @@ class MiddleConfig:
                 "owned_by": "kimix-middle",
                 "context_length": ctx,
                 "max_output_tokens": out,
+                "capabilities": capabilities,
             }
 
         providers = list(self.providers.values())
         auto_context = min(p.max_context_size for p in providers)
         outputs = [p.max_tokens for p in providers if p.max_tokens is not None]
         auto_output = min(outputs) if outputs else auto_context // 4
-        entries.append(model_entry("auto", auto_context, auto_output))
+        auto_capabilities = sorted(
+            {cap for p in providers if not p.disabled for cap in p.capabilities}
+        )
+        entries.append(model_entry("auto", auto_context, auto_output, auto_capabilities))
         for alias, p in self.providers.items():
             entries.append(
                 model_entry(
                     alias,
                     p.max_context_size,
                     p.max_tokens if p.max_tokens is not None else p.max_context_size // 4,
+                    sorted(set(p.capabilities)),
                 )
             )
         return {

@@ -1,6 +1,6 @@
 {
     "model": "auto",
-    "capabilities": ["thinking"],
+    "capabilities": ["thinking", "image_in", "video_in"],
     "url": "http://127.0.0.1/v1",
     "port": 4098,
     "type": "openai_legacy"

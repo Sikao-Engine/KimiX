@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import time
-import xxhash
-import regex as re
 from dataclasses import dataclass, field
 from typing import Any
+
+import regex as re
+import xxhash
 
 VALID_FINISH_REASONS = frozenset(
     {"stop", "length", "tool_calls", "content_filter", "function_call"}
@@ -17,6 +18,29 @@ _REASONING_SCAN_KEYS = ("reasoning_content", "reasoning", "thinking", "reasoning
 
 _VALID_TOOL_CALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _TOOL_CALL_ID_MAX_LENGTH = 64
+
+# Multimodal input content-part types -> required provider capability.
+# Covers OpenAI Chat Completions (``image_url``, ``input_audio``), Kimi/kosong
+# (``image_url``, ``video_url``, ``audio_url``), and common OpenAI-compatible
+# multimodal servers (``input_image``, ``input_video``, ``video``, ``audio``).
+MEDIA_PART_CAPABILITIES: dict[str, str] = {
+    "image_url": "image_in",
+    "input_image": "image_in",
+    "video_url": "video_in",
+    "input_video": "video_in",
+    "video": "video_in",
+    "input_audio": "audio_in",
+    "audio_url": "audio_in",
+    "audio": "audio_in",
+}
+_MEDIA_PAYLOAD_KEYS: dict[str, str] = {
+    "image_url": "image_in",
+    "video_url": "video_in",
+    "input_video": "video_in",
+    "input_audio": "audio_in",
+    "audio_url": "audio_in",
+}
+_MEDIA_CAPABILITY_ORDER = ("image_in", "video_in", "audio_in")
 
 _DROP_WITH_WARNING_FIELDS = (
     "store",
@@ -434,10 +458,14 @@ def normalize_messages(
             tc_id = msg.get("tool_call_id")
             if not isinstance(tc_id, str) or not tc_id:
                 flat = _content_to_string(msg.get("content"))
+                media_parts = _extract_media_parts(msg.get("content"))
+                error_text = f"Error: Tool message is missing `tool_call_id`. Content: {flat}"
                 msg = {
                     "role": "user",
                     "content": (
-                        f"Error: Tool message is missing `tool_call_id`. Content: {flat}"
+                        [{"type": "text", "text": error_text}, *media_parts]
+                        if media_parts
+                        else error_text
                     ),
                 }
                 warnings.append(
@@ -471,8 +499,11 @@ def normalize_messages(
     if getattr(provider, "system_only_start", False):
         sys_indices = [i for i, m in enumerate(prepared) if m.get("role") == "system"]
         if len(sys_indices) > 1:
-            texts = [_content_to_string(prepared[i].get("content")) for i in sys_indices]
-            merged = "\n\n".join(texts)
+            sys_contents = [prepared[i].get("content") for i in sys_indices]
+            if any(_extract_media_parts(content) for content in sys_contents):
+                merged: Any = _merge_contents_preserving_media(sys_contents)
+            else:
+                merged = "\n\n".join(_content_to_string(content) for content in sys_contents)
             first = sys_indices[0]
             new_list: list[dict[str, Any]] = []
             for i, msg in enumerate(prepared):
@@ -489,16 +520,63 @@ def normalize_messages(
     return prepared, warnings
 
 
-def messages_have_image_url(messages: list[dict[str, Any]]) -> bool:
+def _part_media_capability(part: Any) -> str | None:
+    if not isinstance(part, dict):
+        return None
+    part_type = part.get("type")
+    if isinstance(part_type, str):
+        capability = MEDIA_PART_CAPABILITIES.get(part_type)
+        if capability is not None:
+            return capability
+    if part_type not in (None, "text", "input_text", "output_text"):
+        return None
+    for key, capability in _MEDIA_PAYLOAD_KEYS.items():
+        if part.get(key) is not None:
+            return capability
+    return None
+
+
+def _extract_media_parts(content: Any) -> list[dict[str, Any]]:
+    if not isinstance(content, list):
+        return []
+    return [part for part in content if _part_media_capability(part) is not None]
+
+
+def _merge_contents_preserving_media(contents: list[Any]) -> list[Any]:
+    merged: list[Any] = []
+    for index, content in enumerate(contents):
+        if index > 0:
+            merged.append({"type": "text", "text": "\n\n"})
+        if isinstance(content, str):
+            if content:
+                merged.append({"type": "text", "text": content})
+        elif isinstance(content, list):
+            merged.extend(content)
+        elif content is not None:
+            merged.append({"type": "text", "text": str(content)})
+    return merged
+
+
+def required_media_capabilities(messages: list[dict[str, Any]]) -> set[str]:
+    """Return the set of media capabilities (``image_in``/``video_in``/``audio_in``)
+    required by the messages' content parts."""
+    required: set[str] = set()
     for msg in messages:
+        if not isinstance(msg, dict):
+            continue
         content = msg.get("content")
         if isinstance(content, list):
             for part in content:
-                if isinstance(part, dict) and part.get("type") == "image_url":
-                    return True
-        if "image_url" in msg and msg.get("image_url") is not None:
-            return True
-    return False
+                capability = _part_media_capability(part)
+                if capability is not None:
+                    required.add(capability)
+        if msg.get("image_url") is not None:
+            required.add("image_in")
+    return required
+
+
+def messages_have_image_url(messages: list[dict[str, Any]]) -> bool:
+    return "image_in" in required_media_capabilities(messages)
 
 
 def history_has_reasoning_field(messages: Any) -> bool:
@@ -742,11 +820,19 @@ def translate_request(
         if key in deny or (support is not None and key not in support) or key in memo:
             out.pop(key, None)
 
-    if messages_have_image_url(messages) and "image_in" not in (provider.capabilities or []):
-        raise CapabilityMismatchError(
-            f"provider '{provider.alias}' does not support image_url input "
-            "(capability_mismatch: missing 'image_in' capability)"
-        )
+    required_media = required_media_capabilities(messages)
+    provider_caps = set(provider.capabilities or [])
+    for capability in _MEDIA_CAPABILITY_ORDER:
+        if capability in required_media and capability not in provider_caps:
+            label = {
+                "image_in": "image_url",
+                "video_in": "video_url",
+                "audio_in": "audio (input_audio/audio_url)",
+            }[capability]
+            raise CapabilityMismatchError(
+                f"provider '{provider.alias}' does not support {label} input "
+                f"(capability_mismatch: missing '{capability}' capability)"
+            )
 
     return out, warnings
 
