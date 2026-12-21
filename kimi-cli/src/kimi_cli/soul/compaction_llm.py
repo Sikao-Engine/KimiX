@@ -79,6 +79,10 @@ def resolve_compaction_llm(role: str | None) -> Any | None:
             "background compaction uses the interactive LLM",
             role=normalized,
         )
+        # Never cache a negative/failed resolution: a transient OAuth/setup
+        # failure must be retried on a later turn rather than pinned for life.
+        return None
+    _resolution_failures.pop(normalized, None)
     _cache[normalized] = llm
     return llm
 
@@ -86,7 +90,9 @@ def resolve_compaction_llm(role: str | None) -> Any | None:
 def resolved_compaction_llm(role: str | None) -> Any | None:
     """Return an already-resolved LLM without triggering a new resolution."""
     normalized = (role or "").strip()
-    return _cache.get(normalized) if normalized else None
+    if not normalized or normalized in {"off", "none", "interactive"}:
+        return None
+    return _cache.get(normalized)
 
 
 def resolution_failure(role: str | None) -> str | None:

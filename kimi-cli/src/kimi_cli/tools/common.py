@@ -189,18 +189,8 @@ def _looks_like_malformed_json_param(value: str) -> bool:
         # e.g. starts with " and has escaped quotes inside
         if '"' in stripped[1:-1] and '\\' in stripped:
             return True
-    # Case 2: Looks like a JSON array or object — the value is a structured
-    # JSON value (list or dict) being passed where a plain string is expected.
-    if stripped and stripped[0] in ('[', '{'):
-        try:
-            parsed = orjson.loads(stripped)
-            if isinstance(parsed, list) and len(parsed) > 1:
-                if all(isinstance(item, str) for item in parsed):
-                    return True
-            if isinstance(parsed, dict):
-                return True
-        except Exception:
-            pass
+    # Case 2 intentionally accepts a plain string that happens to be valid
+    # JSON (object/array): write/edit/bash content is often JSON itself.
     # Case 3: Contains escaped newlines (\n instead of actual newlines)
     return _looks_escaped_newlines(stripped)
 
@@ -297,6 +287,8 @@ def _extract_and_save_long_param(
         if isinstance(value, str):
             # If it's a short string, no need to extract
             if len(value) < _LONG_PARAM_MIN_LENGTH:
+                continue
+            if not _looks_like_malformed_json_param(value):
                 continue
             extracted = _extract_content_from_malformed(value)
             if extracted is not None:
@@ -611,10 +603,10 @@ from kimi_cli.session import Session  # noqa: E402
 if TYPE_CHECKING:
     from kimi_cli.tools.background.utils import BackgroundStream
 OUTPUT_LIMIT = 16384
-_temp_folder = Path('.kimix_cache') / f'tmp_{os.getpid()}'
-# Absolute form used for cleanup so removal does not depend on the process
-# cwd at exit time (tools may run subprocesses with different cwds).
-_temp_folder_abs = _temp_folder.resolve()
+# Keep a single absolute temp folder so writes and cleanup never depend on a
+# later process cwd change (SDK/server sessions may run without os.chdir).
+_temp_folder = (Path('.kimix_cache') / f'tmp_{os.getpid()}').resolve()
+_temp_folder_abs = _temp_folder
 _temp_folder.mkdir(parents=True, exist_ok=True)
 _temp_idx = 0
 _temp_set: dict[Path, int] = dict()
@@ -920,7 +912,11 @@ def _display_temp_path(path: str | Path) -> str:
     except (OSError, ValueError):
         rel = None
     if rel is not None:
-        return str(_temp_folder / rel).replace("\\", "/")
+        displayed = _temp_folder / rel
+        try:
+            return str(displayed.relative_to(Path.cwd().resolve())).replace("\\", "/")
+        except ValueError:
+            return str(displayed).replace("\\", "/")
     return str(p).replace("\\", "/")
 
 

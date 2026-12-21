@@ -291,6 +291,19 @@ class HistoryIndex:
             self._ensure_loaded_locked()
             return self._engine.get_by_prune_ref(prune_ref)
 
+    def max_prune_ref_index(self) -> int:
+        """Return the largest numeric suffix among loaded ``prune_N`` refs."""
+        with self._lock:
+            self._ensure_loaded_locked()
+            highest = -1
+            for turn in self._engine.turns:
+                ref = turn.get("prune_ref")
+                if isinstance(ref, str) and ref.startswith("prune_"):
+                    suffix = ref[len("prune_") :]
+                    if suffix.isdigit():
+                        highest = max(highest, int(suffix))
+            return highest
+
     def get_turn(self, turn_id: int) -> dict[str, Any] | None:
         """O(1) lookup of an archived turn by its ``turn_id``."""
         with self._lock:

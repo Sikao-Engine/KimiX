@@ -231,16 +231,25 @@ def sanitize_cli_path(raw: str) -> str:
     return raw
 
 
-def is_within_directory(path: KaosPath, directory: KaosPath) -> bool:
-    """
-    Check whether *path* is contained within *directory* using pure path semantics.
-    Both arguments should already be canonicalized (e.g. via KaosPath.canonical()).
-    """
-    candidate = PurePath(str(path))
-    base = PurePath(str(directory))
+def _physical_path(path: KaosPath | str) -> str:
+    """Resolve symlinks/junctions for local filesystem paths (best effort)."""
     try:
-        candidate.relative_to(base)
-        return True
+        return os.path.normcase(os.path.realpath(str(path)))
+    except (OSError, RuntimeError, ValueError):
+        return os.path.normcase(str(path))
+
+
+def is_within_directory(path: KaosPath, directory: KaosPath) -> bool:
+    """Check whether *path* is physically contained within *directory*.
+
+    ``KaosPath.canonical()`` only normalizes ``.``/``..``; resolving physical
+    symlinks/junctions here is what keeps a workspace symlink from escaping
+    read/write/delete authorization checks.
+    """
+    candidate = _physical_path(path)
+    base = _physical_path(directory)
+    try:
+        return os.path.commonpath([candidate, base]) == base
     except ValueError:
         return False
 

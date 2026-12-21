@@ -45,7 +45,7 @@ async def test_async_export_unique_names(temp_work_dir: KaosPath) -> None:
     for i, (name, _) in enumerate(results):
         assert Path(name).read_text(encoding="utf-8") == f"payload-{i}"
     normalized = names[0].replace("\\", "/")
-    assert re.fullmatch(r"\.kimix_cache/tmp_\d+/\d+\.txt", normalized)
+    assert re.search(r"(?:^|/)\.kimix_cache/tmp_\d+/\d+\.txt$", normalized)
 
 
 async def test_async_export_same_key_appends_atomically(

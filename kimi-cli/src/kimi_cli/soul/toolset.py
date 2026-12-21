@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import suppress
 import asyncio
 import contextlib
 import importlib
@@ -8,6 +9,7 @@ import orjson
 import os
 import re
 import sys
+import threading
 import time
 import typing
 from contextvars import ContextVar
@@ -113,6 +115,7 @@ _OUTPUT_DUMP_MAX_BYTES = 32 << 20
 
 _output_dump_seq = 0
 """Monotonic counter used to name dump files (one sequence per process)."""
+_OUTPUT_DUMP_LOCK = threading.Lock()
 
 
 _READ_ONLY_BLOCKED_TOOLS: frozenset[str] = frozenset({
@@ -128,8 +131,14 @@ _READ_ONLY_BLOCKED_TOOLS: frozenset[str] = frozenset({
     "job_output",
     "computer_use",
     "browser_use",
+    "HashEdit",
+    "mcp_invoke",
 })
 """Tools that are forbidden when read_only=True."""
+
+_READ_ONLY_ALLOWED_WRITES: frozenset[str] = frozenset(
+    {"write_plan", "edit_plan", "WritePlan", "EditPlan"}
+)
 
 # High similarity threshold for auto-correcting a mistyped tool name.
 # Only matches at or above this cutoff will be automatically redirected
@@ -138,19 +147,15 @@ _AUTO_CORRECT_CUTOFF = 0.75
 
 
 def _part_byte_size(part: ContentPart) -> int:
-    """Return the byte size of a ContentPart for output budget checks."""
+    """Return text byte size for output budget checks; media has its own budget."""
     if isinstance(part, TextPart):
         return len(part.text.encode("utf-8"))
     if isinstance(part, ThinkPart):
         return len(part.think.encode("utf-8"))
-    if isinstance(part, ImageURLPart):
-        return len(part.image_url.url.encode("utf-8"))
-    if isinstance(part, AudioURLPart):
-        return len(part.audio_url.url.encode("utf-8"))
-    if isinstance(part, VideoURLPart):
-        return len(part.video_url.url.encode("utf-8"))
+    if isinstance(part, (ImageURLPart, AudioURLPart, VideoURLPart)):
+        # Media parts carry base64 data URLs; their own compression budget applies.
+        return 0
     return 0
-
 
 def _truncate_content_parts(parts: list[ContentPart], max_bytes: int) -> list[ContentPart]:
     """Return a prefix of ``parts`` whose total byte size does not exceed ``max_bytes``."""
@@ -250,15 +255,18 @@ def _write_output_dump(
     slug = re.sub(r"[^A-Za-z0-9_.-]", "_", tool_name)[:40] or "tool"
     path: Path | None = None
     try:
-        for _ in range(100):
-            _output_dump_seq += 1
-            candidate = dump_dir / f"{_output_dump_seq:04d}-{os.getpid()}-{slug}.txt"
-            if not candidate.exists():
-                path = candidate
-                break
-        if path is None:
-            return None
-        path.write_bytes(encoded)
+        with _OUTPUT_DUMP_LOCK:
+            for _ in range(100):
+                _output_dump_seq += 1
+                candidate = (
+                    dump_dir / f"{_output_dump_seq:04d}-{os.getpid()}-{slug}.txt"
+                )
+                if not candidate.exists():
+                    path = candidate
+                    break
+            if path is None:
+                return None
+            path.write_bytes(encoded)
     except OSError as exc:
         logger.warning(
             "Failed to dump oversized output of tool {tool_name}: {error}",
@@ -291,12 +299,25 @@ def _prune_output_dumps(dump_dir: Path, keep: Path | None = None) -> None:
         pass
 
 
-def _display_dump_path(path: Path) -> str:
-    """Short, forward-slashed display form of *path* (relative to cwd if possible)."""
-    try:
-        relative = path.resolve().relative_to(Path.cwd().resolve())
-    except Exception:  # not comparable (different drive, unreadable cwd): use absolute
-        relative = None
+def _display_dump_path(path: Path, work_dir: object | None = None) -> str:
+    """Short, forward-slashed display form of *path*.
+
+    Preferred relative form is against the session work dir (how the model's
+    read tool resolves relative paths), then cwd, then absolute.
+    """
+    relative = None
+    bases: list[Path] = []
+    if work_dir is not None:
+        with suppress(Exception):
+            bases.append(Path(str(work_dir)).resolve())
+    with suppress(Exception):
+        bases.append(Path.cwd().resolve())
+    for base in bases:
+        try:
+            relative = path.resolve().relative_to(base)
+            break
+        except Exception:
+            continue
     if relative is None:
         return str(path).replace("\\", "/")
     return str(relative).replace("\\", "/")
@@ -751,16 +772,43 @@ def _parse_stringified_arguments(arguments: JsonType) -> JsonType:
 def _repair_argument_format(arguments: JsonType) -> JsonType:
     """Apply argument-format anti-hallucination repairs.
 
-    Repairs applied, in order:
-      1. Unwrap double-wrapped argument objects (`{"arguments": {...}}`).
-      2. Parse stringified JSON objects/arrays.
+    Kept as a public/back-compat helper; the live tool path uses
+    ``_parse_stringified_arguments`` plus schema-aware ``_maybe_unwrap_nested_arguments``
+    so a legitimate sole ``arguments``/``args`` schema is not corrupted.
     """
     arguments = _unwrap_nested_arguments(arguments)
     arguments = _parse_stringified_arguments(arguments)
-    # Unwrap again in case the parsed string was itself wrapped.
     arguments = _unwrap_nested_arguments(arguments)
     return arguments
 
+
+def _declared_tool_argument_names(tool: object) -> set[str]:
+    """Names accepted by a tool's schema (best effort)."""
+    names: set[str] = set()
+    params = getattr(tool, "params", None)
+    fields = getattr(params, "model_fields", None)
+    if isinstance(fields, dict):
+        names.update(str(name) for name in fields)
+    for schema_holder in (tool, getattr(tool, "base", None)):
+        parameters = getattr(schema_holder, "parameters", None)
+        if isinstance(parameters, dict):
+            properties = parameters.get("properties")
+            if isinstance(properties, dict):
+                names.update(str(name) for name in properties)
+    return names
+
+
+def _maybe_unwrap_nested_arguments(arguments: JsonType, tool: object) -> JsonType:
+    if not isinstance(arguments, dict):
+        return arguments
+    keys = set(arguments)
+    if not (keys <= {"arguments", "args"} and len(arguments) == 1):
+        return arguments
+    # A tool whose schema legitimately declares `arguments`/`args` must not be
+    # unwrapped (common in MCP/plugin wrappers).
+    if keys & _declared_tool_argument_names(tool):
+        return arguments
+    return _unwrap_nested_arguments(arguments)
 
 # ── Todo tool argument fuzzy repair ────────────────────────────────────
 # LLM backends frequently shape todo arguments in natural-language style
@@ -1572,7 +1620,10 @@ class KimiToolset:
             return None
         if path is None:
             return None
-        return _display_dump_path(path)
+        work_dir = getattr(
+            getattr(self._runtime, "session", None), "work_dir", None
+        )
+        return _display_dump_path(path, work_dir)
 
     def add_mutation_callback(self, callback: Callable[[str, str, str], None]) -> None:
         """Register a listener invoked as ``callback(kind, tool_name, detail)`` on mutations."""
@@ -2217,11 +2268,14 @@ class KimiToolset:
                 )
                 return ToolResult(tool_call_id=tool_call.id, return_value=ToolParseError(str(e)))
 
-            arguments = _repair_argument_format(arguments)
-
+            arguments = _parse_stringified_arguments(arguments)
             if not isinstance(arguments, dict):
-                arguments = {}
-
+                return ToolResult(
+                    tool_call_id=tool_call.id,
+                    return_value=ToolParseError(
+                        "Tool arguments must be a JSON object"
+                    ),
+                )
             if tool_name not in self._tool_dict:
                 # Step 0: Resolve unambiguous bare MCP alias (backward compatibility
                 # with mcp__<server>__<tool> namespacing when no builtin conflicts).
@@ -2287,13 +2341,26 @@ class KimiToolset:
                     )
                     return ToolResult(tool_call_id=tool_call.id, return_value=rejection)
 
+            tool = self._tool_dict[tool_name]
+            arguments = _maybe_unwrap_nested_arguments(arguments, tool)
             canonical_args = _canonical_tool_arguments(arguments)
             call_key = (tool_name, canonical_args)
             self._current_step_calls.append(call_key)
             self._turn_total_calls += 1
 
             # Same-step dedup: wait for the original task and copy its result.
-            if not bypass_step_dedup and call_key in self._current_step_tasks:
+            # Stateful/action tools can legitimately repeat an identical call
+            # (double click, shell retry, MCP side effect), so never merge them.
+            stateful_call = (
+                _is_action_tool(tool_name)
+                or tool_name in {"bash", "pwsh", "Run", "python"}
+                or tool_name.startswith("mcp__")
+            )
+            if (
+                not bypass_step_dedup
+                and not stateful_call
+                and call_key in self._current_step_tasks
+            ):
                 original_task = self._current_step_tasks[call_key]
 
                 async def _await_dup() -> ToolResult:
@@ -2368,7 +2435,6 @@ class KimiToolset:
             # Merge all reminder texts
             reminder_text: str | None = "".join(reminders) if reminders else None
 
-            tool = self._tool_dict[tool_name]
 
             # Detect argument keys the tool does not support. Never mutates
             # the arguments; the warning is appended to the tool result below.
@@ -2393,7 +2459,11 @@ class KimiToolset:
             if (
                 self._runtime is not None
                 and self._runtime.read_only
-                and tool_name in _READ_ONLY_BLOCKED_TOOLS
+                and tool_name not in _READ_ONLY_ALLOWED_WRITES
+                and (
+                    tool_name in _READ_ONLY_BLOCKED_TOOLS
+                    or tool_name.startswith("mcp__")
+                )
             ):
                 return ToolResult(
                     tool_call_id=tool_call.id,
@@ -2616,23 +2686,19 @@ class KimiToolset:
                         call_id=tool_call.id,
                     )
                     # --- PostToolUseFailure (fire-and-forget) ---
-                    _hook_task = asyncio.create_task(
-                        self._hook_engine.trigger(
-                            "PostToolUseFailure",
-                            matcher_value=tool_name,
-                            input_data=events.post_tool_use_failure(
-                                session_id=_get_session_id(),
-                                cwd=self._hook_cwd(),
-                                tool_name=tool_name,
-                                tool_input=tool_input_dict,
-                                error=str(e),
-                                tool_call_id=tool_call.id,
-                            ),
-                        )
+                    self._hook_engine.fire_and_forget_trigger(
+                        "PostToolUseFailure",
+                        matcher_value=tool_name,
+                        input_data=events.post_tool_use_failure(
+                            session_id=_get_session_id(),
+                            cwd=self._hook_cwd(),
+                            tool_name=tool_name,
+                            tool_input=tool_input_dict,
+                            error=str(e),
+                            tool_call_id=tool_call.id,
+                        ),
                     )
-                    _hook_task.add_done_callback(
-                        lambda t: t.exception() if not t.cancelled() else None
-                    )
+
                     return ToolResult(
                         tool_call_id=tool_call.id,
                         return_value=ToolRuntimeError(
@@ -2649,21 +2715,18 @@ class KimiToolset:
                 )
 
                 # --- PostToolUse (fire-and-forget) ---
-                _hook_task = asyncio.create_task(
-                    self._hook_engine.trigger(
-                        "PostToolUse",
-                        matcher_value=tool_name,
-                        input_data=events.post_tool_use(
-                            session_id=_get_session_id(),
-                            cwd=self._hook_cwd(),
-                            tool_name=tool_name,
-                            tool_input=tool_input_dict,
-                            tool_output=str(ret)[:2000],
-                            tool_call_id=tool_call.id,
-                        ),
-                    )
+                self._hook_engine.fire_and_forget_trigger(
+                    "PostToolUse",
+                    matcher_value=tool_name,
+                    input_data=events.post_tool_use(
+                        session_id=_get_session_id(),
+                        cwd=self._hook_cwd(),
+                        tool_name=tool_name,
+                        tool_input=tool_input_dict,
+                        tool_output=str(ret)[:2000],
+                        tool_call_id=tool_call.id,
+                    ),
                 )
-                _hook_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
 
                 return ToolResult(tool_call_id=tool_call.id, return_value=ret)
 

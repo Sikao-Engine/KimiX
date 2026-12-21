@@ -90,7 +90,8 @@ class ToolCallReason:
                     display_path = str(Path(path).relative_to(cwd.resolve()))
                 except ValueError:
                     display_path = path
-            lines.append(f"- {display_path} ({', '.join(records[-max_count:])})")
+            shown = records[-max_count:] if max_count > 0 else []
+            lines.append(f"- {display_path} ({", ".join(shown)})")
         return "\n".join(lines)
 
     def clear(self) -> None:

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
+
 import uuid
 from collections.abc import Callable
 from typing import Literal
@@ -207,6 +210,10 @@ class Approval:
         )
         try:
             response, feedback = await self._runtime.wait_for_response(request_id)
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                self._runtime.cancel_request(request_id, feedback="approval cancelled")
+            raise
         except ApprovalCancelledError:
 
             record = self._runtime.get_request(request_id)

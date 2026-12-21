@@ -59,9 +59,16 @@ would reserve 38% of a 1M window and trigger compaction at ~60%, ignoring
 
 
 def safety_margin_for_window(max_context_size: int) -> int:
-    """Return the safety margin for *max_context_size* (absolute floor or ratio)."""
+    """Return the safety margin for *max_context_size* (absolute floor or ratio).
+
+    The absolute 4096-token floor is also capped at 1/8 of the window so small
+    local-model windows (2K/4K/8K) still have legal output headroom.
+    """
     window = max(0, max_context_size)
-    return max(SAFETY_MARGIN_TOKENS, math.ceil(SAFETY_MARGIN_RATIO * window))
+    if window <= 0:
+        return SAFETY_MARGIN_TOKENS
+    normal = max(SAFETY_MARGIN_TOKENS, math.ceil(SAFETY_MARGIN_RATIO * window))
+    return min(normal, max(64, window // 8))
 
 
 def resolve_max_output_tokens(max_tokens: int | None, max_context_size: int) -> int:

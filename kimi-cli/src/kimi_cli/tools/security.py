@@ -62,11 +62,85 @@ def scrub_child_env(env: dict[str, str]) -> dict[str, str]:
     stay in the base), scrubbing must run on the base copy *before* any
     caller-provided overrides are merged in.
     """
-    if _native_use_native("TOOLS") and _NATIVE_TOOLS is not None and all(
-        name.isascii() for name in env
-    ):
-        return _NATIVE_TOOLS.scrub_child_env(env)
-    return _compat_tools()._compat_scrub_child_env(env)
+    # Security-critical: do not delegate to a native/older allowlist that checks
+    # safe prefixes before secret substrings (KIMIX_API_KEY, GIT_TOKEN, ...).
+    scrubbed: dict[str, str] = {}
+    for name, value in env.items():
+        upper = name.upper()
+        if _is_safe_env_name(upper):
+            scrubbed[name] = value
+            continue
+        if any(part in upper for part in _ENV_SECRET_PARTS):
+            continue
+        if upper.startswith("PIP_") and "://" in value and "@" in value:
+            # Index URLs with embedded credentials are secrets too.
+            continue
+        scrubbed[name] = value
+    return scrubbed
+
+
+_SAFE_ENV_EXACT = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "VIRTUAL_ENV",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "SSH_CONNECTION",
+    "SSH_CLIENT",
+    "SSH_TTY",
+})
+
+_SAFE_ENV_PREFIXES = (
+    "LANG",
+    "LC_",
+    "TERM",
+    "TMP",
+    "TEMP",
+    "SHELL",
+    "LOGNAME",
+    "XDG_",
+    "PYTHON",
+    "CONDA",
+    "PROCESSOR_",
+    "PROGRAMFILES",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "SYSTEM",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+    "COMPUTERNAME",
+    "USERPROFILE",
+    "TZ",
+    "PWD",
+    "SHLVL",
+    "GIT_AUTHOR_",
+    "GIT_COMMITTER_",
+)
+
+_ENV_SECRET_PARTS = (
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "AUTH",
+    "DSN",
+    "WEBHOOK",
+    "CREDS",
+    "BEARER",
+    "APIKEY",
+)
+
+
+def _is_safe_env_name(upper: str) -> bool:
+    return upper in _SAFE_ENV_EXACT or upper.startswith(_SAFE_ENV_PREFIXES)
 
 
 def redact_sensitive_output(output: str) -> str:

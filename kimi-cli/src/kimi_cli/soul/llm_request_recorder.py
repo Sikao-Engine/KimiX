@@ -257,8 +257,11 @@ class LLMRequestRecorder:
                 temperature = float(t)
             if isinstance(p := gen_kwargs.get("top_p"), (int, float)):
                 top_p = float(p)
-            if isinstance(m := gen_kwargs.get("max_tokens"), int):
-                max_tokens = m
+            for key in ("max_output_tokens", "max_completion_tokens", "max_tokens"):
+                value = gen_kwargs.get(key)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    max_tokens = value
+                    break
 
         if max_tokens is None:
             if provider == "kimi":

@@ -31,7 +31,12 @@ def is_system_reminder_message(message: Message) -> bool:
     if message.role != "user" or len(message.content) != 1:
         return False
     part = message.content[0]
-    return isinstance(part, TextPart) and part.text.strip().startswith("<system-reminder>")
+    if not isinstance(part, TextPart):
+        return False
+    stripped = part.text.strip()
+    return stripped.startswith("<system-reminder>") and stripped.endswith(
+        "</system-reminder>"
+    )
 
 
 def strip_system_reminders(history: list[Message]) -> int:
@@ -170,7 +175,15 @@ def coalesce_tool_metadata(history: list[Message]) -> int:
             and next_msg.content
         ):
             sys_text = _extract_system_text(msg.content[0])
-            if sys_text is not None:
+            # Only truly cosmetic metadata may be coalesced. ERROR markers and
+            # non-text fallbacks carry semantics and must stay per-message.
+            safe_to_coalesce = (
+                sys_text is not None
+                and not sys_text.startswith("ERROR:")
+                and sys_text != "Tool returned non-text content."
+                and sys_text != "Tool output is empty."
+            )
+            if safe_to_coalesce:
                 # Look ahead — count how many consecutive tool messages
                 # share this exact system metadata.
                 run = 0
@@ -184,20 +197,26 @@ def coalesce_tool_metadata(history: list[Message]) -> int:
                     run += 1
                     j += 1
                 if run > 0:
-                    # Annotate first occurrence if more than 1 share it.
-                    total = run + 1
-                    if total > 1:
-                        new_inner = f"[×{total}] {sys_text}"
+                    removable = [
+                        k
+                        for k in range(i + 1, j)
+                        if len(history[k].content) > 1
+                        and any(
+                            isinstance(part, TextPart)
+                            for part in history[k].content[1:]
+                        )
+                    ]
+                    if removable:
+                        new_inner = f"[×{len(removable) + 1}] {sys_text}"
                         msg.content[0] = TextPart(
                             text=f"{_SYSTEM_OPEN}{new_inner}{_SYSTEM_CLOSE}"
                         )
                     # Remove the system part from each subsequent message,
-                    # but never leave a message with *empty* content (provider
-                    # invariants require non-empty tool results).
-                    for k in range(i + 1, j):
-                        if len(history[k].content) > 1:
-                            history[k].content = history[k].content[1:]
-                            removed += 1
+                    # but never leave a message without a TextPart (provider
+                    # invariants reject text-less tool results / media-only).
+                    for k in removable:
+                        history[k].content = history[k].content[1:]
+                        removed += 1
                     i = j  # skip past the coalesced run
                     continue
         i += 1

@@ -412,8 +412,8 @@ async def test_replace_history_token_count_contract(tmp_path: Path) -> None:
     no_usage = Context(file_backend=tmp_path / "other.jsonl")
     await no_usage.append_message(_msg("user", "a" * 100))
     await no_usage.replace_history([_msg("user", "b" * 400)])
-    assert no_usage.token_count == 0
-    assert no_usage.token_count_with_pending == 0
+    assert no_usage.token_count == estimate_text_tokens([_msg("user", "b" * 400)])
+    assert no_usage.token_count_with_pending == no_usage.token_count
     await ctx.close()
     await no_usage.close()
 

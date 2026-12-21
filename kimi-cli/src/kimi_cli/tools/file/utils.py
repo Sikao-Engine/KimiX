@@ -303,7 +303,9 @@ def check_path_protected(
     if not protected_paths:
         return None
 
-    resolved = path.expanduser().canonical()
+    import os
+
+    resolved = os.path.normcase(os.path.realpath(str(path.expanduser().canonical())))
 
     for pattern in protected_paths:
         if not isinstance(pattern, str) or not pattern:
@@ -314,11 +316,11 @@ def check_path_protected(
             pat_path = (work_dir / pat_path).canonical()
         else:
             pat_path = pat_path.canonical()
-
+        protected = os.path.normcase(os.path.realpath(str(pat_path)))
         try:
-            PurePath(str(resolved)).relative_to(str(pat_path))
+            if os.path.commonpath([resolved, protected]) == protected:
+                return pattern
         except ValueError:
             continue
-        return pattern
 
     return None

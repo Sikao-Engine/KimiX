@@ -979,8 +979,9 @@ def test_prepare_builds_summarization_input_when_aligned_args_passed():
     assert isinstance(si, SummarizationInput)
     assert si.system_prompt == "SYSTEM PROMPT"
     assert list(si.tools) == tools
-    # region is the ORIGINAL to_compact messages (indices 1..4 of the input)
-    assert list(si.messages) == messages[1:5]
+    # replay is the real contiguous request prefix (through preserve_start),
+    # including the preserved first message
+    assert list(si.messages) == messages[:5]
     # instruction is a user message whose text is byte-identical to the legacy
     # compact_message tail (same prompt-building code path)
     assert si.instruction.role == "user"
@@ -1283,7 +1284,7 @@ async def test_compact_writes_ledger_record_on_success(tmp_path):
     assert rec.compaction_id == result.compaction_id
     assert rec.error is None
     assert rec.shrank is True
-    assert rec.shadowed_range == (0, 4)
+    assert rec.shadowed_range == (1, 5)
     assert rec.shadowed_tokens == result.shadowed_tokens
     assert rec.summary_tokens == count_message_tokens(
         [Message(role="user", content=[TextPart(text="short summary")])]

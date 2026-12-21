@@ -40,9 +40,12 @@ _MAX_ENTRY_CHARS = 240
 # High-precision patterns for explicit standing directives or corrections from
 # user turns. Intentionally conservative to avoid capturing pasted logs/code.
 _CORRECTION_PATTERNS = (
-    re.compile(r"(?i)^\s*(?:correction|actually|no,|nope,|wait,)\s*[:,-]?\s*(.+)$"),
-    re.compile(r"(?i)\b(?:instead of|rather than|stop doing|don't use|do not use)\b"),
-    re.compile(r"(?:改为|改成|不是.+而是|纠正|更正)"),
+ re.compile(r"(?i)^\s*(?:correction|actually|no,|nope,|wait,)\s*[:,-]?\s*(.+)$"),
+ re.compile(
+  r"(?i)^\s*(?:please\s+)?(?:use|prefer|switch to|replace .*? with)\b.*\b(?:instead of|rather than)\b"
+ ),
+ re.compile(r"(?i)^\s*(?:please\s+)?(?:stop doing|don't use|do not use)\b"),
+ re.compile(r"^\s*(?:改为|改成|不是.+而是|纠正|更正)"),
 )
 _CONSTRAINT_PATTERNS = (
     re.compile(
@@ -265,6 +268,7 @@ class ConstraintLedger:
                         return existing
 
             new_id = entry_id or f"c_{uuid.uuid4().hex[:10]}"
+            updated_old: ConstraintEntry | None = None
             if supersedes_id is not None and supersedes_id in self._entries:
                 old = self._entries[supersedes_id]
                 if old.status == "active":
@@ -281,8 +285,6 @@ class ConstraintLedger:
                         closing_reason=old.closing_reason or f"superseded by {new_id}",
                         source_turn=old.source_turn,
                     )
-                    self._entries[old.id] = updated_old
-                    self._append_record_locked(updated_old.to_dict())
 
             entry = ConstraintEntry(
                 id=new_id,
@@ -301,6 +303,9 @@ class ConstraintLedger:
                 self._order.append(new_id)
             self._entries[new_id] = entry
             self._append_record_locked(entry.to_dict())
+            if updated_old is not None:
+             self._entries[updated_old.id] = updated_old
+             self._append_record_locked(updated_old.to_dict())
             return entry
 
     def supersede(

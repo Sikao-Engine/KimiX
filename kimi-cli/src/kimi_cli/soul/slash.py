@@ -94,11 +94,31 @@ async def cmd_init(soul: KimiSoul, args: str):
         # Restore the runtime hooks it temporarily overwrites and release its
         # JSONL handles before the temporary directory is removed (Windows
         # cannot delete files that are still open).
-        previous_soul = getattr(soul.runtime, "soul", None)
-        previous_history_index = getattr(soul.runtime, "history_index", None)
+        hook_attrs = (
+            "soul",
+            "history_index",
+            "on_recall_ref",
+            "on_skills_changed",
+            "llm_request_gate",
+            "constraint_ledger",
+            "memory_store",
+        )
+        previous_hooks = {
+            name: getattr(soul.runtime, name, None) for name in hook_attrs
+        }
+        had_hooks = {
+            name: hasattr(soul.runtime, name) for name in hook_attrs
+        }
+        previous_prompt_cache = soul.agent.system_prompt_cached
         tmp_soul: KimiSoul | None = None
+        tmp_callback = None
         try:
             tmp_soul = KimiSoul(soul.agent, context=tmp_context)
+            tmp_callback = getattr(
+                getattr(tmp_soul, "_prefix_freeze", None),
+                "record_tool_mutation",
+                None,
+            )
             await tmp_soul.run(prompts.INIT)
         finally:
             if tmp_soul is not None:
@@ -106,8 +126,19 @@ async def cmd_init(soul: KimiSoul, args: str):
                     tmp_soul._history_index.close()
             with contextlib.suppress(Exception):
                 await tmp_context.close()
-            soul.runtime.soul = previous_soul
-            soul.runtime.history_index = previous_history_index
+            if tmp_callback is not None:
+                with contextlib.suppress(Exception):
+                    toolset = getattr(soul.agent, "toolset", None)
+                    if toolset is not None and hasattr(
+                        toolset, "remove_mutation_callback"
+                    ):
+                        toolset.remove_mutation_callback(tmp_callback)
+            for name, value in previous_hooks.items():
+                if had_hooks[name]:
+                    with contextlib.suppress(Exception):
+                        setattr(soul.runtime, name, value)
+            with contextlib.suppress(Exception):
+                soul.agent.system_prompt_cached = previous_prompt_cache
 
     agents_md = await load_agents_md(soul.runtime.builtin_args.KIMI_WORK_DIR)
     system_message = system(
@@ -166,19 +197,34 @@ async def cmd_prune(soul: KimiSoul, args: str):
     max_context = llm.max_context_size if llm else 128_000
     model_name = llm.chat_provider.model_name if llm else None
 
-    # Copy the history and run the pruner
     history = list(soul.context.history)
-    result = soul.pruner.prune(
+    current_turn_index = getattr(soul, "_current_turn_start_history_index", None)
+    if not isinstance(current_turn_index, int) or current_turn_index > len(history):
+        current_turn_index = None
+    result = soul.pruner.prune_with_policy(
         history,
-        current_step=soul.current_step_no,
-        context_usage=soul.status.context_usage,
         max_context_size=max_context,
+        current_step=getattr(soul, "global_step_no", soul.current_step_no),
+        current_turn_index=current_turn_index,
         model=model_name,
     )
 
     if result.earliest_removed_index is None:
         wire_send(TextPart(text="No prunable content found."))
         return
+
+    await soul.context.replace_history(result.messages)
+    if result.elided:
+        indexed = soul.history_index.index_elided(result.elided)
+        if indexed > 0:
+            soul.history_index.save()
+    system_prompt = getattr(soul, "_build_live_system_prompt", soul.agent.get_system_prompt)()
+    estimate = getattr(soul, "_estimate_context_tokens", None)
+    if callable(estimate):
+        await soul.context.update_token_count(estimate(system_prompt))
+    baseline = getattr(soul, "_record_estimated_overhead_baseline", None)
+    if callable(baseline):
+        baseline(system_prompt)
 
     wire_send(
         TextPart(

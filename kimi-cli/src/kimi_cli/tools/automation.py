@@ -48,10 +48,20 @@ def json_text(value: Any) -> str:
     ).decode("utf-8")
 
 
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
 def safe_component(value: str) -> str:
     """Return a bounded filename component without path separators."""
     cleaned = _SAFE_COMPONENT.sub("_", value).strip("._")
-    return cleaned[:64] or "default"
+    cleaned = cleaned[:64] or "default"
+    if cleaned.lower() in _WINDOWS_RESERVED_NAMES:
+        cleaned = "_" + cleaned
+    return cleaned
 
 
 def screenshot_path(root: Path, category: str, session_name: str = "default") -> Path:
@@ -94,9 +104,15 @@ def image_tool_ok(
     budgets, the result remains successful and explicitly says that only the
     saved screenshot is available.
     """
-    path.write_bytes(png_data)
-    dimensions = sniff_image_dimensions(png_data)
     result = dict(summary)
+    try:
+        path.write_bytes(png_data)
+    except OSError as exc:
+        result["screenshot_path"] = str(path)
+        result["image_delivery"] = "unavailable"
+        result["image_warning"] = f"Could not save screenshot: {exc}"
+        return ToolOk(output=json_text(result), brief="Screenshot action completed")
+    dimensions = sniff_image_dimensions(png_data)
     result["screenshot_path"] = str(path)
     result["screenshot_bytes"] = len(png_data)
     if dimensions:

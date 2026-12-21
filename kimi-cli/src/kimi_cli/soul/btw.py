@@ -89,7 +89,12 @@ def _build_btw_context(soul: KimiSoul, question: str) -> tuple[str, list[Message
     # Strip stale system-reminder user messages before normalizing, exactly
     # like the main loop in ``KimiSoul._step`` (2e.2a), so the side-question
     # request shares the same normalized prefix as the next main-loop step.
-    system_prompt = soul._agent.get_system_prompt()  # pyright: ignore[reportPrivateUsage]
+    live_builder = getattr(soul, "_build_live_system_prompt", None)
+    system_prompt = (
+        live_builder()
+        if callable(live_builder)
+        else soul._agent.get_system_prompt()  # pyright: ignore[reportPrivateUsage]
+    )
     stripped = list(soul.context.history)
     strip_system_reminders(stripped)
     effective_history = normalize_history(stripped)
@@ -97,7 +102,10 @@ def _build_btw_context(soul: KimiSoul, question: str) -> tuple[str, list[Message
     wrapped = f"{system_reminder(SIDE_QUESTION_SYSTEM_REMINDER).text}\n\n{question}"
     side_message = Message(role="user", content=wrapped)
 
-    toolset = _DenyAllToolset(soul._agent.toolset.tools)  # pyright: ignore[reportPrivateUsage]
+    toolset_obj = soul._agent.toolset  # pyright: ignore[reportPrivateUsage]
+    sorted_tools = getattr(toolset_obj, "sorted_tools", None)
+    tools = list(sorted_tools) if sorted_tools is not None else list(toolset_obj.tools)
+    toolset = _DenyAllToolset(tools)
 
     return system_prompt, [*effective_history, side_message], toolset
 
@@ -126,13 +134,6 @@ async def execute_side_question(
     Returns:
         (response_text, None) on success, (None, error_message) on failure.
     """
-    import time
-
-
-    t0 = time.monotonic()
-    _outcome = "error"
-    _error_type: str | None = None
-
     try:
         if soul._runtime.llm is None:  # pyright: ignore[reportPrivateUsage]
             _error_type = "LLMNotSet"
@@ -155,6 +156,10 @@ async def execute_side_question(
             input_tokens,
             max_tokens=soul._effective_max_output_tokens(),  # pyright: ignore[reportPrivateUsage]
         )
+        if output_budget is None:
+            return None, (
+                "The side question does not fit in the remaining context window."
+            )
         filtered_provider = _EmptyPartFilteredChatProvider(
             with_output_budget_cap(chat_provider, output_budget)
         )
@@ -169,20 +174,19 @@ async def execute_side_question(
 
         # Multi-turn loop: give the LLM a second chance if it calls tools
         for turn in range(_BTW_MAX_TURNS):
-            result = await kosong.step(
-                filtered_provider,
-                system_prompt,
-                toolset,
-                history,
-                on_message_part=_on_part,
-            )
+            async with soul._request_gate.foreground():  # pyright: ignore[reportPrivateUsage]
+                result = await kosong.step(
+                    filtered_provider,
+                    system_prompt,
+                    toolset,
+                    history,
+                    on_message_part=_on_part,
+                )
 
             # Check for text response — but only accept it if the LLM
             # didn't also call tools (mixed text+tool = incomplete preamble).
             response_text = "".join(text_chunks).strip()
             if response_text and not result.tool_calls:
-                _outcome = "success"
-                _error_type = None
                 return response_text, None
 
             # No text — did the LLM try to call a tool?
@@ -203,29 +207,16 @@ async def execute_side_question(
                 continue
 
             # Last turn and still no text — report the tool call attempt
-            _error_type = "ToolCallDenied"
             tool_names = [tc.function.name for tc in result.tool_calls]
             return None, (
                 f"Side question tried to call tools ({', '.join(tool_names)}) "
                 "instead of answering directly. Try rephrasing or ask in the main conversation."
             )
 
-        _error_type = "NoResponse"
         return None, "No response received."
     except Exception as e:
-        _error_type = type(e).__name__
         logger.warning("Side question failed: {error}", error=e)
         return None, str(e)
-    finally:
-        elapsed = time.monotonic() - t0
-        kwargs: dict[str, bool | int | float | str | None] = {
-            "tool_name": "btw",
-            "outcome": _outcome,
-            "duration_ms": int(elapsed * 1000),
-            "dup_type": "normal",
-        }
-        if _error_type is not None:
-            kwargs["error_type"] = _error_type
 
 
 def _tool_result_to_message(tool_result: ToolResult) -> Message:

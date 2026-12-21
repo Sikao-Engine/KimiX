@@ -21,6 +21,11 @@ CONTEXT_OVERFLOW_MARKERS = (
     "max tokens",
     "maximum context",
     "too many tokens",
+    "prompt is too long",
+    "input token count",
+    "maximum number of tokens",
+    "exceeds the maximum",
+    "token limit",
 )
 """Substrings (matched case-insensitively) that identify a provider-confirmed
 context-window-exceeded error message."""
@@ -37,22 +42,39 @@ def is_context_overflow_error(exc: BaseException) -> bool:
     even when its body happens to mention tokens. 5xx, network errors, timeouts,
     and non-``APIStatusError`` exceptions are rejected as well.
     """
-    if not isinstance(exc, APIStatusError):
-        return False
-    status = getattr(exc, "status_code", None)
+    # Inspect the whole exception chain: providers often re-raise an
+    # APIStatusError wrapped in ChatProviderError.
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and len(chain) < 8 and id(current) not in seen:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    status: int | None = None
+    messages: list[str] = []
+    for candidate in chain:
+        messages.append(str(candidate).lower())
+        candidate_status = getattr(candidate, "status_code", None)
+        if candidate_status is None:
+            candidate_status = getattr(candidate, "status", None)
+        if candidate_status is not None:
+            try:
+                status = int(candidate_status)
+            except (TypeError, ValueError):
+                pass
     if status is None:
-        status = getattr(exc, "status", 0)
-    try:
-        status = int(status)
-    except (TypeError, ValueError):
         return False
     if not (400 <= status < 500):
         return False
     if status in (401, 403, 429):
         # classify_api_error precedence: auth / rate_limit win over overflow.
         return False
-    msg_lower = str(exc).lower()
-    return any(marker in msg_lower for marker in CONTEXT_OVERFLOW_MARKERS)
+    return any(
+        marker in message
+        for message in messages
+        for marker in CONTEXT_OVERFLOW_MARKERS
+    )
 
 
 class OverflowRecoveryState:

@@ -247,8 +247,8 @@ def test_prepare_balanced_cuts_false_keeps_legacy_split():
 
 
 def test_prepare_first_message_reinsertion_keeps_boundary_balanced():
-    """Phase-6 first-message re-insertion must not push the boundary off a
-    balanced cut: when it would, the first message stays in to_compact."""
+    """Phase 6 preserves the first message separately while keeping the tool
+    pair in the compacted region intact."""
     messages = [
         _msg("user", "Q0"),
         _msg("assistant", tool_calls=[_call("c1")]),
@@ -257,20 +257,14 @@ def test_prepare_first_message_reinsertion_keeps_boundary_balanced():
         _msg("assistant", "A1"),
     ]
     result = SimpleCompaction(max_preserved_messages=2).prepare(messages)
-
-    # raw boundary at index 3 (balanced); Phase 6 re-insertion of Q0 would
-    # shift len(to_compact) to 2 which is NOT a balanced cut → fallback keeps
-    # the first message inside to_compact and rebuilds at cut 1.
     assert result.compact_message is not None
-    assert result.to_preserve == [messages[1], messages[2], messages[3], messages[4]]
-    assert messages[0] not in result.to_preserve
-    # the boundary is a balanced cut of the original history
-    assert len(messages) - len(result.to_preserve) in balanced_cut_indices(messages)
+    assert result.to_preserve == [messages[0], messages[3], messages[4]]
+    assert 3 in balanced_cut_indices(messages)
 
 
 def test_prepare_balanced_cuts_no_split_across_many_depths():
-    """Property check: for every preserve depth, the final boundary is a
-    balanced cut and the preserved tail never starts with a tool message."""
+    """Property check: for every preserve depth, every assistant tool call and
+    its result stay on the same side of the compaction boundary."""
     messages = [
         _msg("user", "Q0"),
         _msg("assistant", tool_calls=[_call("c1")]),
@@ -281,21 +275,33 @@ def test_prepare_balanced_cuts_no_split_across_many_depths():
         _msg("user", "Q2"),
         _msg("assistant", "A2"),
     ]
+    position_by_id = {id(m): i for i, m in enumerate(messages)}
     for depth in range(1, 6):
         result = SimpleCompaction(max_preserved_messages=depth).prepare(messages)
         if result.to_preserve:
             assert result.to_preserve[0].role != "tool", f"depth={depth}"
-        boundary = len(messages) - len(result.to_preserve)
-        assert boundary in balanced_cut_indices(messages), f"depth={depth}"
-        # no tool message in to_preserve whose call is inside to_compact:
-        compacted_ids = {
-            tc.id
-            for m in messages[:boundary]
-            for tc in (m.tool_calls or [])
+        preserved_indices = {
+            position_by_id[id(m)] for m in result.to_preserve if id(m) in position_by_id
         }
-        for m in result.to_preserve:
-            if m.role == "tool" and m.tool_call_id in compacted_ids:
-                pytest.fail(f"depth={depth}: tool result {m.tool_call_id} split from its call")
+        if result.to_preserve:
+            tail_start = len(messages) - len(result.to_preserve)
+            if result.to_preserve[0] is messages[0]:
+                tail_start += 1
+            assert tail_start in balanced_cut_indices(messages), f"depth={depth}"
+        for i, m in enumerate(messages):
+            if m.role != "assistant" or not m.tool_calls:
+                continue
+            call_ids = {tc.id for tc in m.tool_calls}
+            result_positions = [
+                j
+                for j, r in enumerate(messages)
+                if r.role == "tool" and r.tool_call_id in call_ids
+            ]
+            call_preserved = i in preserved_indices
+            for j in result_positions:
+                assert (j in preserved_indices) == call_preserved, (
+                    f"depth={depth}: call {m.tool_calls[0].id} split from result"
+                )
 
 
 def test_prepare_balanced_cuts_raises_on_corrupt_history():

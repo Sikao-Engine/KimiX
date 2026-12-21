@@ -138,6 +138,11 @@ _SECRET_KEY_RE = re.compile(
     r"|credential|private[_-]?key|bearer)",
     re.IGNORECASE,
 )
+_ENV_SECRET_SUFFIX_RE = re.compile(
+    r"(^key$|_key$|_token$|_secret$|_password$|_passwd$|_credential$|_auth$"
+    r"|_dsn$|_webhook$|_bearer$)",
+    re.IGNORECASE,
+)
 #: Field names that merely *mention* tokens/keys but carry counters, not
 #: credentials (e.g. ``max_tokens``, ``input_tokens``) — never masked.
 #: Only *known counter* words may precede ``token(s)``; anything else that
@@ -679,7 +684,7 @@ def _asyncio_section() -> dict[str, Any]:
         if task.done() and not task.cancelled():
             exc = task.exception()
             if exc is not None:
-                entry["exception"] = f"{type(exc).__name__}: {exc}"
+                entry["exception"] = _redact_text(f"{type(exc).__name__}: {exc}")
         try:
             entry["stack"] = _format_frames(task.get_stack(limit=8))
         except Exception as exc:
@@ -698,6 +703,16 @@ def _current_stack_section() -> list[str]:
 # ═════════════════════════════════════════════════════════════════════════════
 
 
+def _redact_text(value: str) -> str:
+    """Best-effort credential redaction for snapshot text fields."""
+    try:
+        from kimi_cli.tools.security import redact_sensitive_output
+
+        return redact_sensitive_output(value)
+    except Exception:
+        return value
+
+
 def _exception_info(exc: BaseException | None, *, depth: int = 0) -> dict[str, Any] | None:
     """Full, self-contained description of one exception (and its chain)."""
     if exc is None:
@@ -705,9 +720,9 @@ def _exception_info(exc: BaseException | None, *, depth: int = 0) -> dict[str, A
     info: dict[str, Any] = {
         "type": _type_name(exc),
         "module": type(exc).__module__,
-        "message": _truncate_str(str(exc), _MAX_STRING_CHARS),
-        "repr": _truncate_str(repr(exc), _MAX_REPR_CHARS),
-        "args": [_truncate_str(str(arg), 1_000) for arg in exc.args],
+        "message": _truncate_str(_redact_text(str(exc)), _MAX_STRING_CHARS),
+        "repr": _truncate_str(_redact_text(repr(exc)), _MAX_REPR_CHARS),
+        "args": [_truncate_str(_redact_text(str(arg)), 1_000) for arg in exc.args],
     }
     if isinstance(exc, ChatProviderError):
         info["chat_provider_error"] = True
@@ -725,10 +740,19 @@ def _exception_info(exc: BaseException | None, *, depth: int = 0) -> dict[str, A
             info[attr] = _json_safe(value)
     headers = getattr(exc, "headers", None)
     if headers is not None:
-        info["headers"] = _json_safe(dict(headers))
+        safe_headers = {}
+        for key, value in dict(headers).items():
+            if _mask_key(str(key)):
+                safe_headers[key] = _MASKED
+            else:
+                safe_headers[key] = _redact_text(str(value))
+        info["headers"] = safe_headers
     body = getattr(exc, "body", None)
     if body is not None:
-        info["body"] = _json_safe(body)
+        safe_body = _json_safe(body)
+        if isinstance(safe_body, str):
+            safe_body = _redact_text(safe_body)
+        info["body"] = safe_body
     if getattr(exc, "_kimi_recovery_exhausted", False):
         info["connection_recovery_exhausted"] = True
     original = getattr(exc, "original_error", None)
@@ -736,8 +760,8 @@ def _exception_info(exc: BaseException | None, *, depth: int = 0) -> dict[str, A
         info["original_error"] = _exception_info(original, depth=depth + 1)
     if exc.__traceback__ is not None:
         info["traceback"] = _truncate_str(
-            "".join(
-                traceback.format_exception(type(exc), exc, exc.__traceback__)
+            _redact_text(
+                "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
             ),
             _MAX_TRACEBACK_CHARS,
         )
@@ -842,7 +866,7 @@ def _mask_key(key: str) -> bool:
         return False
     if _NOT_SECRET_KEY_RE.search(key):
         return False
-    return bool(_SECRET_KEY_RE.search(key))
+    return bool(_SECRET_KEY_RE.search(key) or _ENV_SECRET_SUFFIX_RE.search(key))
 
 
 def _mask_value(value: Any) -> Any:
@@ -864,12 +888,69 @@ def _model_dump(model: BaseModel) -> Any:
 
 
 def _serialize_message(message: Any) -> Any:
-    """One conversation message, JSON-safe with per-part truncation."""
+    """One conversation message, JSON-safe with per-part truncation.
+
+    Serialized part-by-part instead of calling ``model_dump`` on the whole
+    message: media parts carry multi-MB base64 data URLs that would otherwise
+    be materialized in memory before any truncation could run.
+    """
     try:
-        dumped = message.model_dump(mode="json", warnings=False)
+        content_parts = list(getattr(message, "content", []) or [])
+        role = getattr(message, "role", None)
+        if role is None:
+            raise TypeError("not a message")
+        data: dict[str, Any] = {
+            "role": role,
+            "content": [_serialize_content_part(part) for part in content_parts],
+        }
+        if getattr(message, "name", None) is not None:
+            data["name"] = _truncate_str(str(message.name), _MAX_MESSAGE_PART_CHARS)
+        if getattr(message, "tool_call_id", None) is not None:
+            data["tool_call_id"] = _truncate_str(
+                str(message.tool_call_id), _MAX_MESSAGE_PART_CHARS
+            )
+        tool_calls = getattr(message, "tool_calls", None)
+        if tool_calls:
+            serialized_calls: list[dict[str, Any]] = []
+            for call in tool_calls:
+                function = getattr(call, "function", None)
+                serialized_calls.append(
+                    {
+                        "id": _truncate_str(str(getattr(call, "id", "")), 256),
+                        "name": _truncate_str(
+                            str(getattr(function, "name", "")), _MAX_MESSAGE_PART_CHARS
+                        ),
+                        "arguments": _truncate_str(
+                            _redact_text(str(getattr(function, "arguments", "") or "")),
+                            _MAX_MESSAGE_PART_CHARS,
+                        ),
+                    }
+                )
+            data["tool_calls"] = serialized_calls
+        return data
     except Exception:
-        return _truncate_str(_safe_repr(message), _MAX_REPR_CHARS)
-    return _truncate_message_strings(dumped, depth=0)
+        return _truncate_str(_redact_text(_safe_repr(message)), _MAX_REPR_CHARS)
+
+
+def _serialize_content_part(part: Any) -> Any:
+    part_type = getattr(part, "type", type(part).__name__)
+    if part_type == "text":
+        return {
+            "type": "text",
+            "text": _truncate_str(str(getattr(part, "text", "")), _MAX_MESSAGE_PART_CHARS),
+        }
+    if part_type == "think":
+        return {
+            "type": "think",
+            "think": _truncate_str(str(getattr(part, "think", "")), _MAX_MESSAGE_PART_CHARS),
+        }
+    if part_type in ("image_url", "audio_url", "video_url"):
+        return {"type": part_type, "data": "[media omitted]"}
+    try:
+        dumped = part.model_dump(mode="json", warnings=False)
+        return _truncate_message_strings(dumped, depth=0)
+    except Exception:
+        return _truncate_str(_redact_text(_safe_repr(part)), _MAX_MESSAGE_PART_CHARS)
 
 
 def _truncate_message_strings(value: Any, *, depth: int) -> Any:
@@ -1060,7 +1141,8 @@ def _format_frames(frames: Sequence[Any] | None) -> list[str]:
     formatted: list[str] = []
     for frame in frames or []:
         formatted.append(
-            f'  File "{frame.f_code.co_filename}", line {frame.f_code.co_lineno}, '
+            f'  File "{frame.f_code.co_filename}", line '
+            f'{getattr(frame, "f_lineno", frame.f_code.co_firstlineno)}, '
             f"in {frame.f_code.co_name}"
         )
         if len(formatted) >= _MAX_FRAMES:

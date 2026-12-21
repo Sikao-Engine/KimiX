@@ -3,6 +3,10 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
+
+import orjson
+import xxhash
 
 from kosong.message import Message
 
@@ -303,7 +307,7 @@ def _tier_a_candidates(
             latest_snapshot = max(snapshot_indices)
             for idx in snapshot_indices:
                 if idx != latest_snapshot:
-                    tokens = len(history[idx].content[0].text) // 4 if history[idx].content else 0
+                    tokens = len(_join_text_parts(history[idx].content)) // 4
                     candidates.append((idx, max(tokens, 1)))
 
     # Add all other ephemeral messages (notifications, dmail, etc.)
@@ -311,7 +315,7 @@ def _tier_a_candidates(
         if _is_active_task_snapshot_message(history[idx]):
             continue  # handled above
         # Estimate token savings
-        tokens = len(history[idx].content[0].text) // 4 if history[idx].content else 0
+        tokens = len(_join_text_parts(history[idx].content)) // 4
         candidates.append((idx, max(tokens, 1)))
 
     return candidates
@@ -320,6 +324,63 @@ def _tier_a_candidates(
 # ---------------------------------------------------------------------------
 # Tier B — Substantive elision detectors (stubs, Phase 3)
 # ---------------------------------------------------------------------------
+
+
+def _tool_call_info(
+    history: Sequence[Message], index: int
+) -> tuple[str, str, str | None] | None:
+    """Return (tool_name, arguments, target_path) for a tool result message."""
+    msg = history[index]
+    if msg.role != "tool" or not msg.tool_call_id:
+        return None
+    for prior in reversed(history[:index]):
+        if prior.role != "assistant" or not prior.tool_calls:
+            continue
+        for call in prior.tool_calls:
+            if call.id != msg.tool_call_id:
+                continue
+            function = getattr(call, "function", None)
+            name = str(getattr(function, "name", "") or "")
+            arguments = str(getattr(function, "arguments", "") or "")
+            target: str | None = None
+            try:
+                parsed = orjson.loads(arguments) if arguments.strip() else {}
+            except Exception:
+                parsed = {}
+            if isinstance(parsed, dict):
+                for key in ("file_path", "path", "filename"):
+                    value = parsed.get(key)
+                    if isinstance(value, str) and value:
+                        target = value
+                        break
+            return name, arguments, target
+    return None
+
+
+def _history_has_tool_calls(history: Sequence[Message]) -> bool:
+    return any(
+        msg.role == "assistant" and bool(msg.tool_calls) for msg in history
+    )
+
+
+def _same_tool_operation(
+    history: Sequence[Message],
+    first_index: int,
+    second_index: int,
+) -> bool:
+    first = _tool_call_info(history, first_index)
+    second = _tool_call_info(history, second_index)
+    if first is None or second is None:
+        # Legacy synthetic histories without assistant call records retain the
+        # old unit-testable behavior only when the whole history has no calls.
+        return not _history_has_tool_calls(history)
+    first_name, first_args, first_path = first
+    second_name, second_args, second_path = second
+    if first_name != second_name:
+        return False
+    if first_path is not None or second_path is not None:
+        return first_path == second_path
+    return first_args == second_args
 
 
 def _is_superseded_read(
@@ -348,16 +409,18 @@ def _is_superseded_read(
     # Check if a later tool result for the same path exists (simple heuristic)
     # Look for a later tool result with similar content
     for j in range(index + 1, len(history)):
-        if history[j].role == "tool":
-            later_text = ""
-            for part in history[j].content:
-                if isinstance(part, TextPart):
-                    later_text += part.text
-            # If later result is shorter/success message after error, mark as superseded
-            if later_text and "Tool output is empty" in later_text:
-                return (True, "superseded_read", savings)
-            if later_text and len(later_text) < len(text) // 2:
-                return (True, "superseded_read", savings)
+        if history[j].role != "tool":
+            continue
+        if not _same_tool_operation(history, index, j):
+            continue
+        later_text = ""
+        for part in history[j].content:
+            if isinstance(part, TextPart):
+                later_text += part.text
+        if later_text and "Tool output is empty" in later_text:
+            return (True, "superseded_read", savings)
+        if later_text and len(later_text) < len(text) // 2:
+            return (True, "superseded_read", savings)
 
     return (False, "", 0)
 
@@ -411,13 +474,16 @@ def _is_resolved_error(
 
     # Check if a later same-tool success exists
     for j in range(index + 1, len(history)):
-        if history[j].role == "tool":
-            later_text = ""
-            for part in history[j].content:
-                if isinstance(part, TextPart):
-                    later_text += part.text
-            if later_text and "<system>ERROR:" not in later_text:
-                return (True, "resolved_error", savings)
+        if history[j].role != "tool":
+            continue
+        if not _same_tool_operation(history, index, j):
+            continue
+        later_text = ""
+        for part in history[j].content:
+            if isinstance(part, TextPart):
+                later_text += part.text
+        if later_text and "<system>ERROR:" not in later_text:
+            return (True, "resolved_error", savings)
 
     return (False, "", 0)
 
@@ -436,6 +502,10 @@ def _tier_b_candidates(
 
     for i in range(len(history)):
         if i in protected:
+            continue
+        # Refuse to elide messages carrying media/other non-text parts: the
+        # archived text-only record would irreversibly lose them.
+        if any(not isinstance(part, TextPart) for part in history[i].content):
             continue
 
         # Superseded reads
@@ -757,6 +827,11 @@ class ContextPruner:
         self._last_prune_step: int = -1
         self._last_prune_usage: float = 0.0
         self._ref_counter: int = 0
+        self._content_refs: dict[tuple[str, str], str] = {}
+
+    def seed_ref_counter(self, value: int) -> None:
+        """Advance the prune_ref counter past refs loaded from a prior run."""
+        self._ref_counter = max(self._ref_counter, int(value))
 
     # ------------------------------------------------------------------
     # Public API
@@ -952,7 +1027,9 @@ class ContextPruner:
                 candidates.append((idx, savings, "A", "ephemeral"))
 
         # Tier B (only if Tier A alone is insufficient and we're near compaction)
-        tier_a_savings = sum(s for _, s, _, _ in candidates if _[2] == "A")
+        tier_a_savings = sum(
+            savings for _idx, savings, tier, _kind in candidates if tier == "A"
+        )
         need_more = budget - tier_a_savings
         if need_more > 0 and self._substantive_enabled:
             tier_b = _tier_b_candidates(
@@ -985,11 +1062,17 @@ class ContextPruner:
             return 1 if idx >= tail_band else 0  # prefer tail-band candidates
 
         candidates.sort(
-            key=lambda x: (-_cache_key(x[0]), -x[0], 0 if x[2] == "A" else 1, -x[1])
+            key=lambda x: (
+                -_cache_key(x[0]),
+                0 if x[2] == "A" else 1,
+                -x[0],
+                -x[1],
+            )
         )
 
         # Greedy selection
         selected_indices: set[int] = set()
+        selected_savings: dict[int, int] = {}
         total_freed = 0
         for idx, savings, tier, kind in candidates:
             if total_freed >= budget:
@@ -997,6 +1080,7 @@ class ContextPruner:
             if idx in selected_indices:
                 continue
             selected_indices.add(idx)
+            selected_savings[idx] = savings
             total_freed += savings
 
         # Build result
@@ -1037,12 +1121,20 @@ class ContextPruner:
                         kind = _kind
                         break
 
-                ref = f"prune_{self._ref_counter}"
-                self._ref_counter += 1
+                content_key = (
+                    msg.role,
+                    xxhash.xxh64(text.encode("utf-8", errors="replace")).hexdigest(),
+                )
+                ref = self._content_refs.get(content_key)
+                if ref is None:
+                    ref = f"prune_{self._ref_counter}"
+                    self._ref_counter += 1
+                    self._content_refs[content_key] = ref
+                savings_for_msg = selected_savings.get(i, savings)
 
                 stub_text = (
                     f"<system>[context-elided: {kind} — content elided (ref={ref}). "
-                    f"~{savings} tokens freed. "
+                    f"~{savings_for_msg} tokens freed. "
                     f"Original is archived in conversation history; "
                     f"use `recall(prune_ref='{ref}')` to restore it.]</system>"
                 )
@@ -1059,11 +1151,7 @@ class ContextPruner:
                 )
 
                 result_messages.append(
-                    Message(
-                        role=msg.role,
-                        content=[TextPart(text=stub_text)],
-                        tool_call_id=msg.tool_call_id,
-                    )
+                    msg.model_copy(update={"content": [TextPart(text=stub_text)]})
                 )
             else:
                 result_messages.append(msg)
@@ -1288,6 +1376,7 @@ class ContextPruner:
             cache_loss_penalty=self._cache_loss_penalty,
         )
         pruner._ref_counter = self._ref_counter
+        pruner._content_refs = dict(self._content_refs)
 
         result = pruner.prune(
             history,
@@ -1301,6 +1390,7 @@ class ContextPruner:
 
         # Propagate the ref counter back so elided IDs stay unique across calls.
         self._ref_counter = pruner._ref_counter
+        self._content_refs.update(pruner._content_refs)
 
         # Guard: even though the current Tier-B detector only elides tool
         # messages, if remove_reasoning is False we restore any assistant

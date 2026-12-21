@@ -80,6 +80,10 @@ class SessionRestartRequired(Exception):
         self.original_error = original_error
 
 
+class ContextWindowExhausted(Exception):
+ """Raised when even deterministic shrinking cannot fit the provider window."""
+
+
 def format_token_count(n: int) -> str:
     """Format token count as compact string, e.g. 28.5k, 128k, 1.2m."""
     suffix = ""

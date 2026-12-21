@@ -582,27 +582,38 @@ def _compat_redact_sensitive_output(output: str) -> str:
 
 _SECRET_SUBSTRINGS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL",
                       "AUTH", "DSN", "WEBHOOK", "CREDS", "BEARER", "APIKEY")
+_SAFE_ENV_EXACT = frozenset({
+    "PATH", "HOME", "USER", "VIRTUAL_ENV", "SSH_AUTH_SOCK", "SSH_AGENT_PID",
+    "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY",
+})
+_SAFE_ENV_PREFIXES = (
+    "LANG", "LC_", "TERM", "TMP", "TEMP", "SHELL", "LOGNAME", "XDG_", "PYTHON",
+    "CONDA", "PROCESSOR_", "PROGRAMFILES", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE",
+    "HOMEPATH", "SYSTEM", "WINDIR", "COMSPEC", "PATHEXT", "NUMBER_OF_PROCESSORS",
+    "OS", "COMPUTERNAME", "USERPROFILE", "TZ", "PWD", "SHLVL", "GIT_AUTHOR_",
+    "GIT_COMMITTER_",
+)
 
-_SAFE_ENV_PREFIXES = ("PATH", "HOME", "USER", "LANG", "LC_", "TERM", "TMP", "TEMP", "SHELL",
-                      "LOGNAME", "XDG_", "PYTHON", "VIRTUAL_ENV", "CONDA", "KIMIX_", "PROCESSOR_",
-                      "PROGRAMFILES", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH", "SYSTEM",
-                      "WINDIR", "COMSPEC", "PATHEXT", "NUMBER_OF_PROCESSORS", "OS", "COMPUTERNAME",
-                      "USERPROFILE", "TZ", "PWD", "SHLVL", "SSH_", "GIT_", "UV_", "PIP_")
+
+def _compat_is_safe_env_name(upper: str) -> bool:
+    return upper in _SAFE_ENV_EXACT or upper.startswith(_SAFE_ENV_PREFIXES)
 
 
 def _compat_scrub_child_env(env: dict[str, str]) -> dict[str, str]:
-    """Exact mirror of security.py::scrub_child_env (39-65)."""
+    """Mirror of tools/security.py::scrub_child_env (secret-first scrub)."""
     if not env:
         return {}
     scrubbed: dict[str, str] = {}
     for name, value in env.items():
         upper = name.upper()
-        if any(upper.startswith(prefix) for prefix in _SAFE_ENV_PREFIXES):
+        if _compat_is_safe_env_name(upper):
             scrubbed[name] = value
-        elif any(substring in upper for substring in _SECRET_SUBSTRINGS):
             continue
-        else:
-            scrubbed[name] = value
+        if any(substring in upper for substring in _SECRET_SUBSTRINGS):
+            continue
+        if upper.startswith("PIP_") and "://" in value and "@" in value:
+            continue
+        scrubbed[name] = value
     return scrubbed
 
 

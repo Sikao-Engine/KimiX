@@ -336,6 +336,51 @@ class JsonlContextStorage:
 
         await asyncio.to_thread(write)
 
+    async def replace_view(
+        self,
+        messages: Sequence[Message],
+        *,
+        system_prompt: str | None = None,
+        token_count: int | None = None,
+    ) -> None:
+        """Atomically append a reset + replacement view, then update memory."""
+
+        def write() -> None:
+            with self._lock:
+                self._initialize_locked()
+                records: list[dict[str, Any]] = [{"role": "_reset"}]
+                if system_prompt is not None:
+                    records.append({"role": "_system_prompt", "content": system_prompt})
+                now = time.time()
+                message_records = [
+                    message_record(message, created_at=now) for message in messages
+                ]
+                records.extend(message_records)
+                if token_count is not None:
+                    records.append(
+                        {
+                            "role": "_usage",
+                            "token_count": token_count,
+                            "message_count": len(message_records),
+                        }
+                    )
+                self._appender.append_many(records)
+                self._appender.save()
+                # Only mutate the cached replay state after the batch is durable.
+                self._state.reset()
+                if system_prompt is not None:
+                    self._state.system_prompt = system_prompt
+                self._state.entries.extend(
+                    ContextMessageEntry(message, float(record["created_at"]))
+                    for message, record in zip(messages, message_records, strict=True)
+                )
+                if token_count is not None:
+                    self._state.usages.append(
+                        UsageSnapshot(token_count, len(self._state.entries))
+                    )
+
+        await asyncio.to_thread(write)
+
     async def get_messages(
         self, *, after_rowid: int = 0, limit: int | None = None
     ) -> list[Message]:
@@ -471,6 +516,7 @@ class Context:
         self._history: list[Message] = []
         self._token_count: int = 0
         self._pending_token_estimate: int = 0
+        self._pending_messages: list[Message] = []
         self._next_checkpoint_id: int = 0
         self._system_prompt: str | None = None
         self._on_append = on_append
@@ -527,6 +573,10 @@ class Context:
     @model_name.setter
     def model_name(self, value: str | None) -> None:
         self._model_name = value
+        if self._pending_messages:
+            self._pending_token_estimate = estimate_text_tokens(
+                self._pending_messages, model=self._model_name
+            )
 
     async def restore(self) -> bool:
         """Restore the active view; return False for an empty/missing context."""
@@ -551,7 +601,14 @@ class Context:
 
         strip_system_reminders(self._history)
         self._repair_tool_pairing_inplace()
-        self._pending_token_estimate = estimate_text_tokens(pending, model=self._model_name)
+        from kimi_cli.soul.message import is_system_reminder_message
+
+        self._pending_messages = [
+            message for message in pending if not is_system_reminder_message(message)
+        ]
+        self._pending_token_estimate = estimate_text_tokens(
+            self._pending_messages, model=self._model_name
+        )
         return len(self._history) > 0 or self._system_prompt is not None
 
     def _repair_tool_pairing_inplace(self) -> None:
@@ -573,27 +630,56 @@ class Context:
 
     async def append_message(self, message: Message | Sequence[Message]) -> None:
         logger.debug("Appending message(s) to context: {message}", message=message)
-        messages = [message] if isinstance(message, Message) else message
+        messages = [message] if isinstance(message, Message) else list(message)
+        pending_estimate = estimate_text_tokens(messages, model=self._model_name)
+        # Persist before mutating the live view/index so an I/O failure cannot
+        # leave memory ahead of durable storage.
+        await self._storage.append_messages(messages)
         self._history.extend(messages)
-        self._pending_token_estimate += estimate_text_tokens(messages, model=self._model_name)
+        self._pending_messages.extend(messages)
+        self._pending_token_estimate += pending_estimate
         if self._on_append is not None:
             self._on_append(messages)
-        await self._storage.append_messages(messages)
+
+    async def replace_view(
+        self,
+        messages: Sequence[Message],
+        *,
+        system_prompt: str | None = None,
+        token_count: int | None = None,
+    ) -> None:
+        """Atomically replace history and system prompt as one durable view."""
+        new_history = list(messages)
+        new_prompt = self._system_prompt if system_prompt is None else system_prompt
+        new_token_estimate = (
+            estimate_text_tokens(new_history, model=self._model_name)
+            if token_count is None
+            else token_count
+        )
+        replace_view = getattr(self._storage, "replace_view", None)
+        if callable(replace_view):
+            await replace_view(
+                new_history,
+                system_prompt=new_prompt,
+                token_count=None,
+            )
+        else:
+            await self._storage.clear()
+            if new_prompt is not None:
+                await self._storage.set_system_prompt(new_prompt)
+            if new_history:
+                await self._storage.append_messages(new_history)
+        self._history = new_history
+        self._system_prompt = new_prompt
+        self._token_count = new_token_estimate
+        self._pending_token_estimate = 0
+        self._pending_messages = []
+        self._next_checkpoint_id = 0
 
     async def replace_history(self, messages: Sequence[Message]) -> None:
-        """Append a reset and the replacement active view; old bytes remain."""
+        """Atomically append a reset and the replacement active view."""
         logger.debug("Replacing context history with {count} messages", count=len(messages))
-        await self._storage.clear()
-        if self._system_prompt is not None:
-            await self._storage.set_system_prompt(self._system_prompt)
-        if messages:
-            await self._storage.append_messages(messages)
-        self._history = list(messages)
-        new_token_estimate = estimate_text_tokens(messages, model=self._model_name)
-        if new_token_estimate < self._token_count:
-            self._token_count = new_token_estimate
-        self._pending_token_estimate = 0
-        self._next_checkpoint_id = 0
+        await self.replace_view(messages)
 
     async def checkpoint(self, add_user_message: bool) -> None:
         checkpoint_id = self._next_checkpoint_id
@@ -627,13 +713,21 @@ class Context:
         if next_checkpoint_id > 0:
             self._next_checkpoint_id = next_checkpoint_id
         self._repair_tool_pairing_inplace()
-        self._pending_token_estimate = estimate_text_tokens(pending, model=self._model_name)
+        from kimi_cli.soul.message import is_system_reminder_message
+
+        self._pending_messages = [
+            message for message in pending if not is_system_reminder_message(message)
+        ]
+        self._pending_token_estimate = estimate_text_tokens(
+            self._pending_messages, model=self._model_name
+        )
 
     async def update_token_count(self, token_count: int) -> None:
         logger.debug("Updating token count in context: {token_count}", token_count=token_count)
+        await self._storage.record_usage(token_count)
         self._token_count = token_count
         self._pending_token_estimate = 0
-        await self._storage.record_usage(token_count)
+        self._pending_messages = []
 
     async def close(self) -> None:
         logger.debug("Closing context storage")
@@ -654,5 +748,6 @@ class Context:
         self._history.clear()
         self._token_count = 0
         self._pending_token_estimate = 0
+        self._pending_messages = []
         self._next_checkpoint_id = 0
         self._system_prompt = None

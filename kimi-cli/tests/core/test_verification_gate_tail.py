@@ -174,8 +174,9 @@ async def test_gate_nudge_reaches_model_as_real_user_message(
 
     outcome = await soul._turn(Message(role="user", content="implement it"))
 
-    # request 1 (user) -> write call, request 2 (tool) -> text, request 3 (nudge)
-    assert len(provider.histories) == 3
+    # request 1 (user) -> write call, request 2 (tool) -> text,
+    # request 3 (nudge) -> text, request 4 (second nudge, max_nudges=2)
+    assert len(provider.histories) == 4
     assert outcome.stop_reason == "no_tool_calls"
     assert "assistant" not in _tail_roles(provider), (
         f"a request ended on a model turn: {_tail_roles(provider)}"

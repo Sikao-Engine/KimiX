@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -31,6 +32,9 @@ if TYPE_CHECKING:
     from kosong.message import Message
     from kosong.tooling import Tool
 
+MEDIA_PART_TOKEN_ESTIMATE = 256
+"""Coarse per-media-part context charge for budget estimates."""
+
 
 def _is_cjk_text(text: str, threshold: float = 0.15) -> bool:
     """Return True if the fraction of CJK characters exceeds *threshold*."""
@@ -44,8 +48,8 @@ def _estimate_chars_tokens(text: str) -> int:
     """Language-aware character heuristic.
 
     - English / mostly-ASCII  → ~4 chars per token
-    - CJK-detected text       → ~3 chars per token (closer to reality for
-      ideographic languages where each character is often its own token)
+    - CJK-detected text       → ~1 token per character (conservative upper
+      estimate for ideographic languages, where each character is often its own token)
     - Mixed / code            → ~3.5 chars per token (split the difference)
     """
     if not text:
@@ -56,6 +60,17 @@ def _estimate_chars_tokens(text: str) -> int:
     return _compat_text()._compat_estimate(text)
 
 
+@functools.lru_cache(maxsize=64)
+def _cached_encoding(model: str):
+    """Resolve and cache a tiktoken encoding for *model* (None when unknown)."""
+    try:
+        import tiktoken
+
+        return tiktoken.encoding_for_model(model)
+    except Exception:
+        return None
+
+
 def count_tokens(text: str, model: str | None = None) -> int:
     """Count tokens in *text* using the best available method.
 
@@ -63,15 +78,13 @@ def count_tokens(text: str, model: str | None = None) -> int:
     encoding is used.  Otherwise falls back to a language-aware character
     heuristic that is more accurate than a flat ``len(text) // 4``.
     """
-    # Attempt tiktoken only when the package is present and a model is hinted.
     if model:
-        try:
-            import tiktoken
-
-            enc = tiktoken.encoding_for_model(model)
-            return len(enc.encode(text))
-        except Exception:
-            pass
+        enc = _cached_encoding(model)
+        if enc is not None:
+            try:
+                return len(enc.encode(text))
+            except Exception:
+                pass
     return _estimate_chars_tokens(text)
 
 
@@ -177,6 +190,9 @@ def count_message_tokens(messages: Sequence[Message], model: str | None = None) 
     total = 0
     for msg in messages:
         total += _count_segments(extract_message_token_segments(msg).echoed(), model)
+        for part in msg.content:
+            if getattr(part, "type", None) in ("image_url", "audio_url", "video_url"):
+                total += MEDIA_PART_TOKEN_ESTIMATE
     return total
 
 

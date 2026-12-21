@@ -238,8 +238,11 @@ class python(CallableTool2[Params]):  # noqa: N801
         )
 
         if not is_venv:
+            # A scrubbed env must never degrade to None: callers interpret None
+            # as "inherit the unscrubbed parent environment".
+            if scrub_env:
+                return base_env if already_first else _prepend(base_env)
             return None if already_first else _prepend(base_env)
-
         env = base_env
         env["VIRTUAL_ENV"] = str(exe.parent.parent)
         venv_bin_dir = str(exe.parent)
@@ -442,7 +445,14 @@ class python(CallableTool2[Params]):  # noqa: N801
             )
             redact_on = bool(cfg.get("redact_secrets", True))
             base_env = self._build_env(python_exe, scrub_env=scrub_on)
-            child_env = dict(base_env) if base_env is not None else dict(os.environ)
+            if base_env is not None:
+                child_env = dict(base_env)
+            elif scrub_on:
+                from kimi_cli.tools.security import scrub_child_env
+
+                child_env = scrub_child_env(dict(os.environ))
+            else:
+                child_env = dict(os.environ)
             child_env["KIMIX_PTC_PORT"] = str(port)
             child_env["KIMIX_PTC_TOKEN"] = bridge.token
             child_cwd = temp_cwd_ctx.name if temp_cwd_ctx is not None else None

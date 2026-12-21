@@ -117,6 +117,12 @@ class ApprovalRuntime:
                 self._waiters.pop(request_id, None)
             self._cancel_request(request_id, feedback="approval timed out")
             raise ApprovalCancelledError(request_id) from None
+        except asyncio.CancelledError:
+            remaining = self._waiter_counts.get(request_id, 0)
+            if remaining <= 1:
+                self._waiters.pop(request_id, None)
+                self._cancel_request(request_id, feedback="approval cancelled")
+            raise
         finally:
             remaining = self._waiter_counts.get(request_id, 0) - 1
             if remaining > 0:
@@ -142,6 +148,10 @@ class ApprovalRuntime:
         self._publish_event(ApprovalRuntimeEvent(kind="request_resolved", request=request))
         self._publish_wire_response(request_id, response, feedback)
         return True
+
+    def cancel_request(self, request_id: str, feedback: str = "") -> None:
+        """Public cancellation hook for caller/tool cancellation."""
+        self._cancel_request(request_id, feedback=feedback)
 
     def _cancel_request(self, request_id: str, feedback: str = "") -> None:
         """Cancel a single pending request by ID."""

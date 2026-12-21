@@ -144,7 +144,17 @@ class MCPKimixServer:
 
         async def _execute(**kwargs: Any) -> str:
             try:
-                result = await tool.call(kwargs)
+                toolset = getattr(self._agent, "toolset", None)
+                handle_direct = getattr(toolset, "handle_direct", None)
+                if callable(handle_direct):
+                    result = await handle_direct(
+                        tool_name,
+                        kwargs,
+                        bypass_step_dedup=True,
+                        check_hidden=True,
+                    )
+                else:
+                    result = await tool.call(kwargs)
             except Exception as exc:
                 return f"Error calling tool {tool_name}: {exc}"
             return _tool_result_to_text(result)
@@ -217,9 +227,11 @@ class MCPKimixServer:
         # Template resource for project files
         @self._server.resource("file:///{path}", mime_type="application/octet-stream")
         async def project_file(path: str) -> str | bytes:
-            file_path = work_dir / PurePosixPath(path)
-            file_path = file_path.resolve()
-            if not str(file_path).startswith(str(work_dir.resolve())):
+            root = work_dir.resolve()
+            file_path = (work_dir / PurePosixPath(path)).resolve()
+            try:
+                file_path.relative_to(root)
+            except ValueError:
                 return "Access denied: path is outside the workspace."
             if not file_path.exists():
                 return f"File not found: {path}"

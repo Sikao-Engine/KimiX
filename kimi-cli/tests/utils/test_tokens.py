@@ -58,7 +58,7 @@ class TestEstimateCharsTokens:
 
     def test_cjk_text(self):
         text = "你" * 300
-        assert _estimate_chars_tokens(text) == 100  # 300 // 3
+        assert _estimate_chars_tokens(text) == 300
 
     def test_mixed_code(self):
         text = "def foo():\n    return '你好'"
@@ -87,7 +87,7 @@ class TestCountTokens:
 
     def test_cjk_fallback(self):
         text = "你" * 300
-        assert count_tokens(text) == 100
+        assert count_tokens(text) == 300
 
     def test_with_model_no_tiktoken(self):
         """If tiktoken is not installed or model is unknown, fall back."""

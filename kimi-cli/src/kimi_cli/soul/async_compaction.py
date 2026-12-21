@@ -22,12 +22,14 @@ Key invariants:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+import orjson
 import xxhash
 
 from kimi_cli.soul.compaction import (
@@ -55,25 +57,29 @@ AsyncCompactionState = Literal["idle", "running", "ready"]
 
 
 def fingerprint_history_prefix(messages: Sequence[Message]) -> str:
-    """Fast deterministic fingerprint over a message sequence prefix."""
+    """Deterministic full-fidelity fingerprint over a message sequence prefix.
+
+    Includes tool-call arguments, reasoning parts, media references and message
+    metadata — anything that can change the semantic content of the snapshot.
+    """
     hasher = xxhash.xxh64()
     hasher.update(str(len(messages)).encode("ascii"))
     for msg in messages:
         hasher.update(b"\x00")
-        hasher.update((msg.role or "").encode("utf-8", errors="ignore"))
-        hasher.update(b"\x01")
-        if msg.tool_call_id:
-            hasher.update(msg.tool_call_id.encode("utf-8", errors="ignore"))
-        hasher.update(b"\x02")
-        if msg.tool_calls:
-            for tc in msg.tool_calls:
-                hasher.update((tc.id or "").encode("utf-8", errors="ignore"))
-                hasher.update(b":")
-                hasher.update((tc.function.name or "").encode("utf-8", errors="ignore"))
-                hasher.update(b";")
-        hasher.update(b"\x03")
-        text = extract_text_from_content(msg.content)
-        hasher.update(text.encode("utf-8", errors="ignore"))
+        try:
+            payload = msg.model_dump(mode="json", exclude_none=True)
+            hasher.update(
+                orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)
+            )
+        except Exception:
+            hasher.update((msg.role or "").encode("utf-8", errors="ignore"))
+            hasher.update((msg.tool_call_id or "").encode("utf-8", errors="ignore"))
+            if msg.tool_calls:
+                for tc in msg.tool_calls:
+                    hasher.update((tc.id or "").encode("utf-8", errors="ignore"))
+                    hasher.update((tc.function.name or "").encode("utf-8", errors="ignore"))
+                    hasher.update((tc.function.arguments or "").encode("utf-8", errors="ignore"))
+            hasher.update(extract_text_from_content(msg.content).encode("utf-8", errors="ignore"))
     return hasher.hexdigest()
 
 
@@ -268,7 +274,7 @@ class AsyncCompactionManager:
         ):
             return False
 
-        snapshot = list(history)
+        snapshot = [message.model_copy(deep=True) for message in history]
         snapshot_len = len(snapshot)
         snapshot_fp = fingerprint_history_prefix(snapshot)
         self._last_started_len = snapshot_len
@@ -316,22 +322,21 @@ class AsyncCompactionManager:
                 kwargs["recorder"] = recorder
             kwargs["trigger"] = "auto"
 
+            # Bind kwargs before invoking so an internal TypeError from the
+            # compaction implementation is never mistaken for an unsupported
+            # signature and retried (which would double-bill the LLM call).
             try:
-                return await asyncio.wait_for(
-                    self._compaction.compact(snapshot, llm, **kwargs),
-                    timeout=self._request_timeout_s,
-                )
-            except TypeError:
-                # Fallback for minimal Compaction Protocol implementations in tests.
-                return await asyncio.wait_for(
-                    self._compaction.compact(
-                        snapshot,
-                        llm,
-                        custom_instruction=custom_instruction,
-                        options=effective_opts,
-                    ),
-                    timeout=self._request_timeout_s,
-                )
+                signature = inspect.signature(self._compaction.compact)
+                signature.bind(snapshot, llm, **kwargs)
+            except (TypeError, ValueError):
+                kwargs = {
+                    "custom_instruction": custom_instruction,
+                    "options": effective_opts,
+                }
+            return await asyncio.wait_for(
+                self._compaction.compact(snapshot, llm, **kwargs),
+                timeout=self._request_timeout_s,
+            )
 
         async def _worker() -> PendingAsyncCompaction | None:
             try:
@@ -350,7 +355,12 @@ class AsyncCompactionManager:
                 # Size accounting must reflect the *stored* summary text, not
                 # provider usage.output (which includes reasoning tokens for
                 # thinking models and is stripped before storage).
-                summary_tokens = count_message_tokens(list(result.messages[:1]))
+                model_name = getattr(llm, "model_name", None)
+                if not isinstance(model_name, str):
+                    model_name = None
+                summary_tokens = count_message_tokens(
+                    list(result.messages[:1]), model=model_name
+                )
                 pending = PendingAsyncCompaction(
                     compaction_id=result.compaction_id or f"async_{int(time.time() * 1000)}",
                     snapshot_len=snapshot_len,
@@ -436,8 +446,12 @@ class AsyncCompactionManager:
                 await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
             else:
                 await task
-        except (TimeoutError, asyncio.CancelledError):
+        except TimeoutError:
             return None
+        except asyncio.CancelledError:
+            # Caller cancellation must propagate; only the bounded hand-over
+            # timeout is swallowed.
+            raise
         except Exception:  # noqa: BLE001
             return None
         return self._pending
@@ -466,6 +480,7 @@ class AsyncCompactionManager:
                 live=len(live_history),
                 snap=pending.snapshot_len,
             )
+            self._last_started_len = 0
             return None
 
         live_fp = fingerprint_history_prefix(live_history[: pending.snapshot_len])
@@ -474,6 +489,7 @@ class AsyncCompactionManager:
                 "Discarding stale async compaction {cid}: covered prefix fingerprint changed",
                 cid=pending.compaction_id,
             )
+            self._last_started_len = 0
             return None
 
         tail = list(live_history[pending.snapshot_len :])

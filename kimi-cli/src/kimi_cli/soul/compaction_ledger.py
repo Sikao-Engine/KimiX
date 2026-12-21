@@ -16,6 +16,9 @@ per the AGENTS.md performance table.
 
 from __future__ import annotations
 
+import os
+import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -78,6 +81,7 @@ class CompactionLedger:
 
     def __init__(self, path: Path | None) -> None:
         self._path = path
+        self._lock = threading.Lock()
 
     @classmethod
     def for_session(cls, session_dir: Path, *, enabled: bool) -> "CompactionLedger":
@@ -107,8 +111,10 @@ class CompactionLedger:
         if self._path is None:
             return
         try:
-            with self._path.open("ab") as f:
+            with self._lock, self._path.open("ab") as f:
                 f.write(orjson.dumps(_record_to_dict(record), option=orjson.OPT_APPEND_NEWLINE))
+                f.flush()
+                os.fsync(f.fileno())
         except Exception as exc:  # noqa: BLE001 — failure isolation is the contract
             logger.warning(
                 "Failed to record compaction start in ledger {path}: {err}",
@@ -141,28 +147,13 @@ class CompactionLedger:
         if self._path is None:
             return
         try:
-            records = self._read_records()
-            found = False
-            for rec in records:
-                if rec.get("compaction_id") == compaction_id:
-                    if error is not None:
-                        rec["error"] = error
-                    else:
-                        rec.pop("error", None)
-                    if summary_tokens is not None:
-                        rec["summary_tokens"] = summary_tokens
-                    if shrank is not None:
-                        rec["shrank"] = shrank
-                    found = True
-                    break
-            if not found:
-                logger.warning(
-                    "Cannot finalize compaction {cid}: no start record in ledger {path}",
-                    cid=compaction_id,
-                    path=self._path,
+            with self._lock:
+                self._record_end_locked(
+                    compaction_id,
+                    error=error,
+                    summary_tokens=summary_tokens,
+                    shrank=shrank,
                 )
-                return
-            self._write_records(records)
         except Exception as exc:  # noqa: BLE001 — failure isolation is the contract
             logger.warning(
                 "Failed to finalize compaction {cid} in ledger {path}: {err}",
@@ -171,15 +162,51 @@ class CompactionLedger:
                 err=exc,
             )
 
+    def _record_end_locked(
+        self,
+        compaction_id: str,
+        *,
+        error: str | None = None,
+        summary_tokens: int | None = None,
+        shrank: bool | None = None,
+    ) -> None:
+        if self._path is None:
+            return
+        records = self._read_records()
+        found = False
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("compaction_id") == compaction_id:
+                if error is not None:
+                    rec["error"] = error
+                else:
+                    rec.pop("error", None)
+                if summary_tokens is not None:
+                    rec["summary_tokens"] = summary_tokens
+                if shrank is not None:
+                    rec["shrank"] = shrank
+                found = True
+                break
+        if not found:
+            logger.warning(
+                "Cannot finalize compaction {cid}: no start record in ledger {path}",
+                cid=compaction_id,
+                path=self._path,
+            )
+            return
+        self._write_records(records)
+
     def latest(self) -> CompactionRecord | None:
         """Return the last record in the file, or None. Never raises."""
         if self._path is None:
             return None
         try:
-            records = self._read_records()
-            if not records:
-                return None
-            return _record_from_dict(records[-1])
+            with self._lock:
+                records = self._read_records()
+                if not records:
+                    return None
+                return _record_from_dict(records[-1])
         except Exception as exc:  # noqa: BLE001 — failure isolation is the contract
             logger.warning(
                 "Failed to read compaction ledger {path}: {err}",
@@ -199,7 +226,7 @@ class CompactionLedger:
                 if not line:
                     continue
                 try:
-                    records.append(orjson.loads(line))
+                    parsed = orjson.loads(line)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "Skipping malformed compaction ledger line {lineno} in {path}: {err}",
@@ -207,10 +234,35 @@ class CompactionLedger:
                         path=self._path,
                         err=exc,
                     )
+                    continue
+                if not isinstance(parsed, dict):
+                    logger.warning(
+                        "Skipping non-object compaction ledger line {lineno} in {path}",
+                        lineno=lineno,
+                        path=self._path,
+                    )
+                    continue
+                records.append(parsed)
         return records
 
     def _write_records(self, records: list[dict]) -> None:
-        """Rewrite the whole file from the parsed record list."""
-        with self._path.open("wb") as f:
-            for rec in records:
-                f.write(orjson.dumps(rec, option=orjson.OPT_APPEND_NEWLINE))
+        """Atomically rewrite the whole file from the parsed record list."""
+        assert self._path is not None
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{self._path.name}.",
+            suffix=".tmp",
+            dir=str(self._path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                for rec in records:
+                    f.write(orjson.dumps(rec, option=orjson.OPT_APPEND_NEWLINE))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self._path)
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass

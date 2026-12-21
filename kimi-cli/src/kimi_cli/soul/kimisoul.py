@@ -27,6 +27,7 @@ from kosong.chat_provider import (
     StreamedMessagePart,
 )
 from kosong.message import Message, ThinkPart
+from kosong.tooling import Tool
 from tenacity import RetryCallState, retry_if_exception, stop_after_attempt
 from tenacity.wait import wait_base
 
@@ -45,6 +46,7 @@ from kimi_cli.notifications import (
     extract_notification_ids,
 )
 from kimi_cli.soul import (
+    ContextWindowExhausted,
     LLMNotSet,
     LLMNotSupported,
     MaxStepsReached,
@@ -726,6 +728,10 @@ class KimiSoul:
         context._on_append = _on_append
         self._context = context
         self._context.model_name = self.model_name
+        if isinstance(self._agent.toolset, KimiToolset):
+            self._agent.toolset.set_context_token_provider(
+                lambda: self._context.token_count_with_pending
+            )
 
         # cache-04 §3.2 / cache-05 §3.3: on resume, adopt the exact system
         # prompt persisted with the context so the first request after resume
@@ -792,6 +798,8 @@ class KimiSoul:
         self._current_turn_id: str = ""
         self._current_step_no: int = 0
         self._current_turn_user_text: str = ""
+        self._current_turn_start_history_index: int = 0
+        self._global_step_no: int = 0
         # ``time.monotonic()`` when the latest interactive LLM request was
         # issued (see ``last_request_started_at``). Display-only telemetry: the
         # collapsed ``thinking...`` indicator measures a reasoning block's rate
@@ -834,6 +842,8 @@ class KimiSoul:
             min_cache_prefix_depth=self._loop_control.prune_min_cache_prefix_depth,
             cache_loss_penalty=self._loop_control.prune_cache_loss_penalty,
         )
+        with suppress(Exception):
+            self._pruner.seed_ref_counter(self._history_index.max_prune_ref_index())
         self._recently_restored_refs: set[str] = set()
         self._runtime.on_recall_ref = self._recently_restored_refs.add
 
@@ -928,6 +938,7 @@ class KimiSoul:
         # context below the threshold (or does not cut it by at least
         # ``_COMPACTION_MIN_PROGRESS_RATIO``) must not be retried blindly.
         self._compaction_no_progress: int = 0
+        self._compaction_in_progress: bool = False
         self._last_auto_compaction_step: int = -1
         self._compaction_suppressed_logged: bool = False
         self._output_budget_warned: bool = False
@@ -1081,6 +1092,7 @@ class KimiSoul:
         tools: Any,
         *,
         extra_pending_tokens: int = 0,
+        pruned_view: bool = False,
     ) -> int:
         """Best available estimate of the next request's input tokens.
 
@@ -1094,6 +1106,10 @@ class KimiSoul:
         model = self.model_name
         overhead_now = estimate_request_overhead(system_prompt, tools, model=model)
         self._pending_request_overhead_tokens = overhead_now
+        if pruned_view:
+            # The effective request history has been pruned in-memory; provider
+            # usage for the stored unpruned history is the wrong basis.
+            return estimate_text_tokens(list(effective_history), model=model) + overhead_now
         last_overhead = getattr(self, "_last_request_overhead_tokens", None)
         if self._context.token_count > 0 and last_overhead is not None:
             overhead_delta = max(0, overhead_now - last_overhead)
@@ -1237,6 +1253,12 @@ class KimiSoul:
             prefix_freeze = getattr(self, "_prefix_freeze", None)
             if prefix_freeze is not None:
                 prefix_freeze.reset(reason=f"force_shrink:{reason}")
+        with suppress(Exception):
+            async_compaction = getattr(self, "_async_compaction", None)
+            if async_compaction is not None:
+                async_compaction.reset_watermark()
+        with suppress(Exception):
+            self._pruner.reset_cooldown()
         logger.warning(
             "Deterministic history shrink ({reason}): {before_count} -> {after_count} "
             "messages, {before_tokens} -> {after_tokens} tokens (target {target})",
@@ -1430,6 +1452,15 @@ class KimiSoul:
         self._recently_restored_refs.clear()
         self._last_request_overhead_tokens = None
         self._pending_request_overhead_tokens = None
+        self._compaction_no_progress = 0
+        self._last_auto_compaction_step = -1
+        self._compaction_suppressed_logged = False
+        with suppress(Exception):
+            self._history_index.clear()
+        with suppress(Exception):
+            self._pruner.reset_cooldown()
+        with suppress(Exception):
+            self._constraint_ledger.clear()
         # `/clear` drops the `tool_search` results from the context, so a
         # second-class tool must be discovered again before it can be called.
         toolset = getattr(self._agent, "toolset", None)
@@ -1574,16 +1605,15 @@ class KimiSoul:
         ):
             return False
         compaction_llm = self._resolve_background_compaction_llm() or llm
-        aligned_prompt = (
-            self._build_live_system_prompt()
-            if isinstance(self._agent.toolset, KimiToolset)
-            else None
-        )
-        aligned_tools = (
-            list(self._agent.toolset.sorted_tools)
-            if isinstance(self._agent.toolset, KimiToolset)
-            else None
-        )
+        aligned_prompt: str | None = None
+        aligned_tools: list[Tool] | None = None
+        if isinstance(self._agent.toolset, KimiToolset):
+            live_prompt = self._build_live_system_prompt()
+            live_tools = list(self._agent.toolset.sorted_tools)
+            aligned_prompt, frozen_tools = self._prefix_freeze.get_frozen(
+                live_prompt, live_tools
+            )
+            aligned_tools = list(frozen_tools)
         started = manager.maybe_start(
             history=history,
             token_count=token_count,
@@ -1621,17 +1651,18 @@ class KimiSoul:
         merged_messages, pending = swapped
         pre_compact_snapshot = live_history[: pending.snapshot_len]
 
+        system_prompt_text = self._build_live_system_prompt()
+        await self._context.replace_view(
+            merged_messages,
+            system_prompt=system_prompt_text,
+        )
         self._history_index.mark_compacted()
         self._history_index.save()
         self._pruner.reset_cooldown()
 
-        await self._context.clear()
-        system_prompt_text = self._agent.get_system_prompt()
-        await self._context.write_system_prompt(system_prompt_text)
-        await self._context.append_message(merged_messages)
-
         estimated_token_count = self._estimate_context_tokens(system_prompt_text)
         await self._context.update_token_count(estimated_token_count)
+        self._record_estimated_overhead_baseline(system_prompt_text)
 
         # Deliberate cache-window reset boundary after compaction swap
         self._prefix_freeze.reset(reason="async_compaction")
@@ -1648,8 +1679,13 @@ class KimiSoul:
 
     @property
     def current_step_no(self) -> int:
-        """Current step number in the agent loop."""
+        """Current step number in the agent loop (turn-local)."""
         return self._current_step_no
+
+    @property
+    def global_step_no(self) -> int:
+        """Monotonic step counter across turns (for hysteresis/cooldowns)."""
+        return getattr(self, "_global_step_no", self._current_step_no)
 
     @property
     def _context_usage(self) -> float:
@@ -2109,6 +2145,8 @@ class KimiSoul:
         if self._async_compaction.has_ready:
             await self._apply_ready_async_compaction()
 
+        self._current_turn_start_history_index = len(self._context.history)
+
         # Live constraint ledger: conservatively capture explicit user constraints/corrections
         if self._loop_control.constraint_ledger_enabled and self._current_turn_user_text:
             with suppress(Exception):
@@ -2141,9 +2179,9 @@ class KimiSoul:
         # 1. TURN INITIALIZATION
         # ═══════════════════════════════════════════════════════════════════════
 
-        # Discard any stale steers from a previous turn.
-        while not self._steer_queue.empty():
-            self._steer_queue.get_nowait()
+        # The steer queue is recreated at run() start; any entry present here
+        # belongs to this turn (including steers that arrived during turn
+        # startup awaits), so it must not be discarded as stale.
         # Reset the wake event so a steer arriving later in this turn can
         # interrupt a streaming step.
         self._steer_wake_event.clear()
@@ -2195,6 +2233,7 @@ class KimiSoul:
         stream_loop_recovery_rounds = 0
         while True:
             step_no += 1
+            self._global_step_no += 1
 
             # ── 2a. Step Guard ──────────────────────────────────────────────────
             if step_no > self._loop_control.max_steps_per_turn:
@@ -2234,20 +2273,32 @@ class KimiSoul:
                         self._context.history,
                         context_usage=self.status.context_usage,
                         max_context_size=self._runtime.llm.max_context_size,
-                        current_step=self._current_step_no,
+                        current_step=self._global_step_no,
                         current_turn_index=_current_turn_start_index(list(self._context.history)),
                         min_cache_prefix_depth=self._cache_depth_floor(len(self._context.history)),
                         model=model_name,
                     )
                     # ``estimate_after_prune`` counts message content only, while
-                    # ``token_count_with_pending`` also carries the system prompt and tool
-                    # schemas. Add that non-history overhead back so the comparison uses
-                    # the same basis as the trigger check.
-                    current_history_tokens = count_message_tokens(
+                    # requests also carry the system prompt and tool schemas. Compute
+                    # that overhead directly from the live request view rather than
+                    # subtracting two token bases that diverge after pruning.
+                    tools_for_overhead = (
+                        list(self._agent.toolset.sorted_tools)
+                        if isinstance(self._agent.toolset, KimiToolset)
+                        else list(getattr(self._agent.toolset, "tools", []) or [])
+                    )
+                    overhead = estimate_request_overhead(
+                        self._build_live_system_prompt(),
+                        tools_for_overhead,
+                        model=model_name,
+                    )
+                    stored_message_tokens = count_message_tokens(
                         self._context.history, model=model_name
                     )
-                    overhead = max(0, tokens_now - current_history_tokens)
-                    if estimated + overhead < compaction_limit:
+                    if (
+                        estimated < stored_message_tokens
+                        and estimated + overhead < compaction_limit
+                    ):
                         # Pruning will free enough space — skip compaction
                         _should_compact = False
                         logger.debug(
@@ -2256,7 +2307,7 @@ class KimiSoul:
                             est=estimated,
                             overhead=overhead,
                         )
-                if _should_compact and self._auto_compaction_allowed(step_no):
+                if _should_compact and self._auto_compaction_allowed(self._global_step_no):
                     # If an async compaction is already running, wait briefly for it
                     # and swap it in rather than starting a redundant LLM call.
                     swapped_async = False
@@ -2289,7 +2340,7 @@ class KimiSoul:
                                 error_type=type(compact_err).__name__,
                                 error=compact_err,
                             )
-                            self._record_auto_compaction_failure(step_no)
+                            self._record_auto_compaction_failure(self._global_step_no)
                             shrunk = False
                             with suppress(Exception):
                                 shrunk = await self._force_shrink_context(
@@ -2303,7 +2354,7 @@ class KimiSoul:
                                 self._reset_compaction_progress()
                         else:
                             self._record_auto_compaction(
-                                step_no,
+                                self._global_step_no,
                                 tokens_now,
                                 self._context.token_count_with_pending,
                                 compaction_limit,
@@ -2359,8 +2410,16 @@ class KimiSoul:
                         await steer_waiter
                     if not step_task.done():
                         step_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await step_task
+                        try:
+                            await asyncio.wait_for(
+                                asyncio.shield(step_task), timeout=5.0
+                            )
+                        except (TimeoutError, asyncio.CancelledError):
+                            logger.warning(
+                                "Cancelled step task did not finish promptly; detaching"
+                            )
+                        except Exception:
+                            logger.exception("Step task cleanup failed")
                     self._current_step_task = None
                 if step_task in done:
                     # Normal completion (or the step finished exactly as the
@@ -2461,8 +2520,7 @@ class KimiSoul:
                 # --- StopFailure hook ---
                 from kimi_cli.hooks import events as _hook_events
 
-                _hook_task = asyncio.create_task(
-                    self._hook_engine.trigger(
+                self._hook_engine.fire_and_forget_trigger(
                         "StopFailure",
                         matcher_value=type(e).__name__,
                         input_data=_hook_events.stop_failure(
@@ -2471,9 +2529,7 @@ class KimiSoul:
                             error_type=type(e).__name__,
                             error_message=str(e),
                         ),
-                    )
                 )
-                _hook_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
                 # break the agent loop
                 raise
 
@@ -2747,8 +2803,7 @@ class KimiSoul:
                 # --- Notification hook ---
                 from kimi_cli.hooks import events
 
-                _hook_task = asyncio.create_task(
-                    self._hook_engine.trigger(
+                self._hook_engine.fire_and_forget_trigger(
                         "Notification",
                         matcher_value=view.event.type,
                         input_data=events.notification(
@@ -2760,9 +2815,7 @@ class KimiSoul:
                             body=view.event.body,
                             severity=view.event.severity,
                         ),
-                    )
                 )
-                _hook_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
 
             await self._runtime.notifications.deliver_pending(
                 "llm",
@@ -2775,16 +2828,17 @@ class KimiSoul:
         # 2e.2. STRIP STALE SYSTEM REMINDERS
         # ═══════════════════════════════════════════════════════════════════════
         # Reminders (verification gate, side questions) are ephemeral: one fresh
-        # copy per step, never accumulated. Removing old ones before each LLM
-        # step is safe and keeps the history clean.
-        strip_system_reminders(self._context._history)
+        # copy per step, never accumulated. Build the LLM-visible list from a
+        # copy so stored history/index/pending token estimates stay consistent.
+        history_for_llm = list(self._context.history)
+        strip_system_reminders(history_for_llm)
+        history_was_pruned = False
 
         # ═══════════════════════════════════════════════════════════════════════
         # 2e.3. CONTEXT PRUNING (smart history removal, Layer 1)
         # ═══════════════════════════════════════════════════════════════════════
         # Run pruner on the LLM-visible history (non-destructive; storage intact).
         # Tier A drops consumed ephemera; Tier B (if enabled) elides stale content.
-        history_for_llm = list(self._context.history)
         if self._loop_control.context_pruning_enabled and (
             self.is_root or self._loop_control.prune_subagents
         ):
@@ -2793,7 +2847,7 @@ class KimiSoul:
             model_name = llm.chat_provider.model_name if llm else None
             prune_result = self._pruner.prune(
                 history_for_llm,
-                current_step=self._current_step_no,
+                current_step=self._global_step_no,
                 context_usage=self.status.context_usage,
                 max_context_size=max_context,
                 model=model_name,
@@ -2802,6 +2856,7 @@ class KimiSoul:
                 protected_refs=self._recently_restored_refs or None,
             )
             if prune_result.earliest_removed_index is not None:
+                history_was_pruned = True
                 cache_loss = count_message_tokens(
                     history_for_llm[prune_result.earliest_removed_index :],
                     model=model_name,
@@ -2862,7 +2917,7 @@ class KimiSoul:
 
         async def _run_step_once() -> StepResult:
             """Single LLM invocation (wrapped by retry + connection recovery)."""
-            nonlocal step_attempt, effective_history, step_chat_provider
+            nonlocal step_attempt, effective_history, step_chat_provider, history_was_pruned
             step_attempt += 1
             # ── 2e.4.1. Toolset begin_step ────────────────────────────────────
             if isinstance(self._agent.toolset, KimiToolset):
@@ -2889,6 +2944,7 @@ class KimiSoul:
                 system_prompt,
                 frozen_tools,
                 extra_pending_tokens=prefix_notice_tokens,
+                pruned_view=history_was_pruned,
             )
             llm = self._runtime.llm
             if llm is not None and llm.max_context_size > 0:
@@ -2915,6 +2971,7 @@ class KimiSoul:
                             reason="request-window-exhausted"
                         )
                         if shrunk:
+                            history_was_pruned = False
                             effective_history = normalize_history(
                                 list(self._context.history)
                             )
@@ -2936,6 +2993,20 @@ class KimiSoul:
                                 system_prompt,
                                 frozen_tools,
                                 extra_pending_tokens=prefix_notice_tokens,
+                                pruned_view=False,
+                            )
+                        budget = request_output_budget(
+                            llm.max_context_size,
+                            input_tokens,
+                            max_tokens=raw_cap,
+                        )
+                        if budget is None:
+                            raise ContextWindowExhausted(
+                                "request input ("
+                                f"{input_tokens} tokens) still exceeds the "
+                                f"{llm.max_context_size}-token window after "
+                                "deterministic shrinking; refusing to send an "
+                                "unclamped request"
                             )
             request_provider = self._clamp_provider_for_request(
                 step_chat_provider, input_tokens
@@ -3087,7 +3158,7 @@ class KimiSoul:
             # (invalid request, missing API key, loop-detected, cancellation,
             # ...) re-sending cannot fix, so it keeps propagating as before.
             transient = isinstance(e, (APIStatusError, APIConnectionError, APITimeoutError))
-            if not transient and not is_rate_limit_error(e):
+            if not transient and not is_rate_limit_error(e) and not is_context_overflow_error(e):
                 raise
             # Phase 4: context-overflow recovery loop (DSH port). A
             # provider-confirmed context-window-exceeded error force-compacts the
@@ -3272,8 +3343,11 @@ class KimiSoul:
         except asyncio.CancelledError:
             # grow_task is shielded, so it is still running; let it finish
             # appending the assistant + tool messages before the cancellation
-            # path consumes steers.
-            await grow_task
+            # path consumes steers, but never hang indefinitely.
+            try:
+                await asyncio.wait_for(asyncio.shield(grow_task), timeout=5.0)
+            except TimeoutError:
+                logger.warning("Context growth did not finish promptly after cancel")
             raise
 
         # ── 2e.7.5 Reasoning-aware loop counting ─────────────────────────────
@@ -3379,7 +3453,17 @@ class KimiSoul:
         await self._context.append_message(tool_messages)
         # token count of tool results are not available yet
 
-    async def compact_context(
+    async def compact_context(self, *args: Any, **kwargs: Any) -> None:
+        """Serialize foreground compactions; a concurrent call is classified busy."""
+        if getattr(self, "_compaction_in_progress", False):
+            raise ManualCompactionError("busy")
+        self._compaction_in_progress = True
+        try:
+            await self._compact_context_impl(*args, **kwargs)
+        finally:
+            self._compaction_in_progress = False
+
+    async def _compact_context_impl(
         self,
         *,
         manual: bool = False,
@@ -3469,9 +3553,14 @@ class KimiSoul:
             # flattened path.
             aligned_kwargs: dict[str, Any] = {}
             if isinstance(self._agent.toolset, KimiToolset):
+                live_prompt = self._build_live_system_prompt()
+                live_tools = list(self._agent.toolset.sorted_tools)
+                frozen_prompt, frozen_tools = self._prefix_freeze.get_frozen(
+                    live_prompt, live_tools
+                )
                 aligned_kwargs = {
-                    "aligned_system_prompt": self._build_live_system_prompt(),
-                    "aligned_tools": list(self._agent.toolset.sorted_tools),
+                    "aligned_system_prompt": frozen_prompt,
+                    "aligned_tools": list(frozen_tools),
                 }
             # Blocking compaction is part of the user-visible turn: preempt any
             # background compaction and hold the provider slot for its duration.
@@ -3515,12 +3604,14 @@ class KimiSoul:
                 chat_provider=chat_provider,
             )
 
-        if not manual:
-            trigger_reason = "auto"
-        elif custom_instruction:
+        if trigger_override is not None:
+            trigger_reason = trigger_override
+        elif manual and custom_instruction:
             trigger_reason = "manual-with-prompt"
-        else:
+        elif manual:
             trigger_reason = "manual"
+        else:
+            trigger_reason = "auto"
         before_tokens = self._context.token_count
         from kimi_cli.hooks import events
 
@@ -3587,7 +3678,7 @@ class KimiSoul:
                 # prefix-cache window for a no-op: that would invalidate the
                 # provider KV cache for zero benefit.  Only refresh the
                 # context-usage estimate and close the wire transaction.
-                system_prompt_text = self._agent.get_system_prompt()
+                system_prompt_text = self._build_live_system_prompt()
                 estimated_token_count = self._estimate_context_tokens(system_prompt_text)
                 await self._context.update_token_count(estimated_token_count)
                 self._record_estimated_overhead_baseline(system_prompt_text)
@@ -3599,11 +3690,8 @@ class KimiSoul:
                         estimated_token_count=estimated_token_count,
                     )
                 )
+                return
             else:
-                # Mark all indexed turns as archived before clearing context
-                self._history_index.mark_compacted()
-                self._history_index.save()
-
                 # --- Export pre-compaction context ---
                 # cache-05: deterministic per-session export slot (one snapshot per
                 # compaction, latest wins) instead of a random ``token_hex`` suffix —
@@ -3631,7 +3719,6 @@ class KimiSoul:
                     compact_export_path = None
 
                 self._pruner.reset_cooldown()
-                await self._context.clear()
                 # cache-05: render the compacting prompt (deterministic — the same
                 # arguments always produce the same string) and promote it to the
                 # persistent cache slot ONLY here, after the export attempt, so the
@@ -3640,28 +3727,35 @@ class KimiSoul:
                 system_prompt_text = self._agent.get_system_prompt(
                     is_compacting=True, compact_export_path=compact_export_path
                 )
+                replacement_messages = list(compaction_result.messages)
+                if self.is_root:
+                    active_task_snapshot = build_active_task_snapshot(self._runtime.background_tasks)
+                    if active_task_snapshot is not None:
+                        replacement_messages.append(
+                            Message(
+                                role="user",
+                                content=[
+                                    system(
+                                        "The following background tasks are still active after compaction. "
+                                        "Use TaskList if you need to re-enumerate them later."
+                                    ),
+                                    TextPart(text=active_task_snapshot),
+                                ],
+                            )
+                        )
+                # Commit the complete replacement atomically before touching the
+                # cached prompt/cache window; a failure leaves the old context.
+                await self._context.replace_view(
+                    replacement_messages,
+                    system_prompt=system_prompt_text,
+                )
                 self._agent.system_prompt_cached = system_prompt_text
                 # Deliberate KV-cache prefix window reset at compaction boundary
                 prefix_freeze = getattr(self, "_prefix_freeze", None)
                 if prefix_freeze is not None:
                     prefix_freeze.reset(reason="compaction")
-                await self._context.write_system_prompt(system_prompt_text)
-                await self._context.append_message(compaction_result.messages)
-
-                if self.is_root:
-                    active_task_snapshot = build_active_task_snapshot(self._runtime.background_tasks)
-                    if active_task_snapshot is not None:
-                        active_task_message = Message(
-                            role="user",
-                            content=[
-                                system(
-                                    "The following background tasks are still active after compaction. "
-                                    "Use TaskList if you need to re-enumerate them later."
-                                ),
-                                TextPart(text=active_task_snapshot),
-                            ],
-                        )
-                        await self._context.append_message(active_task_message)
+                self._history_index.mark_compacted()
+                self._history_index.save()
 
                 # (Post-compaction state-restore message removed: recall is archive-only.)
 
@@ -3685,6 +3779,15 @@ class KimiSoul:
                         estimated_token_count=estimated_token_count,
                     )
                 )
+        except asyncio.CancelledError:
+            wire_send(
+                CompactionEnd(
+                    compaction_id=compaction_id,
+                    trigger=trigger,
+                    error="compaction cancelled",
+                )
+            )
+            raise
         except Exception as exc:
             if manual and isinstance(exc, CompactionInputTooLarge):
                 wrapped = ManualCompactionError("commit", str(exc))
@@ -3709,8 +3812,7 @@ class KimiSoul:
             )
             raise
 
-        _hook_task = asyncio.create_task(
-            self._hook_engine.trigger(
+        self._hook_engine.fire_and_forget_trigger(
                 "PostCompact",
                 matcher_value=trigger_reason,
                 input_data=events.post_compact(
@@ -3719,9 +3821,7 @@ class KimiSoul:
                     trigger=trigger_reason,
                     estimated_token_count=estimated_token_count,
                 ),
-            )
         )
-        _hook_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
         self._schedule_memory_extraction(pre_compact_history)
 
     @staticmethod
@@ -3892,11 +3992,10 @@ class KimiSoul:
             # Only attempt refresh+retry when the active model's provider
             # uses OAuth.  For plain API-key providers there is nothing
             # to refresh and retrying would just add latency.
-            active_provider = (
-                self._runtime.config.provider
-                if self._runtime.llm and self._runtime.llm.model_config
-                else None
-            )
+            active_llm = self._runtime.llm
+            active_provider = getattr(active_llm, "provider_config", None)
+            if active_provider is None and active_llm and active_llm.model_config:
+                active_provider = self._runtime.config.provider
             if not (active_provider and active_provider.oauth):
                 raise
             logger.warning(

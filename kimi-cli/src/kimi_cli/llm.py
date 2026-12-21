@@ -97,7 +97,7 @@ class LLM:
         return self.chat_provider.model_name
 
 
-_OUTPUT_TOKEN_PROVIDERS: frozenset[str] = frozenset({"openai-responses", "google_genai"})
+_OUTPUT_TOKEN_PROVIDERS: frozenset[str] = frozenset({"openai-responses", "google_genai", "xai"})
 """Providers that name the completion-token cap ``max_output_tokens``.
 
 All other providers use ``max_tokens``.
@@ -261,11 +261,15 @@ def clone_provider_with_generation_kwargs(
     if isinstance(state, tuple) and len(state) in (5, 6):
         original_func, original_bound, char_threshold, word_threshold, word_window = state[:5]
         phrase_threshold = state[5] if len(state) == 6 else _DEFAULT_PHRASE_THRESHOLD
-        bound = (
-            types.MethodType(original_func, cloned)
-            if original_func is not None
-            else original_bound
-        )
+        if original_func is not None:
+            bound = types.MethodType(original_func, cloned)
+        else:
+            original_method_func = getattr(original_bound, "__func__", None)
+            bound = (
+                types.MethodType(original_method_func, cloned)
+                if original_method_func is not None
+                else original_bound
+            )
         _install_loop_detection_wrapper(
             cloned,
             bound,
@@ -1228,8 +1232,10 @@ def create_llm(
                 max_tokens = model.max_tokens
             if max_tokens is not None:
                 max_tokens_int = int(max_tokens)
-                gen_kwargs["max_tokens"] = max_tokens_int
-                gen_kwargs["max_completion_tokens"] = max_tokens_int
+                if thinking_on:
+                    gen_kwargs["max_completion_tokens"] = max_tokens_int
+                else:
+                    gen_kwargs["max_tokens"] = max_tokens_int
             if temperature is not None:
                 gen_kwargs["temperature"] = float(temperature)
             if top_p is None:
@@ -1370,7 +1376,12 @@ def create_llm(
     _generation_kwargs = None
     if chat_provider is not None:
         _generation_kwargs = getattr(chat_provider, '_generation_kwargs', None)
-    if temperature is not None and _generation_kwargs and 'temperature' in _generation_kwargs:
+    if (
+        temperature is not None
+        and provider.type != "kimi"
+        and _generation_kwargs
+        and 'temperature' in _generation_kwargs
+    ):
         _generation_kwargs['temperature'] = float(temperature)
     if top_p is not None and _generation_kwargs and 'top_p' in _generation_kwargs:
         _generation_kwargs['top_p'] = float(top_p)

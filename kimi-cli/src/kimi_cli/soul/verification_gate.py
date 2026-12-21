@@ -55,6 +55,9 @@ class VerificationGate:
         system-reminder user messages are skipped.
         """
         history = list(soul.context.history)
+        tracked_start = getattr(soul, "_current_turn_start_history_index", None)
+        if isinstance(tracked_start, int) and 0 <= tracked_start <= len(history):
+            return history[tracked_start:]
         start = 0
         for idx in range(len(history) - 1, -1, -1):
             msg = history[idx]
@@ -67,23 +70,31 @@ class VerificationGate:
     def _classify_turn_tool_calls(turn_history: list[Message]) -> tuple[bool, bool]:
         """Return ``(has_edits, has_verification)`` for the turn's tool calls."""
         has_edits = False
-        has_verification = False
+        last_edit_pos = -1
+        last_verification_pos = -1
+        position = 0
         for msg in turn_history:
             if msg.role != "assistant" or not msg.tool_calls:
                 continue
             for tool_call in msg.tool_calls:
+                position += 1
                 name = tool_call.function.name
                 if name in EDIT_TOOLS:
                     has_edits = True
+                    last_edit_pos = position
                 if name in VERIFICATION_TOOL_HINTS:
                     # A todo_list call only counts as verification when it
                     # actually marks something done.
                     if name == "todo_list" or name in RETIRED_TODO_TOOL_NAMES:
-                        if VerificationGate._todolist_marks_done(tool_call.function.arguments):
-                            has_verification = True
+                        if VerificationGate._todolist_marks_done(
+                            tool_call.function.arguments
+                        ):
+                            last_verification_pos = position
                     else:
-                        has_verification = True
-        return has_edits, has_verification
+                        last_verification_pos = position
+        # Verification must occur after the last edit; a shell command run
+        # before the edit does not verify it.
+        return has_edits, last_verification_pos > last_edit_pos
 
     @staticmethod
     def _todolist_marks_done(arguments: str | None) -> bool:
@@ -95,15 +106,19 @@ class VerificationGate:
             return False
         if not isinstance(args, dict):
             return False
-        todos = args.get("todos") or args.get("items")
-        if isinstance(todos, dict):
-            todos = [todos]
-        if not isinstance(todos, list):
+
+        def _has_done(value: object) -> bool:
+            if isinstance(value, dict):
+                if value.get("status") in ("done", "completed"):
+                    return True
+                if value.get("complete") is True:
+                    return True
+                return any(_has_done(item) for item in value.values())
+            if isinstance(value, list):
+                return any(_has_done(item) for item in value)
             return False
-        return any(
-            isinstance(t, dict) and t.get("status") in ("done", "completed")
-            for t in todos
-        )
+
+        return _has_done(args.get("todos") or args.get("items") or args)
 
     # ------------------------------------------------------------------
     # Gate check

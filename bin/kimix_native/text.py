@@ -63,7 +63,7 @@ def _compat_estimate(text: str) -> int:
     if ascii_ratio > 0.95:
         return max(1, total // 4)
     if _compat_is_cjk_text(text):
-        return max(1, total // 3)
+        return max(1, total)
     return max(1, int(total / 3.5))
 
 

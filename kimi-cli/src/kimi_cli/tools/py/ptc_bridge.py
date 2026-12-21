@@ -137,12 +137,15 @@ class PTCBridgeServer:
         second_class_tools = getattr(self._toolset, "second_class_tools", frozenset())
         if not isinstance(second_class_tools, frozenset | set):
             second_class_tools = frozenset()
+        is_deferred = getattr(self._toolset, "is_deferred", None)
         for tool in sorted(self._toolset.all_registered_tools(), key=lambda t: t.name):
             if tool.name == "python" or self._toolset.is_hidden(tool.name):
                 continue
-            # A second-class tool is not callable until `tool_search` revealed it,
-            # so it must not be advertised in the PTC bridge either.
+            # A second-class/deferred tool is withheld from the model-facing
+            # schema list until discovered, so it must not be advertised here.
             if tool.name in second_class_tools:
+                continue
+            if callable(is_deferred) and is_deferred(tool.name):
                 continue
             if self._allowlist is not None and tool.name not in self._allowlist:
                 continue
@@ -176,6 +179,17 @@ class PTCBridgeServer:
                 "brief": "Recursion blocked",
             }
         resolved = self._toolset.resolve_mcp_alias(name) or name
+        if resolved in {"mcp_invoke", "tool_search"}:
+            return {
+                "ok": False,
+                "is_error": True,
+                "output": "",
+                "message": (
+                    f"Tool `{resolved}` cannot be called from PTC; call the "
+                    "target tool directly."
+                ),
+                "brief": "Tool not allowed",
+            }
         if self._allowlist is not None and resolved not in self._allowlist and name not in self._allowlist:
             return {
                 "ok": False,

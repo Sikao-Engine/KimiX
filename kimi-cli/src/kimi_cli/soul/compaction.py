@@ -32,7 +32,11 @@ from kimi_cli.soul.context_budget import (
 from kimi_cli.soul.llm_request_recorder import LLMRequestRecorder
 from kimi_cli.soul.message import system
 from kimi_cli.soul.stream_filter import _EmptyPartFilteredChatProvider
-from kimi_cli.soul.tool_pairing import balanced_cut_indices, nearest_balanced_cut_before
+from kimi_cli.soul.tool_pairing import (
+    balanced_cut_indices,
+    message_tool_call_delta,
+    nearest_balanced_cut_before,
+)
 from kimi_cli.utils.logging import logger
 from kimi_cli.utils.tokens import (
     count_message_tokens,
@@ -80,12 +84,37 @@ class CompactionInputTooLarge(Exception):
     """
 
 
-def _flatten_message_parts(message: Message, index: int) -> list[ContentPart]:
-    """Flatten one message into the legacy text format used by chunked compaction."""
+def _flatten_message_parts(
+    message: Message, index: int, *, include_extras: bool = True
+) -> list[ContentPart]:
+    """Flatten one message into the legacy text format used by chunked compaction.
+
+    Includes tool-call names/arguments, reasoning text and media descriptors so
+    emergency compaction does not silently discard those parts.
+    """
     parts: list[ContentPart] = [
         TextPart(text=f"## Message {index + 1}\nRole: {message.role}\nContent:\n")
     ]
-    parts.extend(part for part in message.content if isinstance(part, TextPart))
+    for part in message.content:
+        if isinstance(part, TextPart):
+            parts.append(part)
+        elif include_extras and isinstance(part, ThinkPart):
+            if part.think:
+                parts.append(TextPart(text=f"[Reasoning]\n{part.think}\n"))
+        elif include_extras and getattr(part, "type", None) in (
+            "image_url",
+            "audio_url",
+            "video_url",
+        ):
+            parts.append(TextPart(text=f"[{getattr(part, 'type', 'media')} omitted]\n"))
+    if include_extras and message.tool_calls:
+        for call in message.tool_calls:
+            function = getattr(call, "function", None)
+            name = getattr(function, "name", "") if function is not None else ""
+            arguments = getattr(function, "arguments", "") if function is not None else ""
+            parts.append(
+                TextPart(text=f"[Tool call] {name}({arguments or ''})\n")
+            )
     return parts
 
 
@@ -169,12 +198,12 @@ def _build_chunk_message_parts(
 
 
 def _visible_summary_parts(
-    parts: Sequence[ContentPart], summary_cap: int
+    parts: Sequence[ContentPart], summary_cap: int, *, model: str | None = None
 ) -> list[ContentPart]:
     """Drop reasoning parts and deterministically bound the visible summary."""
     visible = [part for part in parts if not isinstance(part, ThinkPart)]
     if summary_cap > 0:
-        visible = _truncate_summary_parts(visible, summary_cap)
+        visible = _truncate_summary_parts(visible, summary_cap, model=model)
     return visible
 
 
@@ -193,6 +222,7 @@ def estimate_compaction_input_tokens(
     instruction_message: Message | None,
     system_prompt: str | None,
     tools: Sequence[Tool],
+    aligned_messages: Sequence[Message] | None = None,
 ) -> int:
     """Estimate the compaction LLM request's input tokens (history + overhead)."""
     try:
@@ -202,7 +232,10 @@ def estimate_compaction_input_tokens(
         model_name = None
     try:
         if aligned:
-            total = shadowed_tokens
+            if aligned_messages is not None:
+                total = count_message_tokens(list(aligned_messages), model=model_name)
+            else:
+                total = shadowed_tokens
             if instruction_message is not None:
                 total += count_message_tokens([instruction_message], model=model_name)
             return total + estimate_request_overhead(
@@ -271,16 +304,18 @@ def compaction_provider_output_cap(
 def _truncate_summary_parts(
     parts: list[ContentPart],
     max_tokens: int,
+    *,
+    model: str | None = None,
 ) -> list[ContentPart]:
     """Deterministically bound compaction summary text parts to *max_tokens*."""
     if max_tokens <= 0:
         return parts
-    total = sum(count_tokens(p.text) for p in parts if isinstance(p, TextPart))
+    total = sum(count_tokens(p.text, model=model) for p in parts if isinstance(p, TextPart))
     if total <= max_tokens:
         return parts
 
     marker = "\n\n[Summary truncated to stay within compaction token budget]"
-    marker_tokens = count_tokens(marker)
+    marker_tokens = count_tokens(marker, model=model)
     remaining_budget = max(16, max_tokens - marker_tokens)
 
     bounded: list[ContentPart] = []
@@ -292,7 +327,7 @@ def _truncate_summary_parts(
             continue
         if truncated:
             continue
-        part_tokens = count_tokens(part.text)
+        part_tokens = count_tokens(part.text, model=model)
         if used + part_tokens <= remaining_budget:
             bounded.append(part)
             used += part_tokens
@@ -303,7 +338,7 @@ def _truncate_summary_parts(
                 lo, hi = 0, len(part.text)
                 while lo < hi:
                     mid = (lo + hi + 1) // 2
-                    if count_tokens(part.text[:mid]) <= avail_tokens:
+                    if count_tokens(part.text[:mid], model=model) <= avail_tokens:
                         lo = mid
                     else:
                         hi = mid - 1
@@ -471,12 +506,14 @@ def estimate_text_tokens(messages: Sequence[Message], model: str | None = None) 
     return count_message_tokens(messages, model=model)
 
 
-def _surface_fingerprint(messages: Sequence[Message]) -> SurfaceFingerprint:
+def _surface_fingerprint(
+    messages: Sequence[Message], *, model: str | None = None
+) -> SurfaceFingerprint:
     """Snapshot the conversation surface for the post-call stability check."""
     last = messages[-1] if messages else None
     return SurfaceFingerprint(
         history_len=len(messages),
-        token_count=count_message_tokens(messages),
+        token_count=count_message_tokens(messages, model=model),
         last_message_text=last.extract_text(" ") if last is not None else None,
     )
 
@@ -733,6 +770,46 @@ class SimpleCompaction:
             return self.preserve_depth(messages)
         return self.preserve_depth
 
+    @staticmethod
+    def _discard_summary(
+        ledger: CompactionLedger | None,
+        compaction_id: str,
+        messages: Sequence[Message],
+        usage: TokenUsage | None,
+        *,
+        summary_tokens: int,
+        shadowed_tokens: int,
+        final_tokens: int,
+        reason: str,
+    ) -> CompactionResult:
+        logger.debug(
+            "Compaction summary discarded ({reason}; visible={summary} tokens, "
+            "final={final}, shadowed={shadowed}); leaving the context unchanged",
+            reason=reason,
+            summary=summary_tokens,
+            final=final_tokens,
+            shadowed=shadowed_tokens,
+        )
+        if ledger is not None:
+            try:
+                ledger.record_end(
+                    compaction_id,
+                    summary_tokens=summary_tokens,
+                    shrank=False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed to finalize compaction {cid} in ledger: {err}",
+                    cid=compaction_id,
+                    err=exc,
+                )
+        return CompactionResult(
+            messages=list(messages),
+            usage=usage,
+            compaction_id="",
+            shadowed_tokens=0,
+        )
+
     async def compact(
         self,
         messages: Sequence[Message],
@@ -770,6 +847,8 @@ class SimpleCompaction:
     """
         options = options if options is not None else CompactionOptions()
         compaction_id = uuid.uuid4().hex
+        raw_model_name = getattr(llm, "model_name", None)
+        model_name = raw_model_name if isinstance(raw_model_name, str) else None
         prepare_result = self.prepare(
             messages,
             custom_instruction=custom_instruction,
@@ -783,17 +862,14 @@ class SimpleCompaction:
             # No compaction LLM call — skip the whole transactional envelope.
             return CompactionResult(messages=to_preserve, usage=None)
 
-        if prepare_result.summarization_input is not None:
-            to_compact = list(prepare_result.summarization_input.messages)
-        else:
-            to_compact = _legacy_reconstruct_to_compact(messages, to_preserve)
-        shadowed_tokens = count_message_tokens(to_compact)
+        to_compact = _legacy_reconstruct_to_compact(messages, to_preserve)
+        shadowed_tokens = count_message_tokens(to_compact, model=model_name)
 
         # Call kosong.generate/step to get the compacted context with a bounded
         # summary output budget: min(0.2 * L_soft, 25_000) unless explicitly set.
         summary_cap = (
             options.max_summary_tokens
-            if options.max_summary_tokens is not None
+            if options.max_summary_tokens is not None and options.max_summary_tokens > 0
             else compute_summary_token_cap(getattr(llm, "max_context_size", 0))
         )
         if prepare_result.cascade_depth >= 3 and not options.avoid_cascade:
@@ -809,12 +885,23 @@ class SimpleCompaction:
         ledger_started = False
         if ledger is not None:
             try:
+                shadow_start = (
+                    1
+                    if messages
+                    and to_preserve
+                    and len(to_preserve) + len(to_compact) == len(messages)
+                    and to_preserve[0] is messages[0]
+                    else 0
+                )
                 ledger.record_start(
                     CompactionRecord(
                         compaction_id=compaction_id,
                         trigger=trigger,
                         started_at=time.time(),
-                        shadowed_range=(0, len(to_compact)),
+                        shadowed_range=(
+                            shadow_start,
+                            shadow_start + len(to_compact),
+                        ),
                         shadowed_tokens=shadowed_tokens,
                         summary_tokens=0,
                         preserved_tokens=count_message_tokens(to_preserve),
@@ -829,7 +916,7 @@ class SimpleCompaction:
                     err=exc,
                 )
 
-        surface_before = _surface_fingerprint(messages)
+        surface_before = _surface_fingerprint(messages, model=model_name)
         # Filter empty content blocks (empty reasoning/text/tool-call-arg
         # deltas some OpenAI-compatible backends interleave mid-stream) out
         # of the compaction LLM stream before kosong merges it — the same
@@ -847,6 +934,11 @@ class SimpleCompaction:
             if prepare_result.summarization_input is not None
             else None
         )
+        aligned_messages = (
+            list(prepare_result.summarization_input.messages)
+            if prepare_result.summarization_input is not None
+            else None
+        )
         request_input_tokens = estimate_compaction_input_tokens(
             llm,
             shadowed_tokens=shadowed_tokens,
@@ -855,6 +947,7 @@ class SimpleCompaction:
             instruction_message=instruction_message,
             system_prompt=aligned_system_prompt,
             tools=list(aligned_tools or []),
+            aligned_messages=aligned_messages,
         )
         window = getattr(llm, "max_context_size", 0)
         if isinstance(window, bool) or not isinstance(window, int) or window <= 0:
@@ -896,6 +989,11 @@ class SimpleCompaction:
                 model=model_name,
             )
             combined_parts: list[ContentPart] = []
+            total_usage: TokenUsage | None = None
+            # Leave room for headings and per-chunk truncation markers so the
+            # concatenated summaries all survive the final summary_cap check.
+            heading_reserve = 48 * max(1, len(chunks))
+            per_chunk_cap = max(16, (summary_cap - heading_reserve) // max(1, len(chunks)))
             for chunk_index, chunk_parts in enumerate(chunks):
                 chunk_message = Message(
                     role="user", content=[*chunk_parts, TextPart(text=prompt_text)]
@@ -941,12 +1039,16 @@ class SimpleCompaction:
                         input=chunk_result.usage.input,
                         output=chunk_result.usage.output,
                     )
+                    total_usage = _sum_token_usage(total_usage, chunk_result.usage)
                 visible_chunk = [
                     part
                     for part in chunk_result.message.content
                     if isinstance(part, TextPart) and part.text.strip()
                 ]
                 if visible_chunk:
+                    visible_chunk = _truncate_summary_parts(
+                        visible_chunk, per_chunk_cap, model=model_name
+                    )
                     if combined_parts:
                         combined_parts.append(
                             TextPart(
@@ -959,7 +1061,7 @@ class SimpleCompaction:
                     combined_parts.extend(visible_chunk)
             return SimpleNamespace(
                 message=Message(role="assistant", content=combined_parts),
-                usage=None,
+                usage=total_usage,
             )
 
         if (
@@ -1036,7 +1138,7 @@ class SimpleCompaction:
             # history_len and last_message_text are the authoritative signals;
             # token_count is compared too but never raises on its own (it is
             # noisy under concurrent edits) — logged for diagnostics only.
-            surface_after = _surface_fingerprint(messages)
+            surface_after = _surface_fingerprint(messages, model=model_name)
             if (
                 surface_after.history_len != surface_before.history_len
                 or surface_after.last_message_text != surface_before.last_message_text
@@ -1056,42 +1158,21 @@ class SimpleCompaction:
             # the visible text that actually enters the context, otherwise a
             # verbose reasoning block would discard a perfectly small summary.
             summary_parts: list[ContentPart] = _visible_summary_parts(
-                result.message.content, summary_cap
+                result.message.content, summary_cap, model=model_name
             )
             summary_tokens = count_message_tokens(
-                [Message(role="assistant", content=summary_parts)]
+                [Message(role="assistant", content=summary_parts)], model=model_name
             )
-            if (
-                not _has_visible_summary(summary_parts)
-                or summary_tokens <= 0
-                or summary_tokens >= shadowed_tokens
-            ):
-                logger.debug(
-                    "Compaction summary discarded (visible={summary} tokens, "
-                    "shadowed={shadowed} tokens, has_text={has_text}); leaving "
-                    "the context unchanged",
-                    summary=summary_tokens,
-                    shadowed=shadowed_tokens,
-                    has_text=_has_visible_summary(summary_parts),
-                )
-                if ledger is not None:
-                    try:
-                        ledger.record_end(
-                            compaction_id,
-                            summary_tokens=summary_tokens,
-                            shrank=False,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(
-                            "Failed to finalize compaction {cid} in ledger: {err}",
-                            cid=compaction_id,
-                            err=exc,
-                        )
-                return CompactionResult(
-                    messages=list(messages),
-                    usage=result.usage,
-                    compaction_id="",
-                    shadowed_tokens=0,
+            if not _has_visible_summary(summary_parts) or summary_tokens <= 0:
+                return self._discard_summary(
+                    ledger,
+                    compaction_id,
+                    messages,
+                    result.usage,
+                    summary_tokens=summary_tokens,
+                    shadowed_tokens=shadowed_tokens,
+                    final_tokens=0,
+                    reason="empty visible summary",
                 )
 
             content: list[ContentPart] = [
@@ -1126,7 +1207,59 @@ class SimpleCompaction:
                     injection = None
                 if injection:
                     content.append(TextPart(text="\n\n" + injection))
-            compacted_messages: list[Message] = [Message(role="user", content=content)]
+            final_message = Message(role="user", content=content)
+            final_tokens = count_message_tokens([final_message], model=model_name)
+            header_tokens = count_message_tokens(
+                [Message(role="assistant", content=[content[0]])], model=model_name
+            )
+            injected_tokens = max(0, final_tokens - summary_tokens - header_tokens)
+            if summary_tokens >= shadowed_tokens:
+                return self._discard_summary(
+                    ledger,
+                    compaction_id,
+                    messages,
+                    result.usage,
+                    summary_tokens=summary_tokens,
+                    shadowed_tokens=shadowed_tokens,
+                    final_tokens=final_tokens,
+                    reason="visible summary is not smaller than the shadowed region",
+                )
+            # The fixed compaction header is inherent overhead; constraints/todo
+            # re-injections are not — on realistic histories they must fit inside
+            # the shadowed region or be omitted rather than growing the context.
+            if (
+                shadowed_tokens >= 64
+                and summary_tokens + injected_tokens >= shadowed_tokens
+            ):
+                if len(content) > 1 + len(summary_parts):
+                    content = content[: 1 + len(summary_parts)]
+                    logger.warning(
+                        "Omitted compaction constraint/todo injections: they would "
+                        "grow the compacted context ({injected} injected tokens, "
+                        "{shadowed} shadowed)",
+                        injected=injected_tokens,
+                        shadowed=shadowed_tokens,
+                    )
+                    final_message = Message(role="user", content=content)
+                    final_tokens = count_message_tokens(
+                        [final_message], model=model_name
+                    )
+                    injected_tokens = 0
+            if (
+                shadowed_tokens >= 64
+                and summary_tokens + injected_tokens >= shadowed_tokens
+            ):
+                return self._discard_summary(
+                    ledger,
+                    compaction_id,
+                    messages,
+                    result.usage,
+                    summary_tokens=summary_tokens,
+                    shadowed_tokens=shadowed_tokens,
+                    final_tokens=final_tokens,
+                    reason="summary plus injected context did not shrink the region",
+                )
+            compacted_messages: list[Message] = [final_message]
             compacted_messages.extend(to_preserve)
 
             if ledger is not None:
@@ -1148,7 +1281,7 @@ class SimpleCompaction:
                 compaction_id=compaction_id,
                 shadowed_tokens=shadowed_tokens,
             )
-        except Exception as exc:
+        except BaseException as exc:
             if ledger is not None and ledger_started:
                 try:
                     ledger.record_end(compaction_id, error=str(exc))
@@ -1211,37 +1344,37 @@ class SimpleCompaction:
                 history, preserve_start_index
             )
 
-        to_compact = history[:preserve_start_index]
+        # When the only candidate is the very first message, Phase 6 primacy
+        # preservation leaves nothing to compact (also tolerates corrupt/
+        # orphan-first histories without summarizing a lone tool result).
+        if preserve_start_index <= 1:
+            return self.PrepareResult(compact_message=None, to_preserve=list(messages))
+
+        # Phase 6: Sliding-Window + First-Turn Preservation.  Work purely with
+        # indices; structural equality on mutable Pydantic messages can collide
+        # on duplicate-content messages and silently corrupt the split.
+        to_compact = list(history[:preserve_start_index])
         to_preserve = list(history[preserve_start_index:])
-
-        # Phase 6: Sliding-Window + First-Turn Preservation
-        # Always keep the very first message (primacy bias) if it's not already preserved.
-        if history and history[0] not in to_preserve:
-            to_preserve.insert(0, history[0])
-            # Ensure the first message is not part of the compaction input
-            if history[0] in to_compact:
-                to_compact = [m for m in to_compact if m is not history[0]]
-
-        if self.balanced_cuts and len(to_compact) not in balanced_cut_indices(history):
-            # The Phase-6 first-message re-insertion shifted the boundary off a
-            # balanced cut (e.g. the last compacted message was a tool result
-            # answering a call that stays in to_compact). Keep the first message
-            # in to_compact instead of forcing a balance violation: prefer the
-            # largest balanced cut below the preserve point; if none exists
-            # (pathological), fall back to preserve_start_index = 1.
-            cuts = balanced_cut_indices(history)
-            smaller = [c for c in cuts if c < preserve_start_index]
-            if smaller:
-                preserve_start_index = max(smaller)
-            else:
-                logger.warning(
-                    "No balanced tool-pairing cut below preserve point {index}; "
-                    "falling back to preserve_start_index=1",
-                    index=preserve_start_index,
-                )
-                preserve_start_index = 1
-            to_compact = list(history[:preserve_start_index])
-            to_preserve = list(history[preserve_start_index:])
+        if preserve_start_index > 0:
+            first = history[0]
+            can_preserve_first_separately = (
+                first.role != "tool" and message_tool_call_delta(first) == 0
+            )
+            if can_preserve_first_separately:
+                to_compact = list(history[1:preserve_start_index])
+                to_preserve = [first, *history[preserve_start_index:]]
+            elif self.balanced_cuts:
+                # Keep a tool-call-bearing first message together with its
+                # result rather than splitting the pair across the boundary.
+                try:
+                    if preserve_start_index not in balanced_cut_indices(history):
+                        preserve_start_index = nearest_balanced_cut_before(
+                            history, preserve_start_index
+                        )
+                except ValueError:
+                    pass
+                to_compact = list(history[:preserve_start_index])
+                to_preserve = list(history[preserve_start_index:])
 
         if not to_compact:
             # Let's hope this won't exceed the context size limit
@@ -1250,11 +1383,8 @@ class SimpleCompaction:
         # Create input message for compaction
         compact_message = Message(role="user", content=[])
         for i, msg in enumerate(to_compact):
-            compact_message.content.append(
-                TextPart(text=f"## Message {i + 1}\nRole: {msg.role}\nContent:\n")
-            )
             compact_message.content.extend(
-                part for part in msg.content if isinstance(part, TextPart)
+                _flatten_message_parts(msg, i, include_extras=False)
             )
         prompt_text, cascade_depth = self._build_prompt_text(
             to_compact, options, custom_instruction
@@ -1266,10 +1396,15 @@ class SimpleCompaction:
         # produce identical instruction text.
         summarization_input: SummarizationInput | None = None
         if aligned_system_prompt is not None:
+            # Replay the *real contiguous request prefix* (including the preserved
+            # first message) so the provider's cached prefix matches the main loop.
+            aligned_history = (
+                history[:preserve_start_index] if preserve_start_index > 0 else to_compact
+            )
             summarization_input = SummarizationInput(
                 system_prompt=aligned_system_prompt,
                 tools=tuple(aligned_tools or ()),
-                messages=tuple(to_compact),
+                messages=tuple(aligned_history),
                 instruction=Message(role="user", content=[TextPart(text=prompt_text)]),
             )
         return self.PrepareResult(
