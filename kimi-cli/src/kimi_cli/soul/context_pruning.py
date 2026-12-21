@@ -1288,6 +1288,7 @@ class ContextPruner:
         current_step: int = 0,
         current_turn_index: int | None = None,
         min_cache_prefix_depth: int | None = None,
+        protected_refs: set[str] | frozenset[str] | None = None,
         model: str | None = None,
     ) -> int:
         """Estimate token count after a prune pass without actually pruning.
@@ -1312,6 +1313,7 @@ class ContextPruner:
                 max_context_size=max_context_size,
                 current_turn_index=current_turn_index,
                 min_cache_prefix_depth=min_cache_prefix_depth,
+                protected_refs=protected_refs,
                 model=model,
             )
         finally:

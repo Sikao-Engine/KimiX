@@ -611,14 +611,21 @@ def _current_turn_start_index(history: Sequence[Message]) -> int | None:
     """Return the index of the current turn's first *real* user message.
 
     Scans backwards from the end and stops at the most recent user message
-    that is not an injected ``<system-reminder>`` (mirrors
-    ``VerificationGate._current_turn_history``). Returns ``None`` when no
-    such message exists (e.g. empty history).
+    that is neither an injected ``<system-reminder>`` nor an internal recovery
+    prompt (verification gate / loop recovery / continuation).
     """
     for idx in range(len(history) - 1, -1, -1):
         msg = history[idx]
-        if msg.role == "user" and not is_system_reminder_message(msg):
-            return idx
+        if msg.role != "user" or is_system_reminder_message(msg):
+            continue
+        text = msg.extract_text(" ")
+        if any(marker in text for marker in (
+            "[verification-gate]",
+            "[loop-recovery]",
+            "[continuation]",
+        )):
+            continue
+        return idx
     return None
 
 
@@ -726,6 +733,9 @@ class KimiSoul:
             self._history_index.index_messages(msgs)
 
         context._on_append = _on_append
+        context._on_replace = lambda msgs: self._history_index.index_messages(
+            msgs, dedupe_existing=True
+        )
         self._context = context
         self._context.model_name = self.model_name
         if isinstance(self._agent.toolset, KimiToolset) and getattr(
@@ -1658,13 +1668,13 @@ class KimiSoul:
         pre_compact_snapshot = live_history[: pending.snapshot_len]
 
         system_prompt_text = self._build_live_system_prompt()
+        self._history_index.mark_compacted()
+        self._history_index.save()
         await self._context.replace_view(
             merged_messages,
             system_prompt=system_prompt_text,
         )
         self._refresh_current_turn_start_index()
-        self._history_index.mark_compacted()
-        self._history_index.save()
         self._pruner.reset_cooldown()
 
         estimated_token_count = self._estimate_context_tokens(system_prompt_text)
@@ -1693,6 +1703,14 @@ class KimiSoul:
     def global_step_no(self) -> int:
         """Monotonic step counter across turns (for hysteresis/cooldowns)."""
         return getattr(self, "_global_step_no", self._current_step_no)
+
+    def _current_turn_index_for(self, history: Sequence[Message]) -> int | None:
+        message = getattr(self, "_current_turn_user_message", None)
+        if message is not None:
+            for index, candidate in enumerate(history):
+                if candidate is message:
+                    return index
+        return _current_turn_start_index(history)
 
     def _refresh_current_turn_start_index(self) -> None:
         """Re-locate the current turn's starting user message after a view swap."""
@@ -2294,8 +2312,11 @@ class KimiSoul:
                         context_usage=self.status.context_usage,
                         max_context_size=self._runtime.llm.max_context_size,
                         current_step=self._global_step_no,
-                        current_turn_index=_current_turn_start_index(list(self._context.history)),
+                        current_turn_index=self._current_turn_index_for(
+                            list(self._context.history)
+                        ),
                         min_cache_prefix_depth=self._cache_depth_floor(len(self._context.history)),
+                        protected_refs=self._recently_restored_refs or None,
                         model=model_name,
                     )
                     # ``estimate_after_prune`` counts message content only, while
@@ -2874,7 +2895,7 @@ class KimiSoul:
                 context_usage=self.status.context_usage,
                 max_context_size=max_context,
                 model=model_name,
-                current_turn_index=_current_turn_start_index(history_for_llm),
+                current_turn_index=self._current_turn_index_for(history_for_llm),
                 min_cache_prefix_depth=self._cache_depth_floor(len(history_for_llm)),
                 protected_refs=self._recently_restored_refs or None,
             )
@@ -3771,6 +3792,8 @@ class KimiSoul:
                         )
                 # Commit the complete replacement atomically before touching the
                 # cached prompt/cache window; a failure leaves the old context.
+                self._history_index.mark_compacted()
+                self._history_index.save()
                 await self._context.replace_view(
                     replacement_messages,
                     system_prompt=system_prompt_text,
@@ -3781,8 +3804,6 @@ class KimiSoul:
                 prefix_freeze = getattr(self, "_prefix_freeze", None)
                 if prefix_freeze is not None:
                     prefix_freeze.reset(reason="compaction")
-                self._history_index.mark_compacted()
-                self._history_index.save()
 
                 # (Post-compaction state-restore message removed: recall is archive-only.)
 

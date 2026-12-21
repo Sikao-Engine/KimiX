@@ -135,10 +135,19 @@ async def cmd_init(soul: KimiSoul, args: str):
                         toolset, "remove_mutation_callback"
                     ):
                         toolset.remove_mutation_callback(tmp_callback)
+            temp_memory_store = getattr(soul.runtime, "memory_store", None)
+            if (
+                temp_memory_store is not None
+                and temp_memory_store is not previous_hooks.get("memory_store")
+            ):
+                with contextlib.suppress(Exception):
+                    temp_memory_store.close()
             for name, value in previous_hooks.items():
-                if had_hooks[name]:
-                    with contextlib.suppress(Exception):
+                with contextlib.suppress(Exception):
+                    if had_hooks[name]:
                         setattr(soul.runtime, name, value)
+                    else:
+                        delattr(soul.runtime, name)
             with contextlib.suppress(Exception):
                 soul.agent.system_prompt_cached = previous_prompt_cache
             if shared_toolset is not None and hasattr(

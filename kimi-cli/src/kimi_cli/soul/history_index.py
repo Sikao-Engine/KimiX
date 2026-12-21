@@ -207,19 +207,31 @@ class HistoryIndex:
         legacy.replace(backup)
         logger.info("Migrated legacy history {old} to {new}", old=legacy, new=path)
 
-    def index_messages(self, messages: Sequence[Message]) -> None:
+    def index_messages(
+        self, messages: Sequence[Message], *, dedupe_existing: bool = False
+    ) -> None:
         """Append new turns and update only their postings."""
         with self._lock:
             self._ensure_loaded_locked()
             now = time.time()
             turns: list[dict[str, Any]] = []
             next_id = self._doc_id_counter
+            existing_keys: set[tuple[str, str]] = set()
+            if dedupe_existing:
+                existing_keys = {
+                    (str(turn.get("role", "")), str(turn.get("text", "")))
+                    for turn in self._engine.turns
+                }
             for message in messages:
                 if message.role not in _INDEXED_ROLES:
                     continue
                 text = message_text(message)
                 if not text.strip():
                     continue
+                if dedupe_existing and (message.role, text) in existing_keys:
+                    continue
+                if dedupe_existing:
+                    existing_keys.add((message.role, text))
                 turns.append(
                     {
                         "turn_id": next_id,

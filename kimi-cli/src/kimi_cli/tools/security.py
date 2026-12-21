@@ -43,8 +43,8 @@ def _compat_tools():
     return _COMPAT_TOOLS
 
 _BARE_API_KEY_RE = re.compile(
-    r"\b(?:sk-(?:ant-)?[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}"
-    r"|AIza[0-9A-Za-z_-]{30,})\b"
+    r"(?<![A-Za-z0-9_-])(?:sk-(?:ant-)?[A-Za-z0-9_-]{12,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,})(?![A-Za-z0-9_-])"
 )
 
 __all__ = [
@@ -106,15 +106,20 @@ _ENV_SECRET_PARTS = (
 
 
 def _has_url_credentials(value: str) -> bool:
-    marker = value.find("://")
-    if marker < 0:
-        return False
-    rest = value[marker + 3 :]
-    authority = rest.split("/", 1)[0]
-    if "@" not in authority:
-        return False
-    userinfo = authority.rsplit("@", 1)[0]
-    return ":" in userinfo
+    """True if any ``scheme://`` occurrence has ``@`` in its authority.
+
+    Covers both ``user:pass@host`` and token-as-username forms such as
+    ``https://ghp_token@host`` and checks every URL in the value.
+    """
+    cursor = 0
+    while True:
+        marker = value.find("://", cursor)
+        if marker < 0:
+            return False
+        authority = re.split(r"[/?#\s]", value[marker + 3 :], 1)[0]
+        if "@" in authority:
+            return True
+        cursor = marker + 3
 
 
 def redact_sensitive_output(output: str) -> str:

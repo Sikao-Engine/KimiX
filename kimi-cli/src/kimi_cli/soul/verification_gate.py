@@ -69,7 +69,7 @@ class VerificationGate:
             if msg.role != "user" or is_system_reminder_message(msg):
                 continue
             text = msg.extract_text(" ")
-            if "[verification-gate]" in text or "Recovering from " in text:
+            if any(marker in text for marker in ("[verification-gate]", "[loop-recovery]", "[continuation]", "Recovering from ")):
                 continue
             start = idx + 1
             break

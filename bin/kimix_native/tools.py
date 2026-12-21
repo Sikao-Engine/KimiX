@@ -548,11 +548,16 @@ _AUTH_HEADER_RE = re.compile(
     r"\s*[:=]\s*(?:bearer\s+)?[^\s,;]+"
 )
 # URL userinfo (https://user:pass@host) — keep the scheme, mask credentials.
-_URL_USERINFO_RE = re.compile(r"(?i)(https?://)[^/\s:@]+:[^/\s@]+@")
+_URL_USERINFO_RE = re.compile(r"(?i)(https?://)[^/\s@]+@")
 # password= / secret: / api_key= style assignments (min value length 6).
 _ASSIGNMENT_RE = re.compile(
     r"(?i)\b(password|passwd|secret|token|api[_-]?key|access[_-]?key)"
     r"\s*[=:]\s*(['\"]?)[^\s'\";]{6,}\2"
+)
+# JSON-style quoted credential assignments ("api_key": "secret").
+_QUOTED_ASSIGNMENT_RE = re.compile(
+    r"(?i)([\"'](?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\"']\s*:\s*)"
+    r"([\"'])([^\"']+)\2"
 )
 # Generic high-entropy bearer tokens.
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{20,}")
@@ -576,13 +581,17 @@ def _compat_redact_sensitive_output(output: str) -> str:
     output = _AWS_KEY_RE.sub(_REDACTED, output)
     output = _AUTH_HEADER_RE.sub(_REDACTED, output)
     output = _ASSIGNMENT_RE.sub(_REDACTED, output)
+    output = _QUOTED_ASSIGNMENT_RE.sub(
+        lambda m: m.group(1) + m.group(2) + _REDACTED + m.group(2), output
+    )
+    output = _BARE_API_KEY_RE.sub(_REDACTED, output)
     output = _BEARER_RE.sub(_REDACTED, output)
     return output
 
 
 _BARE_API_KEY_RE = re.compile(
-    r"\b(?:sk-(?:ant-)?[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}"
-    r"|AIza[0-9A-Za-z_-]{30,})\b"
+    r"(?<![A-Za-z0-9_-])(?:sk-(?:ant-)?[A-Za-z0-9_-]{12,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,})(?![A-Za-z0-9_-])"
 )
 
 
@@ -596,13 +605,16 @@ _SAFE_AUTH_PREFIXES = ("GIT_AUTHOR_", "GIT_COMMITTER_")
 
 
 def _compat_has_url_credentials(value: str) -> bool:
-    marker = value.find("://")
-    if marker < 0:
-        return False
-    authority = value[marker + 3 :].split("/", 1)[0]
-    if "@" not in authority:
-        return False
-    return ":" in authority.rsplit("@", 1)[0]
+    """Mirror of security.py::_has_url_credentials (all URLs, @ authority)."""
+    cursor = 0
+    while True:
+        marker = value.find("://", cursor)
+        if marker < 0:
+            return False
+        authority = re.split(r"[/?#\s]", value[marker + 3 :], 1)[0]
+        if "@" in authority:
+            return True
+        cursor = marker + 3
 
 
 def _compat_scrub_child_env(env: dict[str, str]) -> dict[str, str]:

@@ -520,6 +520,7 @@ class Context:
         self._next_checkpoint_id: int = 0
         self._system_prompt: str | None = None
         self._on_append = on_append
+        self._on_replace: Callable[[Sequence[Message]], None] | None = None
         self._model_name = model_name
 
     @staticmethod
@@ -675,7 +676,9 @@ class Context:
         self._pending_token_estimate = 0
         self._pending_messages = []
         self._next_checkpoint_id = 0
-        if self._on_append is not None:
+        if self._on_replace is not None:
+            self._on_replace(new_history)
+        elif self._on_append is not None:
             self._on_append(new_history)
 
     async def replace_history(self, messages: Sequence[Message]) -> None:

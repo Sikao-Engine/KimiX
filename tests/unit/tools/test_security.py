@@ -64,12 +64,22 @@ class TestScrubChildEnv:
         result = scrub_child_env(env)
         assert result == {name: "value"}
 
-    def test_database_url_kept_name_only_matching(self) -> None:
-        """DATABASE_URL has no secret substring in its *name*, so it is kept
-        (documented behavior: scrubbing is name-only, values are untouched)."""
+    def test_database_url_with_credentials_dropped(self) -> None:
+        """URL userinfo credentials are dropped even when the env name looks safe."""
         env = {"DATABASE_URL": "postgres://user:hunter2@host/db"}
-        result = scrub_child_env(env)
-        assert result == {"DATABASE_URL": "postgres://user:hunter2@host/db"}
+        assert scrub_child_env(env) == {}
+
+    def test_token_only_and_multiple_url_userinfo_dropped(self) -> None:
+        env = {
+            "TOKEN_ONLY": "https://ghp_abcdefghijklmnopqrstuv@github.com/org/repo",
+            "MULTI": "https://plain.example https://user:pass@other.example/path",
+            "BASE_URL": "https://api.example/v1?next=https://x:y@z",
+        }
+        assert scrub_child_env(env) == {}
+
+    def test_plain_url_kept(self) -> None:
+        env = {"DATABASE_URL": "postgres://host/db", "PROXY": "http://proxy:8080"}
+        assert scrub_child_env(env) == env
 
     def test_mixed_env_keeps_only_safe_and_plain(self) -> None:
         env = {

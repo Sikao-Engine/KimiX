@@ -765,7 +765,27 @@ def _exception_info(exc: BaseException | None, *, depth: int = 0) -> dict[str, A
         info["headers"] = safe_headers
     body = getattr(exc, "body", None)
     if body is not None:
-        info["body"] = _redact_json(_json_safe(body))
+        safe_body = _json_safe(body)
+        if isinstance(safe_body, str):
+            stripped = safe_body.lstrip()
+            parsed: Any = None
+            parsed_ok = False
+            if stripped[:1] in ("{", "[") and len(safe_body) <= 1_000_000:
+                try:
+                    parsed = orjson.loads(safe_body)
+                except Exception:
+                    parsed_ok = False
+                else:
+                    parsed_ok = True
+            if parsed_ok:
+                safe_body = _redact_json(_json_safe(parsed))
+            else:
+                safe_body = _redact_text(safe_body)
+            if isinstance(safe_body, str):
+                safe_body = _truncate_str(safe_body, _MAX_STRING_CHARS)
+        else:
+            safe_body = _redact_json(safe_body)
+        info["body"] = safe_body
     if getattr(exc, "_kimi_recovery_exhausted", False):
         info["connection_recovery_exhausted"] = True
     original = getattr(exc, "original_error", None)

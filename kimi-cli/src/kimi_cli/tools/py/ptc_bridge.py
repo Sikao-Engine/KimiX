@@ -180,25 +180,31 @@ class PTCBridgeServer:
             }
         resolved = self._toolset.resolve_mcp_alias(name) or name
         is_deferred = getattr(self._toolset, "is_deferred", None)
+        is_second_class = getattr(self._toolset, "is_second_class", None)
+        is_activated = getattr(self._toolset, "is_activated", None)
         if callable(is_deferred) and is_deferred(resolved) is True:
-            return {
-                "ok": False,
-                "is_error": True,
-                "output": "",
-                "message": f"Tool `{resolved}` is deferred; call `tool_search` first.",
-                "brief": "Tool unavailable",
-            }
-        if resolved in {"mcp_invoke", "tool_search"}:
-            return {
-                "ok": False,
-                "is_error": True,
-                "output": "",
-                "message": (
-                    f"Tool `{resolved}` cannot be called from PTC; call the "
-                    "target tool directly."
-                ),
-                "brief": "Tool not allowed",
-            }
+            activated = (
+                callable(is_activated) and is_activated(resolved) is True
+            )
+            second_class = (
+                callable(is_second_class) and is_second_class(resolved) is True
+            )
+            # tool_search/mcp_invoke and activated second-class tools remain
+            # callable; unactivated second-class and directly-called deferred
+            # extension tools are rejected (use tool_search/mcp_invoke).
+            if not (activated and second_class) and resolved not in {
+                "tool_search",
+                "mcp_invoke",
+            }:
+                return {
+                    "ok": False,
+                    "is_error": True,
+                    "output": "",
+                    "message": (
+                        f"Tool `{resolved}` is deferred; call `tool_search` first."
+                    ),
+                    "brief": "Tool unavailable",
+                }
         if self._allowlist is not None and resolved not in self._allowlist and name not in self._allowlist:
             return {
                 "ok": False,

@@ -683,3 +683,94 @@ def test_estimate_after_prune_does_not_poison_real_ref_counter() -> None:
     real_second = pruner.prune([second], context_usage=0.9, max_context_size=1000)
     assert real_second.elided and real_second.elided[0].ref == "prune_1"
 
+
+
+def test_current_turn_start_index_skips_internal_recovery_prompts() -> None:
+    from kimi_cli.soul.kimisoul import _current_turn_start_index
+
+    history = [
+        _msg("user", "original task"),
+        _msg("assistant", "working"),
+        _msg("user", "[verification-gate] verify before finish"),
+        _msg("user", "[loop-recovery] stop repeating"),
+        _msg("user", "[continuation] Continue the current task."),
+    ]
+    assert _current_turn_start_index(history) == 0
+    assert _current_turn_start_index([_msg("assistant", "only assistant")]) is None
+
+
+def test_history_index_dedupes_existing_messages_on_replace() -> None:
+    from kimi_cli.soul.history_index import HistoryIndex
+
+    index = HistoryIndex()
+    try:
+        index.index_messages([_msg("user", "already indexed")])
+        index.index_messages(
+            [_msg("user", "already indexed"), _msg("user", "new summary")],
+            dedupe_existing=True,
+        )
+        texts = [turn["text"] for turn in index._turns]
+        assert texts.count("already indexed") == 1
+        assert texts.count("new summary") == 1
+    finally:
+        index.close()
+
+
+def test_estimate_after_prune_honors_protected_refs() -> None:
+    pruner = ContextPruner(
+        trigger_ratio=0.0,
+        target_ratio=0.0,
+        stable_prefix_messages=0,
+        recent_messages_protected=0,
+        min_free_tokens=0,
+        cooldown_steps=0,
+        ephemeral_enabled=False,
+        tool_output_min_tokens=10,
+        max_fraction_per_pass=1.0,
+    )
+    msg = _tool_msg("x" * 400, "prune_0")
+    unprotected = pruner.estimate_after_prune(
+        [msg], context_usage=0.9, max_context_size=1000
+    )
+    protected = pruner.estimate_after_prune(
+        [msg],
+        context_usage=0.9,
+        max_context_size=1000,
+        protected_refs={"prune_0"},
+    )
+    assert protected > unprotected
+
+
+def test_redaction_handles_cjk_adjacent_keys_token_urls_and_quoted_json() -> None:
+    from kimi_cli.tools.security import redact_sensitive_output
+
+    key = "sk-proj-" + "a" * 24
+    token = "ghp_" + "b" * 24
+    output = (
+        f"密钥{key}结束 "
+        f"https://{token}@github.com/org/repo "
+        '{"api_key": "supersecret123"}'
+    )
+    redacted = redact_sensitive_output(output)
+    assert key not in redacted
+    assert token not in redacted
+    assert "supersecret123" not in redacted
+
+
+def test_error_log_parses_and_redacts_json_string_body() -> None:
+    from kimi_cli.soul.error_log import _exception_info
+
+    err = ValueError("provider failure")
+    err.body = (  # type: ignore[attr-defined]
+        '{"api_key":"supersecret123","nested":{"authorization":"Bearer abcdefghijklmnopqrstuvwxyz"}}'
+    )
+    info = _exception_info(err)
+    assert info is not None
+    rendered = str(info["body"])
+    assert "supersecret123" not in rendered
+    assert "abcdefghijklmnopqrstuvwxyz" not in rendered
+
+
+def test_native_version_file_has_no_trailing_newline() -> None:
+    version_file = Path(__file__).resolve().parents[3] / "KIMIX_NATIVE_VERSION"
+    assert version_file.read_bytes() == b"1.11.1"
