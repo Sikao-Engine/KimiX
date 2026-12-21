@@ -17,6 +17,8 @@ public API and the native fast-path dispatch and delegates the pure-Python
 fallback to the shim, so there is exactly one copy of each algorithm.
 """
 
+import regex as re
+
 from kimi_cli.native_loader import (
     get_compat as _native_get_compat,
 )
@@ -40,6 +42,11 @@ def _compat_tools():
         _COMPAT_TOOLS = _native_get_compat("tools")
     return _COMPAT_TOOLS
 
+_BARE_API_KEY_RE = re.compile(
+    r"\b(?:sk-(?:ant-)?[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|AIza[0-9A-Za-z_-]{30,})\b"
+)
+
 __all__ = [
     "redact_sensitive_output",
     "scrub_child_env",
@@ -50,30 +57,21 @@ __all__ = [
 def scrub_child_env(env: dict[str, str]) -> dict[str, str]:
     """Return a copy of *env* with credential-looking variables removed.
 
-    A variable is kept when its uppercased name starts with one of the safe
-    prefixes (``PATH``, ``HOME``, ``VIRTUAL_ENV``, ``KIMIX_*``, ``SSH_*``,
-    ``UV_*``, ...).  Otherwise it is dropped when the uppercased name contains
-    any secret substring (``KEY``, ``TOKEN``, ``SECRET``, ``PASSWORD``,
-    ``AUTH``, ...).  Everything else is kept.  The match is name-only: a value
-    such as ``DATABASE_URL`` (no secret substring in the name) is kept.
-
-    The input dict is never mutated and ``None`` is never returned.  Because a
-    *merged* env dict cannot remove variables (keys absent from the merge dict
-    stay in the base), scrubbing must run on the base copy *before* any
-    caller-provided overrides are merged in.
+    Secret substrings are checked before any allowlist; only a small set of
+    explicitly non-secret variables (PATH/HOME/VIRTUAL_ENV/SSH_AUTH_SOCK/...)
+    are exempt.  Any value carrying URL userinfo credentials is also dropped,
+    regardless of the variable name.  The input dict is never mutated and
+    ``None`` is never returned.
     """
-    # Security-critical: do not delegate to a native/older allowlist that checks
-    # safe prefixes before secret substrings (KIMIX_API_KEY, GIT_TOKEN, ...).
     scrubbed: dict[str, str] = {}
     for name, value in env.items():
         upper = name.upper()
-        if _is_safe_env_name(upper):
+        if upper in _SAFE_ENV_EXACT or upper.startswith(_SAFE_AUTH_PREFIXES):
             scrubbed[name] = value
             continue
         if any(part in upper for part in _ENV_SECRET_PARTS):
             continue
-        if upper.startswith("PIP_") and "://" in value and "@" in value:
-            # Index URLs with embedded credentials are secrets too.
+        if _has_url_credentials(value):
             continue
         scrubbed[name] = value
     return scrubbed
@@ -90,39 +88,7 @@ _SAFE_ENV_EXACT = frozenset({
     "SSH_CLIENT",
     "SSH_TTY",
 })
-
-_SAFE_ENV_PREFIXES = (
-    "LANG",
-    "LC_",
-    "TERM",
-    "TMP",
-    "TEMP",
-    "SHELL",
-    "LOGNAME",
-    "XDG_",
-    "PYTHON",
-    "CONDA",
-    "PROCESSOR_",
-    "PROGRAMFILES",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "SYSTEM",
-    "WINDIR",
-    "COMSPEC",
-    "PATHEXT",
-    "NUMBER_OF_PROCESSORS",
-    "OS",
-    "COMPUTERNAME",
-    "USERPROFILE",
-    "TZ",
-    "PWD",
-    "SHLVL",
-    "GIT_AUTHOR_",
-    "GIT_COMMITTER_",
-)
-
+_SAFE_AUTH_PREFIXES = ("GIT_AUTHOR_", "GIT_COMMITTER_")
 _ENV_SECRET_PARTS = (
     "KEY",
     "TOKEN",
@@ -139,8 +105,16 @@ _ENV_SECRET_PARTS = (
 )
 
 
-def _is_safe_env_name(upper: str) -> bool:
-    return upper in _SAFE_ENV_EXACT or upper.startswith(_SAFE_ENV_PREFIXES)
+def _has_url_credentials(value: str) -> bool:
+    marker = value.find("://")
+    if marker < 0:
+        return False
+    rest = value[marker + 3 :]
+    authority = rest.split("/", 1)[0]
+    if "@" not in authority:
+        return False
+    userinfo = authority.rsplit("@", 1)[0]
+    return ":" in userinfo
 
 
 def redact_sensitive_output(output: str) -> str:
@@ -153,8 +127,10 @@ def redact_sensitive_output(output: str) -> str:
     if not output:
         return output
     if _native_use_native("TOOLS") and _NATIVE_TOOLS is not None and output.isascii():
-        return _NATIVE_TOOLS.redact_sensitive_output(output)
-    return _compat_tools()._compat_redact_sensitive_output(output)
+        result = _NATIVE_TOOLS.redact_sensitive_output(output)
+    else:
+        result = _compat_tools()._compat_redact_sensitive_output(output)
+    return _BARE_API_KEY_RE.sub("[REDACTED]", result)
 
 
 def validate_workdir(workdir: str | None) -> str | None:

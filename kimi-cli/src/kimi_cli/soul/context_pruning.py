@@ -378,9 +378,24 @@ def _same_tool_operation(
     second_name, second_args, second_path = second
     if first_name != second_name:
         return False
-    if first_path is not None or second_path is not None:
-        return first_path == second_path
-    return first_args == second_args
+    if first_path != second_path:
+        return False
+    return _canonical_tool_arguments(first_args) == _canonical_tool_arguments(
+        second_args
+    )
+
+
+def _canonical_tool_arguments(arguments: str) -> str:
+    try:
+        parsed = orjson.loads(arguments) if arguments.strip() else {}
+    except Exception:
+        return arguments
+    if isinstance(parsed, dict):
+        try:
+            return orjson.dumps(parsed, option=orjson.OPT_SORT_KEYS).decode("utf-8")
+        except Exception:
+            return arguments
+    return arguments
 
 
 def _is_superseded_read(
@@ -1130,6 +1145,8 @@ class ContextPruner:
                     ref = f"prune_{self._ref_counter}"
                     self._ref_counter += 1
                     self._content_refs[content_key] = ref
+                if ref.startswith("prune_") and ref[6:].isdigit():
+                    self._ref_counter = max(self._ref_counter, int(ref[6:]) + 1)
                 savings_for_msg = selected_savings.get(i, savings)
 
                 stub_text = (
@@ -1286,6 +1303,7 @@ class ContextPruner:
         saved_step = self._last_prune_step
         saved_usage = self._last_prune_usage
         saved_ref_counter = self._ref_counter
+        saved_content_refs = dict(self._content_refs)
         try:
             result = self.prune(
                 history,
@@ -1300,6 +1318,7 @@ class ContextPruner:
             self._last_prune_step = saved_step
             self._last_prune_usage = saved_usage
             self._ref_counter = saved_ref_counter
+            self._content_refs = saved_content_refs
         if result.earliest_removed_index is None:
             return count_message_tokens(history, model=model)
         return count_message_tokens(result.messages, model=model)
@@ -1316,6 +1335,7 @@ class ContextPruner:
         current_step: int = 0,
         current_turn_index: int | None = None,
         min_cache_prefix_depth: int | None = None,
+        protected_refs: set[str] | frozenset[str] | None = None,
         model: str | None = None,
     ) -> PruningResult:
         """Run a policy-driven prune pass suitable for manual invocation.
@@ -1385,6 +1405,7 @@ class ContextPruner:
             max_context_size=max_context_size,
             current_turn_index=current_turn_index,
             min_cache_prefix_depth=min_cache_prefix_depth,
+            protected_refs=protected_refs,
             model=model,
         )
 

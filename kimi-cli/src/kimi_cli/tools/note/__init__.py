@@ -52,6 +52,8 @@ class write_plan(CallableTool2):  # noqa: N801
     def __init__(self, session: Session):
         super().__init__()
         self._session = session
+        if not _enable_plan and not self._session.custom_data.get("plan_writing_path"):
+            raise SkipThisTool()
 
     async def __call__(self, params: WritePlanParams) -> ToolReturnValue:
         path: Path | None = self._session.custom_data.get('plan_writing_path')
@@ -136,6 +138,8 @@ class read_plan(CallableTool2):  # noqa: N801
     def __init__(self, session: Session):
         super().__init__()
         self._session = session
+        if not _enable_plan and not self._session.custom_data.get("plan_writing_path"):
+            raise SkipThisTool()
 
     async def __call__(self, params: ReadPlanParams) -> ToolReturnValue:
         path: Path | None = self._session.custom_data.get('plan_writing_path')
@@ -245,7 +249,7 @@ class read_plan(CallableTool2):  # noqa: N801
 
         total_lines = current_line_no
 
-        candidates = tail_buf[-line_limit:] if line_limit > 0 else []
+        candidates = tail_buf[:line_limit] if line_limit > 0 else []
         max_lines_reached = len(tail_buf) > MAX_LINES and len(candidates) == MAX_LINES
         candidates, max_bytes_reached = _trim_candidates_to_byte_budget(candidates, MAX_BYTES)
 
@@ -350,6 +354,8 @@ class edit_plan(CallableTool2):  # noqa: N801
     def __init__(self, session: Session):
         super().__init__()
         self._session = session
+        if not _enable_plan and not self._session.custom_data.get("plan_writing_path"):
+            raise SkipThisTool()
 
     def _normalize_line_endings(self, text: str) -> str:
         """Normalize \r\n to \n for comparison."""

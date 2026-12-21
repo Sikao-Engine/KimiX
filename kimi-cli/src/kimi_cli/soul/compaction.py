@@ -50,6 +50,22 @@ DEFAULT_HARD_SUMMARY_TOKEN_CAP = 25_000
 LEGACY_COMPACTION_SYSTEM_PROMPT = "You are a helpful assistant that compacts conversation context."
 
 
+def _sum_token_usage(
+    total: TokenUsage | None, extra: TokenUsage | None
+) -> TokenUsage | None:
+    """Accumulate provider usage across chunked compaction calls."""
+    if extra is None:
+        return total
+    if total is None:
+        return extra.model_copy()
+    return TokenUsage(
+        input_other=total.input_other + extra.input_other,
+        output=total.output + extra.output,
+        input_cache_read=total.input_cache_read + extra.input_cache_read,
+        input_cache_creation=total.input_cache_creation + extra.input_cache_creation,
+    )
+
+
 def compute_summary_token_cap(
     max_context_size: int,
     *,
@@ -1284,7 +1300,9 @@ class SimpleCompaction:
         except BaseException as exc:
             if ledger is not None and ledger_started:
                 try:
-                    ledger.record_end(compaction_id, error=str(exc))
+                    ledger.record_end(
+                        compaction_id, error=str(exc) or type(exc).__name__
+                    )
                 except Exception as ledger_exc:  # noqa: BLE001
                     logger.warning(
                         "Failed to record compaction failure {cid} in ledger: {err}",

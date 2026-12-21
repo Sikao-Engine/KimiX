@@ -122,6 +122,7 @@ class MCPKimixServer:
         second_class_tools = getattr(toolset, "second_class_tools", frozenset())
         if not isinstance(second_class_tools, frozenset | set):
             second_class_tools = frozenset()
+        is_deferred = getattr(toolset, "is_deferred", None)
         for tool in getattr(toolset, "_tool_dict", {}).values():
             base = getattr(tool, "base", None)
             if base is None:
@@ -132,6 +133,8 @@ class MCPKimixServer:
             # exposing them here would publish the description *and* let an MCP
             # client call them without going through `tool_search`.
             if base.name in second_class_tools:
+                continue
+            if callable(is_deferred) and is_deferred(base.name) is True:
                 continue
             self._add_tool(tool)
 

@@ -713,6 +713,20 @@ def _redact_text(value: str) -> str:
         return value
 
 
+def _redact_json(value: Any) -> Any:
+    """Recursively redact secret strings in JSON-safe snapshot values."""
+    if isinstance(value, str):
+        return _redact_text(value)
+    if isinstance(value, list):
+        return [_redact_json(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: (_MASKED if _mask_key(str(key)) else _redact_json(item))
+            for key, item in value.items()
+        }
+    return value
+
+
 def _exception_info(exc: BaseException | None, *, depth: int = 0) -> dict[str, Any] | None:
     """Full, self-contained description of one exception (and its chain)."""
     if exc is None:
@@ -745,14 +759,13 @@ def _exception_info(exc: BaseException | None, *, depth: int = 0) -> dict[str, A
             if _mask_key(str(key)):
                 safe_headers[key] = _MASKED
             else:
-                safe_headers[key] = _redact_text(str(value))
+                safe_headers[key] = _truncate_str(
+                    _redact_text(str(value)), _MAX_STRING_CHARS
+                )
         info["headers"] = safe_headers
     body = getattr(exc, "body", None)
     if body is not None:
-        safe_body = _json_safe(body)
-        if isinstance(safe_body, str):
-            safe_body = _redact_text(safe_body)
-        info["body"] = safe_body
+        info["body"] = _redact_json(_json_safe(body))
     if getattr(exc, "_kimi_recovery_exhausted", False):
         info["connection_recovery_exhausted"] = True
     original = getattr(exc, "original_error", None)
@@ -937,12 +950,16 @@ def _serialize_content_part(part: Any) -> Any:
     if part_type == "text":
         return {
             "type": "text",
-            "text": _truncate_str(str(getattr(part, "text", "")), _MAX_MESSAGE_PART_CHARS),
+            "text": _truncate_str(
+                _redact_text(str(getattr(part, "text", ""))), _MAX_MESSAGE_PART_CHARS
+            ),
         }
     if part_type == "think":
         return {
             "type": "think",
-            "think": _truncate_str(str(getattr(part, "think", "")), _MAX_MESSAGE_PART_CHARS),
+            "think": _truncate_str(
+                _redact_text(str(getattr(part, "think", ""))), _MAX_MESSAGE_PART_CHARS
+            ),
         }
     if part_type in ("image_url", "audio_url", "video_url"):
         return {"type": part_type, "data": "[media omitted]"}

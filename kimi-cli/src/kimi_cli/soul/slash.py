@@ -110,6 +110,8 @@ async def cmd_init(soul: KimiSoul, args: str):
             name: hasattr(soul.runtime, name) for name in hook_attrs
         }
         previous_prompt_cache = soul.agent.system_prompt_cached
+        shared_toolset = getattr(soul.agent, "toolset", None)
+        previous_token_provider = getattr(shared_toolset, "_context_token_provider", None)
         tmp_soul: KimiSoul | None = None
         tmp_callback = None
         try:
@@ -139,6 +141,11 @@ async def cmd_init(soul: KimiSoul, args: str):
                         setattr(soul.runtime, name, value)
             with contextlib.suppress(Exception):
                 soul.agent.system_prompt_cached = previous_prompt_cache
+            if shared_toolset is not None and hasattr(
+                shared_toolset, "set_context_token_provider"
+            ):
+                with contextlib.suppress(Exception):
+                    shared_toolset.set_context_token_provider(previous_token_provider)
 
     agents_md = await load_agents_md(soul.runtime.builtin_args.KIMI_WORK_DIR)
     system_message = system(
@@ -201,11 +208,16 @@ async def cmd_prune(soul: KimiSoul, args: str):
     current_turn_index = getattr(soul, "_current_turn_start_history_index", None)
     if not isinstance(current_turn_index, int) or current_turn_index > len(history):
         current_turn_index = None
+    cache_floor = getattr(soul, "_cache_depth_floor", None)
+    min_cache_prefix_depth = cache_floor(len(history)) if callable(cache_floor) else None
+    protected_refs = getattr(soul, "_recently_restored_refs", None) or None
     result = soul.pruner.prune_with_policy(
         history,
         max_context_size=max_context,
         current_step=getattr(soul, "global_step_no", soul.current_step_no),
         current_turn_index=current_turn_index,
+        min_cache_prefix_depth=min_cache_prefix_depth,
+        protected_refs=protected_refs,
         model=model_name,
     )
 
@@ -214,6 +226,9 @@ async def cmd_prune(soul: KimiSoul, args: str):
         return
 
     await soul.context.replace_history(result.messages)
+    refresh_turn_index = getattr(soul, "_refresh_current_turn_start_index", None)
+    if callable(refresh_turn_index):
+        refresh_turn_index()
     if result.elided:
         indexed = soul.history_index.index_elided(result.elided)
         if indexed > 0:

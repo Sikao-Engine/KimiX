@@ -145,7 +145,7 @@ class PTCBridgeServer:
             # schema list until discovered, so it must not be advertised here.
             if tool.name in second_class_tools:
                 continue
-            if callable(is_deferred) and is_deferred(tool.name):
+            if callable(is_deferred) and is_deferred(tool.name) is True:
                 continue
             if self._allowlist is not None and tool.name not in self._allowlist:
                 continue
@@ -179,6 +179,15 @@ class PTCBridgeServer:
                 "brief": "Recursion blocked",
             }
         resolved = self._toolset.resolve_mcp_alias(name) or name
+        is_deferred = getattr(self._toolset, "is_deferred", None)
+        if callable(is_deferred) and is_deferred(resolved) is True:
+            return {
+                "ok": False,
+                "is_error": True,
+                "output": "",
+                "message": f"Tool `{resolved}` is deferred; call `tool_search` first.",
+                "brief": "Tool unavailable",
+            }
         if resolved in {"mcp_invoke", "tool_search"}:
             return {
                 "ok": False,

@@ -728,7 +728,9 @@ class KimiSoul:
         context._on_append = _on_append
         self._context = context
         self._context.model_name = self.model_name
-        if isinstance(self._agent.toolset, KimiToolset):
+        if isinstance(self._agent.toolset, KimiToolset) and getattr(
+            self._agent.toolset, "_context_token_provider", None
+        ) is None:
             self._agent.toolset.set_context_token_provider(
                 lambda: self._context.token_count_with_pending
             )
@@ -798,6 +800,7 @@ class KimiSoul:
         self._current_turn_id: str = ""
         self._current_step_no: int = 0
         self._current_turn_user_text: str = ""
+        self._current_turn_user_message: Message | None = None
         self._current_turn_start_history_index: int = 0
         self._global_step_no: int = 0
         # ``time.monotonic()`` when the latest interactive LLM request was
@@ -1240,6 +1243,7 @@ class KimiSoul:
         if new_history == history:
             return False
         await self._context.replace_history(new_history)
+        self._refresh_current_turn_start_index()
         estimated = self._estimate_context_tokens(system_prompt)
         await self._context.update_token_count(estimated)
         self._last_request_overhead_tokens = overhead
@@ -1450,6 +1454,8 @@ class KimiSoul:
         self._prefix_freeze.reset(reason="clear")
         self._async_compaction.reset_watermark()
         self._recently_restored_refs.clear()
+        self._current_turn_user_message = None
+        self._current_turn_start_history_index = 0
         self._last_request_overhead_tokens = None
         self._pending_request_overhead_tokens = None
         self._compaction_no_progress = 0
@@ -1656,6 +1662,7 @@ class KimiSoul:
             merged_messages,
             system_prompt=system_prompt_text,
         )
+        self._refresh_current_turn_start_index()
         self._history_index.mark_compacted()
         self._history_index.save()
         self._pruner.reset_cooldown()
@@ -1686,6 +1693,18 @@ class KimiSoul:
     def global_step_no(self) -> int:
         """Monotonic step counter across turns (for hysteresis/cooldowns)."""
         return getattr(self, "_global_step_no", self._current_step_no)
+
+    def _refresh_current_turn_start_index(self) -> None:
+        """Re-locate the current turn's starting user message after a view swap."""
+        message = getattr(self, "_current_turn_user_message", None)
+        history = list(self._context.history)
+        if message is None:
+            return
+        for index, candidate in enumerate(history):
+            if candidate is message:
+                self._current_turn_start_history_index = index
+                return
+        self._current_turn_start_history_index = len(history)
 
     @property
     def _context_usage(self) -> float:
@@ -2145,6 +2164,7 @@ class KimiSoul:
         if self._async_compaction.has_ready:
             await self._apply_ready_async_compaction()
 
+        self._current_turn_user_message = user_message
         self._current_turn_start_history_index = len(self._context.history)
 
         # Live constraint ledger: conservatively capture explicit user constraints/corrections
@@ -2410,16 +2430,19 @@ class KimiSoul:
                         await steer_waiter
                     if not step_task.done():
                         step_task.cancel()
-                        try:
-                            await asyncio.wait_for(
-                                asyncio.shield(step_task), timeout=5.0
-                            )
-                        except (TimeoutError, asyncio.CancelledError):
+                        _, pending = await asyncio.wait({step_task}, timeout=5.0)
+                        if pending:
                             logger.warning(
                                 "Cancelled step task did not finish promptly; detaching"
                             )
-                        except Exception:
-                            logger.exception("Step task cleanup failed")
+                            step_task.add_done_callback(
+                                lambda t: t.exception()
+                                if not t.cancelled()
+                                else None
+                            )
+                        elif not step_task.cancelled():
+                            with suppress(Exception):
+                                step_task.exception()
                     self._current_step_task = None
                 if step_task in done:
                     # Normal completion (or the step finished exactly as the
@@ -3454,9 +3477,12 @@ class KimiSoul:
         # token count of tool results are not available yet
 
     async def compact_context(self, *args: Any, **kwargs: Any) -> None:
-        """Serialize foreground compactions; a concurrent call is classified busy."""
+        """Serialize foreground compactions; manual concurrency is classified busy."""
         if getattr(self, "_compaction_in_progress", False):
-            raise ManualCompactionError("busy")
+            if kwargs.get("manual", False):
+                raise ManualCompactionError("busy")
+            logger.info("Compaction already in progress; skipping concurrent non-manual request")
+            return
         self._compaction_in_progress = True
         try:
             await self._compact_context_impl(*args, **kwargs)
@@ -3749,6 +3775,7 @@ class KimiSoul:
                     replacement_messages,
                     system_prompt=system_prompt_text,
                 )
+                self._refresh_current_turn_start_index()
                 self._agent.system_prompt_cached = system_prompt_text
                 # Deliberate KV-cache prefix window reset at compaction boundary
                 prefix_freeze = getattr(self, "_prefix_freeze", None)
@@ -3865,6 +3892,10 @@ class KimiSoul:
         if async_compaction is not None:
             with suppress(Exception):
                 await async_compaction.cancel()
+        hook_engine = getattr(self, "_hook_engine", None)
+        if hook_engine is not None and callable(getattr(hook_engine, "flush", None)):
+            with suppress(Exception):
+                await hook_engine.flush(timeout=2.0)
         mem_extractor = getattr(self, "_memory_extractor", None)
         if mem_extractor is not None:
             with suppress(Exception):

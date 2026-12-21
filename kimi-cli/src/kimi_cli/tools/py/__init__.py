@@ -462,7 +462,10 @@ class python(CallableTool2[Params]):  # noqa: N801
                 [launcher_path],
                 cwd=child_cwd,
                 env=child_env,
-                scrub_env=False,  # already scrubbed above while keeping KIMIX_PTC_* vars
+                  # ProcessTask starts from os.environ.copy() and update() cannot
+                  # delete keys, so scrub the base too; child_env re-adds only the
+                  # scrubbed snapshot plus KIMIX_PTC_PORT/TOKEN.
+                  scrub_env=scrub_on,
                 redact=redact_on,
             )
             task_id = await process_task.start(self._session, "python_ptc")

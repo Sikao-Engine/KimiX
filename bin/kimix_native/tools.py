@@ -580,23 +580,29 @@ def _compat_redact_sensitive_output(output: str) -> str:
     return output
 
 
+_BARE_API_KEY_RE = re.compile(
+    r"\b(?:sk-(?:ant-)?[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|AIza[0-9A-Za-z_-]{30,})\b"
+)
+
+
 _SECRET_SUBSTRINGS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL",
                       "AUTH", "DSN", "WEBHOOK", "CREDS", "BEARER", "APIKEY")
 _SAFE_ENV_EXACT = frozenset({
     "PATH", "HOME", "USER", "VIRTUAL_ENV", "SSH_AUTH_SOCK", "SSH_AGENT_PID",
     "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY",
 })
-_SAFE_ENV_PREFIXES = (
-    "LANG", "LC_", "TERM", "TMP", "TEMP", "SHELL", "LOGNAME", "XDG_", "PYTHON",
-    "CONDA", "PROCESSOR_", "PROGRAMFILES", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE",
-    "HOMEPATH", "SYSTEM", "WINDIR", "COMSPEC", "PATHEXT", "NUMBER_OF_PROCESSORS",
-    "OS", "COMPUTERNAME", "USERPROFILE", "TZ", "PWD", "SHLVL", "GIT_AUTHOR_",
-    "GIT_COMMITTER_",
-)
+_SAFE_AUTH_PREFIXES = ("GIT_AUTHOR_", "GIT_COMMITTER_")
 
 
-def _compat_is_safe_env_name(upper: str) -> bool:
-    return upper in _SAFE_ENV_EXACT or upper.startswith(_SAFE_ENV_PREFIXES)
+def _compat_has_url_credentials(value: str) -> bool:
+    marker = value.find("://")
+    if marker < 0:
+        return False
+    authority = value[marker + 3 :].split("/", 1)[0]
+    if "@" not in authority:
+        return False
+    return ":" in authority.rsplit("@", 1)[0]
 
 
 def _compat_scrub_child_env(env: dict[str, str]) -> dict[str, str]:
@@ -606,12 +612,12 @@ def _compat_scrub_child_env(env: dict[str, str]) -> dict[str, str]:
     scrubbed: dict[str, str] = {}
     for name, value in env.items():
         upper = name.upper()
-        if _compat_is_safe_env_name(upper):
+        if upper in _SAFE_ENV_EXACT or upper.startswith(_SAFE_AUTH_PREFIXES):
             scrubbed[name] = value
             continue
         if any(substring in upper for substring in _SECRET_SUBSTRINGS):
             continue
-        if upper.startswith("PIP_") and "://" in value and "@" in value:
+        if _compat_has_url_credentials(value):
             continue
         scrubbed[name] = value
     return scrubbed

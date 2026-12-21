@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import regex as re
 import time
 import uuid
@@ -113,6 +114,21 @@ class HookEngine:
         task.add_done_callback(self._pending_fire_and_forget.discard)
         task.add_done_callback(self._log_fire_and_forget_failure)
         return task
+
+    async def flush(self, timeout: float = 2.0) -> None:
+        """Await pending fire-and-forget hook tasks (bounded), cancelling stragglers."""
+        pending = list(self._pending_fire_and_forget)
+        if not pending:
+            return
+        done, still_pending = await asyncio.wait(pending, timeout=max(0.0, timeout))
+        for task in still_pending:
+            task.cancel()
+        if still_pending:
+            await asyncio.gather(*still_pending, return_exceptions=True)
+        for task in done:
+            if not task.cancelled():
+                with contextlib.suppress(Exception):
+                    task.exception()
 
     @staticmethod
     def _log_fire_and_forget_failure(task: asyncio.Task[Any]) -> None:

@@ -281,9 +281,12 @@ def test_phase6_duplicate_content_and_tool_pair_boundaries() -> None:
         _msg("assistant", "done"),
     ]
     result = SimpleCompaction(max_preserved_messages=2).prepare(messages)
-    # first message is preserved by identity/index even if its text duplicates
+    # first message is preserved by identity/index even if its text duplicates;
+    # the duplicate second message is compacted, not silently dropped/preserved
     assert result.to_preserve[0] is messages[0]
-    assert messages[0] not in list(result.to_preserve[1:])
+    assert all(m is not messages[1] for m in result.to_preserve)
+    assert result.compact_message is not None
+    assert "continue" in result.compact_message.extract_text(" ")
 
 
 def test_chunked_flatten_preserves_tool_calls_and_media() -> None:
@@ -314,14 +317,17 @@ async def test_compaction_omits_oversized_injections_instead_of_growing() -> Non
     ]
     provider = _FakeProvider("tiny summary")
     llm = _fake_llm(provider)
-    huge_todo = lambda: [SimpleNamespace(title="T" * 5000, status="pending")]  # type: ignore[list-item]
+    huge_todos = lambda: [  # type: ignore[assignment]
+        SimpleNamespace(title="T" * 200, status="pending") for _ in range(20)
+    ]
     result = await SimpleCompaction(max_preserved_messages=2).compact(
-        messages, llm, todos_loader=huge_todo  # type: ignore[arg-type]
+        messages, llm, todos_loader=huge_todos
     )
-    if result.messages:
-        first = result.messages[0].extract_text(" ")
-        # Either compaction succeeded without the huge injection or it no-op'd.
-        assert "tiny summary" not in first or len(first) < 4000
+    assert result.compaction_id
+    first = result.messages[0].extract_text(" ")
+    assert "tiny summary" in first
+    assert "[Your active task list was preserved" not in first
+    assert len(first) < 1000
 
 
 async def test_compaction_zero_summary_cap_uses_default_cap() -> None:
@@ -553,4 +559,127 @@ def test_coalesce_tool_metadata_preserves_error_and_non_text_markers() -> None:
     assert all(
         any(isinstance(p, TextPart) for p in m.content) for m in history[2:]
     )
+
+
+
+def test_scrub_child_env_residual_bypasses_closed() -> None:
+    env = {
+        "CONDA_TOKEN": "secret-conda",
+        "PYTHON_API_KEY": "secret-python",
+        "SYSTEM_TOKEN": "secret-system",
+        "UV_INDEX_URL": "https://user:pass@example.invalid/simple",
+        "HTTPS_PROXY": "http://user:pass@proxy.invalid:8080",
+        "PATH": "/usr/bin",
+    }
+    scrubbed = scrub_child_env(env)
+    assert scrubbed == {"PATH": "/usr/bin"}
+
+
+def test_error_log_redacts_bare_keys_nested_body_and_message_text() -> None:
+    from kosong.chat_provider import APIStatusError
+    from kimi_cli.soul.error_log import _exception_info
+
+    key = "sk-proj-abc123456789"
+    err = APIStatusError(400, f"Incorrect API key provided: {key}")
+    err.body = {"error": {"message": f"Invalid key {key}"}}  # type: ignore[attr-defined]
+    err.headers = {"X-Large": "A" * 100_000}  # type: ignore[attr-defined]
+    info = _exception_info(err)
+    assert info is not None
+    assert key not in info["message"]
+    assert key not in str(info["body"])
+    assert len(info["headers"]["X-Large"]) < 100_000
+    msg = Message(role="user", content=[TextPart(text=f"leaked {key}")])
+    assert key not in str(_serialize_message(msg))
+
+
+def test_overflow_markers_and_chain_status() -> None:
+    from kosong.chat_provider import APIStatusError, ChatProviderError
+    from kimi_cli.soul.context_overflow import is_context_overflow_error
+
+    assert not is_context_overflow_error(APIStatusError(400, "image exceeds the maximum size"))
+    assert not is_context_overflow_error(APIStatusError(400, "organization token limit reached"))
+    assert is_context_overflow_error(APIStatusError(400, "prompt is too long: 999 tokens"))
+    wrapped = ChatProviderError("wrapped")
+    wrapped.__cause__ = APIStatusError(400, "input token count exceeds the maximum number of tokens")
+    assert is_context_overflow_error(wrapped)
+    mixed = APIStatusError(400, "context length exceeded")
+    mixed.__cause__ = APIStatusError(500, "server error")
+    assert is_context_overflow_error(mixed)
+
+
+def test_sum_token_usage_accumulates_chunk_usage() -> None:
+    from kimi_cli.soul.compaction import _sum_token_usage
+
+    a = TokenUsage(input_other=10, output=2, input_cache_read=3, input_cache_creation=4)
+    b = TokenUsage(input_other=5, output=7, input_cache_read=1, input_cache_creation=2)
+    total = _sum_token_usage(a, b)
+    assert total is not None
+    assert (total.input_other, total.output, total.input_cache_read, total.input_cache_creation) == (
+        15, 9, 4, 6,
+    )
+    assert _sum_token_usage(None, a) == a
+
+
+def test_prune_same_path_different_offset_not_superseded() -> None:
+    first_call = ToolCall(
+        id="c1",
+        function=ToolCall.FunctionBody(
+            name="read", arguments='{"file_path":"a.txt","offset":1,"limit":500}'
+        ),
+    )
+    second_call = ToolCall(
+        id="c2",
+        function=ToolCall.FunctionBody(
+            name="read", arguments='{"file_path":"a.txt","offset":600,"limit":20}'
+        ),
+    )
+    history = [
+        Message(role="assistant", content=[], tool_calls=[first_call]),
+        _tool_msg("x" * 4000, "c1"),
+        Message(role="assistant", content=[], tool_calls=[second_call]),
+        _tool_msg("ok", "c2"),
+    ]
+    is_sup, _, _ = _is_superseded_read(history, 1)
+    assert is_sup is False
+
+
+async def test_read_plan_tail_with_n_lines_returns_from_tail_start() -> None:
+    from kimi_cli.tools.note import ReadPlanParams, read_plan
+
+    path = __import__("tempfile").NamedTemporaryFile(
+        mode="w", suffix=".md", delete=False, encoding="utf-8"
+    )
+    path.write("".join(f"Line {i}\n" for i in range(1, 6)))
+    path.close()
+    session = SimpleNamespace(custom_data={"plan_writing_path": Path(path.name)})
+    tool = read_plan(session=session)  # type: ignore[arg-type]
+    result = await tool(ReadPlanParams(line_offset=-5, n_lines=2))
+    try:
+        assert not getattr(result, "is_error", False)
+        assert "Line 1" in result.output and "Line 2" in result.output
+        assert "Line 3" not in result.output
+    finally:
+        Path(path.name).unlink(missing_ok=True)
+
+def test_estimate_after_prune_does_not_poison_real_ref_counter() -> None:
+    pruner = ContextPruner(
+        trigger_ratio=0.0,
+        target_ratio=0.0,
+        stable_prefix_messages=0,
+        recent_messages_protected=0,
+        min_free_tokens=0,
+        cooldown_steps=0,
+        ephemeral_enabled=False,
+        tool_output_min_tokens=10,
+        max_fraction_per_pass=1.0,
+    )
+    first = _tool_msg("x" * 400, "c1")
+    second = _tool_msg("y" * 400, "c2")
+    estimate = pruner.estimate_after_prune([first], context_usage=0.9, max_context_size=1000)
+    assert estimate >= 0
+    real_first = pruner.prune([first], context_usage=0.9, max_context_size=1000)
+    assert real_first.elided and real_first.elided[0].ref == "prune_0"
+    pruner.reset_cooldown()
+    real_second = pruner.prune([second], context_usage=0.9, max_context_size=1000)
+    assert real_second.elided and real_second.elided[0].ref == "prune_1"
 

@@ -24,15 +24,14 @@ CONTEXT_OVERFLOW_MARKERS = (
     "prompt is too long",
     "input token count",
     "maximum number of tokens",
-    "exceeds the maximum",
-    "token limit",
 )
+
 """Substrings (matched case-insensitively) that identify a provider-confirmed
 context-window-exceeded error message."""
 
 
 def is_context_overflow_error(exc: BaseException) -> bool:
-    """Return True for an ``APIStatusError`` 4xx whose message matches the markers.
+    """Return True for a 4xx API error whose chain/message matches the markers.
 
     Mirrors ``classify_api_error``'s ``context_overflow`` branch: the status must
     be in ``[400, 500)`` and any marker must appear in the lowercased message.
@@ -43,7 +42,8 @@ def is_context_overflow_error(exc: BaseException) -> bool:
     and non-``APIStatusError`` exceptions are rejected as well.
     """
     # Inspect the whole exception chain: providers often re-raise an
-    # APIStatusError wrapped in ChatProviderError.
+    # APIStatusError wrapped in ChatProviderError. The first APIStatusError in
+    # the chain determines the status (never let a later link overwrite it).
     chain: list[BaseException] = []
     seen: set[int] = set()
     current: BaseException | None = exc
@@ -52,18 +52,20 @@ def is_context_overflow_error(exc: BaseException) -> bool:
         chain.append(current)
         current = current.__cause__ or current.__context__
     status: int | None = None
+    found_status_error = False
     messages: list[str] = []
     for candidate in chain:
         messages.append(str(candidate).lower())
-        candidate_status = getattr(candidate, "status_code", None)
-        if candidate_status is None:
-            candidate_status = getattr(candidate, "status", None)
-        if candidate_status is not None:
-            try:
-                status = int(candidate_status)
-            except (TypeError, ValueError):
-                pass
-    if status is None:
+        if isinstance(candidate, APIStatusError):
+            found_status_error = True
+            if status is None:
+                try:
+                    status = int(
+                        getattr(candidate, "status_code", getattr(candidate, "status", 0))
+                    )
+                except (TypeError, ValueError):
+                    status = None
+    if not found_status_error or status is None:
         return False
     if not (400 <= status < 500):
         return False

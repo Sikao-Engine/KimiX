@@ -661,7 +661,7 @@ class Context:
             await replace_view(
                 new_history,
                 system_prompt=new_prompt,
-                token_count=None,
+                token_count=token_count,
             )
         else:
             await self._storage.clear()
@@ -675,6 +675,8 @@ class Context:
         self._pending_token_estimate = 0
         self._pending_messages = []
         self._next_checkpoint_id = 0
+        if self._on_append is not None:
+            self._on_append(new_history)
 
     async def replace_history(self, messages: Sequence[Message]) -> None:
         """Atomically append a reset and the replacement active view."""

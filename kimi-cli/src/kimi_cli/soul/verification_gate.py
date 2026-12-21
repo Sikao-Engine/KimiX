@@ -55,15 +55,24 @@ class VerificationGate:
         system-reminder user messages are skipped.
         """
         history = list(soul.context.history)
+        turn_message = getattr(soul, "_current_turn_user_message", None)
+        if turn_message is not None:
+            for idx, msg in enumerate(history):
+                if msg is turn_message:
+                    return history[idx:]
         tracked_start = getattr(soul, "_current_turn_start_history_index", None)
         if isinstance(tracked_start, int) and 0 <= tracked_start <= len(history):
             return history[tracked_start:]
         start = 0
         for idx in range(len(history) - 1, -1, -1):
             msg = history[idx]
-            if msg.role == "user" and not is_system_reminder_message(msg):
-                start = idx + 1
-                break
+            if msg.role != "user" or is_system_reminder_message(msg):
+                continue
+            text = msg.extract_text(" ")
+            if "[verification-gate]" in text or "Recovering from " in text:
+                continue
+            start = idx + 1
+            break
         return history[start:]
 
     @staticmethod

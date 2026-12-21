@@ -605,8 +605,8 @@ if TYPE_CHECKING:
 OUTPUT_LIMIT = 16384
 # Keep a single absolute temp folder so writes and cleanup never depend on a
 # later process cwd change (SDK/server sessions may run without os.chdir).
-_temp_folder = (Path('.kimix_cache') / f'tmp_{os.getpid()}').resolve()
-_temp_folder_abs = _temp_folder
+_temp_folder = Path('.kimix_cache') / f'tmp_{os.getpid()}'
+_temp_folder_abs = _temp_folder.resolve()
 _temp_folder.mkdir(parents=True, exist_ok=True)
 _temp_idx = 0
 _temp_set: dict[Path, int] = dict()
@@ -912,11 +912,7 @@ def _display_temp_path(path: str | Path) -> str:
     except (OSError, ValueError):
         rel = None
     if rel is not None:
-        displayed = _temp_folder / rel
-        try:
-            return str(displayed.relative_to(Path.cwd().resolve())).replace("\\", "/")
-        except ValueError:
-            return str(displayed).replace("\\", "/")
+        return str(_temp_folder / rel).replace("\\", "/")
     return str(p).replace("\\", "/")
 
 
