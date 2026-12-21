@@ -42,7 +42,7 @@ from . import constants
 from .args import set_arg
 lazy from .commands import _cmd_unknown, _command_map
 lazy from .ipc import CLIIPCServer, discover_servers, send_messages
-lazy from .utils import _input, _set_active_ipc_server
+lazy from .utils import _input, _set_active_ipc_server, _split_command_input
 
 exec_ctx: dict[str, Any] = {}
 
@@ -162,12 +162,7 @@ def _client_cli_loop(ipc_server: CLIIPCServer) -> None:
             if len(input_str) == 0:
                 continue
             if input_str is not None and input_str[0] == "/":
-                task = input_str[1:]
-                split_idx = task.strip().find(":")
-                if split_idx >= 0:
-                    task_split = [task[:split_idx], task[split_idx + 1:]]
-                else:
-                    task_split = [task]
+                task_split = _split_command_input(input_str)
                 handler = _command_map.get(task_split[0], _cmd_unknown)
                 new_input_str, should_break = handler(task_split, text_arr)
                 if should_break:

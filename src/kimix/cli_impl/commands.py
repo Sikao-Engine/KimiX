@@ -4,6 +4,7 @@ import os
 import sys
 import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,7 @@ import kimix.base as base
 from kimi_cli.tools import resolve_tool_class
 
 from . import constants
-from .utils import _input, _split_text
+from .utils import _input, _split_command_input, _split_text
 
 
 #: Inputs that finish multi-line entry; ``/e`` is the short alias for
@@ -25,6 +26,92 @@ _END_INPUT_TOKENS = ('/end', '/e')
 #: ``/cancel``.
 _CANCEL_INPUT_TOKENS = ('/cancel', '/cl')
 
+#: Commands whose handler reads multi-line input from the shared input queue.
+#: ``/txt`` already consumed its own ``/end`` terminator, so the batch it
+#: queues terminates each of these commands' blocks with a synthetic ``/end``;
+#: this lets several ``/supervisor`` blocks run in one ``/txt`` scope.
+_MULTILINE_COMMANDS = frozenset({'supervisor', 'swarm'})
+
+
+def _command_chunk_name(chunk: str) -> str | None:
+    """Return the recognized slash-command name of a queued chunk, else None."""
+    stripped = chunk.strip()
+    if len(stripped) <= 1 or not stripped.startswith('/'):
+        return None
+    name = _split_command_input(stripped)[0]
+    if name not in _command_map_keys:
+        return None
+    return name
+
+
+def _is_multiline_command(name: str) -> bool:
+    """Whether *name* (canonical or alias) reads a queued multi-line block."""
+    return _command_aliases.get(name, name) in _MULTILINE_COMMANDS
+
+
+#: True while ``/txt`` is reading its multi-line scope.  The flag lets the
+#: shared reader reject commands that need interactive confirmation (``/plan``)
+#: without changing the reader's call signature (tests monkeypatch it).
+_TXT_SCOPE_ACTIVE: ContextVar[bool] = ContextVar('kimix_txt_scope_active', default=False)
+
+
+def _reject_plan_in_txt(line: str) -> str | None:
+    """Reject ``/plan`` inside a ``/txt`` scope with an error message.
+
+    Plan mode asks the user to confirm the generated plan, which a queued
+    ``/txt`` batch cannot do; seeing ``/plan`` aborts the whole scope.
+    """
+    name = _command_chunk_name(line)
+    if name is None:
+        return None
+    if _command_aliases.get(name, name) != 'plan':
+        return None
+    return '/plan is not allowed in /txt scope: plan mode requires interactive confirmation.'
+
+
+def _queue_txt_chunks(chunks: list[str], text_arr: list[str]) -> None:
+    """Queue ``/txt`` chunks, terminating blocks of multi-line commands.
+
+    Inside a ``/txt`` scope every chunk boundary emitted by ``_split_text`` is
+    already a block boundary: a recognized slash command starts a new chunk
+    and the following text belongs to it.  A multi-line command would otherwise
+    call ``_read_multi_line`` and consume the rest of the queue (including the
+    next command) looking for an ``/end`` that ``/txt`` itself consumed.  Queue
+    that terminator here so multiple commands (e.g. several ``/supervisor``
+    runs) execute sequentially inside one ``/txt`` scope.
+    """
+    index = 0
+    total = len(chunks)
+    while index < total:
+        chunk = chunks[index]
+        text_arr.append(chunk)
+        index += 1
+        name = _command_chunk_name(chunk)
+        if name is None or not _is_multiline_command(name):
+            continue
+        # Attach the text block following the command (if any), then close it
+        # with the usual /end terminator so _read_multi_line stops at the block
+        # boundary instead of consuming the next queued command.
+        if index < total and _command_chunk_name(chunks[index]) is None:
+            text_arr.append(chunks[index])
+            index += 1
+        text_arr.append(_END_INPUT_TOKENS[0])
+
+
+def _discard_queued_block(text_arr: list[str]) -> None:
+    """Consume the queued input block a command chose not to read.
+
+    A named supervisor workflow that already exists resumes without asking
+    for a requirement, but ``/txt`` still queued its following block and
+    synthetic terminator; leaving them behind would dispatch the text as a
+    prompt and the ``/end`` as an unknown command.
+    """
+    if text_arr and _command_chunk_name(text_arr[0]) is None:
+        if text_arr[0].strip() not in _END_INPUT_TOKENS:
+            text_arr.pop(0)
+    if text_arr and text_arr[0].strip() in _END_INPUT_TOKENS:
+        text_arr.pop(0)
+
 
 def _read_multi_line(text_arr: list[str], *, allow_cancel: bool = True) -> tuple[list[str], bool]:
     """Read multi-line input until /end (or /e) or /cancel (or /cl).
@@ -32,14 +119,42 @@ def _read_multi_line(text_arr: list[str], *, allow_cancel: bool = True) -> tuple
     Returns (lines, cancelled) where lines are the text lines collected
     (empty if /cancel or /cl was entered) and cancelled is True if /cancel
     or /cl was entered.
+
+    When called while draining a queued ``/txt`` scope (``text_arr`` is
+    non-empty), the queue itself delimits the block: reading stops at the next
+    queued slash command (left for the main loop) or when the queue runs dry,
+    and never falls back to interactive input.
+
+    While a ``/txt`` scope is reading (:data:`_TXT_SCOPE_ACTIVE`), a line that
+    invokes ``/plan`` is rejected with an error and cancels the whole scope,
+    because plan mode needs an interactive confirmation a queued batch cannot
+    provide.
     """
+    queued = bool(text_arr)
     lines: list[str] = []
     while True:
-        s = _input('', text_arr)
+        if queued:
+            if not text_arr:
+                break
+            if _command_chunk_name(text_arr[0]) is not None:
+                if _TXT_SCOPE_ACTIVE.get():
+                    message = _reject_plan_in_txt(text_arr[0])
+                    if message is not None:
+                        print_error(message)
+                        return [], True
+                break
+            s = text_arr.pop(0)
+        else:
+            s = _input('', text_arr)
         if s.strip() in _END_INPUT_TOKENS:
             break
         if allow_cancel and s.strip() in _CANCEL_INPUT_TOKENS:
             return [], True
+        if _TXT_SCOPE_ACTIVE.get():
+            message = _reject_plan_in_txt(s)
+            if message is not None:
+                print_error(message)
+                return [], True
         lines.append(s)
     return lines, False
 
@@ -698,9 +813,12 @@ def _cmd_txt(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
         f'\n>>>> Start input multiple-lines, end with {colorful_text('/end', Color.YELLOW)} '
         f'(or {colorful_text('/e', Color.YELLOW)}), cancel with {colorful_text('/cancel', Color.YELLOW)} '
         f'(or {colorful_text('/cl', Color.YELLOW)})')
-    text, _ = _read_multi_line(text_arr)
-    for i in _split_text(text, _command_map_keys):
-        text_arr.append(i)
+    token = _TXT_SCOPE_ACTIVE.set(True)
+    try:
+        text, _ = _read_multi_line(text_arr)
+    finally:
+        _TXT_SCOPE_ACTIVE.reset(token)
+    _queue_txt_chunks(_split_text(text, _command_map_keys), text_arr)
     return None, False
 
 
@@ -827,6 +945,7 @@ def _cmd_supervisor(task_split: list[str], text_arr: list[str]) -> tuple[None, b
     task_prompt = None
     if supervisor_workflow_exists(name):
         print_debug(f'Resuming supervisor workflow {name}...')
+        _discard_queued_block(text_arr)
     else:
         print(
             f'\n>>>> Start input for supervisor {name}, end with {colorful_text("/end", Color.YELLOW)} '

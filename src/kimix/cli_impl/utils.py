@@ -84,6 +84,23 @@ def _input(
             resume_busy(True)
 
 
+def _split_command_input(input_str: str) -> list[str]:
+    """Split a slash-command line exactly like the CLI dispatcher.
+
+    The command name is everything before the first ``:`` (otherwise the whole
+    line without the leading ``/``); the remainder is the single argument slot.
+    ``/supervisor:name`` -> ``['supervisor', 'name']`` and ``/help`` ->
+    ``['help']``.  :func:`_split_text` uses the same split so a ``/txt`` scope
+    recognizes colon-parameterized commands (``/supervisor:<name>``,
+    ``/plan:<file>``) as command chunks, not as prompt text.
+    """
+    task = input_str[1:]
+    split_idx = task.strip().find(":")
+    if split_idx >= 0:
+        return [task[:split_idx], task[split_idx + 1:]]
+    return [task]
+
+
 def _split_text(lines: list[str], command_map: set[str] | None = None) -> list[str]:
     text_arr: list[str] = []
     current_text: list[str] = []
@@ -94,7 +111,7 @@ def _split_text(lines: list[str], command_map: set[str] | None = None) -> list[s
             continue
         if strip_line.startswith('/'):
             if len(strip_line) > 1:
-                cmd = strip_line[1:].split()[0]
+                cmd = _split_command_input(strip_line)[0]
                 if command_map is not None and cmd not in command_map:
                     current_text.append(line)
                     continue
