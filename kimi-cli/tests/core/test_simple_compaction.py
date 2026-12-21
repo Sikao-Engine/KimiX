@@ -99,9 +99,12 @@ def test_prepare_builds_compact_message_and_preserves_tail():
 # --- CompactionResult.estimated_token_count tests ---
 
 
-def test_estimated_token_count_with_usage_uses_output_tokens_for_summary():
-    """When usage is available, the summary (first message) uses exact output tokens
-    and preserved messages (remaining) use character-based estimation."""
+def test_estimated_token_count_ignores_usage_output_for_summary():
+    """Stored size comes from the messages themselves, not usage.output.
+
+    Provider usage.output can include reasoning tokens for thinking models,
+    while the stored summary only carries visible text.
+    """
     summary_msg = Message(role="user", content=[TextPart(text="compacted summary")])
     preserved_msg = Message(
         role="user",
@@ -111,7 +114,9 @@ def test_estimated_token_count_with_usage_uses_output_tokens_for_summary():
 
     result = CompactionResult(messages=[summary_msg, preserved_msg], usage=usage)
 
-    assert result.estimated_token_count == 150 + 20
+    expected_summary = count_message_tokens([summary_msg])
+    assert result.estimated_token_count == expected_summary + 20
+    assert result.estimated_token_count != 150 + 20
 
 
 def test_estimated_token_count_without_usage_estimates_all_from_text():
@@ -153,8 +158,9 @@ def test_estimated_token_count_with_usage_counts_preserved_think_parts():
 
     result = CompactionResult(messages=[summary_msg, preserved_msg], usage=usage)
 
-    assert result.estimated_token_count == 150 + count_message_tokens([preserved_msg])
-    assert result.estimated_token_count == 150 + 100 + 20
+    summary_tokens = count_message_tokens([summary_msg])
+    assert result.estimated_token_count == summary_tokens + count_message_tokens([preserved_msg])
+    assert result.estimated_token_count == summary_tokens + 100 + 20
 
 
 def test_estimated_token_count_counts_tool_calls_and_tool_results():
@@ -180,10 +186,13 @@ def test_estimated_token_count_counts_tool_calls_and_tool_results():
     with_usage = CompactionResult(
         messages=[summary_msg, tool_call_msg, tool_result_msg], usage=usage
     )
-    assert with_usage.estimated_token_count == 50 + count_message_tokens(
-        [tool_call_msg, tool_result_msg]
+    assert with_usage.estimated_token_count == count_message_tokens(
+        [summary_msg, tool_call_msg, tool_result_msg]
     )
-    assert with_usage.estimated_token_count >= 50 + 1200
+    assert with_usage.estimated_token_count == count_message_tokens(
+        [summary_msg]
+    ) + count_message_tokens([tool_call_msg, tool_result_msg])
+    assert with_usage.estimated_token_count >= count_message_tokens([summary_msg]) + 1200
 
 
 async def test_compact_shadowed_tokens_include_tool_call_arguments():
@@ -1061,10 +1070,9 @@ async def test_compact_legacy_path_uses_flattened_message_and_empty_tools():
 # ---------------------------------------------------------------------------
 
 
-async def test_compact_gives_up_when_usage_output_not_smaller():
+async def test_compact_ignores_usage_output_when_visible_summary_is_small():
+    """usage.output includes reasoning tokens; the shrink check uses visible text."""
     messages = _compaction_messages()
-    # usage.output (1000) >= shadowed tokens of the compacted region: the summary
-    # is silently given up on and the compaction degrades to a no-op.
     usage = TokenUsage(input_other=0, output=1000)
     provider = RecordingProvider(parts=[TextPart(text="tiny")], usage=usage)
     llm = _fake_llm(provider)
@@ -1073,14 +1081,27 @@ async def test_compact_gives_up_when_usage_output_not_smaller():
         messages, llm, aligned_system_prompt="SYSTEM PROMPT", aligned_tools=[]
     )
 
-    # the conversation surface comes back untouched, summary discarded ...
-    assert list(result.messages) == messages
-    assert "Previous context has been compacted" not in "".join(
-        msg.extract_text(" ") for msg in result.messages
-    )
-    # ... and the result is marked as a no-op (empty id, nothing shadowed) while
-    # the token usage of the LLM call that did happen is still reported.
+    assert result.compaction_id
     assert result.usage is usage
+    assert result.shadowed_tokens > 0
+    first_text = result.messages[0].extract_text(" ")
+    assert "Previous context has been compacted" in first_text
+    assert "tiny" in first_text
+    assert len(provider.calls) == 1
+
+
+async def test_compact_gives_up_when_visible_summary_not_smaller():
+    messages = _compaction_messages()
+    # Visible summary (20k chars ≈ 5k tokens) is far larger than the compacted
+    # region: the summary is discarded and the compaction degrades to a no-op.
+    provider = RecordingProvider(parts=[TextPart(text="x" * 20_000)])
+    llm = _fake_llm(provider)
+
+    result = await SimpleCompaction(max_preserved_messages=2).compact(
+        messages, llm, aligned_system_prompt="SYSTEM PROMPT", aligned_tools=[]
+    )
+
+    assert list(result.messages) == messages
     assert result.compaction_id == ""
     assert result.shadowed_tokens == 0
     assert len(provider.calls) == 1
@@ -1127,9 +1148,13 @@ async def test_compact_context_silently_noops_on_oversized_summary(tmp_path):
     from kosong.tooling.empty import EmptyToolset
 
     messages = _compaction_messages()
-    # huge usage.output → the shrink check rejects the summary
+    # Visible summary larger than the shadowed region → discarded as a no-op.
+    # (A huge usage.output alone must NOT reject a small visible summary: it
+    # includes reasoning tokens that are stripped before storage.)
     usage = TokenUsage(input_other=0, output=999_999)
-    provider = RecordingProvider(parts=[TextPart(text="tiny")], usage=usage)
+    provider = RecordingProvider(
+        parts=[TextPart(text="x" * 20_000)], usage=usage
+    )
     llm = _fake_llm(provider)
 
     soul = object.__new__(KimiSoul)
@@ -1187,9 +1212,12 @@ async def test_compact_context_silently_noops_on_oversized_summary(tmp_path):
 
     # the summary was generated once and then discarded
     assert len(provider.calls) == 1
-    # ... and the untouched history was written back after the context clear
-    appended = ctx.append_message.await_args.args[0]
-    assert list(appended) == messages
+    # a no-op must NOT clear/rewrite the context or swap the system prompt
+    ctx.clear.assert_not_awaited()
+    ctx.append_message.assert_not_awaited()
+    ctx.write_system_prompt.assert_not_awaited()
+    # ... but the context-usage estimate is refreshed
+    ctx.update_token_count.assert_awaited()
     # a clean CompactionEnd (no error, nothing shadowed) closes the transaction
     assert len(ends) == 2
     end = ends[-1]
@@ -1265,11 +1293,13 @@ async def test_compact_writes_ledger_record_on_success(tmp_path):
 async def test_compact_abandoned_summary_finalizes_ledger_without_error(tmp_path):
     messages = _compaction_messages()
     ledger = CompactionLedger(tmp_path / "ledger.jsonl")
-    # huge usage.output → the shrink check rejects the summary after the
-    # transaction started; the transaction still finishes cleanly (no error,
-    # shrank=False) instead of being recorded as a failure.
+    # Visible summary larger than the shadowed region → the shrink check
+    # discards the summary after the transaction started; the transaction still
+    # finishes cleanly (no error, shrank=False).  Ledger summary_tokens must be
+    # the visible (stored) summary estimate, not provider usage.output.
     usage = TokenUsage(input_other=0, output=999_999)
-    provider = RecordingProvider(parts=[TextPart(text="tiny")], usage=usage)
+    huge_summary = "x" * 20_000
+    provider = RecordingProvider(parts=[TextPart(text=huge_summary)], usage=usage)
     llm = _fake_llm(provider)
 
     result = await SimpleCompaction(max_preserved_messages=2).compact(
@@ -1285,7 +1315,9 @@ async def test_compact_abandoned_summary_finalizes_ledger_without_error(tmp_path
     assert rec is not None
     assert rec.error is None
     assert rec.shrank is False
-    assert rec.summary_tokens == 999_999
+    assert rec.summary_tokens == count_message_tokens(
+        [Message(role="assistant", content=[TextPart(text=huge_summary)])]
+    )
     assert rec.shadowed_tokens == count_message_tokens(messages[1:5])
     assert rec.compaction_id  # the started transaction is still accounted for
     assert rec.compaction_id != result.compaction_id  # result reports a no-op

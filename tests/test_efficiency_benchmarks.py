@@ -1,10 +1,10 @@
 """Offline deterministic efficiency benchmarks for MiniMax Code Efficiency Plan.
 
 Verifies quantitative efficiency targets without network or live LLM calls:
-1. Tool Search deferral: >= 40% schema token reduction & catalog <= 2,000 tokens.
-2. Prefix Freeze: 100% prefix hash stability across mid-window mutations.
-3. Skill Catalog budget: <= min(2% window, 5_000) tokens + 1,024-char desc cap.
-4. Async Compaction + Constraint Ledger: 100% tail preservation, bounded summary,
+  1. Tool Search deferral: >= 40% schema token reduction & catalog <= 2,000 tokens.
+  2. Prefix Freeze: 100% prefix hash stability across mid-window mutations.
+  3. Skill Catalog budget: <= min(2% window, 1,200) tokens + 120-char desc cap.
+  4. Async Compaction + Constraint Ledger: 100% tail preservation, bounded summary,
    active constraints <= 500 tokens (plain TextPart).
 5. Browser Compact DOM: >= 75% token reduction vs legacy JSON snapshot.
 6. Computer Use Semantic Diff: >= 60% token reduction vs full UIA capture.
@@ -132,8 +132,7 @@ def test_benchmark_3_skill_catalog_budget_enforcement() -> None:
     ]
     window_size = 128_000
     budget = compute_skill_catalog_budget(window_size)
-    assert budget == min(int(0.02 * window_size), 5_000)
-
+    assert budget == min(int(0.02 * window_size), 1_200)
     rendered = format_skills_for_prompt(
         skills,
         max_context_size=window_size,
@@ -143,7 +142,7 @@ def test_benchmark_3_skill_catalog_budget_enforcement() -> None:
     assert "enterprise-skill-099" in rendered
     for line in rendered.splitlines():
         if line.strip().startswith("- Description:"):
-            assert len(line.strip()) <= 1_050
+            assert len(line.strip()) <= 140
 
 
 @pytest.mark.asyncio

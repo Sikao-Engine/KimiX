@@ -78,8 +78,8 @@ class TestToolDescriptionBudget:
 
     def test_description_files_stay_compact(self):
         budgets = {
-            "file/read.md": 1_800,
-            "file/read_media.md": 1_600,
+            "file/read.md": 1_480,
+            "file/read_media.md": 1_450,
             "file/write.md": 900,
             "file/glob.md": 400,
             "agent/description.md": 600,
@@ -88,6 +88,33 @@ class TestToolDescriptionBudget:
         for name, budget in budgets.items():
             text = (TOOLS_DIR / name).read_text(encoding="utf-8")
             assert len(text) <= budget, f"{name} = {len(text)} chars"
+
+
+class TestPromptCuts:
+    """Guards for the token-thinning cuts (skills cap, AGENTS.md pointer gate)."""
+
+    def test_skill_catalog_defaults_are_thin(self):
+        from kimi_cli.config import LoopControl
+        from kimi_cli.skill import (
+            DEFAULT_SKILL_CATALOG_MAX_TOKENS,
+            DEFAULT_SKILL_DESCRIPTION_MAX_CHARS,
+            compute_skill_catalog_budget,
+        )
+
+        assert DEFAULT_SKILL_CATALOG_MAX_TOKENS == 1_200
+        assert DEFAULT_SKILL_DESCRIPTION_MAX_CHARS == 120
+        assert compute_skill_catalog_budget(500_000) == 1_200
+        lc = LoopControl()
+        assert lc.skill_catalog_max_tokens == 1_200
+        assert lc.skill_description_max_chars == 120
+
+    def test_agents_md_gate_folds_to_read_hint(self, tmp_path: Path):
+        assert sp._AGENT_MD_MAX_BYTES <= 1_536
+        content = "AGENTS-BODY-" * 200  # ~2.4 KB: over the gate, under old 4 KB
+        (tmp_path / "AGENTS.md").write_text(content, encoding="utf-8")
+        prompt = _prompt(sp.SystemPromptType.Worker, tmp_path)
+        assert content not in prompt
+        assert "Read AGENTS.md before work." in prompt
 
     def test_descriptions_keep_their_contract(self):
         """A short description still has to name the facts callers rely on."""

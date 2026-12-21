@@ -102,16 +102,14 @@ def test_skill_usage_store_exponential_decay_and_atomic_persistence(tmp_path: Pa
 
 
 def test_format_skills_for_prompt_caps_description_and_budget() -> None:
-    assert compute_skill_catalog_budget(100_000) == 2_000
-    assert compute_skill_catalog_budget(500_000) == 5_000
-
-    # Individual frontmatter description is capped at 1,024 chars
+    assert compute_skill_catalog_budget(100_000) == 1_200
+    assert compute_skill_catalog_budget(500_000) == 1_200
+    # Individual frontmatter description is capped at 120 chars
     huge_desc = "x" * 2_500
     rendered_single = format_skills_for_prompt([_skill("verbose", huge_desc)])
     desc_line = [ln for ln in rendered_single.splitlines() if "Description:" in ln][0]
-    assert len(desc_line) <= 1_050
+    assert len(desc_line) <= 140
     assert desc_line.endswith("…")
-
     # Large catalog with tight budget ranks high-usage skills with full descriptions
     # and overflows the rest to name-only while strictly staying within budget
     many_skills = [

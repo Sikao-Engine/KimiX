@@ -118,8 +118,7 @@ class RunParams(BaseModel):
         default="",
         alias="cmd",  # backward compat: old "cmd" still works
         description=(
-            "Command line — real executables only, no shell syntax "
-            "(pipes, redirects, &&, ||, variables); use `shell=True` for those. "
+            "Executable and args — no shell syntax (use `shell=True` for pipes/redirects/&&/variables). "
             "Example: `git status`. Accepts `command` or `cmd`."
         )
     )
@@ -129,10 +128,7 @@ class RunParams(BaseModel):
     )
     shell: bool = Field(
         default=False,
-        description=(
-            "True: run via system shell (bash, or powershell on Windows), "
-            "enables pipes/redirects/variables."
-        ),
+        description="True: run via system shell (bash, or powershell on Windows; enables pipes/redirects/variables).",
     )
     timeout: int = timeout_field()
     output_path: str | None = Field(
@@ -150,7 +146,7 @@ class RunParams(BaseModel):
     )
     run_in_background: bool = Field(
         default=False,
-        description="Return immediately with a task_id; process keeps running."
+        description="Start in background; return a task_id immediately."
     )
     task_id: str | None = task_id_field("command")
     wait_for_pattern: str | None = wait_for_pattern_field()

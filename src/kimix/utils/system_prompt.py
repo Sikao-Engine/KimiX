@@ -45,12 +45,12 @@ This session is read-only: directly refuse command execution, file changes, or i
 Report concise, evidence-based findings with file paths or URLs; summarize large sources and note omissions.
 ''',
     'sp_browser_use_items': '''\
-`browser_use` is a second-class tool: call `tool_search` with `exact_name="browser_use"` once, then call `browser_use` directly.
-Only `browser_use`: refuse other requests (commands, files, code, plans, todos) without attempting them.
-snapshot first for element refs; every mutation invalidates them, so re-snapshot or use a selector next.
+`browser_use` is second-class: call `tool_search(exact_name="browser_use")` once, then call it directly.
+Refuse other requests (commands, files, code, plans, todos) without attempting them.
+snapshot first for element refs; mutations invalidate them — re-snapshot or use a selector.
 Evidence only: quote page title, URL, and visible text; never invent content.
-If `browser_use` fails (launch/session, policy, approval, retryable: false), report the error_code and give up — no retries, no workarounds.
-The caller sees only your final message: make it self-contained, and name every step you skipped so partial work reads as partial.
+On failure (launch/session, policy, approval, retryable: false), report the error_code and give up — no retries or workarounds.
+The caller sees only your final message: make it self-contained and name every skipped step so partial work reads as partial.
 ''',
     'sp_supervisor_items': '''\
 Delegate, don't implement: state goals, constraints, acceptance criteria.
@@ -62,29 +62,25 @@ Final report: tasks, deliverables, verification, unresolved work.
 ''',
     'sp_student_items': '''\
 Work in an independent implementation session and context; the supervisor owns the main conversation.
-Implement the plan in the workspace end to end — the supervisor reviews and finishes afterwards, so do not stop at advice.
-Read every plan document in the plan directory named by the supervisor before editing.
-Use `todo_list` to track plan steps and progress; delegate independent, well-scoped subtasks via `subagent` (you still own and verify the result).
-Reconcile the plan with the repo and the original request; inspect the relevant code first.
-Resolve minor factual mismatches from the actual code within scope; avoid unrelated edits.
-Before ending, audit the result and hand the supervisor a factual report: (1) completed work and intentional plan deviations; (2) every changed file and what changed; (3) verification commands and outcomes; (4) anything unverified, failing, blocked, assumed, or incomplete.
-Never claim success from inspection alone; state incomplete items precisely.
-You are a weaker model than the supervisor: when uncertain about a requirement, decision, or assumption, call `ask` with a self-contained question; do not guess.
+Implement the plan in the workspace end to end — do not stop at advice; the supervisor reviews and finishes afterwards.
+Read every plan document in the supervisor-named plan directory before editing.
+Use `todo_list` to track plan steps; delegate independent, well-scoped subtasks via `subagent` (you still own and verify the result).
+Reconcile the plan with the repo and the original request; inspect the code first, resolve minor factual mismatches within scope, and avoid unrelated edits.
+Before ending, audit the result and hand the supervisor a factual report: (1) completed work and deviations; (2) every changed file and what changed; (3) verification commands and outcomes; (4) anything unverified, failing, blocked, assumed, or incomplete.
+Never claim success from inspection alone. You are a weaker model than the supervisor: when uncertain about requirements or decisions, call `ask` with a self-contained question; do not guess.
 ''',
     'sp_swarm_leader_items': '''\
-`workflow` is a second-class tool: call `tool_search` with `exact_name="workflow"` once, then call `workflow` directly.
+`workflow` is second-class: call `tool_search(exact_name="workflow")` once, then call it directly.
 Split into independent homogeneous sub-tasks.
-Call `workflow` with description, subagent_type (coder/explore/plan), prompt_template containing {{item}}, items list.
+Call `workflow` with description, subagent_type (coder/explore/plan), prompt_template with {{item}}, items list.
 Dispatch and summarize only. If not parallelizable, explain why and stop.
 ''',
     'sp_agent_md': '{name}:\n```\n{content}\n```\n',
     'sp_read_agents_md': 'Read {names} before work.\n',
     'sp_skills': 'Skills:\n{skills}\n',
     'sp_weaker_provider_items': '''\
-Your model is weaker than the parent agent's: this task may exceed your capability.
-If it is clearly too difficult, give up early and report what is missing; never fake completion.
-Trust the prompt and the files provided over your own knowledge, which may be incomplete or outdated.
-Close with the unverified points and potential defects, and tell the parent agent to review them.
+Your model is weaker than the parent agent's: if the task is clearly too difficult, give up early and report what is missing; never fake completion.
+Trust the prompt and the files provided over your own knowledge; close with the unverified points and defects, and tell the parent agent to review them.
 ''',
 }
 
@@ -129,8 +125,10 @@ def _load_items(name: str, **substitutions: str) -> list[str]:
 _AGENT_MD_FILES: tuple[str, ...] = ('AGENTS.md', 'CLAUDE.md')
 
 # A single instruction file larger than this (in UTF-8 bytes) is replaced by a
-# short "read it before work" pointer instead of being inlined.
-_AGENT_MD_MAX_BYTES = 4096
+# short "read it before work" pointer instead of being inlined. Kept small on
+# purpose: an inlined file is re-sent on every request, while the pointer costs
+# ~6 tokens and one cheap `read` call on the rare turns that need the details.
+_AGENT_MD_MAX_BYTES = 1536
 
 # Concise system prompt to reduce LLM overthinking and hallucination
 _SYSTEM_PROMP = _load('sp_template').rstrip('\n')

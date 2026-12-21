@@ -36,8 +36,8 @@ from kimi_cli.llm import (
     LoopDetectedError,
     ModelCapability,
     effective_max_output_tokens,
-    output_token_kwarg_name,
     with_output_budget_cap,
+    with_raised_output_budget,
 )
 from kimi_cli.notifications import (
     NotificationView,
@@ -57,6 +57,7 @@ from kimi_cli.soul import (
 from kimi_cli.session_state import TodoItemState
 from kimi_cli.soul.agent import Agent, Runtime
 from kimi_cli.soul.compaction import (
+    CompactionInputTooLarge,
     CompactionOptions,
     CompactionResult,
     CompactMode,
@@ -72,7 +73,9 @@ from kimi_cli.soul.context_budget import (
     output_budget_is_wasteful,
     request_output_budget,
     resolve_max_output_tokens,
+    safety_margin_for_window,
 )
+from kimi_cli.soul.context_shrink import shrink_messages_to_budget
 from kimi_cli.soul.compaction_ledger import CompactionLedger
 from kimi_cli.soul.stream_filter import (
     # The empty-content-block stream filter lives in a shared module so every
@@ -928,6 +931,11 @@ class KimiSoul:
         self._last_auto_compaction_step: int = -1
         self._compaction_suppressed_logged: bool = False
         self._output_budget_warned: bool = False
+        # Overhead baseline for provider-usage-based input estimates: provider
+        # usage includes the system prompt + tool schemas of the request it
+        # measured, so overhead changes since then must be added explicitly.
+        self._last_request_overhead_tokens: int | None = None
+        self._pending_request_overhead_tokens: int | None = None
         self._finalizer = weakref.finalize(
             self,
             KimiSoul._sync_cleanup,
@@ -1028,56 +1036,218 @@ class KimiSoul:
             streak=self._compaction_no_progress,
         )
 
-    def _clamp_provider_for_request(self, chat_provider: Any, input_tokens: int) -> Any:
+    def _record_auto_compaction_failure(self, step_no: int) -> None:
+        """Count a failed auto-compaction as a no-progress attempt.
+
+        The failure must not turn into a fatal turn error: the caller falls back
+        to deterministic history shrink and the hysteresis suppresses blind
+        retries.
+        """
+        self._last_auto_compaction_step = step_no
+        self._compaction_no_progress += 1
+
+    def _clamp_provider_for_request(
+        self,
+        chat_provider: Any,
+        input_tokens: int,
+        *,
+        max_output_tokens: int | None = None,
+    ) -> Any:
         """Return a provider copy whose output budget fits the remaining window.
 
         The configured ``max_tokens`` is a capability ceiling (for example 384K on
         a 1M-window model), not a promise that every request must reserve it.
         Clamping here keeps ``input + max_output + safety_margin <= window``
-        without compacting at 60% of the window.
+        without compacting at 60% of the window.  The cap is read from
+        *chat_provider* when given (so a per-step retry clone is respected) and
+        bounded by the model's advertised max output.
         """
         llm = self._runtime.llm
         if llm is None:
             return chat_provider
+        if max_output_tokens is None:
+            max_output_tokens = self._effective_max_output_tokens(chat_provider)
         budget = request_output_budget(
             llm.max_context_size,
             input_tokens,
-            max_tokens=self._effective_max_output_tokens(),
+            max_tokens=max_output_tokens,
         )
         return with_output_budget_cap(chat_provider, budget)
 
     def _estimate_request_input_tokens(
-        self, effective_history: Any, system_prompt: str, tools: Any
+        self,
+        effective_history: Any,
+        system_prompt: str,
+        tools: Any,
+        *,
+        extra_pending_tokens: int = 0,
     ) -> int:
-        """Best available estimate of the next request's input tokens."""
+        """Best available estimate of the next request's input tokens.
+
+        Provider usage already reports the full input of the previous request
+        (history + system prompt + tool schemas).  When the system prompt or
+        tool schemas changed since that request (MCP tools loaded at turn start,
+        skill mutations, ...), the delta is added explicitly; otherwise the
+        compaction trigger and output clamp would under-count the overhead.
+        """
         tokens = self._context.token_count_with_pending
-        if self._context.token_count > 0:
-            # Provider usage already reports the full input (history + system
-            # prompt + tool schemas); pending adds what was appended since.
-            return tokens
+        model = self.model_name
+        overhead_now = estimate_request_overhead(system_prompt, tools, model=model)
+        self._pending_request_overhead_tokens = overhead_now
+        last_overhead = getattr(self, "_last_request_overhead_tokens", None)
+        if self._context.token_count > 0 and last_overhead is not None:
+            overhead_delta = max(0, overhead_now - last_overhead)
+            return max(0, tokens + overhead_delta + max(0, extra_pending_tokens))
         # New/cleared session: provider usage has not reported the non-history
         # overhead yet, so count it explicitly for an accurate output clamp.
-        estimated = estimate_text_tokens(
-            effective_history, model=self.model_name
-        ) + estimate_request_overhead(system_prompt, tools, model=self.model_name)
+        estimated = estimate_text_tokens(effective_history, model=model) + overhead_now
         return max(tokens, estimated)
 
-    def _effective_max_output_tokens(self) -> int | None:
+    def _effective_max_output_tokens(self, chat_provider: Any | None = None) -> int | None:
         """Return the completion-token cap the next request will actually use.
 
         ``config.max_tokens`` is only the configured budget: providers inject
-        their own default when it is unset, and ``_before_step_retry_sleep``
-        raises the live cap by 1.5x per think-only retry without touching the
-        config. Reserving from the config alone would under-estimate the
-        request's output need, so prefer the live provider value.
+        their own default when it is unset.  The per-step retry boost lives on a
+        clone (see ``_before_step_retry_sleep``), so a supplied *chat_provider*
+        is consulted first.  The model's advertised max output is a hard ceiling
+        for a top-level override.
         """
         llm = self._runtime.llm
         if llm is None:
             return None
-        live = effective_max_output_tokens(llm.chat_provider)
+        provider = chat_provider if chat_provider is not None else llm.chat_provider
+        live = effective_max_output_tokens(provider)
         if live is not None:
-            return live
-        return self._runtime.config.max_tokens
+            cap: int | None = live
+        else:
+            cap = getattr(getattr(self, "_runtime", None), "config", None)
+            cap = getattr(cap, "max_tokens", None)
+            if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+                cap = None
+        model_cap = getattr(
+            getattr(llm, "model_config", None), "max_tokens", None
+        )
+        if (
+            isinstance(model_cap, int)
+            and not isinstance(model_cap, bool)
+            and model_cap > 0
+            and cap is not None
+            and cap > model_cap
+        ):
+            cap = model_cap
+        return cap
+
+    def _think_retry_output_ceiling(self) -> int | None:
+        """Hard upper bound for think-only retry escalation.
+
+        Bounded by the model's advertised max output and by the window minus the
+        safety margin.  Per-request clamping still tightens it to the actual
+        remaining headroom.
+        """
+        llm = self._runtime.llm
+        if llm is None:
+            return None
+        caps: list[int] = []
+        model_cap = getattr(getattr(llm, "model_config", None), "max_tokens", None)
+        if isinstance(model_cap, int) and not isinstance(model_cap, bool) and model_cap > 0:
+            caps.append(model_cap)
+        window = getattr(llm, "max_context_size", 0)
+        if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+            caps.append(max(1, window - safety_margin_for_window(window)))
+        return min(caps) if caps else None
+
+    def _record_estimated_overhead_baseline(self, system_prompt: str | None) -> None:
+        """Record the overhead of the estimate written into ``context.token_count``."""
+        overhead = estimate_request_overhead(
+            system_prompt,
+            getattr(self._agent.toolset, "tools", []),
+            model=self.model_name,
+        )
+        self._last_request_overhead_tokens = overhead
+        self._pending_request_overhead_tokens = overhead
+
+    async def _force_shrink_context(
+        self, *, reason: str, target_tokens: int | None = None
+    ) -> bool:
+        """Deterministically shrink the stored history when no LLM path works.
+
+        Last-resort enforcement of the context-window invariant: used by the
+        overflow-recovery fallback, failed auto-compaction, and the pre-request
+        guard (``input + margin >= window``).  Drops the oldest middle history at
+        balanced tool-pair cuts, keeps the first message and the newest complete
+        tail that fits, and persists the reduced view.  Returns ``True`` only
+        when the history actually changed.
+        """
+        llm = self._runtime.llm
+        if llm is None:
+            return False
+        window = getattr(llm, "max_context_size", 0)
+        if not isinstance(window, int) or window <= 0:
+            return False
+        if target_tokens is None:
+            threshold = self._compaction_threshold()
+            target_tokens = (
+                threshold
+                if threshold < sys.maxsize
+                else window - safety_margin_for_window(window)
+            )
+        target = max(1, int(target_tokens) - 1)
+        history = list(self._context.history)
+        if not history:
+            return False
+        try:
+            live_builder = getattr(self, "_build_live_system_prompt", None)
+            system_prompt = (
+                live_builder()
+                if callable(live_builder)
+                else self._agent.get_system_prompt()
+            )
+        except Exception:  # noqa: BLE001 — shrink must never fail on prompt render
+            system_prompt = ""
+        toolset = self._agent.toolset
+        if isinstance(toolset, KimiToolset):
+            tools = list(toolset.sorted_tools)
+        else:
+            tools = list(getattr(toolset, "tools", []) or [])
+        model = self.model_name
+        overhead = estimate_request_overhead(system_prompt, tools, model=model)
+        message_budget = max(0, target - overhead)
+        if message_budget <= 0:
+            # Even an empty history cannot fit the overhead alone: keep a
+            # minimal clipped tail so the request has a chance instead of
+            # refusing outright.
+            message_budget = 1
+        before_tokens = self._context.token_count_with_pending
+        new_history = shrink_messages_to_budget(
+            history, token_budget=message_budget, model=model
+        )
+        if new_history == history:
+            return False
+        await self._context.replace_history(new_history)
+        estimated = self._estimate_context_tokens(system_prompt)
+        await self._context.update_token_count(estimated)
+        self._last_request_overhead_tokens = overhead
+        self._pending_request_overhead_tokens = overhead
+        with suppress(Exception):
+            history_index = getattr(self, "_history_index", None)
+            if history_index is not None:
+                history_index.mark_compacted()
+                history_index.save()
+        with suppress(Exception):
+            prefix_freeze = getattr(self, "_prefix_freeze", None)
+            if prefix_freeze is not None:
+                prefix_freeze.reset(reason=f"force_shrink:{reason}")
+        logger.warning(
+            "Deterministic history shrink ({reason}): {before_count} -> {after_count} "
+            "messages, {before_tokens} -> {after_tokens} tokens (target {target})",
+            reason=reason,
+            before_count=len(history),
+            after_count=len(new_history),
+            before_tokens=before_tokens,
+            after_tokens=estimated,
+            target=target,
+        )
+        return True
 
     def _estimate_context_tokens(self, system_prompt: str | None) -> int:
         """Estimate the rebuilt context as the provider will bill it.
@@ -1258,6 +1428,8 @@ class KimiSoul:
         self._prefix_freeze.reset(reason="clear")
         self._async_compaction.reset_watermark()
         self._recently_restored_refs.clear()
+        self._last_request_overhead_tokens = None
+        self._pending_request_overhead_tokens = None
         # `/clear` drops the `tool_search` results from the context, so a
         # second-class tool must be discovered again before it can be called.
         toolset = getattr(self._agent, "toolset", None)
@@ -2105,19 +2277,37 @@ class KimiSoul:
                         try:
                             await self.compact_context(options=self._auto_compaction_options())
                         except Exception as compact_err:
+                            # Auto-compaction is best-effort: a failed summarization
+                            # call must not kill the turn.  Count it as a no-progress
+                            # attempt (hysteresis prevents blind retries) and fall
+                            # back to deterministic history shrink so the next
+                            # request still fits the window.
                             logger.error(
-                                "Context compaction failed at step {step_no}: {error_type}: {error}",
+                                "Context compaction failed at step {step_no}: {error_type}: {error}; "
+                                "falling back to deterministic shrink",
                                 step_no=step_no,
                                 error_type=type(compact_err).__name__,
                                 error=compact_err,
                             )
-                            raise
-                        self._record_auto_compaction(
-                            step_no,
-                            tokens_now,
-                            self._context.token_count_with_pending,
-                            compaction_limit,
-                        )
+                            self._record_auto_compaction_failure(step_no)
+                            shrunk = False
+                            with suppress(Exception):
+                                shrunk = await self._force_shrink_context(
+                                    reason="auto-compaction-failed"
+                                )
+                            if (
+                                shrunk
+                                and self._context.token_count_with_pending
+                                < compaction_limit
+                            ):
+                                self._reset_compaction_progress()
+                        else:
+                            self._record_auto_compaction(
+                                step_no,
+                                tokens_now,
+                                self._context.token_count_with_pending,
+                                compaction_limit,
+                            )
                 # NOTE: background (async) compaction is deliberately NOT started
                 # here. Dispatching it in the step prologue sent a full-history
                 # summarization request microseconds *before* this step's own
@@ -2639,11 +2829,15 @@ class KimiSoul:
         # Inject any pending mid-window prefix-change notices at the tail so the
         # KV-cached prefix stays byte-stable while the model sees tool/skill updates.
         pending_prefix_notice = self._prefix_freeze.format_pending_notices()
+        prefix_notice_tokens = 0
         if pending_prefix_notice:
             effective_history = [
                 *effective_history,
                 Message(role="user", content=[TextPart(text=pending_prefix_notice)]),
             ]
+            prefix_notice_tokens = count_tokens(
+                pending_prefix_notice, model=self.model_name
+            )
 
         # ═══════════════════════════════════════════════════════════════════════
         # 2e.4.0. PROVIDER-SAFETY: NEVER END THE REQUEST ON A MODEL TURN
@@ -2662,10 +2856,13 @@ class KimiSoul:
         # 2e.4. LLM CALL WITH RETRY
         # ═══════════════════════════════════════════════════════════════════════
         step_attempt = 0
+        # Per-step provider clone: retry escalation mutates this clone only,
+        # never the shared runtime provider (subagents/background compaction).
+        step_chat_provider = chat_provider
 
         async def _run_step_once() -> StepResult:
             """Single LLM invocation (wrapped by retry + connection recovery)."""
-            nonlocal step_attempt
+            nonlocal step_attempt, effective_history, step_chat_provider
             step_attempt += 1
             # ── 2e.4.1. Toolset begin_step ────────────────────────────────────
             if isinstance(self._agent.toolset, KimiToolset):
@@ -2688,10 +2885,60 @@ class KimiSoul:
             )
             self._drain_mcp_discoveries()
             input_tokens = self._estimate_request_input_tokens(
-                effective_history, system_prompt, frozen_tools
+                effective_history,
+                system_prompt,
+                frozen_tools,
+                extra_pending_tokens=prefix_notice_tokens,
             )
+            llm = self._runtime.llm
+            if llm is not None and llm.max_context_size > 0:
+                raw_cap = self._effective_max_output_tokens(step_chat_provider)
+                if raw_cap != 0:
+                    budget = request_output_budget(
+                        llm.max_context_size,
+                        input_tokens,
+                        max_tokens=raw_cap,
+                    )
+                    if budget is None:
+                        # The input alone no longer fits the window (with the
+                        # estimation margin).  Never send an unclamped request:
+                        # shrink the stored history deterministically first.
+                        logger.warning(
+                            "Request input ({tokens} tokens) does not fit the "
+                            "{window}-token window before step {step}; "
+                            "deterministically shrinking history",
+                            tokens=input_tokens,
+                            window=llm.max_context_size,
+                            step=self._current_step_no,
+                        )
+                        shrunk = await self._force_shrink_context(
+                            reason="request-window-exhausted"
+                        )
+                        if shrunk:
+                            effective_history = normalize_history(
+                                list(self._context.history)
+                            )
+                            if pending_prefix_notice:
+                                effective_history = [
+                                    *effective_history,
+                                    Message(
+                                        role="user",
+                                        content=[
+                                            TextPart(text=pending_prefix_notice)
+                                        ],
+                                    ),
+                                ]
+                            effective_history = await self._repair_model_tail(
+                                effective_history
+                            )
+                            input_tokens = self._estimate_request_input_tokens(
+                                effective_history,
+                                system_prompt,
+                                frozen_tools,
+                                extra_pending_tokens=prefix_notice_tokens,
+                            )
             request_provider = self._clamp_provider_for_request(
-                chat_provider, input_tokens
+                step_chat_provider, input_tokens
             )
             self._llm_request_recorder.record(
                 request_provider,
@@ -2753,29 +3000,42 @@ class KimiSoul:
         max_attempts = self._loop_control.max_retries_per_step
 
         def _before_step_retry_sleep(retry_state: RetryCallState) -> None:
+            nonlocal step_chat_provider
             self._retry_log("step", retry_state)
             self._emit_step_retry(retry_state, max_attempts=max_attempts)
             # When retrying a think-only response (token budget exhaustion during reasoning),
             # increase max_tokens progressively so the model has room to emit text after
-            # completing its reasoning chain.
+            # completing its reasoning chain.  The increase is applied to this
+            # step's provider clone only, bounded by the model's max output and
+            # the window, and restored automatically when the step ends.
             if retry_state.outcome and retry_state.outcome.exception():
                 exc = retry_state.outcome.exception()
                 if isinstance(exc, APIEmptyResponseError):
-                    # Only set the token-limit key the provider understands:
-                    # - openai-responses / google_genai -> max_output_tokens
-                    # - everything else                 -> max_tokens
-                    _token_key = output_token_kwarg_name(chat_provider)
-                    current = getattr(chat_provider, '_generation_kwargs', {}).get(_token_key) or 8192
+                    current = self._effective_max_output_tokens(step_chat_provider)
+                    if current is None or current <= 0:
+                        current = 8192
+                    ceiling = self._think_retry_output_ceiling()
                     new_max = int(current * 1.5)
-                    logger.info(
-                        "Think-only response (attempt {attempt}), increasing {key} "
-                        "from {old} to {new} for retry",
-                        attempt=retry_state.attempt_number,
-                        key=_token_key,
-                        old=current,
-                        new=new_max,
-                    )
-                    chat_provider._generation_kwargs[_token_key] = new_max
+                    if ceiling is not None:
+                        new_max = min(new_max, ceiling)
+                    if new_max <= current:
+                        logger.info(
+                            "Think-only response (attempt {attempt}), output budget "
+                            "already at ceiling ({current}); not escalating",
+                            attempt=retry_state.attempt_number,
+                            current=current,
+                        )
+                    else:
+                        raised = with_raised_output_budget(step_chat_provider, new_max)
+                        if raised is not step_chat_provider:
+                            step_chat_provider = raised
+                            logger.info(
+                                "Think-only response (attempt {attempt}), increasing "
+                                "output budget from {old} to {new} for retry",
+                                attempt=retry_state.attempt_number,
+                                old=current,
+                                new=new_max,
+                            )
 
         @tenacity.retry(
             retry=retry_if_exception(self._is_retryable_error),
@@ -2867,9 +3127,17 @@ class KimiSoul:
                     )
                 except Exception as compact_err:
                     logger.error(
-                        "Overflow compaction failed: {err}; preserving original error",
+                        "Overflow compaction failed: {err}; trying deterministic history shrink",
                         err=compact_err,
                     )
+                    shrunk = False
+                    with suppress(Exception):
+                        shrunk = await self._force_shrink_context(
+                            reason="overflow-recovery-compaction-failed"
+                        )
+                    if shrunk:
+                        overflow_state.consumed()
+                        return await self._step(_overflow_state=overflow_state)
                     overflow_reason = (
                         f"Step {self._current_step_no}: {type(e).__name__}"
                         + (
@@ -2964,6 +3232,14 @@ class KimiSoul:
         if usage is not None:
             # mark the token count for the context before the step
             await self._context.update_token_count(usage.input)
+            # Provider usage now includes the system prompt + tool schemas that
+            # were actually sent; use their overhead as the baseline for future
+            # delta accounting.
+            pending_overhead = getattr(
+                self, "_pending_request_overhead_tokens", None
+            )
+            if pending_overhead is not None:
+                self._last_request_overhead_tokens = pending_overhead
             snap = self.status
             status_update.context_usage = snap.context_usage
             status_update.context_tokens = snap.context_tokens
@@ -3177,7 +3453,6 @@ class KimiSoul:
                 if base_options.max_summary_tokens is not None
                 else compute_summary_token_cap(
                     max_ctx_for_cap,
-                    soft_trigger_ratio=self._loop_control.async_compaction_soft_ratio,
                     hard_cap=self._loop_control.compaction_max_summary_tokens,
                 )
             ),
@@ -3298,95 +3573,129 @@ class KimiSoul:
                         ) from second_err
                     raise
 
+        pre_compact_history = list(self._context.history)
         try:
             compaction_result = await _compact_with_stability_retry()
-
-            # Mark all indexed turns as archived before clearing context
-            self._history_index.mark_compacted()
-            self._history_index.save()
-
-            # --- Export pre-compaction context ---
-            # cache-05: deterministic per-session export slot (one snapshot per
-            # compaction, latest wins) instead of a random ``token_hex`` suffix —
-            # the export path is embedded in the compacting system prompt, so a
-            # random nonce would make every post-compaction prompt unique and
-            # block prefix-cache continuity across runs/compactions.
-            rotated_path = self._runtime.session.work_dir / ".kimix_cache" / "context_compacted.md"
-            self._compact_cache_dir.append(rotated_path)
-            if rotated_path is not None:
-                export_result = await perform_export(
-                    history=list(self._context.history),
-                    session_id=self._runtime.session.id,
-                    work_dir=str(self._runtime.session.work_dir),
-                    token_count=self._context.token_count,
-                    args=str(rotated_path),
-                    default_dir=self._runtime.session.dir,
-                )
-                if isinstance(export_result, tuple):
-                    compact_export_path = str(export_result[0])
-                    logger.info("Pre-compaction context exported to: {path}", path=compact_export_path)
-                else:
-                    logger.warning("Failed to export pre-compaction context: {error}", error=export_result)
-                    compact_export_path = None
-            else:
-                compact_export_path = None
-
-            pre_compact_history = list(self._context.history)
-            self._pruner.reset_cooldown()
-            await self._context.clear()
-            # cache-05: render the compacting prompt (deterministic — the same
-            # arguments always produce the same string) and promote it to the
-            # persistent cache slot ONLY here, after the export attempt, so the
-            # normal prompt slot is never silently overwritten by a compacting
-            # render.
-            system_prompt_text = self._agent.get_system_prompt(
-                is_compacting=True, compact_export_path=compact_export_path
+            is_noop = (
+                not compaction_result.compaction_id
+                and compaction_result.shadowed_tokens == 0
             )
-            self._agent.system_prompt_cached = system_prompt_text
-            # Deliberate KV-cache prefix window reset at compaction boundary
-            prefix_freeze = getattr(self, "_prefix_freeze", None)
-            if prefix_freeze is not None:
-                prefix_freeze.reset(reason="compaction")
-            await self._context.write_system_prompt(system_prompt_text)
-            await self._context.append_message(compaction_result.messages)
-
-            if self.is_root:
-                active_task_snapshot = build_active_task_snapshot(self._runtime.background_tasks)
-                if active_task_snapshot is not None:
-                    active_task_message = Message(
-                        role="user",
-                        content=[
-                            system(
-                                "The following background tasks are still active after compaction. "
-                                "Use TaskList if you need to re-enumerate them later."
-                            ),
-                            TextPart(text=active_task_snapshot),
-                        ],
+            if is_noop:
+                # Nothing was compacted (nothing to compact, a discarded
+                # non-shrinking summary, or a discarded empty summary).  Do NOT
+                # clear the context, swap the system prompt, export, or reset the
+                # prefix-cache window for a no-op: that would invalidate the
+                # provider KV cache for zero benefit.  Only refresh the
+                # context-usage estimate and close the wire transaction.
+                system_prompt_text = self._agent.get_system_prompt()
+                estimated_token_count = self._estimate_context_tokens(system_prompt_text)
+                await self._context.update_token_count(estimated_token_count)
+                self._record_estimated_overhead_baseline(system_prompt_text)
+                wire_send(
+                    CompactionEnd(
+                        compaction_id=compaction_result.compaction_id or compaction_id,
+                        trigger=trigger,
+                        shadowed_tokens=0,
+                        estimated_token_count=estimated_token_count,
                     )
-                    await self._context.append_message(active_task_message)
-
-            # (Post-compaction state-restore message removed: recall is archive-only.)
-
-            # Recompute the token estimate from the rebuilt context so it
-            # reflects the checkpoint marker, preserved messages, compaction
-            # summary, and any active-task snapshot. Count the system prompt and
-            # the tool schemas too: every request carries them, and the
-            # pre-compaction usage snapshots this value is compared against
-            # include both.
-            estimated_token_count = self._estimate_context_tokens(system_prompt_text)
-
-            # Estimate token count so context_usage is not reported as 0%
-            await self._context.update_token_count(estimated_token_count)
-
-            wire_send(
-                CompactionEnd(
-                    compaction_id=compaction_result.compaction_id or compaction_id,
-                    trigger=trigger,
-                    shadowed_tokens=compaction_result.shadowed_tokens,
-                    estimated_token_count=estimated_token_count,
                 )
-            )
+            else:
+                # Mark all indexed turns as archived before clearing context
+                self._history_index.mark_compacted()
+                self._history_index.save()
+
+                # --- Export pre-compaction context ---
+                # cache-05: deterministic per-session export slot (one snapshot per
+                # compaction, latest wins) instead of a random ``token_hex`` suffix —
+                # the export path is embedded in the compacting system prompt, so a
+                # random nonce would make every post-compaction prompt unique and
+                # block prefix-cache continuity across runs/compactions.
+                rotated_path = self._runtime.session.work_dir / ".kimix_cache" / "context_compacted.md"
+                self._compact_cache_dir.append(rotated_path)
+                if rotated_path is not None:
+                    export_result = await perform_export(
+                        history=list(self._context.history),
+                        session_id=self._runtime.session.id,
+                        work_dir=str(self._runtime.session.work_dir),
+                        token_count=self._context.token_count,
+                        args=str(rotated_path),
+                        default_dir=self._runtime.session.dir,
+                    )
+                    if isinstance(export_result, tuple):
+                        compact_export_path = str(export_result[0])
+                        logger.info("Pre-compaction context exported to: {path}", path=compact_export_path)
+                    else:
+                        logger.warning("Failed to export pre-compaction context: {error}", error=export_result)
+                        compact_export_path = None
+                else:
+                    compact_export_path = None
+
+                self._pruner.reset_cooldown()
+                await self._context.clear()
+                # cache-05: render the compacting prompt (deterministic — the same
+                # arguments always produce the same string) and promote it to the
+                # persistent cache slot ONLY here, after the export attempt, so the
+                # normal prompt slot is never silently overwritten by a compacting
+                # render.
+                system_prompt_text = self._agent.get_system_prompt(
+                    is_compacting=True, compact_export_path=compact_export_path
+                )
+                self._agent.system_prompt_cached = system_prompt_text
+                # Deliberate KV-cache prefix window reset at compaction boundary
+                prefix_freeze = getattr(self, "_prefix_freeze", None)
+                if prefix_freeze is not None:
+                    prefix_freeze.reset(reason="compaction")
+                await self._context.write_system_prompt(system_prompt_text)
+                await self._context.append_message(compaction_result.messages)
+
+                if self.is_root:
+                    active_task_snapshot = build_active_task_snapshot(self._runtime.background_tasks)
+                    if active_task_snapshot is not None:
+                        active_task_message = Message(
+                            role="user",
+                            content=[
+                                system(
+                                    "The following background tasks are still active after compaction. "
+                                    "Use TaskList if you need to re-enumerate them later."
+                                ),
+                                TextPart(text=active_task_snapshot),
+                            ],
+                        )
+                        await self._context.append_message(active_task_message)
+
+                # (Post-compaction state-restore message removed: recall is archive-only.)
+
+                # Recompute the token estimate from the rebuilt context so it
+                # reflects the checkpoint marker, preserved messages, compaction
+                # summary, and any active-task snapshot. Count the system prompt and
+                # the tool schemas too: every request carries them, and the
+                # pre-compaction usage snapshots this value is compared against
+                # include both.
+                estimated_token_count = self._estimate_context_tokens(system_prompt_text)
+
+                # Estimate token count so context_usage is not reported as 0%
+                await self._context.update_token_count(estimated_token_count)
+                self._record_estimated_overhead_baseline(system_prompt_text)
+
+                wire_send(
+                    CompactionEnd(
+                        compaction_id=compaction_result.compaction_id or compaction_id,
+                        trigger=trigger,
+                        shadowed_tokens=compaction_result.shadowed_tokens,
+                        estimated_token_count=estimated_token_count,
+                    )
+                )
         except Exception as exc:
+            if manual and isinstance(exc, CompactionInputTooLarge):
+                wrapped = ManualCompactionError("commit", str(exc))
+                wire_send(
+                    CompactionEnd(
+                        compaction_id=compaction_id,
+                        trigger=trigger,
+                        error=str(wrapped),
+                    )
+                )
+                raise wrapped from exc
             # End-of-transaction on failure: the ledger already records the error
             # inside ``SimpleCompaction.compact`` (Phase 3 §5.2); do not
             # double-record here — just make sure the wire sees a paired

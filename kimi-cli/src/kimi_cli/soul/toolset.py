@@ -1442,18 +1442,48 @@ class KimiToolset:
 
         Mirrors :func:`kimi_cli.soul.context_budget.context_reserve` using the
         live configuration, so tool output and the compaction trigger share one
-        policy instead of two competing ones.
+        policy instead of two competing ones.  Prefers the provider's live
+        output cap (same source of truth as ``KimiSoul._effective_max_output_tokens``)
+        and falls back to the configured value.
         """
         config = getattr(self._runtime, "config", None)
         if config is None:
             return safety_margin_for_window(max_context_size)
         loop_control = getattr(config, "loop_control", None)
+        max_tokens: int | None = None
+        llm = getattr(self._runtime, "llm", None)
+        if llm is not None:
+            try:
+                from kimi_cli.llm import effective_max_output_tokens
+
+                provider = getattr(llm, "chat_provider", None)
+                live = (
+                    effective_max_output_tokens(provider)
+                    if provider is not None
+                    else None
+                )
+                model_cap = getattr(
+                    getattr(llm, "model_config", None), "max_tokens", None
+                )
+                caps = [
+                    value
+                    for value in (live, model_cap)
+                    if isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and value > 0
+                ]
+                if caps:
+                    max_tokens = min(caps)
+            except Exception:  # noqa: BLE001 — reserve calc must never break tools
+                max_tokens = None
+        if max_tokens is None:
+            max_tokens = getattr(config, "max_tokens", None)
         return context_reserve(
             max_context_size,
             reserved_context_size=int(
                 getattr(loop_control, "reserved_context_size", 0) or 0
             ),
-            max_tokens=getattr(config, "max_tokens", None),
+            max_tokens=max_tokens,
         )
 
     def _estimate_tool_output_byte_budget(

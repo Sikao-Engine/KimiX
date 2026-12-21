@@ -290,7 +290,7 @@ def test_manual_compact(tmp_path) -> None:
             [
                 {"method": "event", "type": "TurnBegin", "payload": {"user_input": "/compact"}},
                 {"method": "event", "type": "CompactionBegin", "payload": {"compaction_id": "<uuid>", "trigger": "manual", "shadowed_tokens": None}},
-                {"method": "event", "type": "CompactionEnd", "payload": {"compaction_id": "<uuid>", "trigger": "manual", "shadowed_tokens": 0, "estimated_token_count": 14269, "error": None}},
+                {"method": "event", "type": "CompactionEnd", "payload": {"compaction_id": "<uuid>", "trigger": "manual", "shadowed_tokens": 0, "estimated_token_count": 10889, "error": None}},
                 {
                     "method": "event",
                     "type": "ContentPart",
@@ -300,10 +300,13 @@ def test_manual_compact(tmp_path) -> None:
                     "method": "event",
                     "type": "StatusUpdate",
                     "payload": {
-"context_usage": 0.14269,
-                            "context_tokens": 14269,
+                        "context_usage": 0.10889,
+                        "context_tokens": 10889,
                         "max_context_tokens": 100000,
                         "token_usage": None,
+                        "stream_seconds": None,
+                        "tokens_per_second": None,
+                        "time_to_first_token": None,
                         "message_id": None,
                         "mcp_status": None,
                     },

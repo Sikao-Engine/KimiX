@@ -106,10 +106,8 @@ class Params(BaseModel):
         description=(
             "Path to read, resolved by the filesystem backend. "
             + alias_note("file_path", "path", word=False)
-            + " Single path or list. "
-            "With `glob=True` the final component may contain wildcards "
-            "(`*`, `?`, `[...]`); recursive patterns like `src/**/*.ts` are "
-            "supported, all-wildcard patterns (e.g. `**`, `**/*`) are rejected."
+            + " Single path or list; `glob=True` treats it as a glob pattern "
+            "(`*`, `?`, `[...]`; `src/**/*.ts` OK, all-wildcard `**` rejected)."
         ),
     )
     offset: int | list[int] = Field(
@@ -118,8 +116,7 @@ class Params(BaseModel):
         description=(
             "1-based first line to return. Defaults to 1. "
             + alias_note("offset", "line_offset", word=False)
-            + " Negative reads from end. "
-            f"Max abs {MAX_LINES}."
+            + f" Negative = from end; max abs {MAX_LINES}."
         ),
     )
     limit: int | list[int] = Field(
@@ -134,69 +131,61 @@ class Params(BaseModel):
     max_char: int | list[int] = Field(
         default=16000,
         description=(
-            "Maximum number of content characters to return (starting from "
-            "char_offset). Excludes line-number prefixes, so the window is "
-            "identical regardless of show_line_numbers."
+            "Max content characters to return (from `char_offset`; excludes "
+            "line-number prefixes)."
         ),
     )
     char_offset: int | list[int] = Field(
         default=0,
         description=(
-            "Content-character offset to start returning from (excluding "
-            "line-number prefixes)."
+            "Content-character offset to start from (excludes line-number prefixes)."
         ),
     )
     glob: bool = Field(
         default=False,
         description=(
-            "When True, treat `path` as a glob pattern (e.g., '*.py', 'src/**/*.ts'). "
-            "When False (default), treat `path` as a literal file path."
+            "Treat `file_path` as a glob pattern (e.g. '*.py', 'src/**/*.ts') "
+            "instead of a literal path."
         ),
     )
     show_line_numbers: bool = Field(
         default=True,
-        description=(
-            "When True (default), prefix each line with its line number "
-            "(e.g., ' 42\\tcontent'). "
-            "When False, return raw content without line numbers."
-        ),
+        description="Prefix lines with line numbers (default); False returns raw content.",
     )
     archive_member: str | None = Field(
         default=None,
         description=(
-            "Archive member path to read inside an archive. "
-            "When omitted, ``read`` lists the archive root entries. "
-            "Applies to zip/tar/tar.gz/tgz/tar.bz2/tar.xz and bare gz/bz2/xz files."
+            "Member to read inside an archive; omit to list root entries. "
+            "Supports zip/tar (incl. compressed) and bare gz/bz2/xz."
         ),
     )
     sql_query: str | None = Field(
         default=None,
         description=(
-            "Raw read-only SQL query for SQLite files. "
-            "Only SELECT statements are allowed; capped at 1000 rows. "
-            "Cannot be combined with sql_table/sql_where/sql_order/sql_limit/sql_offset."
+            "Read-only SELECT query for SQLite files (≤1000 rows). "
+            "Incompatible with sql_table/sql_* params."
         ),
     )
     sql_table: str | None = Field(
         default=None,
-        description="Table name to browse in a SQLite file.",
+        description="Table to browse in a SQLite file.",
     )
     sql_where: str | None = Field(
         default=None,
         description=(
-            "WHERE fragment for sql_table (e.g. ``id > 10``). "
-            "Rejects statement terminators, comments, and LIMIT/UNION/etc."
+            "WHERE fragment for sql_table (no statement terminators, comments, "
+            "or LIMIT/UNION)."
         ),
     )
     sql_order: str | None = Field(
         default=None,
-        description="ORDER BY column for sql_table, as 'col' or 'col:asc|desc'.",
+        description="ORDER BY column for sql_table: 'col' or 'col:asc|desc'.",
     )
     sql_limit: int | None = Field(
         default=None,
         ge=1,
         le=500,
-        description="Maximum rows for sql_table queries (default 20, max 500).",
+        description="Max rows for sql_table (default 20, max 500).",
     )
     sql_offset: int | None = Field(
         default=None,
@@ -207,32 +196,27 @@ class Params(BaseModel):
         default=None,
         ge=1,
         description=(
-            "Render this PDF page as an image. "
-            "Requires a model with image_in capability; otherwise returns an error. "
-            "Leave unset to extract the text layer of every page instead."
+            "Render this PDF page as an image (requires image_in). "
+            "Omit to extract the text layer instead."
         ),
     )
     profile_raw: bool = Field(
         default=False,
         description=(
-            "When True, return the raw bytes/text of .cpuprofile or .sample.txt files. "
-            "When False (default), return a compact bottleneck summary."
+            "Return raw .cpuprofile/.sample.txt content instead of the bottleneck summary."
         ),
     )
     render_markdown: bool = Field(
         default=True,
         description=(
-            "When True (default), extract supported documents as markdown-flavored text and convert "
-            ".md/.html files to plain text. "
-            "When False, use the legacy plain-text extractor."
+            "Render supported documents (.docx as markdown; .md/.html as plain text) "
+            "by default; False = legacy extractor."
         ),
     )
     connect: bool = Field(
         default=True,
         description=(
-            "Query the session server (e.g. an LSP bridge sub-process) before "
-            "this operation and include its reply as extra information in the "
-            "result message. Set false to skip."
+            "Query the session server (e.g. an LSP bridge) for extra info; set false to skip."
         ),
     )
 

@@ -69,8 +69,9 @@ class TestSystemPromptBudget:
 
     def test_agents_md_dropped_when_over_budget(self, tmp_path: Path):
         agents_md = tmp_path / "AGENTS.md"
-        # Make AGENTS.md very large so it must be dropped
-        agents_md.write_text("x" * 8000, encoding="utf-8")
+        # Stay under the per-file gate (1536 B) so the *token* budget is what
+        # forces the drop to the short pointer form.
+        agents_md.write_text("x" * 1_400, encoding="utf-8")
 
         steps_dir = tmp_path / "steps"
         steps_dir.mkdir(parents=True, exist_ok=True)
@@ -90,12 +91,10 @@ class TestSystemPromptBudget:
         prompt_func = get_system_prompt(
             work_dir=tmp_path,
             agent_role=SystemPromptType.Worker,
-            # The base Worker prompt includes the "# Tool Conventions" block
-            # (≈150 tokens) plus the numbered behavior items, so the budget
-            # must exceed that baseline for the AGENTS.md-drop guard to be the
-            # thing that trips. The huge AGENTS.md below (≈2000 tokens) is
-            # still far over this budget and must be dropped.
-            max_system_prompt_tokens=1_000,
+            # The base Worker prompt is ≈190 tokens; the 1.4 KB AGENTS.md
+            # (≈350 tokens) is still over this 250-token budget and must be
+            # dropped to the short pointer form.
+            max_system_prompt_tokens=250,
         )
         runtime = _make_runtime(tmp_path)
         prompt = prompt_func(runtime, is_compacting=True)

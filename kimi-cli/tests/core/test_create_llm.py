@@ -1176,6 +1176,26 @@ def test_create_llm_opencode_false_preserves_default_headers():
     assert llm.chat_provider._generation_kwargs.get("user") == "sess-normal"
 
 
+def test_create_llm_unset_max_tokens_uses_model_cap_not_full_window(monkeypatch):
+    """The fallback output budget is the model's max output, never the whole
+    context window (input + output would always exceed the window)."""
+    from kosong.chat_provider.kimi import Kimi
+
+    monkeypatch.delenv("KIMI_MODEL_MAX_TOKENS", raising=False)
+    provider = LLMProvider(
+        type="kimi",
+        base_url="https://api.test/v1",
+        api_key=SecretStr("test-key"),
+    )
+    # max_context_size explicitly set, max_tokens unset -> derived to window // 4
+    model = LLMModel(model="kimi-base", max_context_size=4096)
+    llm = create_llm(provider, model)
+    assert llm is not None
+    assert isinstance(llm.chat_provider, Kimi)
+    assert llm.chat_provider._generation_kwargs["max_tokens"] == 1024
+    assert llm.chat_provider._generation_kwargs["max_completion_tokens"] == 1024
+
+
 def test_clone_llm_with_model_alias_preserves_opencode():
     from kimi_cli.config import Config
     from kimi_cli.llm import (

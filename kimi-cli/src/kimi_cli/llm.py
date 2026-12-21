@@ -169,13 +169,15 @@ def with_output_budget_cap(
 ) -> ChatProvider:
     """Return a provider copy whose request output budget is at most *max_output_tokens*.
 
-    Only caps already present in the provider's generation kwargs are tightened
-    (``max_output_tokens`` / ``max_completion_tokens`` / ``max_tokens``), so
-    provider-specific wire formats stay intact. The original provider is never
-    mutated: multiple subagents and the background compaction task share it.
-    Providers without a configured cap are returned unchanged (their own
-    default still applies; the caller's context estimate already accounts for
-    the safety margin).
+    Caps already present in the provider's generation kwargs
+    (``max_output_tokens`` / ``max_completion_tokens`` / ``max_tokens``) are
+    tightened, so provider-specific wire formats stay intact.  When the provider
+    stores **no** output-cap key at all, the provider-appropriate key is added
+    via ``with_generation_kwargs`` — otherwise a provider default larger than
+    the remaining window would silently break the
+    ``input + output + margin <= window`` invariant.  The original provider is
+    never mutated: multiple subagents and the background compaction task share
+    it.
     """
     if max_output_tokens is None or max_output_tokens <= 0:
         return chat_provider
@@ -183,14 +185,15 @@ def with_output_budget_cap(
     if not isinstance(generation_kwargs, dict):
         return chat_provider
     updates: dict[str, int] = {}
+    has_existing_cap = False
     for key in _OUTPUT_TOKEN_KWARGS:
         value = generation_kwargs.get(key)
-        if (
-            isinstance(value, int)
-            and not isinstance(value, bool)
-            and value > max_output_tokens
-        ):
-            updates[key] = max_output_tokens
+        if isinstance(value, int) and not isinstance(value, bool):
+            has_existing_cap = True
+            if value > max_output_tokens:
+                updates[key] = max_output_tokens
+    if not has_existing_cap:
+        updates[output_token_kwarg_name(chat_provider)] = int(max_output_tokens)
     if not updates:
         return chat_provider
     with_generation_kwargs = getattr(chat_provider, "with_generation_kwargs", None)
@@ -199,6 +202,44 @@ def with_output_budget_cap(
     try:
         return clone_provider_with_generation_kwargs(chat_provider, **updates)
     except Exception:  # noqa: BLE001 — clamping is best-effort; never break the request
+        return chat_provider
+
+
+def with_raised_output_budget(
+    chat_provider: ChatProvider, min_output_tokens: int | None
+) -> ChatProvider:
+    """Return a provider copy whose completion budget is at least *min_output_tokens*.
+
+    Used by the think-only retry escalation.  Operates on a clone so the shared
+    runtime provider (and every other caller such as background compaction or
+    subagents) is never mutated; the raised budget lives for this step's
+    retries only.  Existing output-cap keys are raised together (keeps
+    ``max_tokens`` / ``max_completion_tokens`` pairs consistent); when no key is
+    stored, the provider-appropriate key is added.
+    """
+    if min_output_tokens is None or min_output_tokens <= 0:
+        return chat_provider
+    generation_kwargs = getattr(chat_provider, "_generation_kwargs", None)
+    if not isinstance(generation_kwargs, dict):
+        return chat_provider
+    if not callable(getattr(chat_provider, "with_generation_kwargs", None)):
+        return chat_provider
+    target = int(min_output_tokens)
+    updates: dict[str, int] = {}
+    has_existing_cap = False
+    for key in _OUTPUT_TOKEN_KWARGS:
+        value = generation_kwargs.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            has_existing_cap = True
+            if value < target:
+                updates[key] = target
+    if not has_existing_cap:
+        updates[output_token_kwarg_name(chat_provider)] = target
+    if not updates:
+        return chat_provider
+    try:
+        return clone_provider_with_generation_kwargs(chat_provider, **updates)
+    except Exception:  # noqa: BLE001 — escalation is best-effort
         return chat_provider
 
 
@@ -979,7 +1020,7 @@ def create_llm(
             if max_tokens is None:
                 max_tokens = os.getenv("KIMI_MODEL_MAX_TOKENS")
             if max_tokens is None:
-                max_tokens = model.max_context_size
+                max_tokens = model.max_tokens
             if max_tokens is not None:
                 max_tokens_int = int(max_tokens)
                 gen_kwargs["max_tokens"] = max_tokens_int
@@ -1019,7 +1060,7 @@ def create_llm(
             if max_tokens is None:
                 max_tokens = os.getenv("KIMI_MODEL_MAX_TOKENS")
             if max_tokens is None:
-                max_tokens = model.max_context_size
+                max_tokens = model.max_tokens
             if max_tokens is not None:
                 max_tokens_int = int(max_tokens)
                 # OpenAI's Chat Completions API (and many compatible backends)
@@ -1184,7 +1225,7 @@ def create_llm(
             if max_tokens is None:
                 max_tokens = os.getenv("KIMI_MODEL_MAX_TOKENS")
             if max_tokens is None:
-                max_tokens = model.max_context_size
+                max_tokens = model.max_tokens
             if max_tokens is not None:
                 max_tokens_int = int(max_tokens)
                 gen_kwargs["max_tokens"] = max_tokens_int

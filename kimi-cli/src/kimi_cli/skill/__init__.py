@@ -355,9 +355,9 @@ define a skill with the same name.
 
 
 _SKILL_TOOL_HINT = "Use the `skill` tool with a skill name to read its full SKILL.md document."
-DEFAULT_SKILL_CATALOG_MAX_TOKENS = 5_000
+DEFAULT_SKILL_CATALOG_MAX_TOKENS = 1_200
 DEFAULT_SKILL_CATALOG_RATIO = 0.02
-DEFAULT_SKILL_DESCRIPTION_MAX_CHARS = 1_024
+DEFAULT_SKILL_DESCRIPTION_MAX_CHARS = 120
 
 
 def compute_skill_catalog_budget(
@@ -366,7 +366,7 @@ def compute_skill_catalog_budget(
     ratio: float = DEFAULT_SKILL_CATALOG_RATIO,
     hard_cap: int = DEFAULT_SKILL_CATALOG_MAX_TOKENS,
 ) -> int:
-    """Compute skill catalog prompt token budget: ``min(2% window, 5_000)``."""
+    """Compute skill catalog prompt token budget: ``min(2% window, 1_200)``."""
     if max_context_size is None or max_context_size <= 0:
         return hard_cap
     return max(128, min(int(max_context_size * ratio), hard_cap))
@@ -389,9 +389,9 @@ def format_skills_for_prompt(
     """Render *skills* grouped by scope for injection into the system prompt.
 
     Enforces MiniMax Code §3.4 prompt-budget discipline:
-    - Each skill's description is capped at *max_description_chars* (default 1,024).
+    - Each skill's description is capped at *max_description_chars* (default 120).
     - Total catalog tokens are bounded by *max_budget_tokens* or
-      ``min(2% * max_context_size, 5_000)``.
+      ``min(2% * max_context_size, 1_200)``.
     - Within each scope, higher decayed *usage_scores* rank ahead of unused
       skills (alphabetical tie-breaker).
     - Overflow skills degrade gracefully to name-only entries so every skill

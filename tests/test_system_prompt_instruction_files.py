@@ -137,10 +137,10 @@ class TestInstructionFilesPerRole:
 
 class TestInstructionFileBudget:
     def test_both_files_fold_to_read_hint_when_over_budget(self, tmp_path: Path):
-        # Each file is under the per-file cap, so the combined doc is inlined and
-        # the overall token budget is what forces the short pointer form.
-        (tmp_path / "AGENTS.md").write_text("a" * 3_000, encoding="utf-8")
-        (tmp_path / "CLAUDE.md").write_text("c" * 3_000, encoding="utf-8")
+        # Each file is under the per-file gate (1536 B), so the combined doc is
+        # inlined and the overall token budget is what forces the short pointer form.
+        (tmp_path / "AGENTS.md").write_text("a" * 1_400, encoding="utf-8")
+        (tmp_path / "CLAUDE.md").write_text("c" * 1_400, encoding="utf-8")
         prompt_func = get_system_prompt(
             work_dir=tmp_path,
             agent_role=SystemPromptType.Worker,

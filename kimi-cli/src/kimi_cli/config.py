@@ -528,11 +528,11 @@ Default is 3."""
     prefix_freeze_enabled: bool = Field(default=True)
     """When true, freeze `(system_prompt, tool_schemas)` within each cache
     window and deliver mid-window tool/skill mutations as trailing notices."""
-    skill_catalog_max_tokens: int = Field(default=5_000, ge=128)
+    skill_catalog_max_tokens: int = Field(default=1_200, ge=128)
     """Hard token cap for the rendered skill catalog in the system prompt."""
     skill_catalog_max_ratio: float = Field(default=0.02, ge=0.005, le=0.2)
     """Window-relative token ratio cap for the rendered skill catalog."""
-    skill_description_max_chars: int = Field(default=1_024, ge=64)
+    skill_description_max_chars: int = Field(default=120, ge=64)
     """Character cap per skill frontmatter description in the prompt catalog."""
 
     # Feature 4: Asynchronous Compaction & Live Constraint Ledger

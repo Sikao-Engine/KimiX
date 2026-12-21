@@ -55,8 +55,8 @@ class Params(BaseModel):
         default="",
         validation_alias=AliasChoices("code", "source_code", "file"),
         description=(
-            "Python code or a .py file path to run; an existing '.py' value "
-            "is run as a file. " + accepts_alias_text("code", "file", word=False)
+            "Python code or an existing .py file path. "
+            + accepts_alias_text("code", "file", word=False)
         ),
     )
     output_path: str | None = Field(
@@ -69,23 +69,20 @@ class Params(BaseModel):
         description=(
             "'execute': run and wait. 'send': background, return task_id. "
             "'interactive': persistent REPL, return task_id. "
-            "'ptc': Programmatic Tool Calling mode exposing host tools via `tools.<name>(...)` "
-            "over an authenticated local bridge so loops/filters keep intermediate tool outputs "
-            "out of conversation history."
+            "'ptc': Programmatic Tool Calling via `tools.<name>(...)` in one script."
         ),
     )
     ptc_tools: list[str] | None = Field(
         default=None,
         description=(
-            "Optional allowlist of tool names exposed in mode='ptc'. "
-            "When omitted, all non-recursive session tools are available."
+            "Allowlisted tool names for mode='ptc'; default: all non-recursive session tools."
         ),
     )
     ptc_sandbox: bool = Field(
         default=True,
         description=(
-            "In mode='ptc', isolate the child environment (scrubbed env, isolated temp working "
-            "directory, and optional strict AST guard when python.ptc_strict_sandbox is enabled)."
+            "mode='ptc': isolate child env (scrubbed vars, temp workdir, optional AST guard "
+            "via python.ptc_strict_sandbox)."
         ),
     )
     task_id: str | None = task_id_field("code", tail="running a new script")

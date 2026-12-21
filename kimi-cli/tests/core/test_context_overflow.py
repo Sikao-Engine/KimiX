@@ -21,6 +21,7 @@ from typing import Self
 import pytest
 from kosong.chat_provider import (
     APIConnectionError,
+    APIEmptyResponseError,
     APIStatusError,
     StreamedMessagePart,
     ThinkingEffort,
@@ -33,7 +34,11 @@ from kosong.tooling.simple import SimpleToolset
 from kimi_cli.llm import LLM
 from kimi_cli.soul import SessionRestartRequired, run_soul
 from kimi_cli.soul.agent import Agent, Runtime
-from kimi_cli.soul.compaction import CompactMode, CompactionOptions
+from kimi_cli.soul.compaction import (
+    CompactionInputTooLarge,
+    CompactMode,
+    CompactionOptions,
+)
 from kimi_cli.soul.context import Context
 from kimi_cli.soul.context_overflow import (
     CONTEXT_OVERFLOW_MARKERS,
@@ -148,6 +153,82 @@ class AlwaysMainLoopOverflowProvider:
             raise APIStatusError(400, OVERFLOW_MESSAGE)
         self.compaction_calls += 1
         return StaticStreamedMessage([TextPart(text="compacted")])
+
+    def with_thinking(self, effort: ThinkingEffort) -> Self:
+        return self
+
+
+class _SimpleTextProvider:
+    """Always succeeds with a short main-loop reply (no overflow)."""
+
+    name = "simple-text"
+
+    def __init__(self) -> None:
+        self.generate_attempts = 0
+
+    @property
+    def model_name(self) -> str:
+        return self.name
+
+    @property
+    def thinking_effort(self) -> ThinkingEffort | None:
+        return None
+
+    async def generate(
+        self,
+        system_prompt: str,
+        tools: Sequence[Tool],
+        history: Sequence[Message],
+    ) -> StaticStreamedMessage:
+        self.generate_attempts += 1
+        return StaticStreamedMessage([TextPart(text="recovered")])
+
+    def with_thinking(self, effort: ThinkingEffort) -> Self:
+        return self
+
+
+class _ThinkOnlyOnceProvider:
+    """First main-loop call is think-only (empty response), second succeeds.
+
+    Clones share *state* so the test can observe per-clone generation kwargs.
+    """
+
+    name = "think-only-once"
+
+    class _State:
+        def __init__(self) -> None:
+            self.attempts = 0
+            self.seen_caps: list[int | None] = []
+
+    def __init__(self) -> None:
+        self.state = _ThinkOnlyOnceProvider._State()
+        self._generation_kwargs: dict[str, int] = {"max_tokens": 1_000}
+
+    @property
+    def model_name(self) -> str:
+        return self.name
+
+    @property
+    def thinking_effort(self) -> ThinkingEffort | None:
+        return None
+
+    def with_generation_kwargs(self, **kwargs: object) -> _ThinkOnlyOnceProvider:
+        clone = _ThinkOnlyOnceProvider()
+        clone.state = self.state
+        clone._generation_kwargs = {**self._generation_kwargs, **kwargs}  # type: ignore[arg-type]
+        return clone
+
+    async def generate(
+        self,
+        system_prompt: str,
+        tools: Sequence[Tool],
+        history: Sequence[Message],
+    ) -> StaticStreamedMessage:
+        self.state.attempts += 1
+        self.state.seen_caps.append(self._generation_kwargs.get("max_tokens"))
+        if self.state.attempts == 1:
+            raise APIEmptyResponseError("think-only response")
+        return StaticStreamedMessage([TextPart(text="recovered")])
 
     def with_thinking(self, effort: ThinkingEffort) -> Self:
         return self
@@ -401,3 +482,139 @@ async def test_overflow_recovery_disabled_when_retries_zero(
 
     assert provider.generate_attempts == 1
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_overflow_recovery_falls_back_to_deterministic_shrink(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If force-compaction fails (input cannot fit), shrink the history
+    deterministically and retry the step instead of restarting the session."""
+    runtime.config.loop_control.context_overflow_retries = 1
+    provider = OverflowOnceThenSuccessProvider()
+    llm = LLM(
+        chat_provider=provider,
+        max_context_size=100_000,
+        capabilities=set(),
+    )
+    soul, context = _make_soul(runtime, llm, tmp_path)
+
+    async def fail_compact(**kwargs: object) -> None:
+        raise CompactionInputTooLarge("compaction request does not fit")
+
+    monkeypatch.setattr(soul, "compact_context", fail_compact)
+    shrink_calls: list[dict] = []
+
+    async def fake_shrink(**kwargs: object) -> bool:
+        shrink_calls.append(kwargs)
+        return True
+
+    monkeypatch.setattr(soul, "_force_shrink_context", fake_shrink)
+
+    await run_soul(soul, "trigger overflow shrink fallback", _drain_ui_messages, asyncio.Event())
+
+    assert provider.generate_attempts == 2
+    assert len(shrink_calls) == 1
+    assert shrink_calls[0].get("reason") == "overflow-recovery-compaction-failed"
+    assert context.history[-1].extract_text(" ").strip() == "recovered"
+
+
+@pytest.mark.asyncio
+async def test_auto_compaction_failure_is_nonfatal_and_shrinks(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed auto-compaction must not kill the turn: it counts as a
+    no-progress attempt and falls back to deterministic shrink."""
+    runtime.config.loop_control.async_compaction_enabled = False
+    provider = _SimpleTextProvider()
+    llm = LLM(
+        chat_provider=provider,
+        max_context_size=100_000,
+        capabilities=set(),
+    )
+    soul, context = _make_soul(runtime, llm, tmp_path)
+    await context.update_token_count(90_000)  # above the compaction threshold
+
+    async def fail_compact(**kwargs: object) -> None:
+        raise CompactionInputTooLarge("compaction failed")
+
+    monkeypatch.setattr(soul, "compact_context", fail_compact)
+    shrink_calls: list[dict] = []
+
+    async def fake_shrink(**kwargs: object) -> bool:
+        shrink_calls.append(kwargs)
+        await context.update_token_count(1_000)
+        return True
+
+    monkeypatch.setattr(soul, "_force_shrink_context", fake_shrink)
+
+    await run_soul(soul, "auto compaction failure", _drain_ui_messages, asyncio.Event())
+
+    assert len(shrink_calls) == 1
+    assert shrink_calls[0].get("reason") == "auto-compaction-failed"
+    assert provider.generate_attempts == 1
+    assert context.history[-1].extract_text(" ").strip() == "recovered"
+
+
+@pytest.mark.asyncio
+async def test_think_only_retry_escalates_on_a_clone_and_respects_model_cap(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The retry boost must not mutate the shared provider and must stop at the
+    model's max output capability."""
+    import kimi_cli.soul.kimisoul as kimisoul_module
+
+    monkeypatch.setattr(kimisoul_module, "_RETRY_WAIT", lambda retry_state: 0)
+    provider = _ThinkOnlyOnceProvider()
+    llm = LLM(
+        chat_provider=provider,
+        max_context_size=100_000,
+        capabilities=set(),
+    )
+    # 1.5x from 1000 would be 1500, but the model caps output at 1200.
+    llm.model_config = type("ModelCfg", (), {"max_tokens": 1200})()  # type: ignore[assignment]
+    soul, context = _make_soul(runtime, llm, tmp_path)
+
+    await run_soul(soul, "trigger think-only retry", _drain_ui_messages, asyncio.Event())
+
+    assert provider.state.attempts == 2
+    assert provider.state.seen_caps == [1_000, 1_200]
+    # Shared runtime provider remains untouched by the per-step clone.
+    assert provider._generation_kwargs == {"max_tokens": 1_000}
+    assert context.history[-1].extract_text(" ").strip() == "recovered"
+
+
+@pytest.mark.asyncio
+async def test_pre_request_guard_shrinks_when_input_exhausts_window(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before sending a request whose input no longer fits, the soul shrinks
+    deterministically instead of issuing an unclamped impossible request."""
+    runtime.config.loop_control.async_compaction_enabled = False
+    runtime.config.loop_control.compaction_max_attempts_without_progress = 2
+    provider = _SimpleTextProvider()
+    llm = LLM(
+        chat_provider=provider,
+        max_context_size=100_000,
+        capabilities=set(),
+    )
+    soul, context = _make_soul(runtime, llm, tmp_path)
+    # Suppress the auto-compaction path so the request-time guard is reached.
+    soul._compaction_no_progress = 2
+    await context.update_token_count(99_000)
+
+    shrink_calls: list[dict] = []
+
+    async def fake_shrink(**kwargs: object) -> bool:
+        shrink_calls.append(kwargs)
+        await context.update_token_count(1_000)
+        return True
+
+    monkeypatch.setattr(soul, "_force_shrink_context", fake_shrink)
+
+    await run_soul(soul, "request window exhausted", _drain_ui_messages, asyncio.Event())
+
+    assert len(shrink_calls) == 1
+    assert shrink_calls[0].get("reason") == "request-window-exhausted"
+    assert provider.generate_attempts == 1
+    assert context.history[-1].extract_text(" ").strip() == "recovered"

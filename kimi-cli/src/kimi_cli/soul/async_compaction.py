@@ -282,7 +282,6 @@ class AsyncCompactionManager:
             if base_opts.max_summary_tokens is not None
             else compute_summary_token_cap(
                 window,
-                soft_trigger_ratio=self._soft_trigger_ratio,
                 hard_cap=self._hard_summary_token_cap,
             )
         )
@@ -348,11 +347,10 @@ class AsyncCompactionManager:
                     # No-op compaction (e.g. summary didn't shrink or too short).
                     return None
 
-                summary_tokens = (
-                    result.usage.output
-                    if result.usage is not None
-                    else count_message_tokens(result.messages[:1])
-                )
+                # Size accounting must reflect the *stored* summary text, not
+                # provider usage.output (which includes reasoning tokens for
+                # thinking models and is stripped before storage).
+                summary_tokens = count_message_tokens(list(result.messages[:1]))
                 pending = PendingAsyncCompaction(
                     compaction_id=result.compaction_id or f"async_{int(time.time() * 1000)}",
                     snapshot_len=snapshot_len,

@@ -167,55 +167,50 @@ def _build_full_resolution_limit_error(path: str, final_bytes: int) -> str:
 
 
 class Region(BaseModel):
-    x: int = Field(ge=0, description="Left edge of the crop, in original-image pixels.")
-    y: int = Field(ge=0, description="Top edge of the crop, in original-image pixels.")
-    width: int = Field(ge=1, description="Crop width, in original-image pixels.")
-    height: int = Field(ge=1, description="Crop height, in original-image pixels.")
+    x: int = Field(ge=0, description="Left edge (original-image pixels).")
+    y: int = Field(ge=0, description="Top edge (original-image pixels).")
+    width: int = Field(ge=1, description="Crop width (original-image pixels).")
+    height: int = Field(ge=1, description="Crop height (original-image pixels).")
 
 
 class Params(BaseModel):
     file_path: str = Field(
         validation_alias=AliasChoices("file_path", "path"),
         description="Path to the image file, resolved by the filesystem backend. "
-        "Relative paths resolve against the working directory; a path outside it must be absolute.",
+        "Relative paths resolve against the working directory; paths outside it must be absolute.",
     )
     region: Region | None = Field(
         default=None,
-        description="Images only: view just this rectangle (original-image pixel "
-        "coordinates), delivered at full fidelity when within the size limits.",
+        description="Images only: crop rectangle in original-image pixels, at full fidelity "
+        "within size limits.",
     )
     region_pct: str | None = Field(
         default=None,
-        description="Images only: region as percentages instead of pixels. "
-        "Format: 'x,y,width,height', each 0-100. Mutually exclusive with `region`.",
+        description="Images only: region as 'x,y,width,height' percentages (0-100); "
+        "exclusive with `region`.",
     )
     full_resolution: bool | None = Field(
         default=None,
-        description="Images only: skip the default downscaling and view at native "
-        "resolution. Errors when the payload would exceed the per-image byte limit; "
-        "use region for files that large.",
+        description="Images only: skip downscaling; errors if over the per-image byte limit "
+        "(use region instead).",
     )
     info_only: bool = Field(
         default=False,
-        description="When True, return only image metadata (dimensions, format, size) "
-        "without loading the image into context.",
+        description="Return only image metadata (dimensions, format, size).",
     )
     max_dimension: int | None = Field(
         default=None,
-        description="Maximum width/height in pixels; larger images are downsampled. "
-        "Default (None) uses the model's built-in limit.",
+        description="Max width/height in pixels; larger images are downsampled "
+        "(default: model limit).",
     )
     auto_convert: bool = Field(
         default=True,
-        description="When True (default), automatically convert unsupported image formats "
-        "(AVIF, HEIC, BMP, TIFF) to PNG before sending to the model. "
-        "When False, refuse with a conversion command.",
+        description="Convert unsupported formats (AVIF, HEIC, BMP, TIFF) to PNG before sending; "
+        "False refuses with a conversion command.",
     )
     connect: bool = Field(
         default=True,
-        description="Query the session server (e.g. an LSP bridge sub-process) before "
-        "this operation and include its reply as extra information in the "
-        "result message. Set false to skip.",
+        description="Query the session server (e.g. LSP bridge); set false to skip.",
     )
 
     @model_validator(mode="after")

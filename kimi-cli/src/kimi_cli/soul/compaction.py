@@ -5,6 +5,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, runtime_checkable
 
 import kosong
@@ -26,6 +27,7 @@ from kimi_cli.soul.context_budget import (
     MIN_FREE_CONTEXT_RATIO,
     compaction_threshold,
     request_output_budget,
+    safety_margin_for_window,
 )
 from kimi_cli.soul.llm_request_recorder import LLMRequestRecorder
 from kimi_cli.soul.message import system
@@ -66,6 +68,120 @@ def compute_summary_token_cap(
         return cap
     l_soft = max(1, int(max_context_size * ratio))
     return max(512, min(int(0.2 * l_soft), cap))
+
+
+class CompactionInputTooLarge(Exception):
+    """The compaction request cannot fit the context window.
+
+    Raised before any LLM call when even the smallest possible chunk (system
+    prompt + instruction + one message) would exceed the legal request budget.
+    Callers must fall back to deterministic history shrink instead of sending
+    an impossible request.
+    """
+
+
+def _flatten_message_parts(message: Message, index: int) -> list[ContentPart]:
+    """Flatten one message into the legacy text format used by chunked compaction."""
+    parts: list[ContentPart] = [
+        TextPart(text=f"## Message {index + 1}\nRole: {message.role}\nContent:\n")
+    ]
+    parts.extend(part for part in message.content if isinstance(part, TextPart))
+    return parts
+
+
+def _parts_token_count(
+    parts: Sequence[ContentPart], model: str | None = None
+) -> int:
+    return sum(
+        count_tokens(part.text, model=model)
+        for part in parts
+        if isinstance(part, TextPart) and part.text
+    )
+
+
+def _clip_parts_to_token_budget(
+    parts: Sequence[ContentPart],
+    max_tokens: int,
+    model: str | None = None,
+) -> list[ContentPart]:
+    """Keep as much text from *parts* as fits *max_tokens* (binary-search cut)."""
+    if max_tokens <= 0:
+        return []
+    remaining = max_tokens
+    clipped_parts: list[ContentPart] = []
+    for part in parts:
+        if not isinstance(part, TextPart) or not part.text:
+            continue
+        part_tokens = count_tokens(part.text, model=model)
+        if part_tokens <= remaining:
+            clipped_parts.append(TextPart(text=part.text))
+            remaining -= part_tokens
+            continue
+        lo, hi = 0, len(part.text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if count_tokens(part.text[:mid], model=model) <= remaining:
+                lo = mid
+            else:
+                hi = mid - 1
+        clipped = part.text[:lo].rstrip()
+        if clipped:
+            clipped_parts.append(TextPart(text=clipped))
+        break
+    return clipped_parts
+
+
+def _build_chunk_message_parts(
+    to_compact: Sequence[Message],
+    *,
+    max_content_tokens: int,
+    model: str | None = None,
+) -> list[list[ContentPart]]:
+    """Split *to_compact* into contiguous flattened chunks fitting a budget.
+
+    Chunking is only used when a single summarization request of the whole
+    region would exceed the context window (typically overflow recovery); the
+    legacy flattened transport is intentionally used because a chunk boundary
+    would otherwise risk splitting a tool-call/result pair.
+    """
+    if max_content_tokens <= 0:
+        raise CompactionInputTooLarge(
+            "context window leaves no room to summarize the compacted region"
+        )
+    chunks: list[list[ContentPart]] = []
+    current: list[ContentPart] = []
+    current_tokens = 0
+    for index, message in enumerate(to_compact):
+        parts = _flatten_message_parts(message, index)
+        cost = _parts_token_count(parts, model)
+        if current and current_tokens + cost > max_content_tokens:
+            chunks.append(current)
+            current = []
+            current_tokens = 0
+        if cost > max_content_tokens:
+            parts = _clip_parts_to_token_budget(parts, max_content_tokens, model)
+            cost = _parts_token_count(parts, model)
+        current.extend(parts)
+        current_tokens += cost
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _visible_summary_parts(
+    parts: Sequence[ContentPart], summary_cap: int
+) -> list[ContentPart]:
+    """Drop reasoning parts and deterministically bound the visible summary."""
+    visible = [part for part in parts if not isinstance(part, ThinkPart)]
+    if summary_cap > 0:
+        visible = _truncate_summary_parts(visible, summary_cap)
+    return visible
+
+
+def _has_visible_summary(parts: Sequence[ContentPart]) -> bool:
+    return any(
+        isinstance(part, TextPart) and bool(part.text.strip()) for part in parts
+    )
 
 
 def estimate_compaction_input_tokens(
@@ -126,16 +242,27 @@ def compaction_provider_output_cap(
         live_cap = effective_max_output_tokens(llm.chat_provider)
     except Exception:  # noqa: BLE001
         live_cap = None
+    model_config = getattr(llm, "model_config", None)
+    model_cap = getattr(model_config, "max_tokens", None)
+    if isinstance(model_cap, bool) or not isinstance(model_cap, int) or model_cap <= 0:
+        model_cap = None
     if live_cap is None:
-        model_config = getattr(llm, "model_config", None)
-        maybe_cap = getattr(model_config, "max_tokens", None)
-        live_cap = maybe_cap if isinstance(maybe_cap, int) else None
+        live_cap = model_cap
+    elif model_cap is not None and live_cap > model_cap:
+        # The configured top-level max_tokens can exceed the model's advertised
+        # maximum output; the provider capability is the real ceiling.
+        live_cap = model_cap
+    if isinstance(live_cap, bool) or not isinstance(live_cap, int) or live_cap <= 0:
+        live_cap = None
     available = request_output_budget(
         window, request_input_tokens, max_tokens=live_cap
     )
     preferred = None if thinking_active else summary_cap
     if available is None:
-        return preferred
+        # A known window with no legal output headroom means the request
+        # itself does not fit (input + margin >= window). Returning a cap here
+        # would send an impossible request; the caller must chunk/shrink first.
+        return None
     if preferred is None:
         return available
     return min(preferred, available)
@@ -314,15 +441,13 @@ class CompactionResult(NamedTuple):
 
     @property
     def estimated_token_count(self) -> int:
-        """Estimate the token count of the compacted messages.
+        """Estimate the token count of the stored compacted messages.
 
-        When LLM usage is available, ``usage.output`` gives the exact token count
-        of the generated summary (the first message).  Preserved messages (all
-        subsequent messages) are estimated from their text, reasoning and
-        tool-call content (all are sent back to the provider).
-
-        When usage is not available (no compaction LLM call was made), all
-        messages are estimated from their text, reasoning and tool-call content.
+        Every message is estimated from its text, reasoning and tool-call
+        content (all are sent back to the provider).  ``usage.output`` is
+        deliberately NOT used for the summary size: provider usage includes
+        reasoning tokens for thinking models, while the stored summary contains
+        only the visible (ThinkPart-stripped, truncated) text.
 
         The estimate is intentionally conservative — it will be replaced by the
         real value on the next LLM call.
@@ -330,16 +455,11 @@ class CompactionResult(NamedTuple):
         return self.estimated_token_count_for_model()
 
     def estimated_token_count_for_model(self, model: str | None = None) -> int:
-        """Model-aware token count estimate.
+        """Model-aware token count estimate of the stored messages.
 
         Args:
             model: Optional model name for tiktoken-based counting.
         """
-        if self.usage is not None and len(self.messages) > 0:
-            summary_tokens = self.usage.output
-            preserved_tokens = count_message_tokens(self.messages[1:], model=model)
-            return summary_tokens + preserved_tokens
-
         return count_message_tokens(self.messages, model=model)
 
 
@@ -736,14 +856,116 @@ class SimpleCompaction:
             system_prompt=aligned_system_prompt,
             tools=list(aligned_tools or []),
         )
+        window = getattr(llm, "max_context_size", 0)
+        if isinstance(window, bool) or not isinstance(window, int) or window <= 0:
+            window = 0
         provider_cap = compaction_provider_output_cap(
             llm,
             summary_cap=summary_cap,
             request_input_tokens=request_input_tokens,
             thinking_active=thinking_active,
         )
-        if provider_cap is not None and callable(
-            getattr(base_provider, "with_generation_kwargs", None)
+        # A known window whose single-request input has no legal output budget
+        # must never be sent as-is: fall back to chunked summarization, where
+        # every chunk request is guaranteed to fit the window.
+        needs_chunking = window > 0 and (provider_cap is None or provider_cap <= 0)
+
+        async def _run_chunked_compaction() -> SimpleNamespace:
+            """Summarize *to_compact* in window-sized legacy flattened chunks."""
+            model_name = getattr(llm, "model_name", None)
+            if not isinstance(model_name, str):
+                model_name = None
+            prompt_text, _ = self._build_prompt_text(
+                to_compact, options, custom_instruction
+            )
+            margin = safety_margin_for_window(window)
+            system_tokens = count_tokens(
+                LEGACY_COMPACTION_SYSTEM_PROMPT, model=model_name
+            )
+            prompt_tokens = count_tokens(prompt_text, model=model_name)
+            max_content_tokens = (
+                window - margin - summary_cap - system_tokens - prompt_tokens
+            )
+            if max_content_tokens <= 0:
+                raise CompactionInputTooLarge(
+                    "context window is too small to fit a compaction request"
+                )
+            chunks = _build_chunk_message_parts(
+                to_compact,
+                max_content_tokens=max_content_tokens,
+                model=model_name,
+            )
+            combined_parts: list[ContentPart] = []
+            for chunk_index, chunk_parts in enumerate(chunks):
+                chunk_message = Message(
+                    role="user", content=[*chunk_parts, TextPart(text=prompt_text)]
+                )
+                chunk_input_tokens = (
+                    count_message_tokens([chunk_message], model=model_name)
+                    + system_tokens
+                )
+                chunk_cap = compaction_provider_output_cap(
+                    llm,
+                    summary_cap=summary_cap,
+                    request_input_tokens=chunk_input_tokens,
+                    thinking_active=thinking_active,
+                )
+                if chunk_cap is None or chunk_cap <= 0:
+                    raise CompactionInputTooLarge(
+                        "a compaction chunk does not fit the context window"
+                    )
+                chunk_provider = with_output_budget_cap(base_provider, chunk_cap)
+                chunk_filtered = _EmptyPartFilteredChatProvider(chunk_provider)
+                toolset = EmptyToolset()
+                if recorder is not None:
+                    recorder.record(
+                        llm.chat_provider,
+                        LEGACY_COMPACTION_SYSTEM_PROMPT,
+                        toolset.tools,
+                        [chunk_message],
+                        kind="compaction",
+                        dropped_count=len(messages) - len(to_preserve),
+                    )
+                chunk_result = await kosong.step(
+                    chat_provider=chunk_filtered,
+                    system_prompt=LEGACY_COMPACTION_SYSTEM_PROMPT,
+                    toolset=toolset,
+                    history=[chunk_message],
+                )
+                if chunk_result.usage:
+                    logger.debug(
+                        "Compaction chunk {index}/{total} used {input} input tokens "
+                        "and {output} output tokens",
+                        index=chunk_index + 1,
+                        total=len(chunks),
+                        input=chunk_result.usage.input,
+                        output=chunk_result.usage.output,
+                    )
+                visible_chunk = [
+                    part
+                    for part in chunk_result.message.content
+                    if isinstance(part, TextPart) and part.text.strip()
+                ]
+                if visible_chunk:
+                    if combined_parts:
+                        combined_parts.append(
+                            TextPart(
+                                text=(
+                                    f"\n\n## Summary part {chunk_index + 1}"
+                                    f"/{len(chunks)}\n"
+                                )
+                            )
+                        )
+                    combined_parts.extend(visible_chunk)
+            return SimpleNamespace(
+                message=Message(role="assistant", content=combined_parts),
+                usage=None,
+            )
+
+        if (
+            not needs_chunking
+            and provider_cap is not None
+            and callable(getattr(base_provider, "with_generation_kwargs", None))
         ):
             try:
                 # Tighten every output-budget alias the provider stores (only the
@@ -754,7 +976,9 @@ class SimpleCompaction:
                 base_provider = llm.chat_provider
         filtered_provider = _EmptyPartFilteredChatProvider(base_provider)
         try:
-            if (
+            if needs_chunking:
+                result = await _run_chunked_compaction()
+            elif (
                 aligned_system_prompt is not None
                 and prepare_result.summarization_input is not None
             ):
@@ -826,25 +1050,29 @@ class SimpleCompaction:
                     after=surface_after.token_count,
                 )
 
-            # Phase 3 shrink check (§5.2 item 4): a summary that is not smaller
-            # than the region it replaces is silently given up on. Compaction is
-            # best-effort — short/low-information regions routinely produce a
-            # summary longer than the original text — so this is not an error:
-            # the summary is discarded, the conversation surface is returned
-            # unchanged (a no-op compaction) and the ledger records the
-            # transaction as started-and-finished with ``shrank=False``.
-            summary_tokens = (
-                result.usage.output
-                if result.usage is not None
-                else count_message_tokens([result.message])
+            # Visible summary only: ThinkParts are stripped before the summary is
+            # stored, and provider usage.output INCLUDES reasoning tokens for
+            # thinking models.  The shrink check and the size accounting must use
+            # the visible text that actually enters the context, otherwise a
+            # verbose reasoning block would discard a perfectly small summary.
+            summary_parts: list[ContentPart] = _visible_summary_parts(
+                result.message.content, summary_cap
             )
-            if summary_tokens >= shadowed_tokens:
+            summary_tokens = count_message_tokens(
+                [Message(role="assistant", content=summary_parts)]
+            )
+            if (
+                not _has_visible_summary(summary_parts)
+                or summary_tokens <= 0
+                or summary_tokens >= shadowed_tokens
+            ):
                 logger.debug(
-                    "Compaction summary ({summary} tokens) is not smaller than the "
-                    "compacted content ({shadowed} tokens); discarding the summary "
-                    "and leaving the context unchanged",
+                    "Compaction summary discarded (visible={summary} tokens, "
+                    "shadowed={shadowed} tokens, has_text={has_text}); leaving "
+                    "the context unchanged",
                     summary=summary_tokens,
                     shadowed=shadowed_tokens,
+                    has_text=_has_visible_summary(summary_parts),
                 )
                 if ledger is not None:
                     try:
@@ -869,14 +1097,6 @@ class SimpleCompaction:
             content: list[ContentPart] = [
                 system("Previous context has been compacted. Here is the compaction output:")
             ]
-            compacted_msg = result.message
-
-            # drop thinking parts if any and enforce deterministic summary cap
-            summary_parts: list[ContentPart] = [
-                part for part in compacted_msg.content if not isinstance(part, ThinkPart)
-            ]
-            if summary_cap > 0:
-                summary_parts = _truncate_summary_parts(summary_parts, summary_cap)
             content.extend(summary_parts)
 
             # Live working-state constraint ledger re-injection (plain TextPart,

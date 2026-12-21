@@ -179,6 +179,30 @@ def compaction_threshold(
     return math.floor(min(window * trigger_ratio, window - reserve))
 
 
+def output_headroom(
+    max_context_size: int,
+    input_tokens: int,
+    *,
+    safety_margin_tokens: int | None = None,
+) -> int:
+    """Return how many tokens remain for completion after accounting for input.
+
+    ``max(0, window - input - margin)``.  A result of ``0`` means the request's
+    *input alone* no longer fits the window (with the estimation margin): no
+    output cap can make such a request legal, so callers must deterministically
+    shrink the history before calling the provider instead of sending it.
+    """
+    window = max(0, max_context_size)
+    if window <= 0:
+        return 0
+    margin = (
+        safety_margin_tokens
+        if safety_margin_tokens is not None
+        else safety_margin_for_window(window)
+    )
+    return max(0, window - max(0, input_tokens) - max(0, margin))
+
+
 def request_output_budget(
     max_context_size: int,
     input_tokens: int,
@@ -191,9 +215,14 @@ def request_output_budget(
     Providers validate ``input + max_output <= window``; the configured
     ``max_tokens`` is a capability ceiling, not a promise that every request
     reserves it.  The returned budget is ``min(configured, window - input -
-    margin)``.  ``None`` means clamping is not applicable (no configured output
-    cap) or the window is already exhausted, in which case the caller should
-    leave the provider untouched and let it report the overflow.
+    margin)``, where an unset ``max_tokens`` resolves conservatively to
+    ``window // 4`` (see :func:`resolve_max_output_tokens`).
+
+    ``None`` means no legal budget exists: the window is unknown/zero, the
+    configured output budget is explicitly ``0``, or the input already consumes
+    the whole window after the safety margin (``available <= 0``).  In that case
+    callers must **not** send an unclamped request: shrink the history
+    deterministically first (see :func:`output_headroom`).
     """
     window = max(0, max_context_size)
     if window <= 0:
@@ -201,12 +230,11 @@ def request_output_budget(
     configured = resolve_max_output_tokens(max_tokens, window)
     if configured <= 0:
         return None
-    margin = (
-        safety_margin_tokens
-        if safety_margin_tokens is not None
-        else safety_margin_for_window(window)
+    available = output_headroom(
+        window,
+        input_tokens,
+        safety_margin_tokens=safety_margin_tokens,
     )
-    available = window - max(0, input_tokens) - max(0, margin)
     if available <= 0:
         return None
     return min(configured, available)
