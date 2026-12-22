@@ -100,34 +100,38 @@ def _clean_agent_registries():
 # 1. Param validation
 # ---------------------------------------------------------------------------
 def test_param_single_string_still_valid() -> None:
-    p = SubAgentParams(prompt="x")
+    p = SubAgentParams(name="agent-103", prompt="x")
     assert p.prompt == "x"
     assert p.session_id is None
     # ``task`` alias still resolves to ``prompt``.
-    assert SubAgentParams(**{"task": "y"}).prompt == "y"
+    assert SubAgentParams(name="agent-107", **{"task": "y"}).prompt == "y"
 
 
 @pytest.mark.parametrize("prompt", [[], ["one"], ["one", "two"]])
 def test_param_list_prompt_is_rejected(prompt: list[str]) -> None:
     with pytest.raises(ValidationError, match="Input should be a valid string"):
-        SubAgentParams(prompt=prompt)
+        SubAgentParams(name="agent-113", prompt=prompt)
     with pytest.raises(ValidationError, match="Input should be a valid string"):
-        SubAgentParams(**{"task": prompt})
+        SubAgentParams(name="agent-115", **{"task": prompt})
 
 
 @pytest.mark.parametrize("session_id", [[], ["s1"], ["s1", None]])
 def test_param_list_session_id_is_rejected(session_id: list[str | None]) -> None:
     with pytest.raises(ValidationError, match="Input should be a valid string"):
-        SubAgentParams(prompt="one", session_id=session_id)
+        SubAgentParams(name="agent-121", prompt="one", session_id=session_id)
 
 
 def test_param_str_stays_str() -> None:
-    assert SubAgentParams.model_validate_json('{"prompt": "x"}').prompt == "x"
+    assert (
+        SubAgentParams.model_validate_json('{"name": "typed", "prompt": "x"}').prompt
+        == "x"
+    )
 
 
 def test_param_dump_key_set_has_no_background_flag() -> None:
-    keys = set(SubAgentParams(prompt="x").model_dump())
+    keys = set(SubAgentParams(name="agent-129", prompt="x").model_dump())
     assert keys == {
+        "name",
         "prompt",
         "session_id",
         "close_session",
@@ -144,6 +148,7 @@ def test_param_dump_key_set_has_no_background_flag() -> None:
 
 def test_param_schema_exposes_no_array_prompt_or_session() -> None:
     properties = SubAgentParams.model_json_schema()["properties"]
+    assert properties["name"]["type"] == "string"
     assert properties["prompt"]["type"] == "string"
     assert properties["session"]["anyOf"] == [{"type": "string"}, {"type": "null"}]
 
@@ -165,7 +170,7 @@ async def test_single_string_extras_unchanged() -> None:
         patch("kimix.utils.close_session_async", new_callable=AsyncMock),
     ):
         mc.return_value = _sub_session()
-        result = await Agent(parent)(SubAgentParams(prompt="solo"))
+        result = await Agent(parent)(SubAgentParams(name="agent-168", prompt="solo"))
 
     assert result.is_error is False
     assert captured == ["solo"]
@@ -173,6 +178,8 @@ async def test_single_string_extras_unchanged() -> None:
     assert "session_id" in result.extras
     assert "session_ids" not in result.extras
     assert result.extras["status"] == "closed"
+    assert result.extras["name"] == "agent-168"
+    assert result.extras["session_id"] == "agent-168"
     assert f"Session ID: {result.extras['session_id']}" in result.output
     assert _active_runs == {}
 
@@ -193,7 +200,7 @@ async def test_missing_prompt_file_launches_nothing(
         patch("kimix.utils.prompt_async", new_callable=AsyncMock) as mp,
         patch("kimix.utils.close_session_async", new_callable=AsyncMock) as close,
     ):
-        result = await Agent(parent)(SubAgentParams(prompt="@missing.md"))
+        result = await Agent(parent)(SubAgentParams(name="agent-196", prompt="@missing.md"))
 
     assert result.is_error is True
     assert result.brief == "Failed to create sub-agent session"
@@ -250,11 +257,11 @@ async def test_parallel_calls_with_same_session_id_reject_the_loser(
     ):
         agent = Agent(parent)
         first = asyncio.create_task(
-            agent(SubAgentParams(prompt="first", session_id="shared-id", close_session=False))
+            agent(SubAgentParams(name="shared-id", prompt="first", session_id="shared-id", close_session=False))
         )
         await asyncio.wait_for(started.wait(), timeout=5)
         second = await agent(
-            SubAgentParams(prompt="second", session_id="shared-id", close_session=False)
+            SubAgentParams(name="shared-id", prompt="second", session_id="shared-id", close_session=False)
         )
         release.set()
         first_result = await asyncio.wait_for(first, timeout=5)
@@ -285,13 +292,17 @@ async def test_parallel_calls_with_fresh_ids_all_succeed(tmp_path: Path) -> None
             output_function(f"result:{prompt_str}", MessageType.Text)
 
     with (
-        patch("kimix.utils._create_session_async", side_effect=fake_create),
+        patch(
+            "kimix.utils._create_session_async",
+            new_callable=AsyncMock,
+            side_effect=fake_create,
+        ),
         patch("kimix.utils.prompt_async", side_effect=prompt),
         patch("kimix.utils.close_session_async", new_callable=AsyncMock) as close,
     ):
         agent = Agent(parent)
         results = await asyncio.gather(
-            *(agent(SubAgentParams(prompt=f"task-{i}")) for i in range(4))
+            *(agent(SubAgentParams(name=f"fresh-{i}", prompt=f"task-{i}")) for i in range(4))
         )
 
     assert [r.is_error for r in results] == [False] * 4

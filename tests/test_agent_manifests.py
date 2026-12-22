@@ -20,6 +20,7 @@ MANIFESTS = (
     'agent_boss.json',
     'agent_subagent.json',
     'agent_readonly.json',
+    'agent_summarizer.json',
 )
 
 

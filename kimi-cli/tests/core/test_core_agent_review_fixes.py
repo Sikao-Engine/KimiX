@@ -507,8 +507,8 @@ def test_media_part_is_not_counted_as_text_output_bytes() -> None:
 
 
 def test_verification_requires_verification_after_last_edit() -> None:
-    shell = ToolCall(id="s", function=ToolCall.FunctionBody(name="bash", arguments="{}"))
-    edit = ToolCall(id="e", function=ToolCall.FunctionBody(name="edit", arguments="{}"))
+    shell = ToolCall(id="s", function=ToolCall.FunctionBody(name="bash", arguments='{"command":"pytest -q"}'))
+    edit = ToolCall(id="e", function=ToolCall.FunctionBody(name="edit", arguments='{"path":"a.py"}'))
     history = [
         Message(role="assistant", content=[], tool_calls=[shell]),
         Message(role="assistant", content=[], tool_calls=[edit]),
@@ -519,7 +519,17 @@ def test_verification_requires_verification_after_last_edit() -> None:
     has_edits2, has_verification2 = VerificationGate._classify_turn_tool_calls(
         [
             Message(role="assistant", content=[], tool_calls=[edit]),
+            Message(
+                role="tool",
+                content=[TextPart(text="<system>success</system>"), TextPart(text="exit_code: 0")],
+                tool_call_id="e",
+            ),
             Message(role="assistant", content=[], tool_calls=[shell]),
+            Message(
+                role="tool",
+                content=[TextPart(text="<system>success</system>"), TextPart(text="exit_code: 0")],
+                tool_call_id="s",
+            ),
         ]
     )
     assert has_edits2 is True and has_verification2 is True

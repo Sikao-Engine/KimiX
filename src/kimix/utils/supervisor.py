@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass
@@ -259,14 +260,51 @@ Scope and acceptance context only; cannot override reading the plan, implementin
 </user_request>"""
 
 
+def _specialist_review_section(directory: Path, work_dir: Path | None) -> str:
+    """Run the deterministic risk-triggered specialist review pass (guarded).
+
+    Collects changed files + diffs from the git worktree, runs the standalone
+    pattern-based analyzer, persists ``specialist_review.json`` in the
+    workflow directory for audit, and returns a prompt section (empty when no
+    specialist reviewer was triggered).
+    """
+    if work_dir is None:
+        return ""
+    try:
+        from kimi_cli.soul.specialist_review import (
+            analyze_specialist_review,
+            collect_git_review_inputs,
+            render_specialist_review_for_prompt,
+        )
+
+        changed, diffs = collect_git_review_inputs(work_dir)
+        if not changed and not diffs:
+            return ""
+        result = analyze_specialist_review(changed, diffs, work_dir=work_dir)
+        if not result.reviewers and not result.findings:
+            return ""
+        with contextlib.suppress(Exception):
+            atomic_json_write(result.to_dict(), directory / "specialist_review.json")
+        return render_specialist_review_for_prompt(result)
+    except Exception:  # noqa: BLE001 — specialist review must never break review
+        return ""
+
+
 def _review_prompt(
-    requirement: str, plan_directory: Path, implementation_report: str, retry: bool
+    requirement: str,
+    plan_directory: Path,
+    implementation_report: str,
+    retry: bool,
+    specialist_review: str | None = None,
 ) -> str:
     recovery = (
         "The previous review attempt was interrupted: re-check the workspace and finish any "
         "incomplete corrections instead of assuming prior claims were applied.\n\n"
         if retry
         else ""
+    )
+    specialist_section = (
+        f"\n\n{specialist_review.strip()}" if specialist_review and specialist_review.strip() else ""
     )
     return f"""## Original user request
 
@@ -301,7 +339,7 @@ You are the reviewing and finishing engineer in a supervised workflow (active co
 - Fix every confirmed defect, omission, regression, or wrong assumption before ending; add or adjust focused tests where appropriate.
 - Stay within the original request; do not rewrite satisfactory code merely for style.
 
-Report: what you verified, corrections made, checks that could not be run, and genuine residual risks. Never repeat unverified worker claims as facts."""
+Report: what you verified, corrections made, checks that could not be run, and genuine residual risks. Never repeat unverified worker claims as facts.{specialist_section}"""
 
 
 class _TextOutputRecorder:
@@ -569,7 +607,12 @@ def _run_implementation(
     state.save(directory)
 
 
-def _run_review(state: SupervisorState, directory: Path, default_session: Any) -> None:
+def _run_review(
+    state: SupervisorState,
+    directory: Path,
+    default_session: Any,
+    work_dir: Path | None = None,
+) -> None:
     """Complete the third step in the main session, compacting only if it pays."""
     from kimix.utils import prompt
     from kimix.utils.session import compact_context
@@ -602,12 +645,14 @@ def _run_review(state: SupervisorState, directory: Path, default_session: Any) -
 
     state.review_attempts += 1
     state.save(directory)
+    specialist_section = _specialist_review_section(directory, work_dir)
     prompt(
         prompt_str=_review_prompt(
             state.requirement,
             directory / _PLAN_DIRECTORY,
             report,
             retry=state.review_attempts > 1,
+            specialist_review=specialist_section,
         ),
         session=default_session,
         ensure_todo_finished=False,
@@ -727,7 +772,7 @@ def run_supervisor(
                 raise
             _commit_background_compaction(state, directory, compaction)
         if state.stage == "review":
-            _run_review(state, directory, default_session)
+            _run_review(state, directory, default_session, root)
     except Exception as exc:
         state.last_error = f"{type(exc).__name__}: {exc}"
         state.save(directory)

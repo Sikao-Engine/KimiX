@@ -110,11 +110,18 @@ class AsyncCompactionManager:
         gate: LLMRequestGate | None = None,
         request_timeout_s: float = 300.0,
         preempt_cooldown_s: float = 60.0,
+        token_ledger: Any = None,
+        turn_id_getter: Callable[[], str | None] | None = None,
     ) -> None:
         self._compaction = compaction
         self._enabled = enabled
         self._soft_trigger_ratio = soft_trigger_ratio
         self._hard_summary_token_cap = hard_summary_token_cap
+        # Optional shared task token/cost ledger: async compaction LLM usage is
+        # recorded as call_kind="async_compaction" so background summarization
+        # spend is part of the task totals.
+        self._token_ledger = token_ledger
+        self._turn_id_getter = turn_id_getter
         # The gate guarantees a background request never delays an interactive
         # one (see ``kimi_cli.soul.request_gate``).
         self._gate = gate if gate is not None else LLMRequestGate()
@@ -251,6 +258,8 @@ class AsyncCompactionManager:
         todos_loader: Callable[[], Sequence[TodoItemState]] | None = None,
         todos_stack_loader: Callable[[], Sequence[str]] | None = None,
         constraints_loader: Callable[[], str | None] | None = None,
+        working_state: Any | None = None,
+        working_state_loader: Callable[[], Any] | None = None,
         ledger: CompactionLedger | None = None,
         recorder: LLMRequestRecorder | None = None,
         custom_instruction: str = "",
@@ -316,6 +325,10 @@ class AsyncCompactionManager:
                 kwargs["todos_stack_loader"] = todos_stack_loader
             if constraints_loader is not None:
                 kwargs["constraints_loader"] = constraints_loader
+            if working_state is not None:
+                kwargs["working_state"] = working_state
+            if working_state_loader is not None:
+                kwargs["working_state_loader"] = working_state_loader
             if ledger is not None:
                 kwargs["ledger"] = ledger
             if recorder is not None:
@@ -348,6 +361,7 @@ class AsyncCompactionManager:
 
                 if generation != self._generation:
                     return None
+                self._record_compaction_usage(result, llm)
                 if not result.compaction_id and result.shadowed_tokens == 0:
                     # No-op compaction (e.g. summary didn't shrink or too short).
                     return None
@@ -398,6 +412,7 @@ class AsyncCompactionManager:
                 raise
             except TimeoutError:
                 self._last_error = f"timeout after {self._request_timeout_s:.0f}s"
+                self._record_compaction_failure("timeout", "TimeoutError", llm)
                 logger.warning(
                     "Background async compaction timed out after {secs:.0f}s",
                     secs=self._request_timeout_s,
@@ -409,6 +424,7 @@ class AsyncCompactionManager:
                 return None
             except Exception as exc:  # noqa: BLE001 — background task must never crash loop
                 self._last_error = f"{type(exc).__name__}: {exc}"
+                self._record_compaction_failure("failed", type(exc).__name__, llm)
                 logger.warning(
                     "Background async compaction failed: {err}",
                     err=self._last_error,
@@ -419,6 +435,61 @@ class AsyncCompactionManager:
         self._task = task
         task.add_done_callback(self._forget_finished_task)
         return True
+
+    def _record_compaction_usage(self, result: CompactionResult, llm: Any) -> None:
+        """Record a background compaction call into the shared task ledger."""
+        ledger = self._token_ledger
+        usage = getattr(result, "usage", None)
+        if ledger is None or usage is None:
+            return
+        try:
+            model_name = getattr(llm, "model_name", None)
+            if not isinstance(model_name, str):
+                model_name = ""
+            turn_id: str | None = None
+            if callable(self._turn_id_getter):
+                with suppress(Exception):
+                    raw_turn = self._turn_id_getter()
+                    if isinstance(raw_turn, str) and raw_turn:
+                        turn_id = raw_turn
+            ledger.record_usage(
+                usage,
+                call_kind="async_compaction",
+                model=model_name,
+                turn_id=turn_id,
+                status="ok",
+                message_id=getattr(result, "compaction_id", None) or None,
+            )
+        except Exception as exc:  # noqa: BLE001 — accounting must never break compaction
+            logger.debug("Failed to record async compaction usage: {err}", err=exc)
+
+    def _record_compaction_failure(
+        self, status: str, error_type: str, llm: Any
+    ) -> None:
+        ledger = self._token_ledger
+        if ledger is None:
+            return
+        try:
+            model_name = getattr(llm, "model_name", None)
+            if not isinstance(model_name, str):
+                model_name = ""
+            turn_id: str | None = None
+            if callable(self._turn_id_getter):
+                with suppress(Exception):
+                    raw_turn = self._turn_id_getter()
+                    if isinstance(raw_turn, str) and raw_turn:
+                        turn_id = raw_turn
+            ledger.record_usage(
+                None,
+                call_kind="async_compaction",
+                model=model_name,
+                turn_id=turn_id,
+                status=status,
+                error_type=error_type,
+                success=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Failed to record async compaction failure: {err}", err=exc)
 
     def _forget_finished_task(self, task: asyncio.Task[PendingAsyncCompaction | None]) -> None:
         """Drop the finished task handle so ``is_running`` cannot stay stuck.

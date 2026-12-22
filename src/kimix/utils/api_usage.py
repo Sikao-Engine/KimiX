@@ -27,9 +27,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 import httpx
 import orjson
@@ -222,6 +225,95 @@ def _save_ledger(path: Path, data: dict[str, Any]) -> None:
         pass
 
 
+# ── Concurrency guards ────────────────────────────────────────────────────
+
+#: Serializes read-modify-write across threads in this process.
+_LEDGER_THREAD_LOCK = threading.RLock()
+#: Bounded wait for the cross-process lock file.
+_LOCK_TIMEOUT_S = 2.0
+_LOCK_POLL_S = 0.002
+#: Bounded in-process dedup cache of already-recorded step identities.
+_DEDUP_MAX_ENTRIES = 4096
+_RECORDED_STEP_IDS: dict[str, float] = {}
+
+
+@contextlib.contextmanager
+def _cross_process_lock(
+    lock_path: Path, timeout: float = _LOCK_TIMEOUT_S
+) -> Iterator[bool]:
+    """Best-effort cross-process exclusive lock (msvcrt on Windows / flock POSIX).
+
+    Yields True when acquired, False on timeout / OSError.  Callers still
+    proceed on contention so accounting stays failure-isolated rather than
+    breaking a turn.
+    """
+    fd: int | None = None
+    locked = False
+    try:
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            if os.name == "nt":
+                try:
+                    if os.fstat(fd).st_size == 0:
+                        os.write(fd, b"\0")
+                except OSError:
+                    pass
+        except OSError:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            yield False
+            return
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(_LOCK_POLL_S)
+        yield locked
+    finally:
+        if fd is not None:
+            if locked:
+                with contextlib.suppress(OSError):
+                    if os.name == "nt":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _dedup_lookup(key: str) -> bool:
+    """True when *key* was already recorded (bounded, process-local)."""
+    now = time.monotonic()
+    if key in _RECORDED_STEP_IDS:
+        return True
+    if len(_RECORDED_STEP_IDS) >= _DEDUP_MAX_ENTRIES:
+        # Drop the oldest ~10% entries (dict preserves insertion order).
+        for old_key in list(_RECORDED_STEP_IDS.keys())[: max(1, _DEDUP_MAX_ENTRIES // 10)]:
+            _RECORDED_STEP_IDS.pop(old_key, None)
+    _RECORDED_STEP_IDS[key] = now
+    return False
+
+
 def record_token_usage(
     provider_dict: Any,
     *,
@@ -230,6 +322,7 @@ def record_token_usage(
     tokens_per_second: float | None = None,
     now: float | None = None,
     work_dir: str | Path | None = None,
+    dedup_key: str | None = None,
 ) -> UsageRecord | None:
     """Add one LLM step's provider-reported usage to the active account's ledger.
 
@@ -245,6 +338,13 @@ def record_token_usage(
     lose the spend that *did* happen, and it is orders of magnitude cheaper than
     the LLM round-trip it records.  The write is atomic and failure-isolated, so
     the worst case is a missing usage row, never a broken turn.
+
+    Concurrent safety: an in-process ``threading.RLock`` plus a cross-process
+    sibling ``.api_usage.lock`` (bounded retry) wrap the read-modify-write, so
+    parallel subagents/threads/processes cannot lose increments.
+
+    *dedup_key* (typically the LLM message id) makes recording idempotent
+    within this process: a second report of the same step is a no-op.
     """
     if token_usage is None:
         return None
@@ -265,26 +365,38 @@ def record_token_usage(
     if not any((input_other, output, cache_read, cache_creation)):
         return None
 
-    import time as _time
-
     path = ledger_path(work_dir)
-    data = _load_ledger(path)
     ledger_key = _ledger_key(url, key)
-    record = UsageRecord.from_dict(data.get(ledger_key)) or UsageRecord(index=index)
-    record.index = index
-    record.input_tokens += input_other
-    record.output_tokens += output
-    record.cache_read_tokens += cache_read
-    record.cache_creation_tokens += cache_creation
-    record.steps += 1
-    if stream_seconds is not None:
-        record.last_step_seconds = float(stream_seconds)
-    if tokens_per_second is not None:
-        record.last_tokens_per_second = float(tokens_per_second)
-    record.last_used_at = float(now if now is not None else _time.time())
-    data[ledger_key] = record.to_dict()
-    _save_ledger(path, data)
-    return record
+    dedup_id = f"{ledger_key}\x00{dedup_key}" if dedup_key else None
+    try:
+        with _LEDGER_THREAD_LOCK:
+            if dedup_id is not None and _dedup_lookup(dedup_id):
+                data = _load_ledger(path)
+                record = UsageRecord.from_dict(data.get(ledger_key))
+                if record is not None:
+                    record.index = index
+                    return record
+                return None
+            lock_path = path.with_name(".api_usage.lock")
+            with _cross_process_lock(lock_path):
+                data = _load_ledger(path)
+                record = UsageRecord.from_dict(data.get(ledger_key)) or UsageRecord(index=index)
+                record.index = index
+                record.input_tokens += input_other
+                record.output_tokens += output
+                record.cache_read_tokens += cache_read
+                record.cache_creation_tokens += cache_creation
+                record.steps += 1
+                if stream_seconds is not None:
+                    record.last_step_seconds = float(stream_seconds)
+                if tokens_per_second is not None:
+                    record.last_tokens_per_second = float(tokens_per_second)
+                record.last_used_at = float(now if now is not None else time.time())
+                data[ledger_key] = record.to_dict()
+                _save_ledger(path, data)
+                return record
+    except Exception:  # pragma: no cover - accounting must never break a turn
+        return None
 
 
 def _ledger_record(provider_dict: Any, index: int, work_dir: str | Path | None) -> UsageRecord:

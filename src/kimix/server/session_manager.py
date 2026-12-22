@@ -56,6 +56,92 @@ class _ApiKeyRecovered(Exception):
     """
 
 
+def _session_model_name(sdk_session: Any) -> str:
+    """Resolve the model name used for cost estimation on a server session."""
+    try:
+        cli = getattr(sdk_session, "_cli", None)
+        soul = getattr(cli, "soul", None)
+        runtime = getattr(soul, "runtime", None) or getattr(soul, "_runtime", None)
+        llm = getattr(runtime, "llm", None)
+        if llm is not None:
+            name = getattr(llm, "model_name", None)
+            if isinstance(name, str) and name:
+                return name
+    except Exception:
+        pass
+    try:
+        from kimix.utils.prompting import _get_active_provider_dict
+
+        provider_dict = (
+            _get_active_provider_dict(sdk_session) if sdk_session is not None else None
+        )
+        if isinstance(provider_dict, dict):
+            model = provider_dict.get("model")
+            if isinstance(model, str) and model:
+                return model
+    except Exception:
+        pass
+    try:
+        import kimix.base as base
+
+        provider_dict = base._default_provider
+        if isinstance(provider_dict, dict):
+            model = provider_dict.get("model")
+            if isinstance(model, str) and model:
+                return model
+    except Exception:
+        pass
+    return ""
+
+
+def _session_pricing_overrides(sdk_session: Any) -> Dict[str, Any] | None:
+    try:
+        cli = getattr(sdk_session, "_cli", None)
+        soul = getattr(cli, "soul", None)
+        runtime = getattr(soul, "runtime", None) or getattr(soul, "_runtime", None)
+        config = getattr(runtime, "config", None)
+        if config is None:
+            return None
+        from kimi_cli.soul.pricing import pricing_overrides_from_config
+
+        cli_session = getattr(cli, "session", None)
+        work_dir = getattr(cli_session, "work_dir", None)
+        overrides = pricing_overrides_from_config(config, work_dir)
+        return overrides or None
+    except Exception:
+        return None
+
+
+def _estimate_step_cost(
+    sdk_session: Any,
+    *,
+    input_other: int,
+    output: int,
+    cache_read: int = 0,
+    cache_write: int = 0,
+    reasoning: int = 0,
+    overrides: Dict[str, Any] | None = None,
+) -> tuple[float, bool]:
+    """Estimate one step's USD cost; returns ``(cost, pricing_known)``."""
+    try:
+        from kimi_cli.soul.pricing import estimate_cost_usd
+
+        model = _session_model_name(sdk_session)
+        if not model:
+            return 0.0, False
+        return estimate_cost_usd(
+            model,
+            input_other=input_other,
+            output=output,
+            cache_read=cache_read,
+            cache_write=cache_write,
+            reasoning=reasoning,
+            overrides=overrides,
+        )
+    except Exception:
+        return 0.0, False
+
+
 def _record_active_key_usage(wire_msg: Any, sdk_session: Any = None) -> None:
     """Append a ``StatusUpdate``'s provider-reported usage to the active key's ledger.
 
@@ -71,6 +157,9 @@ def _record_active_key_usage(wire_msg: Any, sdk_session: Any = None) -> None:
     """
     token_usage = getattr(wire_msg, "token_usage", None)
     if token_usage is None:
+        return
+    # The soul already recorded this step (StatusUpdate.usage_recorded=True).
+    if getattr(wire_msg, "usage_recorded", False) is True:
         return
     try:
         from kimix.utils.api_usage import record_token_usage
@@ -90,6 +179,7 @@ def _record_active_key_usage(wire_msg: Any, sdk_session: Any = None) -> None:
             token_usage=token_usage,
             stream_seconds=getattr(wire_msg, "stream_seconds", None),
             tokens_per_second=getattr(wire_msg, "tokens_per_second", None),
+            dedup_key=getattr(wire_msg, "message_id", None),
         )
     except Exception:  # pragma: no cover - ledger I/O must never break a turn
         pass
@@ -271,10 +361,11 @@ class MessagePart:
     tool: str = ""
     callID: str = ""
     state: Dict[str, Any] = field(default_factory=dict)
-    # step-start / step-finish fields
+    # step-finish / step-start fields
     snapshot: str = ""
     reason: str = ""
     cost: float = 0.0
+    pricing_known: Optional[bool] = None
     prompt: Dict[str, Any] = field(default_factory=dict)
     tokens: Dict[str, Any] = field(default_factory=dict)
     # time tracking
@@ -311,6 +402,8 @@ class MessagePart:
                 d["prompt"] = self.prompt
             if self.tokens:
                 d["tokens"] = self.tokens
+            if self.pricing_known is not None:
+                d["pricing_known"] = self.pricing_known
         return d
 
 
@@ -1002,7 +1095,7 @@ class SessionManager:
             }
         ]
 
-    # ── Prompt (sync wait) ───────────────────────────────────────
+            # ── Prompt (sync wait) ───────────────────────────────────────
 
 
     async def prompt(
@@ -1023,6 +1116,7 @@ class SessionManager:
         from kimi_cli.wire.types import (
             ApprovalRequest,
             ContentPart,
+            StatusUpdate,
             StepBegin,
             StepInterrupted,
             TextPart,
@@ -1136,6 +1230,8 @@ class SessionManager:
         total_cache_read = 0
         total_cache_write = 0
         total_cost = 0.0
+        pricing_known: Optional[bool] = None
+        step_pricing_overrides = _session_pricing_overrides(sdk_session)
 
         error_msg: Optional[str] = None
         step_finish_reason = "stop"
@@ -1190,7 +1286,15 @@ class SessionManager:
                     reason=reason,
                     snapshot=step_snapshot,
                     cost=total_cost,
-                    prompt={"total": total_input_tokens + total_output_tokens},
+                    pricing_known=pricing_known,
+                    prompt={
+                        "total": (
+                            total_input_tokens
+                            + total_cache_read
+                            + total_cache_write
+                            + total_output_tokens
+                        )
+                    },
                     tokens={
                         "input": total_input_tokens,
                         "output": total_output_tokens,
@@ -1260,9 +1364,49 @@ class SessionManager:
                 async def _consume_wire_stream() -> None:
                     nonlocal step_finish_reason, text_time_start, reasoning_time_start
                     nonlocal total_input_tokens, total_output_tokens, total_reasoning_tokens
-                    nonlocal total_cache_read, total_cache_write, total_cost
+                    nonlocal total_cache_read, total_cache_write, total_cost, pricing_known
                     async for wire_msg in sdk_session.prompt(text, merge_wire_messages=True):
                         _record_active_key_usage(wire_msg, sdk_session)
+                        # ── StatusUpdate: accumulate step token/cost totals ──
+                        if (
+                            isinstance(wire_msg, StatusUpdate)
+                            and wire_msg.token_usage is not None
+                        ):
+                            step_usage = wire_msg.token_usage
+                            step_input = int(getattr(step_usage, "input_other", 0) or 0)
+                            step_output = int(getattr(step_usage, "output", 0) or 0)
+                            step_reasoning = int(getattr(step_usage, "reasoning", 0) or 0)
+                            if not step_reasoning:
+                                step_reasoning = int(
+                                    getattr(step_usage, "reasoning_tokens", 0) or 0
+                                )
+                            step_cache_read = int(
+                                getattr(step_usage, "input_cache_read", 0) or 0
+                            )
+                            step_cache_write = int(
+                                getattr(step_usage, "input_cache_creation", 0) or 0
+                            )
+                            total_input_tokens += step_input
+                            total_output_tokens += step_output
+                            total_reasoning_tokens += step_reasoning
+                            total_cache_read += step_cache_read
+                            total_cache_write += step_cache_write
+                            step_cost, step_known = _estimate_step_cost(
+                                sdk_session,
+                                input_other=step_input,
+                                output=step_output,
+                                cache_read=step_cache_read,
+                                cache_write=step_cache_write,
+                                reasoning=step_reasoning,
+                                overrides=step_pricing_overrides,
+                            )
+                            total_cost += step_cost
+                            if step_known:
+                                if pricing_known is None:
+                                    pricing_known = True
+                            else:
+                                pricing_known = False
+                            continue
                         # ── ApprovalRequest: auto-approve in server mode ─
                         if isinstance(wire_msg, ApprovalRequest):
                             logger.info(
@@ -1617,6 +1761,13 @@ class SessionManager:
             reason = error_msg or step_finish_reason
             _emit_step_finish(reason)
 
+            asst_msg.info.cost = total_cost
+            asst_msg.info.tokens = {
+                "input": total_input_tokens,
+                "output": total_output_tokens,
+                "reasoning": total_reasoning_tokens,
+                "cache": {"read": total_cache_read, "write": total_cache_write},
+            }
             asst_msg.info.time["completed"] = _now_ms()
             entry.info.updatedAt = _now_ms()
             entry._cancel_event = None
@@ -1625,6 +1776,25 @@ class SessionManager:
                 "message.updated",
                 info=asst_msg.info.to_dict(),
             )
+
+            # Phase 5 D9: extract durable memories at turn completion.
+            # Signature-guarded inside finalize_session_memories so repeated
+            # idle/close calls on unchanged history never re-run; bounded and
+            # failure-isolated so the terminal idle event is never delayed long.
+            try:
+                _soul = getattr(
+                    getattr(getattr(entry, "sdk_session", None), "_cli", None),
+                    "soul",
+                    None,
+                )
+                if _soul is not None:
+                    from kimi_cli.memory.lifecycle import finalize_session_memories
+
+                    await asyncio.wait_for(
+                        finalize_session_memories(_soul, timeout=2.0), timeout=3.0
+                    )
+            except Exception:
+                logger.debug("Turn-end memory finalization failed", exc_info=True)
 
             # Idle last — terminal event for this turn.
             self._set_status(entry, "idle")

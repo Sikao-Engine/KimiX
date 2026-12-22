@@ -25,7 +25,7 @@ from pydantic.json_schema import GetJsonSchemaHandler, JsonSchemaValue
 from pydantic_core import CoreSchema
 
 from kimi_cli import logger
-from kimi_cli.session_state import TodoItemState, TodoStatus
+from kimi_cli.session_state import SupersededTodoRecord, TodoItemState, TodoStatus
 from kimi_cli.soul.agent import Runtime
 from kimi_cli.tools.display import TodoDisplayBlock, TodoDisplayItem
 from kimi_cli.tools.utils import repair_json_string
@@ -82,6 +82,8 @@ _ALL_DONE_REMINDER = (
 _MAX_TODOS = 4096
 # Maximum number of archived todos kept in state (oldest are dropped first).
 _MAX_ARCHIVED_TODOS = 500
+# Maximum number of superseded-plan audit records kept in state.
+_MAX_SUPERSEDED_TODOS = 500
 # Maximum number of items printed by read mode before truncating.
 _MAX_READ_ITEMS = 100
 
@@ -219,7 +221,16 @@ _LIST_MARKER_RE = regex.compile(r"^\s*(?:\d+[.)\u3001:\uff1a]|[-*\u2022]+)\s*")
 
 # Keys of the retired single top-level edit form (`title=…, status=…`).
 _TITLE_KEYS: tuple[str, ...] = ("title", "content", "task", "todo", "item", "name")
-_EDIT_FIELD_KEYS: tuple[str, ...] = ("status", "notes", "rename_to", "complete", "parent")
+_EDIT_FIELD_KEYS: tuple[str, ...] = (
+    "status",
+    "notes",
+    "rename_to",
+    "complete",
+    "parent",
+    "criteria_id",
+    "evidence",
+    "supersedes_reason",
+)
 
 # Parameter names that still mean "the item list" (retired batch-form aliases).
 _TODO_LIST_KEYS: tuple[str, ...] = (
@@ -503,6 +514,22 @@ class Todo(BaseModel):
             "string is accepted and means a pending item."
         ),
     )
+    # ── Evidence-linked plan fields (Phase 4 Part B, optional) ──────────────
+    criteria_id: str | None = Field(
+        default=None,
+        description="Optional acceptance criterion id this item satisfies (e.g. 'AC-1').",
+    )
+    evidence: str | None = Field(
+        default=None,
+        description="Optional evidence link (command/test/artifact) proving this item.",
+    )
+    supersedes_reason: str | None = Field(
+        default=None,
+        description=(
+            "Why this item supersedes the previous plan item; the old version is "
+            "kept in audit history."
+        ),
+    )
     # ── Edit-only keys (honoured by mode='merge', rejected by 'replace'/'clear') ──
     parent: str | None =         Field(
         default=None,
@@ -565,7 +592,17 @@ class Todo(BaseModel):
         leaf = copy.deepcopy(json_schema)
         leaf_properties = leaf.get("properties")
         if isinstance(leaf_properties, dict):
-            for key in ("children", "parent", "rename_to", "complete", "fuzzy", "force"):
+            for key in (
+                "children",
+                "parent",
+                "rename_to",
+                "complete",
+                "fuzzy",
+                "force",
+                "criteria_id",
+                "evidence",
+                "supersedes_reason",
+            ):
                 leaf_properties.pop(key, None)
             notes = leaf_properties.get("notes")
             if isinstance(notes, dict):
@@ -628,6 +665,14 @@ class Todo(BaseModel):
     @field_validator("notes", mode="before")
     @classmethod
     def _validate_notes(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        stripped = str(v).strip()
+        return stripped if stripped else None
+
+    @field_validator("criteria_id", "evidence", "supersedes_reason", mode="before")
+    @classmethod
+    def _validate_optional_text(cls, v: Any) -> str | None:
         if v is None:
             return None
         stripped = str(v).strip()
@@ -994,6 +1039,7 @@ class TodoList(CallableTool2[Params]):
         # 2. Load existing state
         old_todos = self._load_todos()
         old_archived = self._load_archived_todos()
+        old_superseded = self._load_superseded_todos()
 
         # 3. Branch on write mode. ``replaces_list`` marks modes that drop old
         # items (replace/clear) so completed ones get archived. Titles recovered
@@ -1041,6 +1087,7 @@ class TodoList(CallableTool2[Params]):
             final_todos,
             old_todos=old_todos,
             old_archived=old_archived,
+            old_superseded=old_superseded,
             params=params,
             warnings=warnings,
             mode=params.mode,
@@ -1437,6 +1484,10 @@ class TodoList(CallableTool2[Params]):
                 line = f"{'  ' * depth}- [{display_status[t.status]}] {t.title}"
                 if t.status == "in_progress" and t.notes:
                     line += f"  Notes: {t.notes}"
+                if t.criteria_id:
+                    line += f"  [criteria: {t.criteria_id}]"
+                if t.evidence:
+                    line += f"  Evidence: {t.evidence}"
                 lines.append(line)
                 walk(t.children, depth + 1)
 
@@ -1446,11 +1497,16 @@ class TodoList(CallableTool2[Params]):
     def _read_todos(self) -> ToolReturnValue:
         todos = self._load_todos()
         archived = self._load_archived_todos()
+        superseded = self._load_superseded_todos()
 
         if not todos:
             empty_lines = ["Todo list is empty."]
             if archived:
                 empty_lines.append(f"Archived: {len(archived)} completed todo(s).")
+            if superseded:
+                empty_lines.append(
+                    f"Superseded: {len(superseded)} earlier plan item(s) retained for audit."
+                )
             return ToolReturnValue(
                 is_error=False,
                 output="\n".join(empty_lines) + _hint_next(_TODOLIST_SUCCESS_HINT),
@@ -1478,6 +1534,10 @@ class TodoList(CallableTool2[Params]):
             )
         if archived:
             output_lines.append(f"Archived: {len(archived)} completed todo(s).")
+        if superseded:
+            output_lines.append(
+                f"Superseded: {len(superseded)} earlier plan item(s) retained for audit."
+            )
 
         # Append all-done reminder.
         all_done_reminder = _ALL_DONE_REMINDER
@@ -1500,13 +1560,19 @@ class TodoList(CallableTool2[Params]):
 
     # ---- Persistence -------------------------------------------------------
 
-    def _save_todos(self, active: list[Todo], archived: list[TodoItemState]) -> str | None:
+    def _save_todos(
+        self,
+        active: list[Todo],
+        archived: list[TodoItemState],
+        superseded: list[SupersededTodoRecord] | None = None,
+    ) -> str | None:
         """Persist active and archived todos. Returns error message on failure."""
         active_items = self._item_states(active)
+        superseded_items = list(superseded or [])
 
         if self._runtime.role == "root":
-            return self._save_root_todos(active_items, archived)
-        return self._save_subagent_todos(active_items, archived)
+            return self._save_root_todos(active_items, archived, superseded_items)
+        return self._save_subagent_todos(active_items, archived, superseded_items)
 
     def _load_todos(self) -> list[Todo]:
         """Load active todos from the appropriate state file."""
@@ -1519,6 +1585,12 @@ class TodoList(CallableTool2[Params]):
         if self._runtime.role == "root":
             return list(self._runtime.session.state.archived_todos)
         return self._load_subagent_archived_todos()
+
+    def _load_superseded_todos(self) -> list[SupersededTodoRecord]:
+        """Load the superseded-plan audit trail from the appropriate state file."""
+        if self._runtime.role == "root":
+            return list(getattr(self._runtime.session.state, "superseded_todos", []) or [])
+        return self._load_subagent_superseded_todos()
 
     def _max_layers(self) -> int:
         """Maximum todo tree depth (layers). Default 4.
@@ -1536,12 +1608,17 @@ class TodoList(CallableTool2[Params]):
         return 4
 
     def _save_root_todos(
-        self, items: list[TodoItemState], archived: list[TodoItemState]
+        self,
+        items: list[TodoItemState],
+        archived: list[TodoItemState],
+        superseded: list[SupersededTodoRecord] | None = None,
     ) -> str | None:
         try:
             session = self._runtime.session
             session.state.todos = items
             session.state.archived_todos = archived
+            if superseded is not None:
+                session.state.superseded_todos = superseded
             session.save_state()
             return None
         except Exception as exc:
@@ -1554,6 +1631,7 @@ class TodoList(CallableTool2[Params]):
         fresh = load_session_state(session.dir)
         session.state.todos = fresh.todos
         session.state.archived_todos = fresh.archived_todos
+        session.state.superseded_todos = fresh.superseded_todos
         result: list[Todo] = []
         for t in fresh.todos:
             try:
@@ -1563,7 +1641,10 @@ class TodoList(CallableTool2[Params]):
         return result
 
     def _save_subagent_todos(
-        self, items: list[TodoItemState], archived: list[TodoItemState]
+        self,
+        items: list[TodoItemState],
+        archived: list[TodoItemState],
+        superseded: list[SupersededTodoRecord] | None = None,
     ) -> str | None:
         state_file = self._subagent_state_file()
         if state_file is None:
@@ -1571,6 +1652,8 @@ class TodoList(CallableTool2[Params]):
         data = self._read_subagent_state(state_file)
         data["todos"] = [item.model_dump() for item in items]
         data["archived_todos"] = [item.model_dump() for item in archived]
+        if superseded is not None:
+            data["superseded_todos"] = [record.model_dump() for record in superseded]
         try:
             self._write_subagent_state(state_file, data)
         except Exception as exc:
@@ -1611,6 +1694,24 @@ class TodoList(CallableTool2[Params]):
                 )
         return result
 
+    def _load_subagent_superseded_todos(self) -> list[SupersededTodoRecord]:
+        state_file = self._subagent_state_file()
+        if state_file is None:
+            return []
+        data = self._read_subagent_state(state_file)
+        raw_val = data.get("superseded_todos", [])
+        raw = cast(list[Any], raw_val) if isinstance(raw_val, list) else []
+        result: list[SupersededTodoRecord] = []
+        for item in raw:
+            try:
+                result.append(SupersededTodoRecord.model_validate(item))
+            except Exception:
+                logger.warning(
+                    "Skipping malformed superseded todo record in subagent state: {item}",
+                    item=item,
+                )
+        return result
+
     @staticmethod
     def _item_states(todos: list[Todo]) -> list[TodoItemState]:
         return [
@@ -1619,9 +1720,34 @@ class TodoList(CallableTool2[Params]):
                 status=todo.status,
                 notes=todo.notes,
                 children=TodoList._item_states(todo.children),
+                criteria_id=todo.criteria_id,
+                evidence=todo.evidence,
+                supersedes_reason=todo.supersedes_reason,
             )
             for todo in todos
         ]
+
+    @staticmethod
+    def _superseded_record(
+        todo: Todo,
+        *,
+        reason: str = "",
+        superseded_by: str | None = None,
+    ) -> SupersededTodoRecord:
+        import time as _time
+
+        return SupersededTodoRecord(
+            title=todo.title,
+            status=todo.status,
+            notes=todo.notes,
+            criteria_id=todo.criteria_id,
+            evidence=todo.evidence,
+            supersedes_reason=todo.supersedes_reason,
+            reason=reason,
+            superseded_by=superseded_by,
+            superseded_at=_time.time(),
+            children=TodoList._item_states(todo.children),
+        )
 
     def _subagent_state_file(self) -> Path | None:
         store = self._runtime.subagent_store
@@ -1680,6 +1806,8 @@ class TodoList(CallableTool2[Params]):
         if not items:
             return self._build_noop_response(old_todos)
         old_archived = self._load_archived_todos()
+        old_superseded = self._load_superseded_todos()
+        superseded_records: list[SupersededTodoRecord] = []
 
         duplicates = self._find_duplicate_titles(items)
         if duplicates:
@@ -1705,7 +1833,14 @@ class TodoList(CallableTool2[Params]):
         summaries: list[str] = []
         for idx, raw in enumerate(items):
             item = self._effective_item(raw, params)
-            result = self._upsert_one(tree, item, params, warnings, where=f"todos[{idx}]")
+            result = self._upsert_one(
+                tree,
+                item,
+                params,
+                warnings,
+                where=f"todos[{idx}]",
+                superseded=superseded_records,
+            )
             if isinstance(result, ToolReturnValue):
                 return result
             tree, summary = result
@@ -1722,6 +1857,8 @@ class TodoList(CallableTool2[Params]):
             tree,
             old_todos=old_todos,
             old_archived=old_archived,
+            old_superseded=old_superseded,
+            superseded=superseded_records,
             params=params,
             warnings=warnings,
             mode="merge",
@@ -1764,6 +1901,7 @@ class TodoList(CallableTool2[Params]):
         warnings: list[str],
         *,
         where: str,
+        superseded: list[SupersededTodoRecord] | None = None,
     ) -> tuple[list[Todo], str] | ToolReturnValue:
         """Upsert a single item into ``tree``; returns the new tree and a summary line."""
         if item.rename_to is not None or item.complete:
@@ -1778,6 +1916,18 @@ class TodoList(CallableTool2[Params]):
                         "as separate items with parent=..."
                     ),
                 )
+            reason = (item.supersedes_reason or "").strip()
+            if reason and superseded is not None:
+                old_path = self._find_path(tree, item.title)
+                if old_path is not None:
+                    old_node = self._node_at_path(tree, old_path)
+                    superseded.append(
+                        self._superseded_record(
+                            old_node,
+                            reason=reason,
+                            superseded_by=item.rename_to or item.title,
+                        )
+                    )
             result = self._apply_one_update(tree, item, warnings)
             if isinstance(result, ToolReturnValue):
                 return result
@@ -1800,7 +1950,9 @@ class TodoList(CallableTool2[Params]):
             path = self._find_path(tree, item.title)
             if path is not None:
                 node = self._node_at_path(tree, path)
-                merged = self._merge_node(node, item, params, warnings)
+                merged = self._merge_node(
+                    node, item, params, warnings, superseded=superseded
+                )
                 if isinstance(merged, ToolReturnValue):
                     return merged
                 return (
@@ -1819,6 +1971,7 @@ class TodoList(CallableTool2[Params]):
             where=where,
             depth=len(container_path) + 1,
             scope_label=scope_label,
+            superseded=superseded,
         )
         if isinstance(new_container, ToolReturnValue):
             return new_container
@@ -1840,11 +1993,14 @@ class TodoList(CallableTool2[Params]):
         where: str,
         depth: int = 1,
         scope_label: str = "",
+        superseded: list[SupersededTodoRecord] | None = None,
     ) -> tuple[list[Todo] | ToolReturnValue, str]:
         """Patch ``item`` onto an existing sibling, or append it as a new one."""
         for idx, existing in enumerate(container):
             if existing.title == item.title:
-                patched = self._merge_node(existing, item, params, warnings)
+                patched = self._merge_node(
+                    existing, item, params, warnings, superseded=superseded
+                )
                 if isinstance(patched, ToolReturnValue):
                     return patched, ""
                 updated = list(container)
@@ -1867,7 +2023,9 @@ class TodoList(CallableTool2[Params]):
                 )
                 for idx, existing in enumerate(container):
                     if existing.title == payload_title:
-                        patched = self._merge_node(existing, item, params, warnings)
+                        patched = self._merge_node(
+                            existing, item, params, warnings, superseded=superseded
+                        )
                         if isinstance(patched, ToolReturnValue):
                             return patched, ""
                         updated = list(container)
@@ -1906,7 +2064,13 @@ class TodoList(CallableTool2[Params]):
         return [*container, created], f'Created "{item.title}"' + where
 
     def _merge_node(
-        self, old: Todo, item: Todo, params: Params, warnings: list[str]
+        self,
+        old: Todo,
+        item: Todo,
+        params: Params,
+        warnings: list[str],
+        *,
+        superseded: list[SupersededTodoRecord] | None = None,
     ) -> Todo | ToolReturnValue:
         """Patch an existing node: only the fields the caller actually sent change."""
         update: dict[str, Any] = {}
@@ -1917,11 +2081,27 @@ class TodoList(CallableTool2[Params]):
             # stored, because models send "" to mean "nothing to add", not
             # "erase the detail". Only real text replaces it.
             update["notes"] = item.notes
+        if item.criteria_id is not None:
+            update["criteria_id"] = item.criteria_id
+        if item.evidence is not None:
+            update["evidence"] = item.evidence
+        reason = (item.supersedes_reason or "").strip()
+        if reason:
+            update["supersedes_reason"] = reason
+            if superseded is not None:
+                superseded.append(
+                    self._superseded_record(old, reason=reason, superseded_by=item.title)
+                )
         if "children" in item.model_fields_set:
             children = list(old.children)
             for child in item.children:
                 merged, _summary = self._upsert_in_container(
-                    children, child, params, warnings, where=f"{item.title}.children"
+                    children,
+                    child,
+                    params,
+                    warnings,
+                    where=f"{item.title}.children",
+                    superseded=superseded,
                 )
                 if isinstance(merged, ToolReturnValue):
                     return merged
@@ -1937,6 +2117,12 @@ class TodoList(CallableTool2[Params]):
             parts.append(f"status={merged.status}")
         if item.notes is not None and item.notes.strip() and old.notes != merged.notes:
             parts.append("notes updated")
+        if item.criteria_id is not None and old.criteria_id != merged.criteria_id:
+            parts.append(f"criteria={merged.criteria_id}")
+        if item.evidence is not None and old.evidence != merged.evidence:
+            parts.append("evidence updated")
+        if (item.supersedes_reason or "").strip():
+            parts.append("supersedes recorded")
         if "children" in item.model_fields_set and len(old.children) != len(merged.children):
             added = len(merged.children) - len(old.children)
             parts.append(f"{added:+d} sub-todo{'s' if added != 1 else ''}")
@@ -2050,6 +2236,8 @@ class TodoList(CallableTool2[Params]):
         *,
         old_todos: list[Todo],
         old_archived: list[TodoItemState],
+        old_superseded: list[SupersededTodoRecord] | None = None,
+        superseded: list[SupersededTodoRecord] | None = None,
         params: Params,
         warnings: list[str],
         mode: str,
@@ -2079,6 +2267,8 @@ class TodoList(CallableTool2[Params]):
                 )
 
         archived = list(old_archived)
+        superseded_records: list[SupersededTodoRecord] = list(old_superseded or [])
+        superseded_records.extend(superseded or [])
         if replaces_list and old_todos:
             kept_titles = {t.title for t in final_todos}
             newly_archived = [
@@ -2087,6 +2277,56 @@ class TodoList(CallableTool2[Params]):
             if newly_archived:
                 archived.extend(self._item_states(newly_archived))
                 archived = archived[-_MAX_ARCHIVED_TODOS:]
+            # Evidence-linked supersede audit: dropped plan items never vanish
+            # silently once this revision carries supersede reasons (or shares
+            # a criteria_id with an incoming item).
+            incoming_supersedes = any(
+                (t.supersedes_reason or "").strip() for t in final_todos
+            )
+            dropped = [t for t in old_todos if t.title not in kept_titles]
+            if dropped and (
+                incoming_supersedes
+                or any(
+                    old.criteria_id
+                    and any(t.criteria_id == old.criteria_id for t in final_todos)
+                    for old in dropped
+                )
+            ):
+                for old in dropped:
+                    reason = ""
+                    matched_by: str | None = None
+                    for incoming in final_todos:
+                        incoming_reason = (incoming.supersedes_reason or "").strip()
+                        if not incoming_reason:
+                            continue
+                        if old.title.lower() in incoming_reason.lower():
+                            reason = incoming_reason
+                            matched_by = incoming.title
+                            break
+                        if old.criteria_id and incoming.criteria_id == old.criteria_id:
+                            reason = incoming_reason
+                            matched_by = incoming.title
+                            break
+                    if not reason and incoming_supersedes:
+                        fallback = next(
+                            (
+                                t
+                                for t in final_todos
+                                if (t.supersedes_reason or "").strip()
+                            ),
+                            None,
+                        )
+                        if fallback is not None:
+                            reason = (fallback.supersedes_reason or "").strip() or "superseded by plan revision"
+                            matched_by = fallback.title
+                    if reason:
+                        superseded_records.append(
+                            self._superseded_record(
+                                old, reason=reason, superseded_by=matched_by
+                            )
+                        )
+        if len(superseded_records) > _MAX_SUPERSEDED_TODOS:
+            superseded_records = superseded_records[-_MAX_SUPERSEDED_TODOS:]
 
         if not params.force and mode != "clear":
             conflicts = self._enforce_single_in_progress(final_todos)
@@ -2102,7 +2342,7 @@ class TodoList(CallableTool2[Params]):
                         display=[self._build_display_block(final_todos)],
                     )
 
-        save_error = self._save_todos(final_todos, archived)
+        save_error = self._save_todos(final_todos, archived, superseded_records)
         if save_error:
             return self._error(save_error, "Failed to save todos.")
         return self._build_success_response(

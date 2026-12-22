@@ -494,3 +494,204 @@ class ConstraintLedger:
             selected.pop()
             rendered = "\n".join([header, *(line for _, line in selected)])
         return rendered
+
+
+class ScopedConstraintLedger(ConstraintLedger):
+    """Branch-specific copy-on-write view over a parent :class:`ConstraintLedger`.
+
+    Phase 5 §2.3: each subagent inherits the parent's active constraints
+    *read-only* and writes its own local constraints to its own subagent
+    directory without ever mutating the parent's live ledger.
+
+    Reads merge parent active entries (minus any superseded by a local entry)
+    with local entries; all mutations target the local ledger only.  Local
+    persistence uses the same append-only JSONL format at
+    ``<subagent_dir>/.kimix_cache/constraint_ledger.jsonl``.
+    """
+
+    def __init__(
+        self,
+        parent: ConstraintLedger | None = None,
+        path: Path | None = None,
+    ) -> None:
+        super().__init__(path)
+        self._parent: ConstraintLedger | None = parent
+
+    @classmethod
+    def for_subagent(
+        cls,
+        parent: ConstraintLedger | None,
+        subagent_dir: Path,
+        *,
+        enabled: bool = True,
+    ) -> "ScopedConstraintLedger":
+        if not enabled:
+            return cls(None, None)
+        path = (
+            Path(subagent_dir) / ".kimix_cache" / "constraint_ledger.jsonl"
+        )
+        # Do not create directories eagerly: the subagent may never add a
+        # local constraint (zero disk overhead for read-only delegations).
+        return cls(parent, path)
+
+    @property
+    def parent_ledger(self) -> ConstraintLedger | None:
+        return self._parent
+
+    # ── read views (parent + local) ─────────────────────────────────────
+
+    def _parent_entries(self) -> list[ConstraintEntry]:
+        if self._parent is None:
+            return []
+        try:
+            return list(self._parent.all_entries())
+        except Exception:
+            return []
+
+    def _parent_active(self) -> list[ConstraintEntry]:
+        if self._parent is None:
+            return []
+        try:
+            return list(self._parent.active_entries())
+        except Exception:
+            return []
+
+    def get(self, entry_id: str) -> ConstraintEntry | None:
+        with self._lock:
+            local = self._entries.get(entry_id)
+        if local is not None:
+            return local
+        return self._parent.get(entry_id) if self._parent is not None else None
+
+    def all_entries(self) -> list[ConstraintEntry]:
+        combined: dict[str, ConstraintEntry] = {}
+        order: list[str] = []
+        for entry in self._parent_entries():
+            if entry.id not in combined:
+                order.append(entry.id)
+            combined[entry.id] = entry
+        with self._lock:
+            for entry_id in self._order:
+                entry = self._entries.get(entry_id)
+                if entry is None:
+                    continue
+                if entry_id not in combined:
+                    order.append(entry_id)
+                combined[entry_id] = entry
+        return [combined[eid] for eid in order if eid in combined]
+
+    def active_entries(self) -> list[ConstraintEntry]:
+        with self._lock:
+            local_entries = [
+                self._entries[eid]
+                for eid in self._order
+                if eid in self._entries and self._entries[eid].status == "active"
+            ]
+            local_supersedes = {
+                entry.supersedes_id
+                for entry in local_entries
+                if entry.supersedes_id
+            }
+        parent_active = [
+            entry
+            for entry in self._parent_active()
+            if entry.id not in local_supersedes
+        ]
+        return parent_active + local_entries
+
+    def local_entries(self) -> list[ConstraintEntry]:
+        """Active entries written locally by this subagent (handoff summary)."""
+        with self._lock:
+            return [
+                self._entries[eid]
+                for eid in self._order
+                if eid in self._entries and self._entries[eid].status == "active"
+            ]
+
+    def local_all_entries(self) -> list[ConstraintEntry]:
+        with self._lock:
+            return [
+                self._entries[eid] for eid in self._order if eid in self._entries
+            ]
+
+    # ── copy-on-write mutations (local only) ────────────────────────────
+
+    def add(
+        self,
+        text: str,
+        *,
+        kind: ConstraintKind = "constraint",
+        expiry_condition: str | None = None,
+        supersedes_id: str | None = None,
+        source_turn: int | None = None,
+        entry_id: str | None = None,
+    ) -> ConstraintEntry:
+        cleaned = _normalize_text(text)
+        if not cleaned:
+            raise ValueError("Constraint text must not be empty")
+        # A duplicate of an inherited parent constraint resolves to the parent
+        # entry (read-only inheritance, no local shadow write).
+        if supersedes_id is None and entry_id is None and self._parent is not None:
+            key = _dedup_key(cleaned)
+            for existing in self._parent_active():
+                if existing.kind == kind and _dedup_key(existing.text) == key:
+                    return existing
+        return super().add(
+            text,
+            kind=kind,
+            expiry_condition=expiry_condition,
+            supersedes_id=supersedes_id,
+            source_turn=source_turn,
+            entry_id=entry_id,
+        )
+
+    def supersede(
+        self,
+        old_id: str,
+        new_text: str,
+        *,
+        kind: ConstraintKind | None = None,
+        expiry_condition: str | None = None,
+        source_turn: int | None = None,
+    ) -> ConstraintEntry | None:
+        with self._lock:
+            local_old = self._entries.get(old_id)
+        if local_old is not None:
+            return super().supersede(
+                old_id,
+                new_text,
+                kind=kind,
+                expiry_condition=expiry_condition,
+                source_turn=source_turn,
+            )
+        if self._parent is not None:
+            parent_old = self._parent.get(old_id)
+            if parent_old is not None:
+                # Never mutate the parent: record a local replacement that
+                # references the inherited entry as superseded.
+                return self.add(
+                    new_text,
+                    kind=kind or parent_old.kind,
+                    expiry_condition=expiry_condition,
+                    supersedes_id=old_id,
+                    source_turn=source_turn,
+                )
+        return None
+
+    def close(
+        self,
+        entry_id: str,
+        *,
+        reason: str = "resolved",
+        status: Literal["closed", "expired"] = "closed",
+    ) -> bool:
+        with self._lock:
+            local_old = self._entries.get(entry_id)
+        if local_old is None:
+            # Inherited parent entries are read-only for subagents.
+            return False
+        return super().close(entry_id, reason=reason, status=status)
+
+    def expire_matching(self, condition: str, *, reason: str = "condition met") -> int:
+        # Only expires local entries; parent constraints stay untouched.
+        return super().expire_matching(condition, reason=reason)

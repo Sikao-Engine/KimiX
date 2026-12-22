@@ -30,6 +30,22 @@ logger = logging.getLogger(__name__)
 
 _prompt_semaphore = asyncio.Semaphore(5)
 
+
+async def _finalize_soul_memories(soul: Any, *, timeout: float = 4.0) -> None:
+    """Run SessionEnd memory extraction before closing/restarting a soul.
+
+    Failure-isolated: a fake/stub soul or an unavailable memory store is a
+    no-op, and no exception escapes into the teardown path.
+    """
+    if soul is None:
+        return
+    try:
+        from kimi_cli.memory.lifecycle import finalize_session_memories
+
+        await finalize_session_memories(soul, timeout=timeout)
+    except Exception:
+        pass
+
 # Status codes that justify an automatic session restart: transient server or
 # rate-limit failures where retrying with a fresh provider may succeed.
 _RESTARTABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504, 529})
@@ -453,6 +469,7 @@ class Session:
         # Close retained context/history JSONL handles before recreating the CLI.
         soul = getattr(self._cli, "soul", None)
         if soul is not None:
+            await _finalize_soul_memories(soul, timeout=4.0)
             try:
                 await soul.close()
             except Exception:
@@ -850,6 +867,19 @@ class Session:
         session = Session(cli)
         session._anonymous = anonymous if anonymous else session_id is None
         session._register_shutdown_cleanup()
+        # Phase 5 B5: validate persisted filesystem checkpoint manifests so a
+        # resumed session only reports usable checkpoints (failure-isolated).
+        try:
+            from kimi_cli.soul.fs_checkpoint import validate_checkpoint_store
+
+            session_dir = getattr(getattr(cli, "session", None), "dir", None)
+            if session_dir is not None:
+                valid_checkpoints = await asyncio.to_thread(
+                    validate_checkpoint_store, session_dir
+                )
+                cli.session.custom_data["_valid_checkpoints"] = valid_checkpoints
+        except Exception:
+            pass
         session._create_kwargs = {
             "config": config,
             "model_name": model,
@@ -999,7 +1029,7 @@ class Session:
         user_input: str | list[ContentPart],
         *,
         merge_wire_messages: bool = False,
-        max_restarts: int = 3,
+        max_restarts: int | None = None,
     ) -> AsyncGenerator[WireMessage, None]:
         """
         Send a prompt and get a WireMessage stream.
@@ -1009,7 +1039,9 @@ class Session:
             merge_wire_messages: Whether to merge consecutive Wire messages.
             max_restarts: Maximum number of automatic session restarts when step
                 retries are exhausted (e.g. persistent 5xx, connection failures).
-                Set to 0 to disable auto-restart. Default is 3.
+                Set to 0 to disable auto-restart. When None (default), the
+                session's ``LoopControl.max_session_restarts`` is used (or 3
+                when unavailable). An explicit caller value always wins.
 
         Yields:
             WireMessage: Wire messages, including ApprovalRequest.
@@ -1054,14 +1086,15 @@ class Session:
         if self._cancel_event is not None:
             raise SessionStateError("Session is already running")
 
-        # Read max_restarts from LoopControl config if available
-        loop_control = getattr(
-            getattr(getattr(self._cli, 'soul', None), '_loop_control', None),
-            'max_session_restarts',
-            None,
-        )
-        if loop_control is not None:
-            max_restarts = loop_control
+        # Only fall back to LoopControl when the caller did not pass an explicit
+        # value: an explicit max_restarts=0/5 must be honored verbatim.
+        if max_restarts is None:
+            loop_control = getattr(
+                getattr(getattr(self._cli, 'soul', None), '_loop_control', None),
+                'max_session_restarts',
+                None,
+            )
+            max_restarts = loop_control if loop_control is not None else 3
         if max_restarts < 0:
             max_restarts = 0
 
@@ -1264,9 +1297,10 @@ callers are teardown paths.
                     failure = exc
 
             # Close the underlying KimiSoul so retained JSONL handles are
-            # released before process exit.
+        # released before process exit.
         soul = getattr(self._cli, "soul", None)
         if soul is not None:
+            await _finalize_soul_memories(soul, timeout=4.0)
             try:
                 await soul.close()
             except Exception as exc:

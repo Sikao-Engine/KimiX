@@ -270,6 +270,21 @@ def detect_file_type(path: str | PurePath, header: bytes | None = None) -> FileT
     return FileType(kind="text", mime_type="text/plain")
 
 
+def is_local_kaos() -> bool:
+    """Return True when the active KAOS backend is the local filesystem.
+
+    Local paths can use :func:`kimi_cli.utils.io.atomic_write_text_async`
+    (temp sibling + atomic replace, with native acceleration); remote backends
+    such as SSH keep the backend's own ``write_text``.
+    """
+    try:
+        from kaos import get_current_kaos
+
+        return getattr(get_current_kaos(), "name", "") == "local"
+    except Exception:
+        return True
+
+
 async def resolve_vfs(
     path_str: str, vfs: VFS | None, *, for_write: bool = False, work_dir: KaosPath
 ) -> KaosPath:

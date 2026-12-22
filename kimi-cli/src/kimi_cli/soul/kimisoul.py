@@ -10,7 +10,7 @@ import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -39,6 +39,7 @@ from kimi_cli.llm import (
     effective_max_output_tokens,
     with_output_budget_cap,
     with_raised_output_budget,
+    with_thinking_effort,
 )
 from kimi_cli.notifications import (
     NotificationView,
@@ -94,12 +95,40 @@ from kimi_cli.soul.context_overflow import (
     is_context_overflow_error,
 )
 from kimi_cli.soul.async_compaction import AsyncCompactionManager
+from kimi_cli.soul.budget_forecast import classify_task_complexity
+from kimi_cli.soul.budget_guard import (
+    BUDGET_EXHAUSTED_MARKER,
+    BUDGET_WARNING_MARKER,
+    BudgetExceededError,
+    BudgetGuard,
+)
+from kimi_cli.soul.token_ledger import TaskTokenLedger
 from kimi_cli.soul.compaction_llm import resolve_compaction_llm
 from kimi_cli.soul.constraint_ledger import ConstraintLedger
 from kimi_cli.soul.context_pruning import ContextPruner
 from kimi_cli.soul.context import Context
 from kimi_cli.soul.request_gate import LLMRequestGate
 from kimi_cli.soul.prefix_freeze import PrefixFreezeWindow
+from kimi_cli.soul.failure_analysis import analyze_failure
+from kimi_cli.soul.retry_policy import (
+    RetryDecision,
+    RetryPolicy,
+    compute_repo_state_hash,
+)
+from kimi_cli.soul.task_plan import AcceptanceCriteriaStore
+from kimi_cli.soul import model_router as _model_router
+from kimi_cli.soul import reasoning_budget as _reasoning_budget
+from kimi_cli.soul import specialist_review as _specialist_review
+from kimi_cli.soul.tool_taxonomy import COMMAND_PARAM_KEYS, EDIT_TOOLS, EXECUTION_TOOLS
+from kimi_cli.soul.working_state import (
+    WorkingStateStore,
+    reset_active_working_state,
+    set_active_working_state,
+)
+from kimi_cli.soul.verification_classifier import (
+    analyze_turn_verification,
+    parse_tool_arguments,
+)
 from kimi_cli.soul.verification_gate import VerificationGate
 from kimi_cli.soul.error_log import (
     PHASE_OVERFLOW_RECOVERY_FAILED,
@@ -140,6 +169,7 @@ from kimi_cli.utils.tokens import (
 )
 from kimi_cli.wire.file import WireFile
 from kimi_cli.wire.types import (
+    BudgetExhausted,
     CompactionBegin,
     CompactionEnd,
     ContentPart,
@@ -563,6 +593,9 @@ class TurnOutcome:
     stop_reason: TurnStopReason
     final_message: Message | None
     step_count: int
+    # Phase 4 Part B: structured completion report (criteria -> changed files
+    # -> verification outcomes -> risks -> tokens/cost), when available.
+    completion_report: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -607,6 +640,23 @@ def _stream_throughput(result: StepResult) -> StreamThroughput:
     )
 
 
+_INTERNAL_UPSTREAM_USER_MARKERS = (
+    "[verification-gate]",
+    "[loop-recovery]",
+    "[continuation]",
+    "[retry-policy]",
+    "[blocker-report]",
+)
+
+
+def _is_internal_recovery_user_message(message: Message) -> bool:
+    """True for injected internal recovery/continuation prompts."""
+    if message.role != "user":
+        return False
+    text = message.extract_text(" ")
+    return any(marker in text for marker in _INTERNAL_UPSTREAM_USER_MARKERS)
+
+
 def _current_turn_start_index(history: Sequence[Message]) -> int | None:
     """Return the index of the current turn's first *real* user message.
 
@@ -618,15 +668,66 @@ def _current_turn_start_index(history: Sequence[Message]) -> int | None:
         msg = history[idx]
         if msg.role != "user" or is_system_reminder_message(msg):
             continue
-        text = msg.extract_text(" ")
-        if any(marker in text for marker in (
-            "[verification-gate]",
-            "[loop-recovery]",
-            "[continuation]",
-        )):
+        if _is_internal_recovery_user_message(msg):
             continue
         return idx
     return None
+
+
+def _normalized_user_message_text(message: Message) -> str | None:
+    """Whitespace-normalized text of a user message, or None when it has no text.
+
+    Embedded ``<system-reminder>``, ``<git-context>``, and ``<repo-map>`` blocks
+    (startup orientation, auto-retrieved memories, prefix notices) are stripped
+    so a resumed interrupted turn matches its persisted user message even when
+    first-turn startup context or reminders differ across restarts.
+    """
+    raw = re.sub(
+        r"<(?:system-reminder|git-context|repo-map)>[\s\S]*?</(?:system-reminder|git-context|repo-map)>",
+        " ",
+        message.extract_text(" "),
+    )
+    text = " ".join(raw.split())
+    return text or None
+
+
+def _find_resumable_turn_user_message(
+    history: Sequence[Message], user_message: Message
+) -> tuple[int, Message] | None:
+    """Find an unanswered turn in *history* started by the same user prompt.
+
+    Used after an auto-restart / context restore: the interrupted turn's user
+    message is already persisted in the context, so re-appending it would
+    Returns ``(index, message)`` when the last real
+    user message matches *user_message* and no final assistant answer (an
+    assistant message without tool calls) follows it — only partial completed
+    assistant tool-call steps and tool results may trail it.
+    """
+    target = _normalized_user_message_text(user_message)
+    index = _current_turn_start_index(history)
+    if index is None:
+        return None
+    candidate = history[index]
+    if target is not None:
+        if _normalized_user_message_text(candidate) != target:
+            return None
+    elif candidate.content != user_message.content:
+        # Media-only prompts have no text; compare their content parts instead.
+        return None
+    for msg in history[index + 1 :]:
+        if msg.role == "assistant":
+            if not msg.tool_calls:
+                # A final assistant answer is already present: the turn
+                # completed, so an identical new prompt is a fresh turn.
+                return None
+            continue
+        if msg.role == "user" and not is_system_reminder_message(msg):
+            if _is_internal_recovery_user_message(msg):
+                continue
+            # Another real user message (e.g. a steer) moved the turn on.
+            return None
+        # Tool results and system reminders are partial-turn artifacts.
+    return index, candidate
 
 
 def _compaction_export_missing(prompt: str, work_dir: Any) -> bool:
@@ -676,6 +777,22 @@ class _FrozenToolsetView:
         return getattr(self._inner, name)
 
 
+def _looks_like_git_repo(work_dir: Any) -> bool:
+    """Cheap upward ``.git`` marker check (avoids spawning git in temp dirs)."""
+    try:
+        current = Path(str(work_dir))
+        for _ in range(12):
+            if (current / ".git").exists():
+                return True
+            parent = current.parent
+            if parent == current:
+                break
+            current = parent
+    except Exception:
+        return False
+    return False
+
+
 class KimiSoul:
     """The soul of Kimi Code CLI."""
 
@@ -705,6 +822,17 @@ class KimiSoul:
         self._anonymous = anonymous
         self._approval = agent.runtime.approval
         self._loop_control = agent.runtime.config.loop_control
+
+        # Task token/cost ledger: restored from <session.dir>/token_ledger.jsonl
+        # for root sessions and shared with subagents / kimix child sessions.
+        ledger = getattr(agent.runtime, "token_ledger", None)
+        if not isinstance(ledger, TaskTokenLedger):
+            ledger = TaskTokenLedger(None, root_session_id=agent.runtime.session.id)
+            agent.runtime.token_ledger = ledger
+        self._token_ledger: TaskTokenLedger = ledger
+        if isinstance(getattr(agent.runtime.session, "custom_data", None), dict):
+            agent.runtime.session.custom_data["_token_ledger"] = ledger
+        self._budget_guard = BudgetGuard(ledger, self._loop_control)
 
         # Each root, subagent and temporary context owns a sibling history log.
         from kimi_cli.soul.history_index import HistoryIndex
@@ -824,6 +952,97 @@ class KimiSoul:
         self._verification_gate = VerificationGate(
             max_nudges=self._loop_control.verification_gate_max_nudges,
         )
+        self._last_verification_evidence: dict[str, Any] | None = None
+        # Phase 4 Part B: acceptance criteria store (failure-isolated), adaptive
+        # retry policy and the completion report for the current turn.
+        self._acceptance_criteria_store: AcceptanceCriteriaStore | None = None
+        try:
+            self._acceptance_criteria_store = AcceptanceCriteriaStore(
+                session_dir=agent.runtime.session.dir
+            )
+        except Exception:
+            self._acceptance_criteria_store = None
+        # Phase 5 Part A: structured working state + durable artifact store
+        # (failure-isolated; subagent runtimes carry their own scoped store).
+        self._working_state_store: WorkingStateStore | None = None
+        try:
+            existing_ws = getattr(agent.runtime, "working_state_store", None)
+            if isinstance(existing_ws, WorkingStateStore):
+                self._working_state_store = existing_ws
+            else:
+                self._working_state_store = WorkingStateStore.for_session(
+                    agent.runtime.session
+                )
+                if self._working_state_store is not None:
+                    self._runtime.working_state_store = self._working_state_store
+            if (
+                self._working_state_store is not None
+                and getattr(self._runtime, "role", "root") == "root"
+                and isinstance(
+                    getattr(self._runtime.session, "custom_data", None), dict
+                )
+            ):
+                self._runtime.session.custom_data["_working_state_store"] = (
+                    self._working_state_store
+                )
+            if self._working_state_store is not None:
+                with suppress(Exception):
+                    if not self._working_state_store.session_id:
+                        self._working_state_store.set_session_id(
+                            str(getattr(self._runtime.session, "id", "") or "")
+                        )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Working state init failed: {err}", err=exc)
+            self._working_state_store = None
+        self._artifact_store: Any = getattr(agent.runtime, "artifact_store", None)
+        if self._artifact_store is None:
+            try:
+                from kimi_cli.soul.artifact_store import configure_artifact_store
+
+                self._artifact_store = configure_artifact_store(
+                    agent.runtime.session,
+                    retention_days=getattr(
+                        self._loop_control, "artifact_retention_days", 14
+                    ),
+                    max_session_bytes=getattr(
+                        self._loop_control,
+                        "artifact_max_session_bytes",
+                        100 * 1024 * 1024,
+                    ),
+                )
+                if self._artifact_store is not None:
+                    self._runtime.artifact_store = self._artifact_store
+            except Exception:  # noqa: BLE001
+                self._artifact_store = None
+        self._retry_policy = RetryPolicy(
+            max_strategies=self._loop_control.failure_retry_max_strategies,
+            enabled=self._loop_control.adaptive_retry_enabled,
+            capability_escalation_enabled=self._loop_control.capability_escalation_enabled,
+            max_capability_escalations_per_turn=(
+                self._loop_control.capability_escalation_max_per_turn
+            ),
+        )
+        # Phase 6 Part B: trace-driven orchestration state (per turn).
+        self._task_profile: Any | None = None
+        self._route_decision: Any | None = None
+        self._routing_context_cache: Any | None = None
+        self._routing_original_llm: Any | None = None
+        self._ephemeral_llms: list[Any] = []
+        self._capability_escalations_used: int = 0
+        self._capability_escalation_active: bool = False
+        self._capability_escalated_role: str = ""
+        self._pending_escalation_message: str | None = None
+        self._last_reasoning_budget: Any | None = None
+        self._active_step_effort: str | None = None
+        self._specialist_review_result: Any | None = None
+        self._last_specialist_review: dict[str, Any] | None = None
+        self._specialist_review_nudged: bool = False
+        self._turn_command_history: list[dict[str, Any]] = []
+        self._pending_failure_recovery: tuple[RetryDecision, Any] | None = None
+        self._failure_recovery_messages_used = 0
+        self._blocker_report_injected = False
+        self._last_blocker_report: dict[str, Any] | None = None
+        self._last_completion_report: dict[str, Any] | None = None
         if self.is_root:
             self._runtime.notifications.ack_ids("llm", extract_notification_ids(context.history))
 
@@ -894,6 +1113,8 @@ class KimiSoul:
             gate=self._llm_gate,
             request_timeout_s=self._loop_control.async_compaction_request_timeout_s,
             preempt_cooldown_s=self._loop_control.async_compaction_preempt_cooldown_s,
+            token_ledger=self._token_ledger,
+            turn_id_getter=lambda: getattr(self, "_current_turn_id", None) or None,
         )
 
         # KV-cache prefix freeze window (MiniMax Code §3.4)
@@ -907,6 +1128,32 @@ class KimiSoul:
         # Lazy cross-session memory extractor (initialized on first PostCompact/SessionEnd)
         self._memory_extractor: Any = None
         self._memory_store_owned: bool = False
+        # Phase 5 B4: automatic memory retrieval bookkeeping (per-turn guard,
+        # last injected reminder stats for /context).
+        self._memory_retrieval_turn_id: str = ""
+        self._last_memory_injection: dict[str, Any] | None = None
+        # Phase 5 B6: cumulative pruning/compaction stats for /context.
+        self._prune_stats: dict[str, int] = {
+            "dropped": 0,
+            "elided": 0,
+            "freed_tokens": 0,
+            "compactions": 0,
+        }
+        # Phase 5 B5: task-level filesystem checkpoints (failure-isolated).
+        self._fs_checkpoints: Any = None
+        self._fs_checkpoint_id: str | None = None
+        try:
+            from kimi_cli.soul.fs_checkpoint import FsCheckpointStore
+
+            session_dir = agent.runtime.session.dir
+            work_dir = getattr(agent.runtime.session, "work_dir", None)
+            self._fs_checkpoints = FsCheckpointStore(
+                session_dir,
+                work_dir=str(work_dir) if work_dir is not None else None,
+            )
+        except Exception as exc:  # noqa: BLE001 — checkpoints must never break init
+            logger.debug("FS checkpoint store init failed: {err}", err=exc)
+            self._fs_checkpoints = None
 
         # Cross-process broadcast bus (``broadcast`` tool).  Every agent process
         # in this work directory shares ``.kimix_cache/_broadcast.db``;
@@ -967,6 +1214,793 @@ class KimiSoul:
             self._context.file_backend,
             self._anonymous,
         )
+
+    # ── Task token/cost ledger helpers ────────────────────────────────────
+
+    def _ledger_call_kind(self, step_attempt: int = 1) -> str:
+        if getattr(self._runtime, "role", "root") == "subagent":
+            return "subagent"
+        if getattr(self, "_capability_escalation_active", False):
+            return "escalated"
+        override = getattr(self._runtime, "token_ledger_call_kind", None)
+        if isinstance(override, str) and override:
+            return override
+        return "retry" if step_attempt > 1 else "main"
+
+    def _ledger_agent_id(self) -> str | None:
+        subagent_id = getattr(self._runtime, "subagent_id", None)
+        if isinstance(subagent_id, str) and subagent_id:
+            return subagent_id
+        tagged = getattr(self._runtime, "token_ledger_agent_id", None)
+        return tagged if isinstance(tagged, str) and tagged else None
+
+    def _record_usage(
+        self,
+        usage: Any | None,
+        *,
+        call_kind: str,
+        model: str | None = None,
+        elapsed_s: float | None = None,
+        step_no: int | None = None,
+        attempt: int | None = None,
+        status: str = "ok",
+        error_type: str | None = None,
+        message_id: str | None = None,
+        success: bool = True,
+    ) -> Any | None:
+        try:
+            ledger = getattr(self, "_token_ledger", None)
+            if ledger is None:
+                return None
+            return ledger.record_usage(
+                usage,
+                call_kind=call_kind,
+                model=model if isinstance(model, str) else self.model_name,
+                turn_id=getattr(self, "_current_turn_id", "") or None,
+                agent_id=self._ledger_agent_id(),
+                elapsed_s=elapsed_s,
+                step_no=step_no,
+                attempt=attempt,
+                status=status,
+                error_type=error_type,
+                message_id=message_id,
+                success=success,
+            )
+        except Exception as exc:  # noqa: BLE001 — accounting must never break a step
+            logger.debug("Failed to record ledger usage: {err}", err=exc)
+            return None
+
+    def _resolve_provider_dict(self) -> dict[str, Any] | None:
+        """Current kimix provider_dict, when this session runs under a configured provider."""
+        try:
+            session = self._runtime.session
+            custom_data = getattr(session, "custom_data", None)
+            if isinstance(custom_data, dict):
+                active = custom_data.get("_active_provider_dict")
+                if isinstance(active, dict):
+                    return active
+            custom_config = getattr(session, "custom_config", None)
+            if isinstance(custom_config, dict):
+                configured = custom_config.get("provider_dict")
+                if isinstance(configured, dict):
+                    return configured
+            config = getattr(self._runtime, "config", None)
+            provider = getattr(config, "provider", None)
+            raw = getattr(provider, "_kimix_provider_dict", None)
+            if isinstance(raw, dict):
+                return raw
+        except Exception:
+            pass
+        return None
+
+    def _record_api_key_usage(
+        self,
+        usage: Any,
+        *,
+        stream_seconds: float | None = None,
+        tokens_per_second: float | None = None,
+        message_id: str | None = None,
+    ) -> bool:
+        """Record one step's usage in the per-api-key ledger (failure-isolated).
+
+        Returns True when the ledger was updated so the emitted ``StatusUpdate``
+        can mark ``usage_recorded=True`` and consumers (CLI/server hooks) skip
+        the same step instead of double-counting it.
+        """
+        try:
+            provider_dict = self._resolve_provider_dict()
+            if not isinstance(provider_dict, dict):
+                return False
+            from kimix.utils.api_usage import record_token_usage
+
+            record = record_token_usage(
+                provider_dict,
+                token_usage=usage,
+                stream_seconds=stream_seconds,
+                tokens_per_second=tokens_per_second,
+                dedup_key=message_id,
+            )
+            return record is not None
+        except Exception:  # noqa: BLE001 — usage accounting is observability
+            return False
+
+    # ------------------------------------------------------------------
+    # Phase 6 Part B: trace-driven orchestration (routing / escalation /
+    # adaptive reasoning / specialist review)
+    # ------------------------------------------------------------------
+
+    def _routing_context(self) -> Any:
+        """Cached routing context (configured roles + repo routing policy)."""
+        ctx = getattr(self, "_routing_context_cache", None)
+        if ctx is not None:
+            return ctx
+        work_dir: str | None = None
+        with suppress(Exception):
+            work_dir = str(self._runtime.builtin_args.KIMI_WORK_DIR)
+        ctx = _model_router.routing_context_for(work_dir)
+        self._routing_context_cache = ctx
+        return ctx
+
+    def _effective_route_role(self) -> str:
+        escalated = getattr(self, "_capability_escalated_role", "")
+        if isinstance(escalated, str) and escalated:
+            return escalated
+        decision = getattr(self, "_route_decision", None)
+        if decision is not None:
+            role = getattr(decision, "selected_role", "") or ""
+            if role:
+                return role
+        return "primary"
+
+    def _swap_turn_llm(self, new_llm: Any) -> bool:
+        """Swap the runtime LLM for the rest of this turn (restored in _turn)."""
+        try:
+            if new_llm is None:
+                return False
+            current = getattr(self._runtime, "llm", None)
+            if new_llm is current:
+                return False
+            if getattr(self, "_routing_original_llm", None) is None:
+                self._routing_original_llm = current
+            if not isinstance(getattr(self, "_ephemeral_llms", None), list):
+                self._ephemeral_llms = []
+            self._ephemeral_llms.append(new_llm)
+            self._runtime.llm = new_llm
+            with suppress(Exception):
+                self._context.model_name = new_llm.model_name
+            return True
+        except Exception:
+            return False
+
+    async def _restore_turn_llm(self) -> None:
+        """Restore the original runtime LLM after a routed/escalated turn."""
+        original = getattr(self, "_routing_original_llm", None)
+        self._routing_original_llm = None
+        ephemeral = getattr(self, "_ephemeral_llms", None) or []
+        self._ephemeral_llms = []
+        if original is not None:
+            with suppress(Exception):
+                self._runtime.llm = original
+                self._context.model_name = original.model_name
+        for llm in ephemeral:
+            if llm is original or llm is None:
+                continue
+            with suppress(Exception):
+                provider = getattr(llm, "chat_provider", None)
+                aclose = getattr(provider, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+
+    def _maybe_apply_turn_routing(self) -> None:
+        """Classify the turn, record the routing decision, and apply the role.
+
+        Failure-isolated.  Single-provider sessions (or sessions without a
+        configured provider context, e.g. embedded mocks) stay on primary.
+        """
+        try:
+            if not self.is_root:
+                return
+            if not getattr(self._loop_control, "routing_enabled", True):
+                return
+            # Only route when a configured provider context exists; embedded
+            # runtimes / tests without session provider config pass through.
+            if self._resolve_provider_dict() is None:
+                return
+            work_dir: str | None = None
+            with suppress(Exception):
+                work_dir = str(self._runtime.builtin_args.KIMI_WORK_DIR)
+            profile: Any | None = None
+            try:
+                from kimi_cli.soul.task_plan import classify_task_profile
+
+                profile = classify_task_profile(
+                    self._current_turn_user_text or "", work_dir
+                )
+                self._task_profile = profile
+            except Exception:
+                profile = None
+            ctx = self._routing_context()
+            decision = _model_router.select_model_role(
+                profile,
+                prompt=self._current_turn_user_text or None,
+                work_dir=work_dir,
+                preferred_models=getattr(ctx, "preferred_models", None),
+                configured_roles=getattr(ctx, "configured_roles", None),
+                role_models=getattr(ctx, "role_models", None),
+                provider_count=getattr(ctx, "provider_count", 1),
+                enabled=True,
+            )
+            self._route_decision = decision
+            _model_router.maybe_record_routing_decision(
+                self._token_ledger,
+                decision,
+                turn_id=self._current_turn_id or None,
+                prompt=self._current_turn_user_text or "",
+            )
+            if decision.pass_through or decision.selected_role in ("", "primary"):
+                return
+            new_llm = _model_router.build_role_llm(
+                decision.selected_role, self._runtime
+            )
+            if new_llm is None:
+                logger.debug(
+                    "Routing selected role '{role}' but no LLM could be built; "
+                    "staying on primary",
+                    role=decision.selected_role,
+                )
+                return
+            if self._swap_turn_llm(new_llm):
+                logger.info(
+                    "Routed turn to role '{role}' (tier={tier}, risk={risk}): {reason}",
+                    role=decision.selected_role,
+                    tier=decision.tier,
+                    risk=decision.risk_level,
+                    reason=decision.reason,
+                )
+        except Exception as exc:  # noqa: BLE001 — routing must never break a turn
+            logger.debug("Turn routing failed: {err}", err=exc)
+
+    def _maybe_escalate_capability(self, failure: Any) -> None:
+        """Evidence-based capability escalation (strictly max once per turn)."""
+        try:
+            if not self.is_root:
+                return
+            if not getattr(self._loop_control, "capability_escalation_enabled", True):
+                return
+            if getattr(self, "_capability_escalations_used", 0) >= 1:
+                return
+            profile = getattr(self, "_task_profile", None)
+            risk = (
+                str(getattr(profile, "risk_level", "low"))
+                if profile is not None
+                else "low"
+            )
+            ctx = self._routing_context()
+            current_role = self._effective_route_role()
+            escalation_enabled = bool(
+                getattr(self._loop_control, "capability_escalation_enabled", True)
+            )
+            decision = self._retry_policy.evaluate_capability_escalation(
+                current_role=current_role,
+                risk_level=risk,
+                configured_roles=getattr(ctx, "configured_roles", None),
+                preferred_models=getattr(ctx, "preferred_models", None),
+                role_models=getattr(ctx, "role_models", None),
+                working_state_store=self._working_state_store,
+                failure_analysis=failure,
+                enabled=escalation_enabled,
+                record=False,
+            )
+            if decision is None or not getattr(decision, "escalate", False):
+                return
+            target_llm = _model_router.build_role_llm(
+                decision.to_role, self._runtime
+            )
+            if target_llm is None:
+                logger.debug(
+                    "Capability escalation target role '{role}' could not be built; "
+                    "staying on '{current}'",
+                    role=decision.to_role,
+                    current=current_role,
+                )
+                return
+            if not self._swap_turn_llm(target_llm):
+                return
+            if not self._retry_policy.note_capability_escalation(
+                decision.to_role, enabled=escalation_enabled
+            ):
+                return
+            self._capability_escalations_used = (
+                self._retry_policy.capability_escalations_used
+            )
+            self._capability_escalation_active = True
+            self._capability_escalated_role = decision.to_role
+            _model_router.maybe_record_capability_escalation(
+                self._token_ledger,
+                decision,
+                turn_id=self._current_turn_id or None,
+                applied=True,
+            )
+            self._pending_escalation_message = _model_router.render_escalation_context(
+                decision, decision.preserved_context
+            )
+            logger.warning(
+                "Capability escalation {current} -> {target} ({reason})",
+                current=decision.from_role,
+                target=decision.to_role,
+                reason=decision.reason,
+            )
+            with suppress(Exception):
+                wire_send(
+                    TextPart(
+                        text=(
+                            f"\n[Capability escalation: {decision.from_role} -> "
+                            f"{decision.to_role}]\n"
+                        )
+                    )
+                )
+        except Exception as exc:  # noqa: BLE001 — escalation must never break the loop
+            logger.debug("Capability escalation failed: {err}", err=exc)
+
+    def _apply_adaptive_reasoning(self, chat_provider: Any) -> Any:
+        """Clamp per-step thinking_effort when adaptive reasoning is enabled."""
+        try:
+            if not getattr(self._loop_control, "adaptive_reasoning_enabled", False):
+                return chat_provider
+            llm = getattr(self._runtime, "llm", None)
+            if llm is None:
+                return chat_provider
+            supported = _reasoning_budget.resolve_supported_efforts(llm)
+            profile = getattr(self, "_task_profile", None)
+            complexity = (
+                str(getattr(profile, "complexity", "standard"))
+                if profile is not None
+                else "standard"
+            )
+            risk = (
+                str(getattr(profile, "risk_level", "low"))
+                if profile is not None
+                else "low"
+            )
+            failure_classes = [
+                attempt.failure_class
+                for attempt in getattr(self._retry_policy, "attempts", [])[-4:]
+                if attempt.failure_class in ("implementation_bug", "verification")
+            ]
+            decision = _reasoning_budget.compute_reasoning_effort(
+                complexity=complexity,
+                risk_level=risk,
+                repeated_test_failure=len(failure_classes) >= 2,
+                consecutive_failures=len(failure_classes),
+                post_escalation=bool(
+                    getattr(self, "_capability_escalation_active", False)
+                ),
+                default_effort=getattr(
+                    self._loop_control, "adaptive_reasoning_default_effort", "medium"
+                ),
+                supported_efforts=supported,
+                enabled=True,
+            )
+            self._last_reasoning_budget = decision
+            selected = decision.selected_effort
+            if not selected:
+                return chat_provider
+            self._active_step_effort = selected
+            current = getattr(chat_provider, "thinking_effort", None)
+            if current == selected or current == "off":
+                return chat_provider
+            new_provider = with_thinking_effort(chat_provider, selected)
+            return new_provider if new_provider is not None else chat_provider
+        except Exception as exc:  # noqa: BLE001 — advisory only
+            logger.debug("Adaptive reasoning selection failed: {err}", err=exc)
+            return chat_provider
+
+    async def _maybe_specialist_review_gate(self) -> str | None:
+        """Pre-completion risk-triggered specialist review (opt-in)."""
+        try:
+            if not getattr(self._loop_control, "specialist_review_enabled", False):
+                return None
+            if getattr(self, "_specialist_review_nudged", False):
+                return None
+            artifacts: list[dict[str, Any]] = []
+            with suppress(Exception):
+                from kimi_cli.tools.file.scope_guard import get_edit_artifacts
+
+                artifacts = [
+                    artifact.to_dict()
+                    for artifact in get_edit_artifacts(self._runtime.session)
+                ]
+            changed_paths: list[str] = []
+            if self._working_state_store is not None:
+                with suppress(Exception):
+                    changed_paths = list(self._working_state_store.changed_files.keys())
+            work_dir: str | None = None
+            with suppress(Exception):
+                work_dir = str(self._runtime.builtin_args.KIMI_WORK_DIR)
+            if artifacts:
+                result = _specialist_review.analyze_specialist_review(
+                    artifacts, work_dir=work_dir
+                )
+            elif changed_paths:
+                result = _specialist_review.analyze_specialist_review(
+                    changed_paths, work_dir=work_dir
+                )
+            else:
+                return None
+            if (
+                getattr(
+                    self._loop_control, "specialist_review_agent_enabled", False
+                )
+                and result.reviewers
+            ):
+                parent_session = self._runtime.session
+                extra = await _specialist_review.run_readonly_specialist_agent(
+                    result,
+                    parent_session=parent_session,
+                    work_dir=work_dir,
+                )
+                if extra:
+                    result.findings.extend(extra)
+            if not result.findings and not result.reviewers:
+                return None
+            self._specialist_review_result = result
+            self._last_specialist_review = result.to_dict()
+            if result.high_risk_findings:
+                self._specialist_review_nudged = True
+                return (
+                    "Pre-completion specialist review flagged high-severity findings. "
+                    "Address them or explain why they are intentional before finishing:\n"
+                    + _specialist_review.render_findings(result)
+                )
+            return None
+        except Exception as exc:  # noqa: BLE001 — specialist review is advisory
+            logger.debug("Specialist review gate failed: {err}", err=exc)
+            return None
+
+    # ------------------------------------------------------------------
+    # Phase 4 Part B: adaptive failure classification / evidence-gated retry
+    # ------------------------------------------------------------------
+
+    def _repo_state_hash(self, changed_files: list[str]) -> str:
+        """Deterministic repo-state hash for flaky detection (cheap)."""
+        try:
+            artifacts: list[Any] = []
+            session = getattr(self._runtime, "session", None)
+            if session is not None:
+                try:
+                    from kimi_cli.tools.file.scope_guard import get_edit_artifacts
+
+                    artifacts = get_edit_artifacts(session)
+                except Exception:
+                    artifacts = []
+            work_dir: str | None = None
+            try:
+                work_dir = str(self._runtime.builtin_args.KIMI_WORK_DIR)
+            except Exception:
+                work_dir = None
+            return compute_repo_state_hash(work_dir, changed_files, artifacts)
+        except Exception:
+            return ""
+
+    def _configured_verification_commands(self) -> list[str]:
+        try:
+            return VerificationGate._configured_verify_commands(self)  # pyright: ignore[reportPrivateUsage]
+        except Exception:
+            return []
+
+    def _observe_step_failures(
+        self, results: Any, assistant_message: Message | None
+    ) -> None:
+        """Classify failing execution/verification results for the retry policy."""
+        try:
+            if not (
+                self._loop_control.adaptive_retry_enabled
+                or self._loop_control.capability_escalation_enabled
+            ) or not results:
+                return
+            calls: dict[str, tuple[str, str, dict[str, Any]]] = {}
+            has_edit = False
+            tool_calls = getattr(assistant_message, "tool_calls", None) or []
+            for tool_call in tool_calls:
+                name = tool_call.function.name
+                args = parse_tool_arguments(tool_call.function.arguments)
+                command = ""
+                for key in COMMAND_PARAM_KEYS:
+                    value = args.get(key)
+                    if isinstance(value, str) and value.strip():
+                        command = value
+                        break
+                calls[tool_call.id] = (name, command, args)
+                if name in EDIT_TOOLS:
+                    has_edit = True
+
+            try:
+                history = list(self._context.history)
+            except Exception:
+                history = []
+            analysis = analyze_turn_verification(history)
+            changed_files = [
+                str(path)
+                for path in (analysis.code_edited_paths or analysis.edited_paths)
+                if str(path).strip()
+            ]
+            repo_hash = self._repo_state_hash(changed_files)
+            if has_edit:
+                self._retry_policy.note_edit(
+                    changed_files=changed_files or None,
+                    edit_fingerprint=repo_hash or None,
+                )
+            work_dir: str | None = None
+            try:
+                work_dir = str(self._runtime.builtin_args.KIMI_WORK_DIR)
+            except Exception:
+                work_dir = None
+            env_recon = None
+            if work_dir:
+                try:
+                    from kimi_cli.repo.env_recon import load_cached_env_recon
+
+                    env_recon = load_cached_env_recon(work_dir)
+                except Exception:
+                    env_recon = None
+            configured_commands = self._configured_verification_commands()
+
+            from kimi_cli.soul.verification_classifier import (
+                extract_exit_code,
+                is_python_verification_code,
+                is_shell_verification_command,
+            )
+
+            for tool_result in results:
+                try:
+                    return_value = tool_result.return_value
+                    tool_name, command, _args = calls.get(
+                        tool_result.tool_call_id, ("", "", {})
+                    )
+                    is_execution = tool_name in EXECUTION_TOOLS
+                    is_structured = bool(
+                        re.search(
+                            r"(?i)(diagnos|lsp|lint|type_?check|check_errors|static_check|verify)",
+                            str(tool_name or ""),
+                        )
+                    )
+                    if not (is_execution or is_structured):
+                        continue
+                    output = return_value.output
+                    if isinstance(output, str):
+                        output_text = output
+                    elif isinstance(output, list):
+                        output_text = "\n".join(
+                            str(getattr(part, "text", "") or "") for part in output
+                        )
+                    else:
+                        output_text = ""
+                    message_text = getattr(return_value, "message", "") or ""
+                    combined = (
+                        f"{message_text}\n{output_text}" if message_text else output_text
+                    ).strip()
+                    exit_code = extract_exit_code(combined)
+                    failed = bool(getattr(return_value, "is_error", False)) or (
+                        exit_code is not None and exit_code != 0
+                    )
+                    if not failed and "Traceback (most recent call last)" in combined:
+                        failed = True
+                    if command:
+                        if tool_name in ("python", "Python"):
+                            is_verify_cmd = is_python_verification_code(
+                                command, changed_files
+                            )
+                        else:
+                            is_verify_cmd = is_shell_verification_command(
+                                command, configured_commands=configured_commands
+                            )
+                        if is_execution or is_verify_cmd:
+                            self._turn_command_history.append(
+                                {
+                                    "command": command,
+                                    "passed": not failed,
+                                    "repo_hash": repo_hash,
+                                    "timestamp": time.time(),
+                                }
+                            )
+                    if not failed:
+                        continue
+                    failure = analyze_failure(
+                        combined,
+                        changed_files=changed_files,
+                        env_recon=env_recon,
+                        command_history=self._turn_command_history,
+                        command=command or tool_name,
+                        repo_hash=repo_hash or None,
+                        work_dir=work_dir,
+                    )
+                    decision = self._retry_policy.record_failure(
+                        failure,
+                        command=command or tool_name,
+                        repo_hash=repo_hash,
+                        step_no=self._current_step_no,
+                        edit_fingerprint=repo_hash or None,
+                    )
+                    if decision.action != "none":
+                        self._pending_failure_recovery = (decision, failure)
+                    self._maybe_escalate_capability(failure)
+                except Exception:
+                    continue
+        except Exception as exc:  # noqa: BLE001 — analysis is advisory
+            logger.debug("Adaptive failure observation failed: {err}", err=exc)
+
+    async def _maybe_inject_failure_recovery(self) -> bool:
+        """Inject a pending retry-policy directive or blocker report.
+
+        Runs at a clean step boundary (between steps), after the assistant
+        tool-call message and all paired tool results are appended, so it can
+        neither split a tool pair nor mutate the frozen system prompt.
+        """
+        pending = self._pending_failure_recovery
+        escalation_text = getattr(self, "_pending_escalation_message", None)
+        if pending is None and not escalation_text:
+            return False
+        self._pending_failure_recovery = None
+        self._pending_escalation_message = None
+        try:
+            text: str | None = None
+            marker = "[retry-policy]"
+            decision_action = "escalation"
+            if pending is not None:
+                decision, _failure = pending
+                decision_action = decision.action
+                if (
+                    decision.action == "escalate_blocker"
+                    and decision.blocker_report is not None
+                ):
+                    if self._blocker_report_injected:
+                        decision_action = "none"
+                    else:
+                        self._blocker_report_injected = True
+                        report = decision.blocker_report
+                        self._last_blocker_report = report.to_dict()
+                        text = report.render()
+                        if not text.startswith("[blocker-report]"):
+                            text = "[blocker-report] " + text
+                        marker = "[blocker-report]"
+                elif decision.action == "recovery_directive" and decision.directive:
+                    max_messages = max(
+                        1,
+                        min(3, int(self._loop_control.failure_retry_max_strategies or 3)),
+                    )
+                    if self._failure_recovery_messages_used >= max_messages:
+                        decision_action = "none"
+                    else:
+                        self._failure_recovery_messages_used += 1
+                        text = decision.directive
+                        if not text.startswith(marker):
+                            text = f"{marker} {text}"
+            if escalation_text:
+                if text:
+                    text = f"{text}\n\n{escalation_text}"
+                else:
+                    text = escalation_text
+                    marker = "[capability-escalation]"
+                if decision_action == "none":
+                    decision_action = "escalation"
+            if not text:
+                return False
+            await self._context.append_message(
+                Message(role="user", content=[TextPart(text=text)])
+            )
+            with suppress(Exception):
+                wire_send(TextPart(text=f"\n[Adaptive retry: {decision_action}]\n"))
+            return True
+        except Exception as exc:  # noqa: BLE001 — never break the agent loop
+            logger.debug("Failed to inject retry recovery message: {err}", err=exc)
+            return False
+
+    def _record_task_outcome(
+        self,
+        *,
+        verified_success: bool,
+        criteria_summary: dict[str, Any] | None = None,
+    ) -> None:
+        try:
+            prompt = self._current_turn_user_text or ""
+            tier = classify_task_complexity(prompt) if prompt else None
+            summary = dict(criteria_summary or {})
+            evidence = self._verification_gate.evidence()
+            if evidence is not None:
+                summary.setdefault("verification", evidence)
+            completion_report: dict[str, Any] | None = None
+            report = self._verification_gate.last_completion_report
+            if report is not None:
+                completion_report = report.to_dict()
+                summary.setdefault("completion_report", completion_report)
+                summary.setdefault("criteria_summary", report.criteria_summary)
+            if self._last_blocker_report is not None:
+                summary.setdefault("blocker_report", self._last_blocker_report)
+            if getattr(self, "_route_decision", None) is not None:
+                with suppress(Exception):
+                    route_data = (
+                        self._route_decision.to_dict()
+                        if hasattr(self._route_decision, "to_dict")
+                        else dict(self._route_decision)
+                    )
+                    summary.setdefault("routing_decision", route_data)
+            if getattr(self, "_capability_escalation_active", False):
+                summary.setdefault(
+                    "capability_escalation",
+                    {
+                        "to_role": self._capability_escalated_role,
+                        "escalations_used": self._capability_escalations_used,
+                    },
+                )
+            if getattr(self, "_last_specialist_review", None) is not None:
+                summary.setdefault("specialist_review", self._last_specialist_review)
+            self._token_ledger.record_task_outcome(
+                turn_id=self._current_turn_id or "",
+                verified_success=verified_success,
+                criteria_summary=summary,
+                task_tier=tier,
+                completion_report=completion_report,
+            )
+        except Exception as exc:  # noqa: BLE001 — failure-isolated
+            logger.debug("Failed to record task outcome: {err}", err=exc)
+
+    def budget_dispatch_block_reason(self) -> str | None:
+        """Return a block message when the hard budget is exhausted (for tool spawns)."""
+        try:
+            status = self._budget_guard.compute_status()
+        except Exception:
+            return None
+        if not status.has_budget:
+            return None
+        if self._budget_guard.hard_stop_enabled and status.ratio >= 1.0:
+            return (
+                f"{BUDGET_EXHAUSTED_MARKER} Task budget exhausted "
+                f"({status.tokens_used:,} tokens, ${status.cost_used_usd:.4f}); "
+                "refusing to spawn more subagents. Raise the budget with /budget first."
+            )
+        return None
+
+    async def _check_budget_before_step(self) -> None:
+        """Enforce the soft warning / hard stop at a step boundary."""
+        try:
+            decision = self._budget_guard.check(self._current_turn_id or None)
+        except Exception as exc:  # noqa: BLE001 — budget check must never break the loop
+            logger.debug("Budget check failed: {err}", err=exc)
+            return
+        if decision.kind == "soft":
+            message_text = decision.message or (
+                f"{BUDGET_WARNING_MARKER} Task budget is at "
+                f"{decision.status.ratio * 100:.0f}% of the configured limit; wrap up soon."
+            )
+            wire_send(TextPart(text="\n" + message_text + "\n"))
+            try:
+                await self._context.append_message(
+                    Message(role="user", content=[TextPart(text=message_text)])
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Failed to inject budget warning: {err}", err=exc)
+            return
+        if decision.kind == "hard":
+            error, checkpoint_path = await self._budget_guard.checkpoint_and_stop(
+                self, status=decision.status
+            )
+            status = decision.status
+            kind = "tokens" if status.binding == "tokens" else "cost"
+            used = status.tokens_used if kind == "tokens" else status.cost_used_usd
+            limit = status.token_budget if kind == "tokens" else status.cost_budget_usd
+            wire_send(
+                BudgetExhausted(
+                    kind=kind,
+                    used=float(used or 0),
+                    limit=float(limit or 0),
+                    tokens_used=status.tokens_used,
+                    cost_used_usd=status.cost_used_usd,
+                    checkpoint_path=str(checkpoint_path) if checkpoint_path else None,
+                    message=str(error),
+                )
+            )
+            wire_send(TextPart(text="\n" + str(error) + "\n"))
+            raise error
 
     def _compaction_threshold(self) -> int:
         """Return the token count at which auto-compaction must run.
@@ -1267,6 +2301,9 @@ class KimiSoul:
             prefix_freeze = getattr(self, "_prefix_freeze", None)
             if prefix_freeze is not None:
                 prefix_freeze.reset(reason=f"force_shrink:{reason}")
+            from kimi_cli.tools.file.read_cache import clear_read_cache
+
+            clear_read_cache(self._runtime.session)
         with suppress(Exception):
             async_compaction = getattr(self, "_async_compaction", None)
             if async_compaction is not None:
@@ -1391,6 +2428,9 @@ class KimiSoul:
                 status=todo.status,
                 notes=todo.notes,
                 children=[convert(child) for child in todo.children],
+                criteria_id=todo.criteria_id,
+                evidence=todo.evidence,
+                supersedes_reason=todo.supersedes_reason,
             )
 
         try:
@@ -1464,6 +2504,10 @@ class KimiSoul:
         self._prefix_freeze.reset(reason="clear")
         self._async_compaction.reset_watermark()
         self._recently_restored_refs.clear()
+        with suppress(Exception):
+            from kimi_cli.tools.file.read_cache import clear_read_cache
+
+            clear_read_cache(self._runtime.session)
         self._current_turn_user_message = None
         self._current_turn_start_history_index = 0
         self._last_request_overhead_tokens = None
@@ -1492,6 +2536,257 @@ class KimiSoul:
         )
         return rendered or None
 
+    # ── Phase 5 Part A: structured working state (deterministic, zero-LLM) ──
+
+    def _sync_working_state_sources(self) -> None:
+        """Deterministically refresh working-state mirrors from live sources."""
+        store = getattr(self, "_working_state_store", None)
+        if store is None:
+            return
+        try:
+            store.sync_acceptance_criteria(self._acceptance_criteria_store)
+            store.sync_constraints(getattr(self, "_constraint_ledger", None))
+            try:
+                todos = self._load_todo_states_for_reminder()
+            except Exception:
+                todos = None
+            if todos is not None:
+                store.sync_next_action(todos)
+            store.sync_blocker_report(getattr(self, "_last_blocker_report", None))
+            store.save()
+        except Exception as exc:  # noqa: BLE001 — state sync must never break a turn
+            logger.debug("Working state source sync failed: {err}", err=exc)
+
+    def _sync_working_state_turn_start(self, turn_id: str, user_text: str) -> None:
+        store = getattr(self, "_working_state_store", None)
+        if store is None:
+            return
+        try:
+            store.begin_turn(turn_id, goal=(user_text or "").strip() or None)
+            store.sync_acceptance_criteria(self._acceptance_criteria_store)
+            store.sync_constraints(getattr(self, "_constraint_ledger", None))
+            try:
+                todos = self._load_todo_states_for_reminder()
+            except Exception:
+                todos = None
+            if todos is not None:
+                store.sync_next_action(todos)
+            store.save()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Working state turn-start sync failed: {err}", err=exc)
+
+    def _sync_working_state_turn_end(self) -> None:
+        store = getattr(self, "_working_state_store", None)
+        if store is None:
+            return
+        try:
+            if self._acceptance_criteria_store is not None:
+                self._acceptance_criteria_store.reload()
+        except Exception:
+            pass
+        self._sync_working_state_sources()
+
+    def _working_state_for_compaction(self) -> Any | None:
+        """Loader handed to compaction so the summary validator sees fresh state."""
+        store = getattr(self, "_working_state_store", None)
+        if store is None:
+            return None
+        try:
+            store.sync_acceptance_criteria(self._acceptance_criteria_store)
+            store.sync_constraints(getattr(self, "_constraint_ledger", None))
+        except Exception:  # noqa: BLE001
+            pass
+        return store
+
+    @staticmethod
+    def _working_state_edit_paths(tool_name: str, args: dict[str, Any]) -> list[str]:
+        paths: list[str] = []
+        for key in ("file_path", "path", "target_file", "file", "filename"):
+            value = args.get(key)
+            if isinstance(value, str) and value.strip():
+                candidate = value.strip()
+                if candidate not in paths:
+                    paths.append(candidate)
+        if tool_name in ("apply_patch", "ApplyPatch", "apply_patch_tool"):
+            patch = args.get("patch")
+            if isinstance(patch, str):
+                for match in re.finditer(
+                    r"^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$",
+                    patch,
+                    re.MULTILINE,
+                ):
+                    candidate = match.group(1).strip()
+                    if candidate and candidate not in paths:
+                        paths.append(candidate)
+        return paths
+
+    def _working_state_edit_artifact_id(self, path: str) -> str | None:
+        store = getattr(self, "_artifact_store", None)
+        if store is None:
+            return None
+        try:
+            meta = store.latest_for_source(kind="edit_diff", source_path=path)
+            if meta is not None:
+                return meta.artifact_id
+            try:
+                artifacts = getattr(store, "list_meta", lambda: [])()
+            except Exception:
+                artifacts = []
+            # Fallback: suffix-match source paths recorded by scope_guard.
+            norm = str(path).replace("\\", "/")
+            matches = [
+                m
+                for m in artifacts
+                if m.kind == "edit_diff"
+                and m.source_path
+                and (
+                    m.source_path.endswith(norm)
+                    or norm.endswith(m.source_path)
+                    or m.source_path.endswith(norm.split("/")[-1])
+                )
+            ]
+            if matches:
+                matches.sort(key=lambda m: (m.created_at, m.artifact_id))
+                return matches[-1].artifact_id
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def _observe_working_state(
+        self, results: Any, assistant_message: Message | None
+    ) -> None:
+        """Deterministically update working state from a step's tool results."""
+        store = getattr(self, "_working_state_store", None)
+        if store is None or not results:
+            return
+        try:
+            from kimi_cli.soul.verification_classifier import (
+                extract_exit_code,
+                is_python_verification_code,
+                is_shell_verification_command,
+            )
+
+            calls: dict[str, tuple[str, dict[str, Any]]] = {}
+            for tool_call in getattr(assistant_message, "tool_calls", None) or []:
+                try:
+                    name = tool_call.function.name
+                    args = parse_tool_arguments(tool_call.function.arguments)
+                except Exception:
+                    continue
+                calls[tool_call.id] = (name, args if isinstance(args, dict) else {})
+            if not calls:
+                return
+            configured_commands = self._configured_verification_commands()
+            changed_paths = list(store.changed_files.keys())
+            todo_touched = False
+            for tool_result in results:
+                pair = calls.get(getattr(tool_result, "tool_call_id", ""))
+                if pair is None:
+                    continue
+                tool_name, args = pair
+                if tool_name.lower() in ("todo_list", "todo", "todolist", "todo_" + "write"):
+                    todo_touched = True
+                return_value = getattr(tool_result, "return_value", None)
+                if return_value is None:
+                    continue
+                is_error = bool(getattr(return_value, "is_error", False))
+                output = getattr(return_value, "output", "")
+                if isinstance(output, str):
+                    output_text = output
+                elif isinstance(output, list):
+                    output_text = "\n".join(
+                        str(getattr(part, "text", "") or "") for part in output
+                    )
+                else:
+                    output_text = ""
+                message_text = getattr(return_value, "message", "") or ""
+                combined = (
+                    f"{message_text}\n{output_text}" if message_text else output_text
+                )
+                lowered = tool_name.lower()
+                if tool_name in EDIT_TOOLS or lowered in (
+                    "write",
+                    "write_file",
+                    "edit",
+                    "edit_file",
+                    "apply_patch",
+                ):
+                    if is_error:
+                        continue
+                    paths = self._working_state_edit_paths(tool_name, args)
+                    reason_raw = args.get("justification") or args.get("reason") or ""
+                    reason = reason_raw if isinstance(reason_raw, str) else ""
+                    for path in paths:
+                        store.record_edit(
+                            path,
+                            edits=1,
+                            reason=reason,
+                            diff_artifact_id=self._working_state_edit_artifact_id(
+                                path
+                            ),
+                        )
+                    continue
+                if tool_name not in EXECUTION_TOOLS:
+                    continue
+                command = ""
+                for key in COMMAND_PARAM_KEYS:
+                    value = args.get(key)
+                    if isinstance(value, str) and value.strip():
+                        command = value.strip()
+                        break
+                if not command:
+                    continue
+                exit_code = extract_exit_code(combined)
+                passed = (
+                    not is_error
+                    and (exit_code is None or exit_code == 0)
+                    and "Traceback (most recent call last)" not in combined
+                )
+                try:
+                    if lowered == "python":
+                        verification = is_python_verification_code(
+                            command, list(store.changed_files.keys())
+                        )
+                    else:
+                        verification = is_shell_verification_command(
+                            command, configured_commands=configured_commands
+                        )
+                except Exception:
+                    verification = False
+                if not verification and passed and exit_code in (None, 0):
+                    # Skip incidental successful commands (ls/cat). Failing
+                    # commands are still recorded so blockers surface.
+                    continue
+                artifact_match = re.search(r"art_[0-9a-f]{16}", combined)
+                artifact_id = artifact_match.group(0) if artifact_match else None
+                display_cmd = (
+                    command if len(command) <= 300 else command[:299] + "…"
+                )
+                if "\n" in display_cmd:
+                    display_cmd = " ".join(display_cmd.split())
+                    if len(display_cmd) > 200:
+                        display_cmd = display_cmd[:199] + "…"
+                store.record_check(
+                    display_cmd,
+                    exit_code,
+                    passed=passed,
+                    artifact_id=artifact_id,
+                    tool=tool_name,
+                    verification=verification,
+                )
+                if verification and passed:
+                    store.record_fact(
+                        f"Verification passed: {display_cmd[:120]}",
+                        f"turn:{self._current_turn_id}",
+                    )
+            if todo_touched:
+                try:
+                    store.sync_next_action(self._load_todo_states_for_reminder())
+                except Exception:
+                    pass
+        except Exception as exc:  # noqa: BLE001 — observation must never break a step
+            logger.debug("Working state observation failed: {err}", err=exc)
+
     def _apply_extension_deferral_if_needed(self) -> None:
         if not self._loop_control.tool_search_deferral_enabled:
             return
@@ -1517,6 +2812,21 @@ class KimiSoul:
                     prompt = f"{prompt}\n\n{catalog}"
         return prompt
 
+    def _resolve_memory_store(self) -> Any | None:
+        """Return the runtime memory store, lazily creating one when needed."""
+        try:
+            from kimi_cli.memory.store import MemoryStore
+
+            store = getattr(self._runtime, "memory_store", None)
+            if store is None:
+                store = MemoryStore()
+                self._runtime.memory_store = store
+                self._memory_store_owned = True
+            return store
+        except Exception as exc:  # noqa: BLE001 — memory is best-effort
+            logger.debug("Failed to resolve memory store: {err}", err=exc)
+            return None
+
     def _get_memory_extractor(self) -> Any:
         if not self._loop_control.memory_extraction_enabled:
             return None
@@ -1525,13 +2835,11 @@ class KimiSoul:
             return existing_extractor
         try:
             from kimi_cli.memory.extractor import MemoryExtractor
-            from kimi_cli.memory.store import MemoryStore, normalize_project_key
+            from kimi_cli.memory.store import normalize_project_key
 
-            store = getattr(self._runtime, "memory_store", None)
+            store = self._resolve_memory_store()
             if store is None:
-                store = MemoryStore()
-                self._runtime.memory_store = store
-                self._memory_store_owned = True
+                return None
             proj_key = normalize_project_key(str(self._runtime.session.work_dir))
             self._memory_extractor = MemoryExtractor(
                 store,
@@ -1566,6 +2874,358 @@ class KimiSoul:
         except Exception as exc:  # noqa: BLE001 — never block shutdown
             logger.warning("SessionEnd memory extraction failed: {err}", err=exc)
             return 0
+
+    # ── Phase 5 B4: automatic memory / archive retrieval (D9) ────────────
+
+    def _auto_memory_retrieval_enabled(self) -> bool:
+        return bool(getattr(self._loop_control, "auto_memory_retrieval_enabled", True))
+
+    @staticmethod
+    def _trim_to_token_budget(text: str, max_tokens: int, model: str | None) -> str:
+        """Trim *text* to at most *max_tokens* (heuristic-safe, never raises)."""
+        try:
+            if count_tokens(text, model=model) <= max_tokens:
+                return text
+            lo, hi = 0, len(text)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if count_tokens(text[:mid], model=model) <= max_tokens:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return text[:lo].rstrip()
+        except Exception:
+            return text[: max(1, max_tokens * 4)]
+
+    async def _retrieve_memory_reminder(
+        self,
+        query: str,
+        *,
+        include_archive: bool = False,
+        kind: str = "turn",
+    ) -> str | None:
+        """Build a <=auto_memory_max_tokens ``<system-reminder>`` memory block.
+
+        Only the *existing* runtime memory store is consulted (never lazily
+        opening a default DB from a unit-test runtime with no store attached).
+        Runs off the event loop with a short timeout so a slow DB can never
+        stall a turn.  Never raises.
+        """
+        try:
+            if not query or not query.strip():
+                return None
+            if not self._auto_memory_retrieval_enabled():
+                return None
+            store = getattr(self._runtime, "memory_store", None)
+            if store is None:
+                return None
+            from kimi_cli.memory.store import normalize_project_key
+
+            work_dir = getattr(self._runtime.session, "work_dir", None)
+            work_dir_str = str(work_dir) if work_dir is not None else None
+            project_key = normalize_project_key(work_dir_str)
+            top_k = max(1, int(getattr(self._loop_control, "auto_memory_top_k", 5) or 5))
+            min_score = float(getattr(self._loop_control, "auto_memory_min_score", 1.0) or 0.0)
+            max_tokens = max(
+                32, int(getattr(self._loop_control, "auto_memory_max_tokens", 350) or 350)
+            )
+            history_index = getattr(self, "_history_index", None)
+
+            def _query() -> tuple[int, list[Any], list[dict[str, Any]]]:
+                invalidated = 0
+                try:
+                    invalidated = int(store.invalidate_stale(work_dir_str) or 0)
+                except Exception:
+                    invalidated = 0
+                memory_hits: list[Any] = []
+                try:
+                    memory_hits = list(
+                        store.search(
+                            query,
+                            project_key=project_key or None,
+                            top_k=top_k,
+                        )
+                    )
+                except Exception:
+                    memory_hits = []
+                memory_hits = [
+                    item
+                    for item in memory_hits
+                    if float(getattr(item, "score", 0.0) or 0.0) >= min_score
+                ]
+                archive_hits: list[dict[str, Any]] = []
+                if include_archive and history_index is not None:
+                    try:
+                        archive_hits = list(
+                            history_index.search(query, top_k=3, compacted_only=True)
+                        )
+                    except Exception:
+                        archive_hits = []
+                return invalidated, memory_hits, archive_hits
+
+            try:
+                invalidated, memory_hits, archive_hits = await asyncio.wait_for(
+                    asyncio.to_thread(_query), timeout=1.5
+                )
+            except Exception as exc:  # noqa: BLE001 — retrieval is best-effort
+                logger.debug("Auto memory retrieval failed/timed out: {err}", err=exc)
+                return None
+            if not memory_hits and not archive_hits:
+                return None
+
+            model = self.model_name or None
+            header = (
+                "[auto-memory] Relevant project memories re-surfaced automatically "
+                "(verify before relying; stale facts are invalidated automatically)."
+            )
+            lines: list[str] = []
+            for item in memory_hits[:top_k]:
+                content = " ".join(str(getattr(item, "content", "")).split())
+                if len(content) > 220:
+                    content = content[:219] + "…"
+                tags = getattr(item, "tags", ()) or ()
+                kind_tag = getattr(item, "kind", "note")
+                stale_note = " [stale?]" if getattr(item, "invalidation_reason", "") else ""
+                lines.append(
+                    f"- [{kind_tag}] {content} (score={float(getattr(item, 'score', 0.0)):.2f}"
+                    f"{', tags=' + ','.join(str(t) for t in tags[:3]) if tags else ''}{stale_note})"
+                )
+            for hit in archive_hits[:2]:
+                text = " ".join(str(hit.get("text", "")).split())
+                if len(text) > 160:
+                    text = text[:159] + "…"
+                if text:
+                    lines.append(f"- [archived turn {hit.get('turn_id')}] {text}")
+
+            def _compose(entries: list[str]) -> str:
+                body = "\n".join([header, *entries])
+                return f"<system-reminder>\n{body}\n</system-reminder>"
+
+            kept: list[str] = []
+            for line in lines:
+                candidate = _compose([*kept, line])
+                if count_tokens(candidate, model=model) <= max_tokens:
+                    kept.append(line)
+                    continue
+                if not kept:
+                    trimmed = self._trim_to_token_budget(
+                        _compose([line]), max_tokens, model
+                    )
+                    if trimmed:
+                        kept.append(line[: max(20, len(line) // 2)])
+                break
+            if not kept:
+                return None
+            reminder = _compose(kept)
+            if count_tokens(reminder, model=model) > max_tokens:
+                reminder = self._trim_to_token_budget(reminder, max_tokens, model)
+            try:
+                self._last_memory_injection = {
+                    "kind": kind,
+                    "turn_id": getattr(self, "_current_turn_id", "") or "",
+                    "tokens": count_tokens(reminder, model=model),
+                    "count": len(kept),
+                    "memory_hits": len(memory_hits),
+                    "archive_hits": len(archive_hits),
+                    "invalidated": invalidated,
+                }
+            except Exception:
+                pass
+            return reminder
+        except Exception as exc:  # noqa: BLE001 — never break a turn
+            logger.debug("Auto memory reminder build failed: {err}", err=exc)
+            return None
+
+    async def _maybe_attach_auto_memories(self, user_message: Message) -> Message:
+        """Append a trailing ``<system-reminder>`` memory block to the user turn.
+
+        Appending it as an extra ``TextPart`` on the user message (rather than
+        a standalone reminder user message) guarantees it is NOT stripped by
+        ``strip_system_reminders`` in ``_step`` and keeps the frozen system
+        prompt (PrefixFreezeWindow) byte-identical.
+        """
+        try:
+            turn_id = getattr(self, "_current_turn_id", "")
+            if getattr(self, "_memory_retrieval_turn_id", "") == turn_id and turn_id:
+                return user_message
+            if turn_id:
+                self._memory_retrieval_turn_id = turn_id
+            query = (self._current_turn_user_text or "").strip() or (
+                user_message.extract_text(" ").strip()
+            )
+            reminder = await self._retrieve_memory_reminder(
+                query, include_archive=False, kind="turn"
+            )
+            if not reminder:
+                return user_message
+            content = [*list(user_message.content), TextPart(text=reminder)]
+            return user_message.model_copy(update={"content": content})
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Auto memory attachment failed: {err}", err=exc)
+            return user_message
+
+    async def _inject_post_compaction_memories(self) -> None:
+        """Re-surface memories + archived turns once right after compaction."""
+        try:
+            if not self._auto_memory_retrieval_enabled():
+                return
+            query = (self._current_turn_user_text or "").strip()
+            if not query:
+                for msg in reversed(self._context.history):
+                    if msg.role == "user":
+                        text = msg.extract_text(" ").strip()
+                        if text:
+                            query = text[:500]
+                            break
+            if not query:
+                return
+            reminder = await self._retrieve_memory_reminder(
+                query, include_archive=True, kind="post_compaction"
+            )
+            if not reminder:
+                return
+            # ``[memory]`` prefix keeps this a real user message so
+            # ``strip_system_reminders`` never drops it before the next step.
+            await self._context.append_message(
+                Message(role="user", content=[TextPart(text=f"[memory] {reminder}")])
+            )
+        except Exception as exc:  # noqa: BLE001 — never break compaction
+            logger.debug("Post-compaction memory injection failed: {err}", err=exc)
+
+    # ── Phase 5 B5: filesystem checkpoints & D-Mail revert ───────────────
+
+    @property
+    def fs_checkpoint_store(self) -> Any:
+        """The session filesystem checkpoint store (``None`` when unavailable)."""
+        return getattr(self, "_fs_checkpoints", None)
+
+    def _create_turn_fs_checkpoint(self) -> str | None:
+        """Create a copy-on-write checkpoint at turn start (root only)."""
+        store = getattr(self, "_fs_checkpoints", None)
+        if store is None:
+            return None
+        try:
+            if getattr(self._runtime, "role", "root") != "root":
+                return None
+            cid = store.create_checkpoint(
+                label=f"turn:{getattr(self, '_current_turn_id', '')}"
+            )
+            self._fs_checkpoint_id = cid
+            return cid
+        except Exception as exc:  # noqa: BLE001 — checkpoint creation is best-effort
+            logger.debug("Failed to create turn filesystem checkpoint: {err}", err=exc)
+            return None
+
+    async def restore_checkpoint(self, checkpoint_id: Any = None) -> Any:
+        """Restore the workspace filesystem to a checkpoint (``RollbackReport``)."""
+        store = getattr(self, "_fs_checkpoints", None)
+        if store is None:
+            return None
+        return await store.restore_checkpoint(checkpoint_id)
+
+    async def create_checkpoint(
+        self,
+        *,
+        add_user_message: bool = False,
+        label: str = "",
+    ) -> int:
+        """Create a conversation checkpoint linked to a filesystem checkpoint.
+
+        Returns the context checkpoint id (usable in a :class:`DMail`); the
+        matching filesystem checkpoint id is recorded in the store's context
+        map so ``restore_filesystem=True`` resolves it across restarts.
+        """
+        await self._context.checkpoint(add_user_message=add_user_message)
+        context_id = max(0, int(self._context.n_checkpoints) - 1)
+        try:
+            denwa = getattr(self._runtime, "denwa_renji", None)
+            if denwa is not None:
+                denwa.set_n_checkpoints(self._context.n_checkpoints)
+        except Exception:
+            pass
+        store = getattr(self, "_fs_checkpoints", None)
+        if store is not None:
+            try:
+                fs_id = store.create_checkpoint(
+                    label=label or f"context:{context_id}"
+                )
+                store.link_context_checkpoint(context_id, fs_id)
+                self._fs_checkpoint_id = fs_id
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Linked filesystem checkpoint failed: {err}", err=exc)
+        return context_id
+
+    async def handle_pending_dmail(self, dmail: Any | None = None) -> Any:
+        """Apply a pending D-Mail: context revert + optional FS checkpoint restore.
+
+        When ``dmail.restore_filesystem`` is true the workspace files are
+        restored with :meth:`FsCheckpointStore.restore_checkpoint` alongside
+        ``Context.revert_to(dmail.checkpoint_id)``.  Returns the
+        ``RollbackReport`` when a filesystem restore ran, else ``None``.
+        """
+        if dmail is None:
+            denwa = getattr(self._runtime, "denwa_renji", None)
+            if denwa is None:
+                return None
+            try:
+                dmail = denwa.fetch_pending_dmail()
+            except Exception:
+                dmail = None
+        if dmail is None:
+            return None
+        checkpoint_id = int(getattr(dmail, "checkpoint_id", 0) or 0)
+        report: Any = None
+        if bool(getattr(dmail, "restore_filesystem", False)):
+            store = getattr(self, "_fs_checkpoints", None)
+            if store is not None:
+                try:
+                    report = await store.restore_checkpoint(checkpoint_id)
+                except Exception as exc:  # noqa: BLE001 — log and still revert context
+                    logger.warning("D-Mail filesystem restore failed: {err}", err=exc)
+                    report = None
+        try:
+            revert = getattr(self._context, "revert_to", None)
+            if not callable(revert):
+                revert = getattr(self._context, "revert_to_checkpoint", None)
+            if callable(revert):
+                await revert(checkpoint_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("D-Mail context revert failed: {err}", err=exc)
+        try:
+            message_text = str(getattr(dmail, "message", "") or "").strip()
+            notice = (
+                f"D-Mail from your future self — reverted to checkpoint {checkpoint_id}"
+            )
+            if message_text:
+                notice += f": {message_text}"
+            if report is not None:
+                notice += (
+                    f" (filesystem: {len(report.restored)} restored, "
+                    f"{len(report.removed)} removed)"
+                )
+            await self._context.append_message(
+                Message(role="user", content=[TextPart(text=notice)])
+            )
+        except Exception:
+            pass
+        return report
+
+    def _record_prune_stats(
+        self,
+        *,
+        dropped: int = 0,
+        elided: int = 0,
+        freed_tokens: int = 0,
+        compactions: int = 0,
+    ) -> None:
+        stats = getattr(self, "_prune_stats", None)
+        if stats is None:
+            stats = {"dropped": 0, "elided": 0, "freed_tokens": 0, "compactions": 0}
+            self._prune_stats = stats
+        stats["dropped"] = stats.get("dropped", 0) + max(0, int(dropped))
+        stats["elided"] = stats.get("elided", 0) + max(0, int(elided))
+        stats["freed_tokens"] = stats.get("freed_tokens", 0) + max(0, int(freed_tokens))
+        stats["compactions"] = stats.get("compactions", 0) + max(0, int(compactions))
 
     @property
     def _request_gate(self) -> LLMRequestGate:
@@ -1645,6 +3305,7 @@ class KimiSoul:
                 else None
             ),
             constraints_loader=self._render_constraints_for_compaction,
+            working_state_loader=self._working_state_for_compaction,
             ledger=self._compaction_ledger,
             recorder=self._llm_request_recorder,
         )
@@ -1683,6 +3344,10 @@ class KimiSoul:
 
         # Deliberate cache-window reset boundary after compaction swap
         self._prefix_freeze.reset(reason="async_compaction")
+        with suppress(Exception):
+            from kimi_cli.tools.file.read_cache import clear_read_cache
+
+            clear_read_cache(self._runtime.session)
         self._schedule_memory_extraction(pre_compact_snapshot)
 
         logger.info(
@@ -2166,6 +3831,13 @@ class KimiSoul:
             self._restore_broadcast_cursor_if_unconsumed()
             if turn_started and not turn_finished:
                 wire_send(TurnEnd())
+            with suppress(Exception):
+                from kimi_cli.repo.metrics import finalize_retrieval_turn
+
+                finalize_retrieval_turn(
+                    self._runtime.session,
+                    getattr(self, "_current_turn_id", None),
+                )
 
     async def _turn(self, user_message: Message) -> TurnOutcome:
         if self._runtime.llm is None:
@@ -2177,25 +3849,200 @@ class KimiSoul:
         self._current_turn_id = uuid.uuid4().hex
         self._current_turn_user_text = user_message.extract_text(" ").strip()
         self._last_tool_calls = []
+        self._last_verification_evidence = None
+        self._verification_gate.begin_turn(self._current_turn_id)
+        try:
+            if self._acceptance_criteria_store is not None:
+                self._acceptance_criteria_store.reload()
+        except Exception:
+            pass
+        with suppress(Exception):
+            self._sync_working_state_turn_start(
+                self._current_turn_id, self._current_turn_user_text
+            )
+        self._retry_policy.begin_turn(
+            self._current_turn_id,
+            max_strategies=self._loop_control.failure_retry_max_strategies,
+            enabled=self._loop_control.adaptive_retry_enabled,
+        )
+        self._task_profile = None
+        self._route_decision = None
+        self._routing_context_cache = None
+        self._routing_original_llm = None
+        self._ephemeral_llms = []
+        self._capability_escalations_used = 0
+        self._capability_escalation_active = False
+        self._capability_escalated_role = ""
+        self._pending_escalation_message = None
+        self._last_reasoning_budget = None
+        self._active_step_effort = None
+        self._specialist_review_result = None
+        self._last_specialist_review = None
+        self._specialist_review_nudged = False
+        self._turn_command_history = []
+        self._pending_failure_recovery = None
+        self._failure_recovery_messages_used = 0
+        self._blocker_report_injected = False
+        self._last_blocker_report = None
+        self._last_completion_report = None
+        with suppress(Exception):
+            from kimi_cli.repo.metrics import get_retrieval_metrics
 
+            tracker = get_retrieval_metrics(self._runtime.session)
+            if tracker is not None:
+                tracker.begin_turn(self._current_turn_id)
         # Turn-boundary swap-in of completed background async compaction
         if self._async_compaction.has_ready:
             await self._apply_ready_async_compaction()
+        # Phase 5 B5: task-level filesystem checkpoint at turn start (copy-on-
+        # write manifest only; zero file copies on read-only turns).
+        with suppress(Exception):
+            self._create_turn_fs_checkpoint()
+        # Startup orientation (git block / optional repo-map summary) is
+        # prepended once to the fresh session's first user message, never
+        # mutated into the frozen system prompt (preserves PrefixFreezeWindow).
+        user_message = await self._maybe_prepend_startup_context(user_message)
+        # Phase 5 B4: attach relevant project memories as a trailing
+        # <system-reminder> on the user turn (never mutating the frozen prompt).
+        user_message = await self._maybe_attach_auto_memories(user_message)
+        await self._append_or_reuse_turn_user_message(user_message)
+        self._budget_guard.begin_turn(self._current_turn_id)
+        self._maybe_apply_turn_routing()
+        ws_token = None
+        if self._working_state_store is not None:
+            with suppress(Exception):
+                ws_token = set_active_working_state(self._working_state_store)
+        try:
+            outcome = await self._agent_loop()
+        except BudgetExceededError as exc:
+            self._record_task_outcome(
+                verified_success=False,
+                criteria_summary={"stop_reason": "budget_exhausted", "error": str(exc)},
+            )
+            raise
+        except BaseException as exc:
+            self._record_task_outcome(
+                verified_success=False,
+                criteria_summary={"stop_reason": "error", "error_type": type(exc).__name__},
+            )
+            raise
+        finally:
+            if ws_token is not None:
+                with suppress(Exception):
+                    reset_active_working_state(ws_token)
+            with suppress(Exception):
+                self._sync_working_state_turn_end()
+            with suppress(Exception):
+                await self._restore_turn_llm()
+        try:
+            report = self._verification_gate.last_completion_report
+            if report is not None:
+                outcome = replace(outcome, completion_report=report.to_dict())
+                self._last_completion_report = outcome.completion_report
+        except Exception:
+            pass
+        self._record_task_outcome(
+            verified_success=(outcome.stop_reason == "no_tool_calls"),
+            criteria_summary={
+                "stop_reason": outcome.stop_reason,
+                "steps": outcome.step_count,
+            },
+        )
+        return outcome
 
+    async def _maybe_prepend_startup_context(self, user_message: Message) -> Message:
+        """Inject compact git orientation (and optional repo map) on fresh start.
+
+        Failure-isolated; prepends to the first user message so the frozen
+        system prompt (PrefixFreezeWindow) is never mutated mid-window and no
+        consecutive-user-message provider quirk is triggered.
+        """
+        try:
+            if self._context.history:
+                return user_message
+            if getattr(self._runtime, "role", "root") != "root":
+                return user_message
+            if getattr(self, "_startup_context_injected", False):
+                return user_message
+            self._startup_context_injected = True
+            work_dir = self._runtime.builtin_args.KIMI_WORK_DIR
+            blocks: list[str] = []
+            lc = self._loop_control
+            if getattr(lc, "git_context_enabled", True) and _looks_like_git_repo(work_dir):
+                try:
+                    from kimi_cli.utils.git_context import collect_git_context
+
+                    git_ctx = await collect_git_context(work_dir)
+                    if git_ctx:
+                        blocks.append(git_ctx)
+                except Exception:
+                    pass
+            if getattr(lc, "repo_map_enabled", False):
+                try:
+                    from kimi_cli.repo.repo_map import abuild_repo_map, render_repo_map
+
+                    await abuild_repo_map(work_dir)
+                    max_tokens = int(getattr(lc, "repo_map_max_tokens", 400) or 400)
+                    rendered = await asyncio.to_thread(
+                        render_repo_map, work_dir, max_tokens=max_tokens
+                    )
+                    if rendered:
+                        blocks.append(f"<repo-map>\n{rendered}\n</repo-map>")
+                except Exception:
+                    pass
+            if not blocks:
+                return user_message
+            prefix = "\n\n".join(blocks)
+            content = list(user_message.content)
+            return user_message.model_copy(
+                update={"content": [TextPart(text=prefix), *content]}
+            )
+        except Exception:
+            return user_message
+
+    async def _append_or_reuse_turn_user_message(self, user_message: Message) -> bool:
+        """Append *user_message* unless the restored context already holds it.
+
+        On a session auto-restart (or any restore of an interrupted turn), the
+        persisted user message is already present in the context, possibly
+        followed by partial assistant tool-call steps / tool results.  Reuse
+        that message and turn start index instead of appending the prompt a
+        second time; ``context._pending_messages`` likewise keeps its restored
+        state without double-counting.
+
+        Returns ``True`` when an existing user message was reused, ``False``
+        when a new message was appended.
+        """
+        resumable = _find_resumable_turn_user_message(
+            self._context.history, user_message
+        )
+        if resumable is not None:
+            index, existing = resumable
+            self._current_turn_user_message = existing
+            self._current_turn_start_history_index = index
+            logger.info(
+                "Resuming interrupted turn: reusing existing user message at history "
+                "index {index} (no duplicate append)",
+                index=index,
+            )
+            return True
         self._current_turn_user_message = user_message
         self._current_turn_start_history_index = len(self._context.history)
 
-        # Live constraint ledger: conservatively capture explicit user constraints/corrections
+        # Live constraint ledger: conservatively capture explicit user
+        # constraints/corrections only for a genuinely new user message.
         if self._loop_control.constraint_ledger_enabled and self._current_turn_user_text:
             with suppress(Exception):
                 self._constraint_ledger.extract_from_user_message(
                     self._current_turn_user_text,
                     source_turn=len(self._context.history),
                 )
+            with suppress(Exception):
+                self._sync_working_state_sources()
 
         await self._context.append_message(user_message)
         logger.debug("Appended user message to context")
-        return await self._agent_loop()
+        return False
 
     async def _agent_loop(self) -> TurnOutcome:
         """The main agent loop for one run.
@@ -2278,6 +4125,12 @@ class KimiSoul:
                 raise MaxStepsReached(self._loop_control.max_steps_per_turn)
 
             self._current_step_no = step_no
+
+            # ── 2a.5. Budget Guard (step boundary) ──────────────────────────────
+            # Runs only at clean step boundaries (all previous tool results are
+            # appended and paired): soft one-shot warning, or hard stop with a
+            # structured checkpoint + BudgetExhausted event.
+            await self._check_budget_before_step()
 
             # ── 2b. Step Begin ──────────────────────────────────────────────────
             wire_send(StepBegin(n=step_no))
@@ -2592,6 +4445,8 @@ class KimiSoul:
                     and self._loop_control.verification_gate_enabled
                 ):
                     gate_msg = await self._verification_gate.check(self)
+                    with suppress(Exception):
+                        self._sync_working_state_sources()
                     if gate_msg is not None:
                         # The nudge MUST be a real user message (a plain
                         # ``TextPart``), never a ``<system-reminder>``:
@@ -2613,6 +4468,23 @@ class KimiSoul:
                             )
                         )
                         continue  # do not end the turn; force another step
+
+                # ── 2g-i. Specialist review gate (opt-in, risk-triggered) ────
+                if (
+                    step_outcome.stop_reason == "no_tool_calls"
+                    and getattr(
+                        self._loop_control, "specialist_review_enabled", False
+                    )
+                ):
+                    specialist_msg = await self._maybe_specialist_review_gate()
+                    if specialist_msg is not None:
+                        await self._context.append_message(
+                            Message(
+                                role="user",
+                                content=[TextPart(text=specialist_msg)],
+                            )
+                        )
+                        continue
 
                 # ── 2g-ii. Loop-recovery gate (repeated tool calls) ──────────
                 # When the toolset's identical-call cycle / streak detectors
@@ -2774,6 +4646,12 @@ class KimiSoul:
                     self._maybe_start_async_compaction()
                 return outcome
 
+            # Phase 4 Part B: inject targeted recovery directives / blocker
+            # reports at a clean step boundary (assistant tool-call + tool
+            # result messages are already paired in the context).
+            if step_outcome is None:
+                await self._maybe_inject_failure_recovery()
+
             # Consume any pending steers between steps before next iteration.
             await self._consume_pending_steers()
 
@@ -2824,7 +4702,9 @@ class KimiSoul:
         """
         # already checked in `run`
         assert self._runtime.llm is not None
-        chat_provider = self._runtime.llm.chat_provider
+        chat_provider = self._apply_adaptive_reasoning(
+            self._runtime.llm.chat_provider
+        )
 
         # Phase 4: overflow retry budget for this top-level step. A fresh state
         # is created per top-level invocation (matching the plan's "reset on
@@ -2901,6 +4781,16 @@ class KimiSoul:
             )
             if prune_result.earliest_removed_index is not None:
                 history_was_pruned = True
+                with suppress(Exception):
+                    self._record_prune_stats(
+                        dropped=max(0, len(history_for_llm) - len(prune_result.messages)),
+                        elided=len(prune_result.elided),
+                        freed_tokens=int(prune_result.freed_tokens or 0),
+                    )
+                with suppress(Exception):
+                    from kimi_cli.tools.file.read_cache import clear_read_cache
+
+                    clear_read_cache(self._runtime.session)
                 cache_loss = count_message_tokens(
                     history_for_llm[prune_result.earliest_removed_index :],
                     model=model_name,
@@ -3093,24 +4983,46 @@ class KimiSoul:
             # Interactive requests hold the gate: any in-flight background
             # compaction is cancelled here, before the request is issued, so it
             # can never occupy the provider slot this turn needs.
-            async with self._request_gate.foreground():
-                # This is the instant the request goes out (``kosong.step`` ->
-                # ``kosong.generate`` stamps its own ``request_at`` a few
-                # microseconds later). Recorded here — inside the gate, per
-                # attempt — because the collapsed reasoning display measures a
-                # block's tokens/second from the *request*, so that the
-                # provider's prefill (time-to-first-token) is part of the rate
-                # instead of being silently dropped. See
-                # ``last_request_started_at``.
-                self._request_started_at = time.monotonic()
-                return await kosong.step(
-                    filtered_provider,
-                    system_prompt,
-                    step_toolset,
-                    effective_history,
-                    on_message_part=_make_empty_part_filtering_callback(_send_message_part),
-                    on_tool_result=wire_send,
+            attempt_t0 = time.monotonic()
+            try:
+                async with self._request_gate.foreground():
+                    # This is the instant the request goes out (``kosong.step`` ->
+                    # ``kosong.generate`` stamps its own ``request_at`` a few
+                    # microseconds later). Recorded here — inside the gate, per
+                    # attempt — because the collapsed reasoning display measures a
+                    # block's tokens/second from the *request*, so that the
+                    # provider's prefill (time-to-first-token) is part of the rate
+                    # instead of being silently dropped. See
+                    # ``last_request_started_at``.
+                    self._request_started_at = time.monotonic()
+                    return await kosong.step(
+                        filtered_provider,
+                        system_prompt,
+                        step_toolset,
+                        effective_history,
+                        on_message_part=_make_empty_part_filtering_callback(_send_message_part),
+                        on_tool_result=wire_send,
+                    )
+            except BaseException as exc:
+                # Record failed / cancelled / loop-stopped attempts so every
+                # provider call is visible in the task ledger.
+                if isinstance(exc, asyncio.CancelledError):
+                    attempt_status, attempt_error_type = "cancelled", "CancelledError"
+                elif isinstance(exc, LoopDetectedError):
+                    attempt_status, attempt_error_type = "loop_stopped", "LoopDetectedError"
+                else:
+                    attempt_status, attempt_error_type = "failed", type(exc).__name__
+                self._record_usage(
+                    None,
+                    call_kind=self._ledger_call_kind(step_attempt),
+                    elapsed_s=time.monotonic() - attempt_t0,
+                    step_no=getattr(self, "_current_step_no", None),
+                    attempt=step_attempt,
+                    status=attempt_status,
+                    error_type=attempt_error_type,
+                    success=False,
                 )
+                raise
 
         max_attempts = self._loop_control.max_retries_per_step
 
@@ -3325,6 +5237,22 @@ class KimiSoul:
         llm_elapsed = time.monotonic() - t0
         usage = result.usage
         throughput = _stream_throughput(result)
+        recorded_to_api = False
+        if usage is not None:
+            self._record_usage(
+                usage,
+                call_kind=self._ledger_call_kind(step_attempt),
+                elapsed_s=llm_elapsed,
+                step_no=getattr(self, "_current_step_no", None),
+                attempt=step_attempt,
+                message_id=result.id,
+            )
+            recorded_to_api = self._record_api_key_usage(
+                usage,
+                stream_seconds=throughput.stream_seconds,
+                tokens_per_second=throughput.tokens_per_second,
+                message_id=result.id,
+            )
         logger.info(
             "LLM step completed in {elapsed:.1f}s (input={input_tokens}, output={output_tokens}, "
             "stream={stream}s, ttft={ttft}s, tps={tps})",
@@ -3337,12 +5265,28 @@ class KimiSoul:
             else "?",
             tps=f"{throughput.tokens_per_second:.1f}" if throughput.tokens_per_second else "?",
         )
+        budget_fields: dict[str, Any] = {}
+        if usage is not None:
+            try:
+                ledger_totals = self._token_ledger.totals()
+                budget_status = self._budget_guard.compute_status(ledger_totals)
+                budget_fields = {
+                    "total_cost_usd": ledger_totals.total_cost_usd,
+                    "budget_tokens_used": budget_status.tokens_used,
+                    "budget_tokens_limit": self._loop_control.task_token_budget,
+                    "budget_cost_used_usd": budget_status.cost_used_usd,
+                    "budget_cost_limit_usd": self._loop_control.task_cost_budget_usd,
+                }
+            except Exception:
+                budget_fields = {}
         status_update = StatusUpdate(
             token_usage=usage,
             message_id=result.id,
             stream_seconds=throughput.stream_seconds,
             tokens_per_second=throughput.tokens_per_second,
             time_to_first_token=throughput.time_to_first_token,
+            usage_recorded=True if recorded_to_api else None,
+            **budget_fields,
         )
         if usage is not None:
             # mark the token count for the context before the step
@@ -3370,6 +5314,17 @@ class KimiSoul:
         # Update dedup tracking for the next step
         if isinstance(self._agent.toolset, KimiToolset):
             self._last_tool_calls = self._agent.toolset.end_step()
+            # Reasoning-aware loop state: record this step's real outcomes.
+            # Observable progress (a non-error result or a changed error
+            # signature) with reasoning resets the no-thinking repeat ladders;
+            # an identical failing signature is NEVER reset by a reasoning
+            # block (targeted warning at 3, force-stop at 5). Runs after tool
+            # execution and before context growth so a warning can be attached
+            # to the failing tool result messages.
+            self._agent.toolset.record_step_outcomes(
+                results,
+                has_reasoning=_message_has_reasoning(result.message),
+            )
 
         # ═══════════════════════════════════════════════════════════════════════
         # 2e.7. CONTEXT GROWTH
@@ -3394,19 +5349,21 @@ class KimiSoul:
                 logger.warning("Context growth did not finish promptly after cancel")
             raise
 
+        # ── 2e.7.6 Adaptive failure observation (Phase 4 Part B) ──────────────
+        # Classify failing execution/verification results and feed the per-turn
+        # retry policy; the actual recovery message is injected at the clean
+        # step boundary in ``_agent_loop`` (never splitting a tool pair).
+        self._observe_step_failures(results, result.message)
+        # Phase 5: deterministic structured working-state updates (changed
+        # files, verification checks, blockers) from this step's tool results.
+        self._observe_working_state(results, result.message)
+
         # ── 2e.7.5 Reasoning-aware loop counting ─────────────────────────────
-        # A step that emitted a thinking block is progress: reset the toolset's
-        # loop detectors (counters AND any trip state set mid-stream by
-        # handle()) so detection only accumulates across consecutive
-        # no-thinking tool-call steps, and so a reasoned step never ends the
-        # turn with ``tool_call_repeat``.  This must run AFTER the assistant
-        # message is appended (2e.7) and BEFORE the outcome-resolution checks
-        # (2e.8) consult ``force_stop_turn``.
-        if (
-            isinstance(self._agent.toolset, KimiToolset)
-            and _message_has_reasoning(result.message)
-        ):
-            self._agent.toolset.reset_loop_detectors()
+        # Handled by ``record_step_outcomes`` above (before context growth):
+        # a reasoning block only resets the ordinary repeat ladders when the
+        # step made observable progress, and never resets the identical-failure
+        # ladder. This must run BEFORE the outcome-resolution checks (2e.8)
+        # consult ``force_stop_turn`` (it does — the call is earlier in _step).
 
         # ═══════════════════════════════════════════════════════════════════════
         # 2e.8. OUTCOME RESOLUTION
@@ -3427,7 +5384,12 @@ class KimiSoul:
             isinstance(toolset, KimiToolset)
             and toolset.force_stop_turn
             and toolset.force_stop_reason
-            in ("adjacent-repeat", "cycle-repeat", "different-args-overuse")
+            in (
+                "adjacent-repeat",
+                "cycle-repeat",
+                "different-args-overuse",
+                "identical-failure",
+            )
         ):
             # The toolset force-stops on one of its three repeat ladders: the
             # same call repeated back to back (20), one exact call reappearing
@@ -3611,23 +5573,53 @@ class KimiSoul:
                 }
             # Blocking compaction is part of the user-visible turn: preempt any
             # background compaction and hold the provider slot for its duration.
-            async with self._request_gate.foreground():
-                return await self._compaction.compact(
-                    self._context.history,
-                    self._runtime.llm,
-                    custom_instruction=custom_instruction,
-                    options=compaction_options,
-                    recorder=self._llm_request_recorder,
-                    todos_loader=(
-                        self._load_todo_states_for_reminder
-                        if self._loop_control.todo_compact_injection_enabled
-                        else None
-                    ),
-                    constraints_loader=self._render_constraints_for_compaction,
-                    ledger=self._compaction_ledger,
-                    trigger=trigger,
-                    **aligned_kwargs,
+            attempt_started = time.monotonic()
+            try:
+                async with self._request_gate.foreground():
+                    result = await self._compaction.compact(
+                        self._context.history,
+                        self._runtime.llm,
+                        custom_instruction=custom_instruction,
+                        options=compaction_options,
+                        recorder=self._llm_request_recorder,
+                        todos_loader=(
+                            self._load_todo_states_for_reminder
+                            if self._loop_control.todo_compact_injection_enabled
+                            else None
+                        ),
+                        constraints_loader=self._render_constraints_for_compaction,
+                        working_state_loader=self._working_state_for_compaction,
+                        ledger=self._compaction_ledger,
+                        trigger=trigger,
+                        **aligned_kwargs,
+                    )
+            except BaseException as exc:
+                self._record_usage(
+                    None,
+                    call_kind="compaction",
+                    elapsed_s=time.monotonic() - attempt_started,
+                    step_no=getattr(self, "_current_step_no", None),
+                    status="cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
+                    error_type=type(exc).__name__,
+                    success=False,
                 )
+                raise
+            compaction_usage = getattr(result, "usage", None)
+            if compaction_usage is not None:
+                compaction_id = getattr(result, "compaction_id", "") or None
+                self._record_usage(
+                    compaction_usage,
+                    call_kind="compaction",
+                    elapsed_s=time.monotonic() - attempt_started,
+                    step_no=getattr(self, "_current_step_no", None),
+                    status="ok",
+                    message_id=compaction_id,
+                )
+                self._record_api_key_usage(
+                    compaction_usage,
+                    message_id=f"compaction:{compaction_id}" if compaction_id else None,
+                )
+            return result
 
         start_time = time.monotonic()
         retry_count = 0
@@ -3784,7 +5776,7 @@ class KimiSoul:
                                 content=[
                                     system(
                                         "The following background tasks are still active after compaction. "
-                                        "Use TaskList if you need to re-enumerate them later."
+                                        'Use job_output(action="list") if you need to re-enumerate them later.'
                                     ),
                                     TextPart(text=active_task_snapshot),
                                 ],
@@ -3804,8 +5796,18 @@ class KimiSoul:
                 prefix_freeze = getattr(self, "_prefix_freeze", None)
                 if prefix_freeze is not None:
                     prefix_freeze.reset(reason="compaction")
+                with suppress(Exception):
+                    from kimi_cli.tools.file.read_cache import clear_read_cache
 
-                # (Post-compaction state-restore message removed: recall is archive-only.)
+                    clear_read_cache(self._runtime.session)
+                with suppress(Exception):
+                    self._record_prune_stats(compactions=1)
+                # Phase 5 B4: once immediately after compaction, re-surface
+                # relevant project memories + archived turns as a <system-reminder>
+                # (as a real [memory]-marked user message so it survives
+                # strip_system_reminders; never mutates the frozen prompt).
+                with suppress(Exception):
+                    await self._inject_post_compaction_memories()
 
                 # Recompute the token estimate from the rebuilt context so it
                 # reflects the checkpoint marker, preserved messages, compaction

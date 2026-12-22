@@ -171,15 +171,15 @@ def real_session_env(monkeypatch, tmp_path: Path) -> Path:
 # Probe 1 — prompt / task alias parity
 # ---------------------------------------------------------------------------
 async def test_probe_prompt_task_alias_parity() -> None:
-    via_task = SubAgentParams(**{"task": "do the thing"})
-    via_prompt = SubAgentParams(prompt="do the thing")
+    via_task = SubAgentParams(name="alias-parity", **{"task": "do the thing"})
+    via_prompt = SubAgentParams(name="alias-parity", prompt="do the thing")
 
     assert via_task.prompt == "do the thing"
     assert via_prompt.prompt == "do the thing"
     assert via_task.model_dump() == via_prompt.model_dump()
     # ... the alias round-trips through JSON (model-facing schema path) too.
     assert (
-        SubAgentParams.model_validate_json(json.dumps({"task": "from json"})).prompt
+        SubAgentParams.model_validate_json(json.dumps({"name": "alias-parity", "task": "from json"})).prompt
         == "from json"
     )
     assert "prompt" in SubAgentParams.model_json_schema()["properties"]
@@ -189,8 +189,8 @@ async def test_probe_prompt_task_alias_parity() -> None:
 # Probe 2 — session_id / session alias parity (+ interrupt_agent aliases)
 # ---------------------------------------------------------------------------
 async def test_probe_session_aliases_are_interchangeable() -> None:
-    by_alias = SubAgentParams(prompt="x", **{"session": "s-1"})
-    by_name = SubAgentParams(prompt="x", session_id="s-2")
+    by_alias = SubAgentParams(name="s-1", prompt="x", **{"session": "s-1"})
+    by_name = SubAgentParams(name="s-2", prompt="x", session_id="s-2")
     assert by_alias.session_id == "s-1"
     assert by_name.session_id == "s-2"
     # Both spellings reach the same field, so the JSON payload is identical.
@@ -199,6 +199,8 @@ async def test_probe_session_aliases_are_interchangeable() -> None:
     props = SubAgentParams.model_json_schema()["properties"]
     assert "session" in props
     assert "session_id" in SubAgentParams.model_fields
+    assert props["name"]["type"] == "string"
+    assert "name" in SubAgentParams.model_json_schema()["required"]
     # interrupt_agent accepts agent_id | session | session_id.
     for key in ("agent_id", "session", "session_id"):
         assert AgentCloseParams(**{key: "a-1"}).agent_id == "a-1"
@@ -223,9 +225,9 @@ async def test_probe_at_path_resolution(monkeypatch, tmp_path: Path) -> None:
     ):
         mock_create.return_value = _sub_session()
         agent = Agent(parent)
-        r_work = await agent(SubAgentParams(prompt="@in-work.md"))
-        r_cwd = await agent(SubAgentParams(prompt="@in-cwd.md"))
-        r_missing = await agent(SubAgentParams(prompt="@missing.md"))
+        r_work = await agent(SubAgentParams(name="agent-226", prompt="@in-work.md"))
+        r_cwd = await agent(SubAgentParams(name="agent-227", prompt="@in-cwd.md"))
+        r_missing = await agent(SubAgentParams(name="agent-228", prompt="@missing.md"))
 
     assert r_work.is_error is False and captured[0] == "from work dir"
     assert r_cwd.is_error is False and captured[1] == "from cwd"
@@ -256,7 +258,7 @@ async def test_probe_run_blocks_until_prompt_finishes() -> None:
         patch("kimix.utils.close_session_async", new_callable=AsyncMock),
     ):
         mock_create.return_value = _sub_session()
-        result = await Agent(parent)(SubAgentParams(prompt="x"))
+        result = await Agent(parent)(SubAgentParams(name="agent-259", prompt="x"))
         order.append("returned")
 
     # The child prompt ran before the tool returned, and its status is final.
@@ -276,7 +278,7 @@ async def test_probe_close_session_defaults_and_overrides() -> None:
         patch("kimix.utils.close_session_async", new_callable=AsyncMock) as mclose,
     ):
         mc.return_value = _sub_session()
-        r_fg = await Agent(parent_fg)(SubAgentParams(prompt="x"))
+        r_fg = await Agent(parent_fg)(SubAgentParams(name="agent-279", prompt="x"))
     assert r_fg.extras["status"] == "closed"
     assert mclose.await_count == 1
     assert _get_store(parent_fg).get(r_fg.extras["session_id"]) is None
@@ -290,7 +292,7 @@ async def test_probe_close_session_defaults_and_overrides() -> None:
     ):
         mc.return_value = _sub_session()
         r_fgk = await Agent(parent_fgk)(
-            SubAgentParams(prompt="x", close_session=False)
+            SubAgentParams(name="agent-293", prompt="x", close_session=False)
         )
     assert r_fgk.extras["status"] == "continued"
     assert mclose.await_count == 0
@@ -312,7 +314,7 @@ async def test_probe_inherit_context_copies_and_resumes(tmp_path: Path) -> None:
     ):
         mock_create.return_value = _sub_session()
         result = await Agent(parent)(
-            SubAgentParams(
+            SubAgentParams(name="inherit-1", 
                 prompt="x",
                 inherit_context=True,
                 session_id="inherit-1",
@@ -331,7 +333,7 @@ async def test_probe_inherit_context_copies_and_resumes(tmp_path: Path) -> None:
     no_id_parent.id = ""
     with patch("kimi_cli.tools.subagent.Session.copy", new_callable=AsyncMock) as mock_copy2:
         failed = await Agent(no_id_parent)(
-            SubAgentParams(prompt="x", inherit_context=True)
+            SubAgentParams(name="agent-334", prompt="x", inherit_context=True)
         )
     assert failed.is_error is True
     assert failed.message == "Cannot inherit parent context: parent session has no id"
@@ -361,7 +363,7 @@ async def test_probe_removed_context_params_are_ignored(tmp_path: Path) -> None:
         agent = Agent(parent)
         # Passing the removed kwargs is accepted (extra='ignore') but inert.
         ok = await agent(
-            SubAgentParams(  # type: ignore[call-arg]
+            SubAgentParams(name="agent-364",   # type: ignore[call-arg]
                 prompt="do X",
                 context_files=["marker.txt"],
                 context_data={"k": [1, 2]},
@@ -425,7 +427,7 @@ async def test_probe_return_history_all_three_formats() -> None:
         ):
             mc.return_value = _sub_session()
             result = await Agent(parent)(
-                SubAgentParams(
+                SubAgentParams(name="agent-428", 
                     prompt="x",
                     return_history=True,
                     history_format=fmt,
@@ -570,7 +572,7 @@ async def test_probe_failed_prompt_saves_retry_file(tmp_path: Path) -> None:
         mock_create.return_value = _sub_session()
         mock_prompt.side_effect = RuntimeError("boom")
         result = await Agent(parent)(
-            SubAgentParams(prompt="do X")
+            SubAgentParams(name="agent-573", prompt="do X")
         )
 
     assert result.is_error is True
@@ -596,7 +598,7 @@ async def test_probe_session_id_determinism() -> None:
     store.put(_entry(busy, "busy-1"))
 
     running = await Agent(parent)(
-        SubAgentParams(prompt="more", session_id="busy-1")
+        SubAgentParams(name="busy-1", prompt="more", session_id="busy-1")
     )
     assert running.is_error is True
     assert running.message == (
@@ -614,13 +616,14 @@ async def test_probe_session_id_determinism() -> None:
     ):
         mock_create.return_value = _sub_session()
         fresh = await Agent(parent)(
-            SubAgentParams(prompt="x", session_id="never-seen-1")
+            SubAgentParams(name="never-seen-1", prompt="x", session_id="never-seen-1")
         )
     assert fresh.is_error is False
     assert fresh.extras["session_id"] == "never-seen-1"
     assert mock_create.await_args.kwargs["session_id"] == "never-seen-1"
 
-    # An empty session id is treated as "new": a fresh uuid4 is generated.
+    # An empty session id is treated as "new": the required name is the session
+    # name/id (no generated uuid hex).
     with (
         patch("kimix.utils._create_session_async", new_callable=AsyncMock) as mock_create,
         patch("kimix.utils.prompt_async", side_effect=_capturing_prompt([])),
@@ -628,10 +631,12 @@ async def test_probe_session_id_determinism() -> None:
     ):
         mock_create.return_value = _sub_session()
         generated = await Agent(parent)(
-            SubAgentParams(prompt="x", session_id="")
+            SubAgentParams(name="fresh-name", prompt="x", session_id="")
         )
     new_id = generated.extras["session_id"]
-    assert len(new_id) == 36 and mock_create.await_args.kwargs["session_id"] == new_id
+    assert new_id == "fresh-name"
+    assert len(new_id) != 36
+    assert mock_create.await_args.kwargs["session_id"] == new_id
 
 
 # ---------------------------------------------------------------------------
@@ -642,7 +647,7 @@ async def _prepare_bg(parent: MagicMock, sub: MagicMock, session_id: str) -> Any
         mock_create.return_value = sub
         agent = Agent(parent)
         return await agent._prepare_run(
-            SubAgentParams(prompt="do X", session_id=session_id, close_session=False)
+            SubAgentParams(name="agent-645", prompt="do X", session_id=session_id, close_session=False)
         )
 
 
@@ -706,18 +711,18 @@ async def test_probe_prompt_size_boundary_and_empty(tmp_path: Path) -> None:
         mock_create.return_value = _sub_session()
         agent = Agent(parent)
 
-        empty = await agent(SubAgentParams(prompt=""))
+        empty = await agent(SubAgentParams(name="agent-709", prompt=""))
         assert empty.is_error is False
         assert captured[0] == ""  # documented: no empty-prompt validation
 
         exact = "x" * (100 * 1024)
-        at_boundary = await agent(SubAgentParams(prompt=exact))
+        at_boundary = await agent(SubAgentParams(name="agent-714", prompt=exact))
         assert at_boundary.is_error is False
         assert offloaded == []  # 100 KiB is still inline
         assert captured[1] == exact
 
         over = "x" * (100 * 1024 + 1)
-        above = await agent(SubAgentParams(prompt=over))
+        above = await agent(SubAgentParams(name="agent-720", prompt=over))
         assert above.is_error is False
         assert offloaded == [(over, ".md")]
         assert "Please read the task from `" in captured[2]
@@ -742,13 +747,13 @@ async def test_probe_hostile_at_paths(tmp_path: Path) -> None:
         mock_create.return_value = _sub_session()
         agent = Agent(parent)
         # "@" alone resolves to the work dir itself -> IsADirectoryError.
-        bare = await agent(SubAgentParams(prompt="@"))
+        bare = await agent(SubAgentParams(name="agent-745", prompt="@"))
         # A missing absolute path is a deterministic ToolError.
         missing_abs = await agent(
-            SubAgentParams(prompt=f"@{tmp_path / 'nope.md'}")
+            SubAgentParams(name="agent-748", prompt=f"@{tmp_path / 'nope.md'}")
         )
         # "../" escapes the work dir and is read anyway (finding: no containment).
-        escaped = await agent(SubAgentParams(prompt="@../secret.md"))
+        escaped = await agent(SubAgentParams(name="agent-751", prompt="@../secret.md"))
 
     assert bare.is_error is True
     assert bare.brief == "Failed to create sub-agent session"
@@ -763,28 +768,34 @@ async def test_probe_hostile_at_paths(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 async def test_probe_wrong_types_and_schema_roundtrip() -> None:
     with pytest.raises(ValidationError):
-        SubAgentParams()  # prompt is required
+        SubAgentParams(name="agent-766", )  # prompt is required
     with pytest.raises(ValidationError):
-        SubAgentParams(prompt=123)  # type: ignore[arg-type]
+        SubAgentParams(prompt="x")  # name is required
+    for bad_name in ("", "   ", "..", "a/b", "a\\b"):
+        with pytest.raises(ValidationError):
+            SubAgentParams(name=bad_name, prompt="x")
     with pytest.raises(ValidationError):
-        SubAgentParams(prompt="x", history_format="xml")  # type: ignore[arg-type]
+        SubAgentParams(name="agent-768", prompt=123)  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
-        SubAgentParams(prompt="x", return_history="maybe")  # type: ignore[arg-type]
+        SubAgentParams(name="agent-770", prompt="x", history_format="xml")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        SubAgentParams(name="agent-772", prompt="x", return_history="maybe")  # type: ignore[arg-type]
     # Batch shape rules (added by the multi-dispatch validator).
     with pytest.raises(ValidationError):
-        SubAgentParams(prompt=["a", "b"], session_id=["only-one"])
+        SubAgentParams(name="agent-775", prompt=["a", "b"], session_id=["only-one"])
     with pytest.raises(ValidationError):
-        SubAgentParams(prompt=["a", "b"], session_id="bare-string")
+        SubAgentParams(name="bare-string", prompt=["a", "b"], session_id="bare-string")
     with pytest.raises(ValidationError):
-        SubAgentParams(prompt=["a", "b"], session_id=["dup", "dup"])
+        SubAgentParams(name="agent-779", prompt=["a", "b"], session_id=["dup", "dup"])
     with pytest.raises(ValidationError):
-        SubAgentParams(prompt="single", session_id=["s1", None])
+        SubAgentParams(name="agent-781", prompt="single", session_id=["s1", None])
 
     # The lax coercions pydantic performs are asserted, not assumed.
-    assert SubAgentParams(prompt="x", close_session=1).close_session is True  # type: ignore[arg-type]
+    assert SubAgentParams(name="agent-784", prompt="x", close_session=1).close_session is True  # type: ignore[arg-type]
 
-    payload = SubAgentParams(prompt="x").model_dump()
+    payload = SubAgentParams(name="agent-786", prompt="x").model_dump()
     assert set(payload) == {
+        "name",
         "prompt",
         "session_id",
         "close_session",
@@ -792,7 +803,9 @@ async def test_probe_wrong_types_and_schema_roundtrip() -> None:
         "history_format",
         "inherit_context",
     }
-    assert SubAgentParams.model_validate(payload) == SubAgentParams(prompt="x")
+    assert SubAgentParams.model_validate(payload) == SubAgentParams(
+        name="agent-786", prompt="x"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -801,7 +814,7 @@ async def test_probe_wrong_types_and_schema_roundtrip() -> None:
 async def test_probe_recursive_guard_and_companions() -> None:
     parent = _parent()
     parent.custom_config = {"is_sub_agent": True}
-    guarded = await Agent(parent)(SubAgentParams(prompt="x"))
+    guarded = await Agent(parent)(SubAgentParams(name="agent-804", prompt="x"))
     assert guarded.is_error is True
     assert guarded.message == "Recursive sub-agent call detected"
     assert guarded.brief == "sub-agent recursively"
@@ -820,6 +833,7 @@ async def test_probe_recursive_guard_and_companions() -> None:
     populated = await AgentList(lister)(AgentListParams())
     payload = json.loads(populated.output)
     assert len(payload) == 1
+    assert payload[0]["name"] == "listed-1"
     assert payload[0]["session_id"] == "listed-1"
     assert payload[0]["state"] == "completed"
     assert payload[0]["is_active"] is True

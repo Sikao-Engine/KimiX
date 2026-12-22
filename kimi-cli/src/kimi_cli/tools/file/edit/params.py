@@ -99,6 +99,31 @@ class EditParams(BaseModel):
         ),
     )
 
+    expected_hash: str | None = Field(
+        default=None,
+        description=(
+            "Optional xxh64 content hash of the current file (as shown by "
+            "`read` / snapshot tags). When provided and the on-disk content no "
+            "longer matches, the edit is rejected as a stale version before "
+            "modifying anything."
+        ),
+    )
+    expected_sha256: str | None = Field(
+        default=None,
+        description=(
+            "Optional sha256 hex digest of the current file content. Rejects "
+            "the edit as stale when it no longer matches on-disk content."
+        ),
+    )
+    patch_id: str | None = Field(
+        default=None,
+        description=(
+            "Optional idempotency key: repeating a patch_id that already "
+            "committed successfully in this session returns success without "
+            "re-applying the edit."
+        ),
+    )
+
     connect: bool = Field(
         default=True,
         description=(

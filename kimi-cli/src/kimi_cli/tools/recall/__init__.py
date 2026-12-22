@@ -66,6 +66,37 @@ class RecallParams(BaseModel):
         default=False,
         description="When true, return full turn text (capped) instead of compact snippets.",
     )
+    # Phase 5 D10: durable content-addressed artifacts (survive process exit).
+    artifact_id: str | None = Field(
+        default=None,
+        description=(
+            "Durable artifact id (`art_<16hex>`) to query instead of archived "
+            "history. Pair with `artifact_op`."
+        ),
+    )
+    artifact_op: Literal["read_range", "search", "meta"] = Field(
+        default="read_range",
+        description=(
+            "Artifact operation: 'read_range' returns an exact line slice, "
+            "'search' regex-searches inside the artifact, 'meta' returns "
+            "size/line count/origin metadata."
+        ),
+    )
+    start_line: int = Field(
+        default=1,
+        ge=1,
+        description="1-based first line for artifact_op='read_range'.",
+    )
+    max_lines: int = Field(
+        default=120,
+        ge=1,
+        le=2000,
+        description="Maximum lines returned for artifact_op='read_range'.",
+    )
+    pattern: str | None = Field(
+        default=None,
+        description="Regex pattern for artifact_op='search'.",
+    )
 
 
 class RecallTool(CallableTool2[RecallParams]):
@@ -73,8 +104,10 @@ class RecallTool(CallableTool2[RecallParams]):
     first_class: ClassVar[bool] = False
     description: str = (
         "Search archived/compacted conversation history on demand or restore an "
-        "elided tool output by its `prune_ref` (e.g. `prune_3`). Use this after "
-        "compaction or context pruning whenever you need exact details from earlier turns."
+        "elided tool output by its `prune_ref` (e.g. `prune_3`). Also query durable "
+        "artifacts (`art_...`) via `artifact_id` + `artifact_op` "
+        "(read_range/search/meta) across restarts. Use this after compaction, "
+        "context pruning, or process restart whenever you need exact details."
     )
     params: type[RecallParams] = RecallParams
 
@@ -83,11 +116,162 @@ class RecallTool(CallableTool2[RecallParams]):
         runtime: Runtime | None = None,
         history_index: HistoryIndex | None = None,
         on_restore_ref: Callable[[str], None] | None = None,
+        artifact_store: Any | None = None,
     ) -> None:
         super().__init__()
         self._runtime = runtime
         self._history_index = history_index
         self._on_restore_ref = on_restore_ref
+        self._artifact_store = artifact_store
+
+    def _resolve_artifact_store(self) -> Any | None:
+        if self._artifact_store is not None:
+            return self._artifact_store
+        if self._runtime is not None:
+            existing = getattr(self._runtime, "artifact_store", None)
+            if existing is not None and hasattr(existing, "get_meta"):
+                return existing
+            session = getattr(self._runtime, "session", None)
+            if session is not None:
+                try:
+                    from kimi_cli.soul.artifact_store import get_artifact_store
+
+                    return get_artifact_store(session)
+                except Exception:  # noqa: BLE001
+                    return None
+        return None
+
+    @staticmethod
+    def _format_artifact_meta(meta: Any, store: Any) -> str:
+        try:
+            durable_path = str(store.payload_path(meta.artifact_id)).replace("\\", "/")
+        except Exception:
+            durable_path = ""
+        lines = [
+            f"artifact_id: {meta.artifact_id}",
+            f"kind: {meta.kind}",
+            f"byte_size: {meta.byte_size:,}",
+            f"line_count: {meta.line_count:,}",
+            f"tool_name: {getattr(meta, 'tool_name', None) or '-'}",
+            f"command: {getattr(meta, 'command', None) or '-'}",
+            f"source_path: {getattr(meta, 'source_path', None) or '-'}",
+            f"created_at: {meta.created_at}",
+            f"ttl_days: {meta.ttl_days}",
+            f"version: {meta.version}",
+            f"parent_artifact_id: {getattr(meta, 'parent_artifact_id', None) or '-'}",
+        ]
+        if durable_path:
+            lines.append(f"durable_path: {durable_path}")
+        return "\n".join(lines)
+
+    async def _recall_artifact(self, params: RecallParams) -> ToolReturnValue:
+        artifact_id = str(params.artifact_id or "").strip()
+        store = self._resolve_artifact_store()
+        if store is None:
+            return ToolError(
+                output="",
+                message="Durable artifact store is not attached to this session.",
+                brief="Artifact store unavailable",
+            )
+        meta = store.get_meta(artifact_id)
+        if meta is None:
+            return ToolError(
+                output="",
+                message=f"Durable artifact '{artifact_id}' was not found.",
+                brief="Artifact not found",
+            )
+        op = params.artifact_op or "read_range"
+        if op == "meta":
+            return ToolOk(
+                output=self._cap_text(self._format_artifact_meta(meta, store)),
+                brief=f"Artifact metadata {artifact_id}",
+            )
+        if op == "search":
+            pattern = (params.pattern or "").strip()
+            if not pattern:
+                return ToolError(
+                    output="",
+                    message="`pattern` is required when artifact_op='search'.",
+                    brief="Missing search pattern",
+                )
+            try:
+                matches = store.search(
+                    artifact_id,
+                    pattern,
+                    context_lines=2,
+                    max_matches=50,
+                )
+            except ValueError as exc:
+                return ToolError(
+                    output="",
+                    message=str(exc),
+                    brief="Invalid search pattern",
+                )
+            except FileNotFoundError as exc:
+                return ToolError(
+                    output="",
+                    message=str(exc),
+                    brief="Artifact not found",
+                )
+            if not matches:
+                return ToolOk(
+                    output=(
+                        f"No matches for pattern {pattern!r} in artifact {artifact_id} "
+                        f"({meta.line_count:,} lines)."
+                    ),
+                    brief="No artifact matches",
+                )
+            lines = [
+                f"[artifact: {artifact_id} | search {pattern!r} | "
+                f"{len(matches)} match(es) | {meta.byte_size:,} bytes, "
+                f"{meta.line_count:,} lines]"
+            ]
+            for match in matches:
+                lines.append(f"--- line {match.line_no} ---")
+                start_line = max(1, match.line_no - len(match.before))
+                for offset, text in enumerate(match.before):
+                    lines.append(f"  {start_line + offset}: {text}")
+                lines.append(f"> {match.line_no}: {match.line}")
+                for offset, text in enumerate(match.after):
+                    lines.append(f"  {match.line_no + 1 + offset}: {text}")
+            return ToolOk(
+                output=self._cap_text("\n".join(lines)),
+                brief=f"Found {len(matches)} artifact match(es)",
+            )
+
+        # op == "read_range" (default)
+        start = max(1, int(params.start_line or 1))
+        max_lines = max(1, int(params.max_lines or 120))
+        if meta.line_count > 0 and start > meta.line_count:
+            return ToolOk(
+                output=(
+                    f"[artifact: {artifact_id} | lines {start}-{start} of "
+                    f"{meta.line_count:,} | {meta.byte_size:,} bytes]\n"
+                    f"(start_line {start} is beyond the artifact's last line "
+                    f"{meta.line_count})"
+                ),
+                brief="Artifact range empty",
+            )
+        try:
+            body = store.read_range(artifact_id, start_line=start, max_lines=max_lines)
+        except FileNotFoundError as exc:
+            return ToolError(
+                output="",
+                message=str(exc),
+                brief="Artifact not found",
+            )
+        returned_lines = len(body.splitlines()) if body else 0
+        end_line = start + returned_lines - 1 if returned_lines else start
+        header = (
+            f"[artifact: {artifact_id} | lines {start}-{end_line} of "
+            f"{meta.line_count:,} | {meta.byte_size:,} bytes | {meta.kind}]"
+        )
+        if body:
+            return ToolOk(
+                output=self._cap_text(header + "\n" + body),
+                brief=f"Recalled {artifact_id} lines {start}-{end_line}",
+            )
+        return ToolOk(output=header + "\n(no content)", brief=f"Recalled {artifact_id}")
 
     def _resolve_index(self) -> HistoryIndex | None:
         if self._history_index is not None:
@@ -119,6 +303,11 @@ class RecallTool(CallableTool2[RecallParams]):
         return text[:limit].rstrip() + f"\n... [truncated {len(text) - limit} chars]"
 
     async def __call__(self, params: RecallParams) -> ToolReturnValue:
+        # Phase 5 D10: durable artifact queries work even when no history index
+        # is attached (e.g. right after a restart/resume).
+        if params.artifact_id:
+            return await self._recall_artifact(params)
+
         index = self._resolve_index()
         if index is None:
             return ToolError(
@@ -386,3 +575,9 @@ class MemoryTool(CallableTool2[MemoryParams]):
 
 
 __all__ = ["MemoryParams", "MemoryTool", "RecallParams", "RecallTool"]
+
+
+# Module-scope import so ``typing.get_type_hints`` can resolve the injected
+# ``Runtime`` annotation on the recall/memory tool constructors.
+from kimi_cli.soul.agent import Runtime  # noqa: E402,F811
+from kimi_cli.soul.history_index import HistoryIndex  # noqa: E402,F811

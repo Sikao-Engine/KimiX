@@ -12,6 +12,7 @@ from kimi_cli.tools.concurrency import file_lock_keys, record_tool_file_write
 from kimi_cli.tools.file import FileActions
 from kimi_cli.tools.file.edit.params import EditMode, EditParams
 from kimi_cli.tools.file.edit_safety import create_edit_parse_guard
+from kimi_cli.tools.file.session_bridge import merge_message
 from kimi_cli.utils.diff import build_diff_blocks
 from kimi_cli.utils.keyed_lock import keyed_locks
 from kosong.tooling import ToolError, ToolReturnValue
@@ -253,6 +254,9 @@ class SloppyModeExecutor:
     async def execute(self, tool: BaseEditTool, params: EditParams) -> ToolReturnValue:
         if not params.input:
             return ToolError(message="sloppy mode requires an input payload.", brief="Missing input")
+        replay = tool.idempotent_replay(params)
+        if replay is not None:
+            return replay
 
         try:
             ops = parse_sloppy_input(params.input)
@@ -315,6 +319,23 @@ class SloppyModeExecutor:
                         brief="File not found",
                     )
 
+            # Phase 4 §2.3: expected-version guard on the primary target.
+            try:
+                primary_prep = prepared[0] if prepared else None
+                if params.file_path:
+                    for prep in prepared:
+                        if prep.op.path == params.file_path:
+                            primary_prep = prep
+                            break
+                if primary_prep is not None:
+                    stale_err = tool.expected_version_error(
+                        primary_prep.display_path, primary_prep.content, params
+                    )
+                    if stale_err is not None:
+                        return stale_err
+            except Exception:
+                pass
+
             # Apply all ops atomically: parse + locate first, then compute new contents.
             new_contents: dict[int, tuple[_SloppyPrepared, str]] = {}
             for prep in prepared:
@@ -336,6 +357,7 @@ class SloppyModeExecutor:
 
             # Write all files after every op succeeded.
             results: list[str] = []
+            post_write_infos: list[str] = []
             for prep, new_content in new_contents.values():
                 if new_content == prep.content:
                     return ToolError(
@@ -379,11 +401,33 @@ class SloppyModeExecutor:
                         brief="Stale file",
                     )
 
-                await tool._write_text(prep.p, new_content)
+                post_info = await tool._write_text(
+                    prep.p, new_content, connect=getattr(params, "connect", True)
+                )
+                if post_info:
+                    post_write_infos.append(post_info)
+                new_content, fmt_note = await tool.apply_post_edit_formatter(
+                    prep.p, prep.content, new_content
+                )
                 record_tool_file_write(prep.p, new_content)
                 if tool.cache_only:
                     tool.record_cache_write(prep.cache_rel)
                 results.append(f"Edited `{prep.display_path}`.")
+                if fmt_note:
+                    results[-1] += f" {fmt_note}"
+                try:
+                    commit_warnings = tool.record_commit(
+                        prep.p,
+                        prep.display_path,
+                        prep.content,
+                        new_content,
+                        params,
+                        tool="edit",
+                    )
+                except Exception:
+                    commit_warnings = []
+                for warning in commit_warnings:
+                    results[-1] += "\n" + warning
 
                 guard = create_edit_parse_guard(
                     tool._session,
@@ -395,9 +439,12 @@ class SloppyModeExecutor:
                 if notes:
                     results[-1] += "\n" + "\n".join(notes)
 
+            message = "\n".join(results)
+            if post_write_infos:
+                message = merge_message(message, "\n".join(post_write_infos))
             return ToolReturnValue(
                 is_error=False,
                 output="",
-                message="\n".join(results),
+                message=message,
                 display=[],
             )

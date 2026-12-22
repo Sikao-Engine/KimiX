@@ -36,7 +36,11 @@ from kimi_cli.soul.toolset import KimiToolset
 from kimi_cli.subagents.models import AgentTypeDefinition, ToolPolicy
 from kimi_cli.subagents.registry import LaborMarket
 from kimi_cli.subagents.store import SubagentStore
-from kimi_cli.utils.environment import Environment
+from kimi_cli.utils.environment import (
+    Environment,
+    configured_agent_shell_name,
+    resolve_platform_shell_name,
+)
 from kimi_cli.utils.logging import logger
 from kimi_cli.utils.path import is_within_directory
 from kimi_cli.vfs import VFS
@@ -57,6 +61,20 @@ class BuiltinSystemPromptArgs:
     """Formatted information about available skills."""
     KIMI_OS: str
     """The operating system kind, e.g. 'Windows', 'macOS', 'Linux'."""
+    KIMI_SHELL: str = ""
+    """Platform default shell tool name: 'pwsh' on Windows, 'bash' elsewhere.
+
+    Auto-derived from ``KIMI_OS`` when not supplied explicitly so existing
+    callers constructing ``BuiltinSystemPromptArgs(KIMI_WORK_DIR=...,
+    KIMI_SKILLS=..., KIMI_OS=...)`` keep working and template references to
+    ``${KIMI_SHELL}`` render platform-appropriately.
+    """
+
+    def __post_init__(self) -> None:
+        if not self.KIMI_SHELL:
+            object.__setattr__(
+                self, "KIMI_SHELL", resolve_platform_shell_name(self.KIMI_OS)
+            )
 
 
 @dataclass(slots=True, kw_only=True)
@@ -109,7 +127,13 @@ class Runtime:
     skill_usage_store: Any = None
     """Exponentially decayed skill usage store shared across sessions."""
     constraint_ledger: Any = None
-    """Live working-state constraint ledger shared with dispatched subagents."""
+    """Live working-state constraint ledger (subagents receive a scoped
+    copy-on-write view that inherits parent entries read-only)."""
+    artifact_store: Any = None
+    """Durable content-addressed artifact store (``<session.dir>/artifacts``)."""
+    working_state_store: Any = None
+    """Structured persistent working state (``<session.dir>/working_state.json``,
+    scoped to the subagent directory for child runtimes)."""
     history_index: Any = None
     """Attached HistoryIndex for on-demand archived turn recall."""
     memory_store: Any = None
@@ -124,6 +148,17 @@ class Runtime:
     copy share it, so a subagent's background compaction can never steal the
     provider slot from an interactive request.
     """
+    token_ledger: Any = None
+    """Shared per-task token/cost ledger (see ``soul.token_ledger``).
+
+    Created from ``<session.dir>/token_ledger.jsonl`` for a root session and
+    shared (same object) with every subagent runtime copy and kimix-spawned
+    child session, so all calls land in the root task ledger.
+    """
+    token_ledger_agent_id: str | None = None
+    """Ledger ``agent_id`` tag for kimix-spawned child sessions."""
+    token_ledger_call_kind: str | None = None
+    """Ledger call-kind override for child sessions (e.g. ``subagent``)."""
     soul: Any = None
     """The ``KimiSoul`` owning this runtime, set when the soul is constructed.
 
@@ -207,6 +242,53 @@ class Runtime:
             setattr(session, "constraint_ledger", constraint_ledger)
         except Exception:  # noqa: BLE001 — non-critical attribute attachment
             pass
+        # Phase 5: durable artifact store + structured working state (failure-isolated).
+        artifact_store: Any = None
+        try:
+            from kimi_cli.soul.artifact_store import configure_artifact_store
+
+            artifact_store = configure_artifact_store(
+                session,
+                retention_days=getattr(lc, "artifact_retention_days", 14),
+                max_session_bytes=getattr(
+                    lc, "artifact_max_session_bytes", 100 * 1024 * 1024
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to initialize artifact store for session {sid}: {err}",
+                sid=session.id,
+                err=exc,
+            )
+            artifact_store = None
+        working_state_store: Any = None
+        try:
+            from kimi_cli.soul.working_state import WorkingStateStore
+
+            working_state_store = WorkingStateStore.for_session(session)
+            if isinstance(getattr(session, "custom_data", None), dict):
+                session.custom_data["_working_state_store"] = working_state_store
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to initialize working state for session {sid}: {err}",
+                sid=session.id,
+                err=exc,
+            )
+            working_state_store = None
+        # Phase 5 D9: cross-session memory store, opened once per session so
+        # turn-start auto-retrieval and SessionEnd extraction share one handle.
+        memory_store: Any = None
+        try:
+            from kimi_cli.memory.store import MemoryStore
+
+            memory_store = MemoryStore()
+        except Exception as exc:  # noqa: BLE001 — memory must never break startup
+            logger.warning(
+                "Failed to open cross-session memory store for session {sid}: {err}",
+                sid=session.id,
+                err=exc,
+            )
+            memory_store = None
         # Restore additional directories from session state, pruning stale entries
         additional_dirs: list[KaosPath] = []
         pruned = False
@@ -250,6 +332,34 @@ class Runtime:
             session.context_file.parent / "notifications",
             config.notifications,
         )
+        from kimi_cli.soul.pricing import pricing_overrides_from_config
+        from kimi_cli.soul.token_ledger import TaskTokenLedger
+
+        shared_ledger = getattr(config, "_shared_token_ledger", None)
+        if isinstance(shared_ledger, TaskTokenLedger):
+            token_ledger = shared_ledger
+            ledger_agent_id = getattr(config, "_token_ledger_agent_id", None)
+            ledger_call_kind = getattr(config, "_token_ledger_call_kind", None)
+        else:
+            try:
+                overrides = pricing_overrides_from_config(config, session.work_dir)
+                token_ledger = TaskTokenLedger.restore(
+                    session.dir / "token_ledger.jsonl",
+                    root_session_id=session.id,
+                    pricing_overrides=overrides,
+                )
+            except Exception as exc:  # noqa: BLE001 — ledger must never break init
+                logger.warning(
+                    "Failed to initialize task token ledger for session {sid}: {err}; "
+                    "falling back to an in-memory ledger",
+                    sid=session.id,
+                    err=exc,
+                )
+                token_ledger = TaskTokenLedger(None, root_session_id=session.id)
+            ledger_agent_id = None
+            ledger_call_kind = None
+        if isinstance(getattr(session, "custom_data", None), dict):
+            session.custom_data["_token_ledger"] = token_ledger
         return Runtime(
             config=config,
             oauth=oauth,
@@ -259,6 +369,9 @@ class Runtime:
                 KIMI_WORK_DIR=session.work_dir,
                 KIMI_SKILLS=skills_formatted or '',
                 KIMI_OS=environment.os_kind,
+                KIMI_SHELL=resolve_platform_shell_name(
+                    environment.os_kind, configured_agent_shell_name()
+                ),
             ),
             denwa_renji=DenwaRenji(),
             approval=Approval(state=approval_state),
@@ -284,6 +397,12 @@ class Runtime:
             role="root",
             skill_usage_store=skill_usage_store,
             constraint_ledger=constraint_ledger,
+            artifact_store=artifact_store,
+            working_state_store=working_state_store,
+            memory_store=memory_store,
+            token_ledger=token_ledger,
+            token_ledger_agent_id=ledger_agent_id,
+            token_ledger_call_kind=ledger_call_kind,
         )
 
     def copy_for_subagent(
@@ -293,7 +412,97 @@ class Runtime:
         subagent_type: str,
         llm_override: LLM | None = None,
     ) -> Runtime:
-        """Clone runtime for a subagent."""
+        """Clone runtime for a subagent.
+
+        Phase 5 §2.3 branch isolation:
+        * ``constraint_ledger`` is a read-through copy-on-write
+          :class:`ScopedConstraintLedger` — the child inherits the parent's
+          active constraints read-only and persists any local constraints in
+          its own subagent directory without mutating the parent's live ledger.
+        * ``working_state_store`` is a child-scoped
+          :class:`WorkingStateStore` under the subagent directory.
+        * ``artifact_store`` stays shared at the session level (durable
+          artifacts live in ``<session.dir>/artifacts``), and the child can
+          persist ``subagent_report`` artifacts there.
+        """
+        sub_dir: Path | None = None
+        try:
+            if self.subagent_store is not None:
+                sub_dir = self.subagent_store.instance_dir(agent_id)
+            else:
+                sub_dir = self.session.dir / "subagents" / agent_id
+        except Exception:
+            sub_dir = None
+
+        scoped_ledger: Any = self.constraint_ledger
+        try:
+            from kimi_cli.soul.constraint_ledger import (
+                ConstraintLedger,
+                ScopedConstraintLedger,
+            )
+
+            if isinstance(self.constraint_ledger, ConstraintLedger):
+                enabled = bool(
+                    getattr(
+                        getattr(self.config, "loop_control", None),
+                        "constraint_ledger_enabled",
+                        True,
+                    )
+                )
+                if sub_dir is not None:
+                    scoped_ledger = ScopedConstraintLedger.for_subagent(
+                        self.constraint_ledger,
+                        sub_dir,
+                        enabled=enabled,
+                    )
+                else:
+                    scoped_ledger = ScopedConstraintLedger.for_subagent(
+                        self.constraint_ledger, self.session.dir / "subagents" / agent_id,
+                        enabled=enabled,
+                    )
+        except Exception as exc:  # noqa: BLE001 — isolation setup must never break dispatch
+            logger.warning(
+                "Failed to build scoped constraint ledger for subagent {aid}: {err}",
+                aid=agent_id,
+                err=exc,
+            )
+            scoped_ledger = self.constraint_ledger
+
+        scoped_working_state: Any = None
+        try:
+            from kimi_cli.soul.working_state import WorkingStateStore
+
+            if sub_dir is None:
+                sub_dir = self.session.dir / "subagents" / agent_id
+            workspace = getattr(self.session, "work_dir", None)
+            scoped_working_state = WorkingStateStore(
+                path=sub_dir / "working_state.json",
+                work_dir=str(workspace) if workspace is not None else None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to build scoped working state for subagent {aid}: {err}",
+                aid=agent_id,
+                err=exc,
+            )
+            scoped_working_state = self.working_state_store
+
+        artifact_store = self.artifact_store
+        if artifact_store is None:
+            try:
+                from kimi_cli.soul.artifact_store import get_artifact_store
+
+                lc = getattr(self.config, "loop_control", None)
+                artifact_store = get_artifact_store(
+                    self.session,
+                    retention_days=getattr(lc, "artifact_retention_days", 14),
+                    max_session_bytes=getattr(
+                        lc, "artifact_max_session_bytes", 100 * 1024 * 1024
+                    ),
+                )
+            except Exception:  # noqa: BLE001
+                artifact_store = None
+
         return Runtime(
             config=self.config,
             oauth=self.oauth,
@@ -319,13 +528,18 @@ class Runtime:
             # One gate per conversation tree: a subagent's background
             # compaction must never take the provider slot from the root turn.
             llm_request_gate=self.llm_request_gate,
+            token_ledger=self.token_ledger,
+            token_ledger_agent_id=agent_id,
+            token_ledger_call_kind="subagent",
             role="subagent",
             read_only=self.read_only,
             hook_engine=self.hook_engine,
             ui_mode=self.ui_mode,
             resumed=self.resumed,
             skill_usage_store=self.skill_usage_store,
-            constraint_ledger=self.constraint_ledger,
+            constraint_ledger=scoped_ledger,
+            artifact_store=artifact_store,
+            working_state_store=scoped_working_state,
             memory_store=self.memory_store,
         )
 
@@ -462,9 +676,10 @@ async def load_agent(
     else:
         tool_deps[VFS] = None
     tools = agent_spec.allowed_tools if agent_spec.allowed_tools is not None else agent_spec.tools
-    if agent_spec.exclude_tools:
-        logger.debug("Excluding tools: {tools}", tools=agent_spec.exclude_tools)
-        tools = [tool for tool in tools if tool not in agent_spec.exclude_tools]
+    excluded_tools = [*agent_spec.exclude_tools, *agent_spec.disabled_tools]
+    if excluded_tools:
+        logger.debug("Excluding tools: {tools}", tools=excluded_tools)
+        tools = _filter_excluded_tools(tools, excluded_tools)
     toolset.load_tools(tools, tool_deps)
 
     # Load plugin tools
@@ -508,6 +723,75 @@ async def load_agent(
     )
 
 
+def _resolve_tool_entry_class(entry: str) -> type | None:
+    """Best-effort resolution of a manifest ``module:attr`` entry to its tool class."""
+    module_name, sep, attr = entry.rpartition(":")
+    if not sep:
+        return None
+    try:
+        import importlib
+
+        from kimi_cli.tools import resolve_tool_class
+
+        module = importlib.import_module(module_name)
+        return resolve_tool_class(module, attr)
+    except Exception:  # noqa: BLE001 — an unresolvable exclusion is a no-op
+        return None
+
+
+def _filter_excluded_tools(tools: list[str], excluded: list[str]) -> list[str]:
+    """Drop manifest entries matched by ``exclude_tools`` / ``disabled_tools``.
+
+    Matches both exact manifest strings and resolved tool classes, so a tool
+    listed by class name (``kimi_cli.tools.todo:TodoList``) is still excluded
+    from the same tool listed by tool name (``kimi_cli.tools.todo:todo_list``)
+    and vice versa.
+    """
+    excluded_entries = set(excluded)
+    excluded_classes = {
+        cls
+        for entry in excluded
+        if (cls := _resolve_tool_entry_class(entry)) is not None
+    }
+    kept: list[str] = []
+    for tool in tools:
+        if tool in excluded_entries:
+            continue
+        cls = _resolve_tool_entry_class(tool)
+        if cls is not None and cls in excluded_classes:
+            continue
+        kept.append(tool)
+    return kept
+
+
+def _render_spec_arg_template(
+    value: str,
+    env: JinjaEnvironment,
+    builtin_context: dict[str, Any],
+    path: Path,
+    key: str,
+) -> str:
+    """Render template expressions (``${KIMI_SHELL}`` ...) inside a spec arg.
+
+    Jinja renders ``${ROLE_ADDITIONAL}`` verbatim, so template syntax inside
+    string values such as explore.yaml's ``ROLE_ADDITIONAL`` would otherwise
+    stay literal.  Render those values once against the builtin args first so
+    they become platform-aware too.
+    """
+    if "${" not in value and "{%" not in value:
+        return value
+    try:
+        return env.from_string(value).render(builtin_context)
+    except UndefinedError as exc:
+        raise SystemPromptTemplateError(
+            f"Missing system prompt arg in {path} ({key}): {exc}"
+        ) from exc
+    except TemplateError as exc:
+        raise SystemPromptTemplateError(
+            f"Invalid system prompt template: {path} ({key}): {exc}"
+        ) from exc
+
+
 def _load_system_prompt(
     path: Path, args: dict[str, str], builtin_args: BuiltinSystemPromptArgs
 ) -> str:
@@ -527,9 +811,18 @@ def _load_system_prompt(
         variable_end_string="}",
         undefined=StrictUndefined,
     )
+    builtin_context = asdict(builtin_args)
+    rendered_args = {
+        key: (
+            _render_spec_arg_template(value, env, builtin_context, path, key)
+            if isinstance(value, str)
+            else value
+        )
+        for key, value in args.items()
+    }
     try:
         template = env.from_string(system_prompt)
-        return template.render(asdict(builtin_args), **args)
+        return template.render(builtin_context, **rendered_args)
     except UndefinedError as exc:
         raise SystemPromptTemplateError(f"Missing system prompt arg in {path}: {exc}") from exc
     except TemplateError as exc:

@@ -1,0 +1,12 @@
+{
+  "description": "Default Phase 6 benchmark baseline snapshot for tools/bench/regression.py. Placeholder thresholds; replace metric values with a real measured baseline run (see tools/bench/README section in the Phase 6 plan).",
+  "solve_rate": 0.5,
+  "verified_success_per_mtok": 1000.0,
+  "waste_rate": 0.1,
+  "gate": {
+    "solve_rate_tolerance": 0.02,
+    "verified_success_relative_tolerance": 0.05,
+    "min_verified_success_per_mtok": 800.0,
+    "max_waste_rate": 0.25
+  }
+}

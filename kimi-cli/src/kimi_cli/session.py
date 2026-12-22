@@ -72,6 +72,12 @@ class Session:
     # use.  Typed ``Any`` to avoid an import cycle with the file tools package.
     file_snapshot_store: Any | None = field(default=None, repr=False, compare=False)
 
+    # Internal: cross-turn read dedup cache (Phase 3 §2.7) and retrieval
+    # metrics tracker (Phase 3 §2.8).  Both are lazily attached by their
+    # modules; typed ``Any`` to avoid import cycles.
+    read_cache: Any | None = field(default=None, repr=False, compare=False)
+    retrieval_metrics: Any | None = field(default=None, repr=False, compare=False)
+
     # Internal: optional append-only JSONL HistoryIndex attached by KimiSoul.
     # Closed before session-dir operations so Windows file locks are released.
     _history_index: Any | None = field(default=None, repr=False, compare=False)
@@ -102,6 +108,40 @@ class Session:
         path = self.dir / "subagents"
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    @property
+    def artifact_store(self) -> Any:
+        """Durable content-addressed artifact store for this session (Phase 5)."""
+        try:
+            existing = (
+                self.custom_data.get("_artifact_store")
+                if isinstance(self.custom_data, dict)
+                else None
+            )
+            if existing is not None:
+                return existing
+            from kimi_cli.soul.artifact_store import get_artifact_store
+
+            return get_artifact_store(self)
+        except Exception:
+            return None
+
+    @property
+    def working_state_store(self) -> Any:
+        """Structured working-state store for this session (Phase 5)."""
+        try:
+            existing = (
+                self.custom_data.get("_working_state_store")
+                if isinstance(self.custom_data, dict)
+                else None
+            )
+            if existing is not None:
+                return existing
+            from kimi_cli.soul.working_state import get_working_state_store
+
+            return get_working_state_store(self)
+        except Exception:
+            return None
 
     def close_history_index(self) -> None:
         """Close the attached HistoryIndex connection if any (best-effort).

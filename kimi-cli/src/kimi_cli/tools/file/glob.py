@@ -515,6 +515,7 @@ class Glob(CallableTool2[Params]):
         self._additional_dirs = runtime.additional_dirs
         self._skills_dirs = runtime.skills_dirs
         self._vfs = vfs
+        self._session = getattr(runtime, "session", None)
 
     # async def _validate_directory(self, directory: KaosPath) -> ToolError | None:
     #     """Validate that the directory is safe to search."""
@@ -539,6 +540,28 @@ class Glob(CallableTool2[Params]):
 
     @override
     async def __call__(self, params: Params) -> ToolReturnValue:
+        ret = await self._call_core(params)
+        try:
+            from kimi_cli.repo.metrics import record_retrieval_result
+
+            files: list[str] = []
+            if not ret.is_error and isinstance(ret.output, str):
+                for line in ret.output.splitlines():
+                    stripped = line.strip()
+                    if not stripped or "lines omitted" in stripped:
+                        continue
+                    files.append(stripped.split("  (")[0])
+            record_retrieval_result(
+                getattr(self, "_session", None),
+                "glob",
+                output=ret.output if isinstance(ret.output, str) else "",
+                files_retrieved=files[:500],
+            )
+        except Exception:
+            pass
+        return ret
+
+    async def _call_core(self, params: Params) -> ToolReturnValue:
         try:
             pattern = params.pattern
 
@@ -582,6 +605,18 @@ class Glob(CallableTool2[Params]):
             ignored_count = 0
 
             respect_gitignore = params.respect_gitignore
+            # Unified generated-code & ignore policy (Phase 3 §2.1).
+            from kimi_cli.utils.retrieval_ignore import ignore_reason
+
+            config_json: dict = {}
+            if self._session is not None:
+                try:
+                    raw_cfg = self._session.custom_config.get("config_json")
+                    if isinstance(raw_cfg, dict):
+                        config_json = raw_cfg
+                except Exception:
+                    config_json = {}
+            resolved_dir: Path | None = None
 
             try:
                 async with asyncio.timeout(params.timeout):
@@ -592,13 +627,14 @@ class Glob(CallableTool2[Params]):
                                 _get_gitignore_rules, resolved_dir
                             )
                         except Exception:
-                            pass
+                            resolved_dir = None
 
                     async for match in dir_path.glob(pattern):
                         if not params.include_dirs and not await match.is_file():
                             continue
+                        match_is_dir = await match.is_dir() if params.include_dirs else False
                         # Apply gitignore filtering
-                        if gitignore_rules:
+                        if gitignore_rules and resolved_dir is not None:
                             try:
                                 match_path = Path(str(match))
                                 match_resolved = match_path.resolve()
@@ -617,6 +653,22 @@ class Glob(CallableTool2[Params]):
                                 if match_resolved != match_path and _is_ignored_by_gitignore(
                                     match_path, gitignore_rules, resolved_dir
                                 ):
+                                    ignored_count += 1
+                                    continue
+                            except Exception:
+                                pass
+                        # Unified generated-code / config exclusion policy.
+                        if respect_gitignore:
+                            try:
+                                match_path = Path(str(match))
+                                check_root = resolved_dir or Path(str(dir_path)).resolve()
+                                if ignore_reason(
+                                    match_path,
+                                    root=check_root,
+                                    is_dir=match_is_dir,
+                                    gitignore_rules=gitignore_rules,
+                                    config=config_json,
+                                ) is not None:
                                     ignored_count += 1
                                     continue
                             except Exception:

@@ -21,7 +21,12 @@ from kimi_cli.tools.file.check_fmt import (
     check_xml_text,
     check_yaml_text,
 )
+from kimi_cli.tools.file.session_bridge import after_tool
+from kimi_cli.tools.file.snapshot_store import record_content_snapshot
+from kimi_cli.tools.concurrency import record_tool_file_write
+from kimi_cli.utils.content_hash import check_expected_version
 from kimi_cli.utils.diff import build_diff_blocks
+from kimi_cli.utils.io import atomic_write_text_async
 from kimi_cli.utils.logging import logger
 from kimi_cli.utils.path import (
     is_within_directory,
@@ -41,7 +46,8 @@ from ..cache_scope import (
     record_cache_written,
     resolve_cache_only_path,
 )
-from ..utils import check_path_protected, resolve_vfs
+from ..fs_cache import invalidate_retrieval_caches_after_write
+from ..utils import check_path_protected, is_local_kaos, resolve_vfs
 
 
 class BaseEditTool:
@@ -107,8 +113,50 @@ class BaseEditTool:
     async def _read_text(self, path: KaosPath) -> str:
         return await path.read_text(errors="replace")
 
-    async def _write_text(self, path: KaosPath, content: str) -> None:
-        await path.write_text(content, errors="replace")
+    async def _write_text(
+        self, path: KaosPath, content: str, *, connect: bool = True
+    ) -> str | None:
+        """Atomically publish *content* (local paths), then run ``after_tool``.
+
+        Remote Kaos backends keep their own ``write_text``. The returned
+        post-write bridge info (or ``None``) is merged into the edit result by
+        the mode executor that called this method.
+        """
+        if is_local_kaos():
+            with contextlib.suppress(Exception):
+                from kimi_cli.soul.fs_checkpoint import record_pre_edit_for_session
+
+                record_pre_edit_for_session(self._session, str(path))
+            await atomic_write_text_async(
+                Path(str(path)), content, encoding="utf-8", errors="replace"
+            )
+        else:
+            with contextlib.suppress(Exception):
+                from kimi_cli.soul.fs_checkpoint import record_pre_edit_for_session
+
+                record_pre_edit_for_session(self._session, str(path))
+            await path.write_text(content, errors="replace")
+        # Phase 3: post-write retrieval hooks (read cache, incremental repo-map
+        # refresh of ONLY this file, edit telemetry). Failure-isolated.
+        try:
+            await invalidate_retrieval_caches_after_write(
+                self._work_dir, self._session, str(path)
+            )
+        except Exception:
+            pass
+        if not connect:
+            return None
+        try:
+            work_dir = getattr(self, "_work_dir", None)
+            return await after_tool(
+                "edit",
+                "edit",
+                path=str(path),
+                paths=None,
+                cwd=str(work_dir) if work_dir is not None else None,
+            )
+        except Exception:
+            return None
 
     async def _remove_file(self, path: KaosPath) -> None:
         Path(str(path)).unlink()
@@ -259,6 +307,123 @@ class BaseEditTool:
                 brief="Stale file",
             )
         return None
+
+    # ------------------------------------------------------------------
+    # Phase 4 §2.3 editing safeguards
+    # ------------------------------------------------------------------
+
+    def idempotent_replay(self, params: Any) -> ToolReturnValue | None:
+        """Return an idempotent ToolOk when ``params.patch_id`` already committed."""
+        try:
+            patch_id = getattr(params, "patch_id", None)
+            if not patch_id:
+                return None
+            from ..scope_guard import idempotent_patch_result
+
+            return idempotent_patch_result(self._session, patch_id)
+        except Exception:
+            return None
+
+    def expected_version_error(
+        self, display_path: str, text: str, params: Any
+    ) -> ToolError | None:
+        """Reject a stale edit before any mutation when expected hashes mismatch."""
+        expected_hash = getattr(params, "expected_hash", None)
+        expected_sha256 = getattr(params, "expected_sha256", None)
+        if not expected_hash and not expected_sha256:
+            return None
+        detail = check_expected_version(
+            text,
+            expected_hash=expected_hash,
+            expected_sha256=expected_sha256,
+        )
+        if detail is None:
+            return None
+        return ToolError(
+            message=(
+                f"Stale version for `{display_path}`: {detail} "
+                "Re-read the file and retry with the new hash."
+            ),
+            brief="Stale version",
+        )
+
+    async def apply_post_edit_formatter(
+        self, path: KaosPath, old_text: str, new_text: str
+    ) -> tuple[str, str | None]:
+        """Run the opt-in post-edit formatter; returns ``(effective_text, note)``."""
+        try:
+            from ..formatter import maybe_format_file
+
+            outcome = await maybe_format_file(
+                self._session, self._work_dir, path, old_text, new_text
+            )
+            if outcome.changed and outcome.formatted_text is not None:
+                with contextlib.suppress(Exception):
+                    record_content_snapshot(
+                        self._session, str(path), outcome.formatted_text, seen_lines=None
+                    )
+                with contextlib.suppress(Exception):
+                    record_tool_file_write(path, outcome.formatted_text)
+                return outcome.formatted_text, outcome.note
+            return new_text, outcome.note if outcome.changed else None
+        except Exception:
+            return new_text, None
+
+    def record_commit(
+        self,
+        p: KaosPath,
+        display_path: str,
+        old_text: str,
+        new_text: str,
+        params: Any,
+        *,
+        tool: str = "edit",
+    ) -> list[str]:
+        """Record edit artifact / patch-id commit / scope warning (isolated)."""
+        warnings: list[str] = []
+        try:
+            from ..scope_guard import (
+                check_scope_allowlist,
+                record_committed_patch,
+                record_edit_artifact,
+                record_out_of_scope_edit,
+            )
+        except Exception:
+            return warnings
+        try:
+            record_edit_artifact(
+                self._session,
+                path=display_path,
+                before_text=old_text,
+                after_text=new_text,
+                patch_id=getattr(params, "patch_id", None),
+                tool=tool,
+            )
+        except Exception:
+            pass
+        try:
+            record_committed_patch(
+                self._session,
+                getattr(params, "patch_id", None),
+                tool=tool,
+                path=display_path,
+            )
+        except Exception:
+            pass
+        try:
+            if not self.cache_only:
+                warning = check_scope_allowlist(
+                    self._work_dir,
+                    self._session,
+                    p,
+                    display_path=display_path,
+                )
+                if warning:
+                    warnings.append(warning)
+                    record_out_of_scope_edit(self._session, display_path, warning)
+        except Exception:
+            pass
+        return warnings
 
     async def _stat_is_regular_file(self, path: KaosPath) -> tuple[bool, bool]:
         """Return (exists_and_is_regular_file, is_directory_or_other)."""

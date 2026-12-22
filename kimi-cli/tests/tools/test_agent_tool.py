@@ -227,7 +227,7 @@ async def test_agent_tool_marks_instance_failed_when_summary_continuation_hits_m
         call_count += 1
         if call_count == 1:
             await soul.context.append_message(
-                Message(role="assistant", content=[TextPart(text="too short")])
+                Message(role="assistant", content=[TextPart(text="   ")])
             )
             return
         raise MaxStepsReached(10)
@@ -282,7 +282,7 @@ async def test_agent_tool_marks_instance_killed_when_summary_continuation_is_can
         call_count += 1
         if call_count == 1:
             await soul.context.append_message(
-                Message(role="assistant", content=[TextPart(text="too short")])
+                Message(role="assistant", content=[TextPart(text="   ")])
             )
             return
         raise asyncio.CancelledError()

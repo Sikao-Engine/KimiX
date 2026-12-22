@@ -29,17 +29,30 @@ def test_load_default_agent_spec():
             "kimi_cli.tools.agent:Agent",
             "kimi_cli.tools.ask_user:AskUserQuestion",
             "kimi_cli.tools.todo:todo_list",
+            "kimi_cli.tools.broadcast:Broadcast",
             "kimi_cli.tools.file:ReadFile",
             "kimi_cli.tools.file:ReadMediaFile",
             "kimi_cli.tools.file:Glob",
             "kimi_cli.tools.file:Grep",
             "kimi_cli.tools.file:WriteFile",
             "kimi_cli.tools.file:EditFile",
+            "kimi_cli.tools.file:ApplyPatch",
+            "kimi_cli.tools.file.bash:Bash",
+            "kimi_cli.tools.file.bash:Powershell",
+            "kimi_cli.tools.py:python",
+            "kimi_cli.tools.background:job_output",
             "kimi_cli.tools.web:SearchWeb",
             "kimi_cli.tools.web:fetch_url",
             "kimi_cli.tools.web:WebExtract",
+            "kimi_cli.tools.computer_use:ComputerUse",
+            "kimi_cli.tools.browser_use:BrowserUse",
+            "kimi_cli.tools.skill:SkillTool",
+            "kimi_cli.tools.recall:RecallTool",
+            "kimi_cli.tools.recall:MemoryTool",
+            "kimi_cli.tools.code_intel:code_intel",
         ]
     )
+    assert spec.disabled_tools == snapshot([])
     subagents = {
         name: (spec.path.relative_to(DEFAULT_AGENT_FILE.parent).as_posix(), spec.description)
         for name, spec in spec.subagents.items()
@@ -74,6 +87,10 @@ def test_load_default_agent_spec():
             "kimi_cli.tools.file:Grep",
             "kimi_cli.tools.file:WriteFile",
             "kimi_cli.tools.file:EditFile",
+            "kimi_cli.tools.file.bash:Bash",
+            "kimi_cli.tools.file.bash:Powershell",
+            "kimi_cli.tools.py:python",
+            "kimi_cli.tools.background:job_output",
             "kimi_cli.tools.web:SearchWeb",
             "kimi_cli.tools.web:fetch_url",
             "kimi_cli.tools.web:WebExtract",
@@ -83,23 +100,36 @@ def test_load_default_agent_spec():
         [
             "kimi_cli.tools.agent:Agent",
             "kimi_cli.tools.ask_user:AskUserQuestion",
-            "kimi_cli.tools.todo:TodoList",
+            "kimi_cli.tools.todo:todo_list",
         ]
     )
+    assert subagent_specs["coder"].disabled_tools == snapshot([])
     assert subagent_specs["coder"].tools == snapshot(
         [
             "kimi_cli.tools.agent:Agent",
             "kimi_cli.tools.ask_user:AskUserQuestion",
             "kimi_cli.tools.todo:todo_list",
+            "kimi_cli.tools.broadcast:Broadcast",
             "kimi_cli.tools.file:ReadFile",
             "kimi_cli.tools.file:ReadMediaFile",
             "kimi_cli.tools.file:Glob",
             "kimi_cli.tools.file:Grep",
             "kimi_cli.tools.file:WriteFile",
             "kimi_cli.tools.file:EditFile",
+            "kimi_cli.tools.file:ApplyPatch",
+            "kimi_cli.tools.file.bash:Bash",
+            "kimi_cli.tools.file.bash:Powershell",
+            "kimi_cli.tools.py:python",
+            "kimi_cli.tools.background:job_output",
             "kimi_cli.tools.web:SearchWeb",
             "kimi_cli.tools.web:fetch_url",
             "kimi_cli.tools.web:WebExtract",
+            "kimi_cli.tools.computer_use:ComputerUse",
+            "kimi_cli.tools.browser_use:BrowserUse",
+            "kimi_cli.tools.skill:SkillTool",
+            "kimi_cli.tools.recall:RecallTool",
+            "kimi_cli.tools.recall:MemoryTool",
+            "kimi_cli.tools.code_intel:code_intel",
         ]
     )
     sub_subagents = {
@@ -127,8 +157,9 @@ Guidelines:
 - Use Glob for broad file pattern matching
 - Use Grep for searching file contents with regex
 - Use read when you know the specific file path
-- Use Shell ONLY for read-only operations (ls, git status, git log, git diff, find)
-- NEVER use Shell for any file creation or modification commands
+- Use ${KIMI_SHELL} ONLY for read-only operations (ls, git status, git log, git diff, find)
+- NEVER use ${KIMI_SHELL} for any file creation or modification commands
+- Shell access is strictly read-only: `bash` (POSIX syntax) and `pwsh` (PowerShell syntax) both enforce a read-only command guard, so any command that writes, deletes, or mutates the workspace is blocked
 - Adapt your search depth based on the thoroughness level specified by the caller
 - Wherever possible, spawn multiple parallel tool calls for grepping and reading files to maximize speed
 
@@ -148,6 +179,8 @@ You are meant to be a fast agent. Complete the search request efficiently and re
             "kimi_cli.tools.file:ReadMediaFile",
             "kimi_cli.tools.file:Glob",
             "kimi_cli.tools.file:Grep",
+            "kimi_cli.tools.file.bash:Bash",
+            "kimi_cli.tools.file.bash:Powershell",
             "kimi_cli.tools.web:SearchWeb",
             "kimi_cli.tools.web:fetch_url",
             "kimi_cli.tools.web:WebExtract",
@@ -157,25 +190,38 @@ You are meant to be a fast agent. Complete the search request efficiently and re
         [
             "kimi_cli.tools.agent:Agent",
             "kimi_cli.tools.ask_user:AskUserQuestion",
-            "kimi_cli.tools.todo:TodoList",
+            "kimi_cli.tools.todo:todo_list",
             "kimi_cli.tools.file:WriteFile",
             "kimi_cli.tools.file:EditFile",
         ]
     )
+    assert subagent_specs["explore"].disabled_tools == snapshot([])
     assert subagent_specs["explore"].tools == snapshot(
         [
             "kimi_cli.tools.agent:Agent",
             "kimi_cli.tools.ask_user:AskUserQuestion",
             "kimi_cli.tools.todo:todo_list",
+            "kimi_cli.tools.broadcast:Broadcast",
             "kimi_cli.tools.file:ReadFile",
             "kimi_cli.tools.file:ReadMediaFile",
             "kimi_cli.tools.file:Glob",
             "kimi_cli.tools.file:Grep",
             "kimi_cli.tools.file:WriteFile",
             "kimi_cli.tools.file:EditFile",
+            "kimi_cli.tools.file:ApplyPatch",
+            "kimi_cli.tools.file.bash:Bash",
+            "kimi_cli.tools.file.bash:Powershell",
+            "kimi_cli.tools.py:python",
+            "kimi_cli.tools.background:job_output",
             'kimi_cli.tools.web:SearchWeb',
             'kimi_cli.tools.web:fetch_url',
             'kimi_cli.tools.web:WebExtract',
+            "kimi_cli.tools.computer_use:ComputerUse",
+            "kimi_cli.tools.browser_use:BrowserUse",
+            "kimi_cli.tools.skill:SkillTool",
+            "kimi_cli.tools.recall:RecallTool",
+            "kimi_cli.tools.recall:MemoryTool",
+            "kimi_cli.tools.code_intel:code_intel",
         ]
     )
     sub_subagents = {
@@ -258,15 +304,27 @@ agent:
                 "kimi_cli.tools.agent:Agent",
                 "kimi_cli.tools.ask_user:AskUserQuestion",
                 "kimi_cli.tools.todo:todo_list",
+                "kimi_cli.tools.broadcast:Broadcast",
                 "kimi_cli.tools.file:ReadFile",
                 "kimi_cli.tools.file:ReadMediaFile",
                 "kimi_cli.tools.file:Glob",
                 "kimi_cli.tools.file:Grep",
                 "kimi_cli.tools.file:WriteFile",
                 "kimi_cli.tools.file:EditFile",
+                "kimi_cli.tools.file:ApplyPatch",
+                "kimi_cli.tools.file.bash:Bash",
+                "kimi_cli.tools.file.bash:Powershell",
+                "kimi_cli.tools.py:python",
+                "kimi_cli.tools.background:job_output",
                 "kimi_cli.tools.web:SearchWeb",
                 "kimi_cli.tools.web:fetch_url",
                 "kimi_cli.tools.web:WebExtract",
+                "kimi_cli.tools.computer_use:ComputerUse",
+                "kimi_cli.tools.browser_use:BrowserUse",
+                "kimi_cli.tools.skill:SkillTool",
+                "kimi_cli.tools.recall:RecallTool",
+                "kimi_cli.tools.recall:MemoryTool",
+                "kimi_cli.tools.code_intel:code_intel",
             ]
         )
         assert spec.exclude_tools == snapshot(
@@ -447,3 +505,58 @@ agent:
 """)
 
         yield extending_agent
+
+
+def test_load_agent_spec_disabled_tools_and_inheritance() -> None:
+    """disabled_tools parses, resolves and merges across extension."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir = Path(tmpdir)
+        (tmpdir / "system.md").write_text("Base prompt", encoding="utf-8")
+        (tmpdir / "base.yaml").write_text(
+            """
+version: 1
+agent:
+  name: "Base"
+  system_prompt_path: ./system.md
+  tools:
+    - "kimi_cli.tools.subagent:subagent"
+    - "kimi_cli.tools.subagent:interrupt_agent"
+    - "kimi_cli.tools.todo:todo_list"
+  disabled_tools:
+    - "kimi_cli.tools.subagent:interrupt_agent"
+""",
+            encoding="utf-8",
+        )
+        child = tmpdir / "child.yaml"
+        child.write_text(
+            """
+version: 1
+agent:
+  extend: ./base.yaml
+  name: "Child"
+  disabled_tools:
+    - "kimi_cli.tools.todo:todo_list"
+""",
+            encoding="utf-8",
+        )
+
+        base_spec = load_agent_spec(tmpdir / "base.yaml")
+        assert base_spec.disabled_tools == [
+            "kimi_cli.tools.subagent:interrupt_agent"
+        ]
+
+        spec = load_agent_spec(child)
+        assert spec.disabled_tools == [
+            "kimi_cli.tools.subagent:interrupt_agent",
+            "kimi_cli.tools.todo:todo_list",
+        ]
+
+
+def test_shipped_manifests_disabled_tools_declared() -> None:
+    """The shipped worker/subagent manifests declare their disabled tools."""
+    repo_root = Path(__file__).resolve().parents[3]
+    worker = load_agent_spec(repo_root / "src" / "kimix" / "agent_worker.json")
+    subagent = load_agent_spec(repo_root / "src" / "kimix" / "agent_subagent.json")
+    assert "kimi_cli.tools.subagent:interrupt_agent" in worker.disabled_tools
+    assert "kimi_cli.tools.file.run:Run" in worker.disabled_tools
+    assert "kimi_cli.tools.file.run:Run" in subagent.disabled_tools

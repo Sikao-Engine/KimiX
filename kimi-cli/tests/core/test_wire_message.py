@@ -228,6 +228,12 @@ async def test_wire_message_serde():
                         }
                     ],
                 },
+                "usage_recorded": None,
+                "total_cost_usd": None,
+                "budget_tokens_used": None,
+                "budget_tokens_limit": None,
+                "budget_cost_used_usd": None,
+                "budget_cost_limit_usd": None,
             },
         }
     )

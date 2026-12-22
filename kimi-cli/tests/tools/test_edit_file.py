@@ -472,15 +472,18 @@ async def test_replace_oserror_on_write(runtime: Runtime, session: Session, temp
     """Test that an OSError during write is handled gracefully."""
     file_path = temp_work_dir / "test.txt"
     await file_path.write_text("old content")
-
     with tool_call_context("EditFile"):
         tool = EditFile(runtime, Approval(yolo=True), session)
-        with patch("kaos.path.KaosPath.write_text", side_effect=OSError("disk full")):
+        # Local edits go through the atomic helper (temp sibling + replace).
+        with patch(
+            "kimi_cli.utils.io.atomic_write_text", side_effect=OSError("disk full")
+        ):
             result = await tool(
                 Params(path=str(file_path), edit=Edit(old="old", new="new"))
             )
-
     assert result.is_error
+    assert "Failed to edit" in result.message
+    assert "disk full" in result.message
     assert "Failed to edit" in result.message
     assert "disk full" in result.message
 

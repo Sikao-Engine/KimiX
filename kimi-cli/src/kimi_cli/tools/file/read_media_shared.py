@@ -47,12 +47,14 @@ def to_data_url(mime_type: str, data: bytes) -> str:
     return f"data:{mime_type};base64,{encoded}"
 
 
-def build_image_delivery_limit_error(final_bytes: int, read_byte_budget: int, max_edge: int) -> str:
+def build_image_delivery_limit_error(
+    final_bytes: int, read_byte_budget: int, max_edge: int, shell_tool: str = "bash"
+) -> str:
     return (
         f"Image is too large to send safely after compression ({final_bytes} bytes; "
         f"limit {read_byte_budget} bytes and {max_edge}px on the longest edge). "
         "The original image was not sent to the model. Do not retry the same file unchanged. "
-        "Use Bash or an available image-processing tool to create a smaller copy within both "
+        f"Use {shell_tool} or an available image-processing tool to create a smaller copy within both "
         "limits, then call read_image on the smaller copy."
     )
 

@@ -1,0 +1,9 @@
+{
+  "agent": {
+    "extend": "default",
+    "tools": [
+      "kimi_cli.tools.file:read",
+      "kimi_cli.tools.file:grep"
+    ]
+  }
+}

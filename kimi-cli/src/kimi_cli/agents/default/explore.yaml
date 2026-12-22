@@ -17,8 +17,9 @@ agent:
       - Use Glob for broad file pattern matching
       - Use Grep for searching file contents with regex
       - Use read when you know the specific file path
-      - Use Shell ONLY for read-only operations (ls, git status, git log, git diff, find)
-      - NEVER use Shell for any file creation or modification commands
+      - Use ${KIMI_SHELL} ONLY for read-only operations (ls, git status, git log, git diff, find)
+      - NEVER use ${KIMI_SHELL} for any file creation or modification commands
+      - Shell access is strictly read-only: `bash` (POSIX syntax) and `pwsh` (PowerShell syntax) both enforce a read-only command guard, so any command that writes, deletes, or mutates the workspace is blocked
       - Adapt your search depth based on the thoroughness level specified by the caller
       - Wherever possible, spawn multiple parallel tool calls for grepping and reading files to maximize speed
 
@@ -32,13 +33,15 @@ agent:
     - "kimi_cli.tools.file:ReadMediaFile"
     - "kimi_cli.tools.file:Glob"
     - "kimi_cli.tools.file:Grep"
+    - "kimi_cli.tools.file.bash:Bash"
+    - "kimi_cli.tools.file.bash:Powershell"
     - "kimi_cli.tools.web:SearchWeb"
     - "kimi_cli.tools.web:fetch_url"
     - "kimi_cli.tools.web:WebExtract"
   exclude_tools:
     - "kimi_cli.tools.agent:Agent"
     - "kimi_cli.tools.ask_user:AskUserQuestion"
-    - "kimi_cli.tools.todo:TodoList"
+    - "kimi_cli.tools.todo:todo_list"
     - "kimi_cli.tools.file:WriteFile"
     - "kimi_cli.tools.file:EditFile"
   subagents:

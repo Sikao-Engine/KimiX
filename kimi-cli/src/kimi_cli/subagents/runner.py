@@ -4,7 +4,7 @@ import asyncio
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from kosong.chat_provider import APIStatusError, ChatProviderError
 from kosong.tooling import ToolError, ToolOk, ToolReturnValue
@@ -38,15 +38,127 @@ from kimi_cli.wire.types import (
 if TYPE_CHECKING:
     from kimi_cli.soul.agent import Runtime
 
-SUMMARY_MIN_LENGTH = 200
+SUMMARY_MIN_LENGTH = 1
+"""Default minimum non-whitespace summary length (characters).
+
+A value of 1 means only a structurally empty/whitespace-only final response
+triggers the continuation turn; concise but valid summaries are returned
+as-is without an extra LLM round-trip. Overridable per session via
+``LoopControl.subagent_min_summary_chars``.
+"""
 SUMMARY_CONTINUATION_ATTEMPTS = 1
 SUMMARY_CONTINUATION_PROMPT = """
-Your previous response was too brief. Please provide a more comprehensive summary that includes:
-
-1. Specific technical details and implementations
-2. Detailed findings and analysis
-3. All important information that the parent agent should know
+Your previous response was empty. Please provide a concise summary of the work
+you completed, including the key findings the parent agent needs.
 """.strip()
+
+
+def _record_subagent_report(
+    runtime: Runtime | None,
+    output_path: Path,
+    *,
+    subagent_type: str = "",
+    agent_id: str = "",
+) -> str | None:
+    """Persist the full subagent transcript as a durable artifact (guarded).
+
+    Returns the artifact id or ``None`` on any failure.
+    """
+    try:
+        if runtime is None:
+            return None
+        from kimi_cli.soul.artifact_store import get_artifact_store
+
+        store = getattr(runtime, "artifact_store", None)
+        if store is None:
+            session = getattr(runtime, "session", None)
+            if session is None:
+                return None
+            store = get_artifact_store(session)
+        if store is None:
+            return None
+        text = Path(output_path).read_text(encoding="utf-8", errors="replace")
+        return store.store_text(
+            text,
+            kind="subagent_report",
+            tool_name=subagent_type or "subagent",
+            source_path=str(output_path),
+            extra={"agent_id": agent_id or None, "subagent_type": subagent_type or None},
+        )
+    except Exception:  # noqa: BLE001 — transcript archival must never break a run
+        return None
+
+
+def _subagent_handoff_text(soul: KimiSoul, runtime: Runtime | None) -> str | None:
+    try:
+        from kimi_cli.soul.working_state import build_subagent_handoff
+
+        # Prefer the child soul's runtime (it carries the scoped working state
+        # and copy-on-write constraint ledger), falling back to the parent
+        # runtime when the soul is a stub.
+        child_runtime = getattr(soul, "runtime", None) or runtime
+        return build_subagent_handoff(soul, child_runtime)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _subagent_structured_handoff_text(
+    soul: KimiSoul,
+    runtime: Runtime | None,
+    *,
+    final_response: str | None,
+    agent_id: str = "",
+    subagent_type: str = "",
+    transcript_artifact_id: str | None = None,
+    failure: Any | None = None,
+) -> str | None:
+    """Render the Phase 6 structured handoff block (failure-isolated)."""
+    try:
+        from kimi_cli.subagents.handoff import build_handoff_for_soul
+
+        handoff = build_handoff_for_soul(
+            soul,
+            runtime,
+            final_response=final_response,
+            agent_id=agent_id,
+            subagent_type=subagent_type,
+            transcript_artifact_id=transcript_artifact_id,
+            failure=failure,
+        )
+        return handoff.render() if handoff is not None else None
+    except Exception:  # noqa: BLE001 — handoff must never break completion
+        return None
+
+
+async def _finalize_subagent_memories(soul: KimiSoul, agent_id: str) -> None:
+    """SessionEnd extraction for a completed subagent (failure-isolated).
+
+    Scoped to ``source_session_id=agent_id`` and limited to *verified*
+    solutions/facts from the subagent's structured working state.
+    """
+    try:
+        from kimi_cli.memory.lifecycle import finalize_session_memories
+
+        await finalize_session_memories(
+            soul,
+            timeout=2.0,
+            verified_only=True,
+            source_session_id=agent_id,
+        )
+    except Exception:
+        pass
+
+
+def _summary_min_length(soul: KimiSoul) -> int:
+    """Return the configured minimum summary length for *soul* (default 1)."""
+    runtime = getattr(soul, "runtime", None)
+    config = getattr(runtime, "config", None)
+    loop_control = getattr(config, "loop_control", None)
+    value = getattr(loop_control, "subagent_min_summary_chars", SUMMARY_MIN_LENGTH)
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return SUMMARY_MIN_LENGTH
 
 
 # ---------------------------------------------------------------------------
@@ -156,7 +268,13 @@ async def run_with_summary_continuation(
     ui_loop_fn: UILoopFn,
     wire_path: Path,
 ) -> tuple[str | None, SoulRunFailure | None]:
-    """Run soul, then optionally extend the summary if it is too short.
+    """Run soul, then optionally request a summary if the response is empty.
+
+    The continuation is driven by structural emptiness (whitespace-only final
+    response with the default ``subagent_min_summary_chars == 1``), never by a
+    brittle character-count threshold: a concise, complete answer is returned
+    without an extra LLM round-trip.  ``LoopControl.subagent_min_summary_chars``
+    can raise the minimum length when a project wants longer summaries.
 
     Returns ``(final_response, failure)``.  On success ``failure`` is
     ``None`` and ``final_response`` contains the agent's output text.
@@ -166,9 +284,10 @@ async def run_with_summary_continuation(
     if failure is not None:
         return None, failure
 
+    min_summary_chars = _summary_min_length(soul)
     final_response = soul.context.history[-1].extract_text(sep="\n")
     remaining = SUMMARY_CONTINUATION_ATTEMPTS
-    while remaining > 0 and len(final_response) < SUMMARY_MIN_LENGTH:
+    while remaining > 0 and len(final_response.strip()) < min_summary_chars:
         remaining -= 1
         failure = await run_soul_checked(
             soul,
@@ -302,6 +421,9 @@ class ForegroundSubagentRunner:
                 output_writer.stage(f"failed: {failure.brief}")
                 return ToolError(message=failure.message, brief=failure.brief)
             output_writer.stage("run_soul_finished")
+            # Phase 5 D9: subagent completion → verified-only memories scoped
+            # to this agent_id (never blocks the result; failure-isolated).
+            await _finalize_subagent_memories(soul, agent_id)
 
             # --- SubagentStop hook ---
             # fire_and_forget_trigger keeps a strong reference to the task on
@@ -348,6 +470,12 @@ class ForegroundSubagentRunner:
             )
         self._store.update_instance(agent_id, status="idle")
         output_writer.summary(final_response)
+        report_artifact = _record_subagent_report(
+            self._runtime,
+            self._store.output_path(agent_id),
+            subagent_type=actual_type,
+            agent_id=agent_id,
+        )
         lines = [
             f"agent_id: {agent_id}",
             "resumed: true" if resumed else "resumed: false",
@@ -358,11 +486,30 @@ class ForegroundSubagentRunner:
             [
                 f"actual_subagent_type: {actual_type}",
                 "status: completed",
+            ]
+        )
+        if report_artifact:
+            lines.append(f"report_artifact: {report_artifact}")
+        lines.extend(
+            [
                 "",
                 "[summary]",
                 final_response,
             ]
         )
+        handoff = _subagent_handoff_text(soul, self._runtime)
+        if handoff:
+            lines.extend(["", handoff])
+        structured_handoff = _subagent_structured_handoff_text(
+            soul,
+            self._runtime,
+            final_response=final_response,
+            agent_id=agent_id,
+            subagent_type=actual_type,
+            transcript_artifact_id=report_artifact,
+        )
+        if structured_handoff:
+            lines.extend(["", structured_handoff])
         return ToolOk(output="\n".join(lines))
 
     async def _prepare_instance(self, req: ForegroundRunRequest) -> PreparedInstance:

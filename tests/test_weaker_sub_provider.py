@@ -303,7 +303,7 @@ class TestRunForwardsTheFlag:
             patch("kimix.utils.close_session_async", new_callable=AsyncMock),
         ):
             mock_create.return_value = sub_session
-            result = await Agent(parent)(SubAgentParams(prompt="do X"))
+            result = await Agent(parent)(SubAgentParams(name="agent-306", prompt="do X"))
         assert not result.is_error
         return mock_create.await_args.kwargs
 

@@ -27,6 +27,7 @@ from kimi_cli.exception import ConfigError
 from kimi_cli.hooks.config import HookDef
 from kimi_cli.llm import ModelCapability, ProviderType
 from kimi_cli.share import get_share_dir
+from kimi_cli.soul.pricing import ModelPricing
 from kimi_cli.utils.logging import logger
 
 
@@ -271,6 +272,10 @@ class LoopControl(BaseModel):
     """Maximum number of automatic session restarts when step retries are
 expected. Set to 0 to disable auto-restart entirely.
 Default is 3."""
+    subagent_min_summary_chars: int = Field(default=1, ge=0, le=10_000)
+    """Minimum non-whitespace summary length (characters) a subagent must
+return before a summary-continuation turn is requested. Default 1 means only
+an empty/whitespace-only final response triggers the continuation turn."""
     reserved_context_size: int = Field(default=75_000, ge=1000)
     """Policy floor for free context space, used by the compaction trigger.
 
@@ -360,6 +365,48 @@ Default is 3."""
     verification_gate_max_nudges: int = Field(default=2, ge=0, le=10)
     """Maximum number of verification-gate nudges per turn before the gate
     lets the turn finish anyway (deadlock prevention). Default is 2."""
+    adaptive_retry_enabled: bool = Field(default=True)
+    """When true (default), failing verification/tool results are classified
+    and fed into the per-turn evidence-gated retry policy: repeating the same
+    failing strategy emits a targeted recovery directive, and repeated
+    distinct failed strategies emit a structured blocker report. Default true."""
+    failure_retry_max_strategies: int = Field(default=3, ge=1, le=10)
+    """Maximum number of distinct failed strategies per streak before the
+    adaptive retry policy emits a structured blocker report and escalates.
+    Default is 3."""
+
+    # ── Phase 6 trace-driven orchestration ────────────────────────────────
+    routing_enabled: bool = Field(default=True)
+    """When true (default), root turns classify the request profile and record
+    a model-role routing decision (trivial/exploration -> fast role, standard
+    -> primary, complex/high-risk -> strong role when configured). Always
+    pass-through when only one provider is configured (zero regressions for
+    single-model setups). Default true."""
+    capability_escalation_enabled: bool = Field(default=True)
+    """When true (default), repeated distinct implementation_bug/verification
+    failures (or a high-risk failure) escalate at most once per turn to a
+    configured escalate/stronger model role, preserving working state and the
+    failure analysis. Separate from transport/backup failover. Default true;
+    never triggers unless a stronger role is configured."""
+    capability_escalation_max_per_turn: int = Field(default=1, ge=1, le=1)
+    """Maximum capability escalations per turn. Strictly bounded to 1."""
+    adaptive_reasoning_enabled: bool = Field(default=False)
+    """When true, per-step thinking_effort is computed from phase/risk/
+    uncertainty and clamped to the model's supported_efforts. Default false
+    (opt-in; preserves existing static thinking_effort behavior)."""
+    adaptive_reasoning_default_effort: str = Field(
+        default="medium", pattern="^(low|medium|high)$"
+    )
+    """Default thinking effort for standard steps when adaptive reasoning is
+    enabled. Default medium."""
+    specialist_review_enabled: bool = Field(default=False)
+    """When true, risk-triggered specialist review (security, concurrency,
+    schema, test coverage) runs pre-completion over changed files/diffs and
+    produces structured findings. Default false."""
+    specialist_review_agent_enabled: bool = Field(default=False)
+    """When true (and specialist_review_enabled), also invoke the read-only
+    (agent_readonly.json) reviewer agent for the targeted checklists.
+    Failure-isolated. Default false."""
     cli_closing_reminder_rounds: int = Field(default=1, ge=0, le=5)
     """Number of CLI-layer closing reminder rounds (todo checks) after a
     successful prompt. The soul-layer verification gate is the primary
@@ -371,6 +418,15 @@ Default is 3."""
     partial output discarded before each nudge; if the model still loops after
     this budget, the error propagates so callers can fail over to a backup
     provider. 0 disables in-turn recovery. Default is 2."""
+    identical_failure_warn_at: int = Field(default=3, ge=1, le=100)
+    """Consecutive identical failing tool results (same call + error signature)
+    before a targeted loop warning is appended to the tool result. A reasoning
+    block never resets this ladder because an identical failure is not progress.
+    Default is 3."""
+    identical_failure_stop_at: int = Field(default=5, ge=1, le=100)
+    """Consecutive identical failing tool results before the turn is force-stopped
+    (loop recovery / escalation). Must be >= identical_failure_warn_at to warn
+    before stopping. Default is 5."""
 
     compaction_decision_section_enabled: bool = Field(default=True)
     """When true, compaction summaries must include `## Decisions &
@@ -387,6 +443,23 @@ Default is 3."""
     """Default candidate selection strategy for best-of-N mode:
     'self_eval' (one model review call) or 'majority' (pairwise votes).
     Default is 'self_eval'."""
+
+    # ── Phase 3 retrieval features ────────────────────────────────────────
+    repo_map_enabled: bool = Field(default=False)
+    """When true, build a compact semantic repository map at session start
+    and inject a <= ``repo_map_max_tokens`` summary. Default false
+    (conservative: map building is opt-in; the repo map is always available
+    through its API / code_intel tool)."""
+    repo_map_max_tokens: int = Field(default=400, ge=100, le=2_000)
+    """Token budget for the rendered repository map summary. Default 400."""
+    git_context_enabled: bool = Field(default=True)
+    """When true, inject a compact <= 250-token git orientation block
+    (branch, dirty files, recent commits, diff stat) at the start of a new
+    main-agent session when inside a git repository. Default true."""
+    read_cache_enabled: bool = Field(default=True)
+    """When true, deduplicate cross-turn reads of unchanged files with a
+    compact pointer instead of resending identical content. Cleared on
+    compaction / context reset. Default true."""
 
     # ── Context pruning (smart history removal) ──────────────────────────────
 
@@ -573,9 +646,43 @@ Default is 3."""
     constraint_ledger_max_tokens: int = Field(default=500, ge=64, le=2_000)
     """Token cap for the injected active constraints block."""
 
+    # Feature 4b: Durable content-addressed artifact store (Phase 5 D10)
+    artifact_retention_days: int = Field(default=14, ge=1)
+    """TTL (days) after which a durable artifact becomes eligible for LRU
+    pruning. Active session artifacts are never deleted on atexit/cleanup.
+    Default is 14."""
+    artifact_max_session_bytes: int = Field(default=100 * 1024 * 1024, ge=1)
+    """Preferred byte budget for artifacts kept per session; only expired
+    artifacts are pruned to respect it (active artifacts are never deleted).
+    Default is 100 MiB."""
+
     # Feature 5: Cross-Session Memory Extraction
     memory_extraction_enabled: bool = Field(default=True)
     """When true, extract durable cross-session notes during PostCompact and SessionEnd."""
+    auto_memory_retrieval_enabled: bool = Field(default=True)
+    """When true, relevant project memories / archived turns are automatically
+    re-surfaced as a trailing ``<system-reminder>`` on the user turn at turn
+    start and after compaction (never mutating the frozen system prompt)."""
+    auto_memory_max_tokens: int = Field(default=350, ge=32, le=2_000)
+    """Hard token cap for the auto-retrieved memory reminder block."""
+    auto_memory_min_score: float = Field(default=1.0, ge=0.0)
+    """Minimum relevance score for a memory hit to be injected."""
+    auto_memory_top_k: int = Field(default=5, ge=1, le=20)
+    """Maximum number of memory hits injected per retrieval."""
+
+    # ── Task token & cost budgets ────────────────────────────────────────
+    task_token_budget: int | None = Field(default=None, ge=1)
+    """Total input+output tokens allowed per task/turn (root, compaction and
+    subagents included). ``None`` = unlimited. Default is None."""
+    task_cost_budget_usd: float | None = Field(default=None, gt=0.0)
+    """Total USD allowed per task/turn. ``None`` = unlimited. Default is None."""
+    budget_soft_warning_ratio: float = Field(default=0.8, ge=0.1, le=0.99)
+    """Budget ratio at which a single one-shot soft warning is emitted.
+    Default is 0.8 (80%)."""
+    budget_hard_stop_enabled: bool = Field(default=True)
+    """When true, crossing 100% of a configured budget stops the turn after a
+    structured checkpoint (budget_checkpoint.json + context checkpoint).
+    Default is true."""
 
     @model_validator(mode="after")
     def validate_prune_ratios(self) -> Self:
@@ -587,6 +694,19 @@ Default is 3."""
                 f"compaction_trigger_ratio ({self.compaction_trigger_ratio})"
             )
         return self
+
+
+class ScopeConfig(BaseModel):
+    """Workspace scope / access policy configuration."""
+
+    outside_workspace_read: Literal["allow", "warn", "block"] = Field(
+        default="allow",
+        description=(
+            "Policy for read/grep access to paths outside work_dir and "
+            "additional_dirs. 'allow' keeps current behavior, 'warn' prepends "
+            "an [out of work-dir] notice, 'block' returns a ToolError."
+        ),
+    )
 
 
 class BackgroundConfig(BaseModel):
@@ -756,6 +876,7 @@ class Config(BaseModel):
         default=None, description="Active LLM provider configuration"
     )
     loop_control: LoopControl = Field(default_factory=LoopControl, description="Agent loop control")
+    scope: ScopeConfig = Field(default_factory=ScopeConfig, description="Workspace scope policy")
     background: BackgroundConfig = Field(
         default_factory=BackgroundConfig, description="Background task configuration"
     )
@@ -791,6 +912,20 @@ class Config(BaseModel):
     top_p: float | None = Field(default=None, description='LLM top_p')
     top_k: int | None = Field(default=None, description='LLM top_k')
     thinking_effort: Literal["off", "low", "medium", "high", "xhigh", "max"] | None = Field(default=None, description='LLM thinking effort')
+    pricing: dict[str, ModelPricing] = Field(
+        default_factory=dict,
+        description=(
+            "Per-model USD pricing overrides keyed by model name/prefix "
+            "(input_per_mtok/output_per_mtok/cache_read_per_mtok/"
+            "cache_write_per_mtok/reasoning_per_mtok)."
+        ),
+    )
+
+    # Runtime-only shared task token ledger (set by kimix when spawning a
+    # child session so its calls roll up into the parent task ledger).
+    _shared_token_ledger: Any = PrivateAttr(default=None)
+    _token_ledger_agent_id: str | None = PrivateAttr(default=None)
+    _token_ledger_call_kind: str | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def validate_model(self) -> Self:

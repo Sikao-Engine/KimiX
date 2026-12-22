@@ -78,6 +78,36 @@ def _session_snapshot_store(session: Any | None) -> Any | None:
     return getattr(session, "file_snapshot_store", None)
 
 
+async def invalidate_retrieval_caches_after_write(
+    work_dir: Any,
+    session: Any,
+    path: str,
+) -> None:
+    """Post-write retrieval hooks (Phase 3): read cache, repo map, metrics.
+
+    * drops cached read-dedup entries for *path*,
+    * incrementally re-indexes ONLY *path* in the workspace repo map
+      (off-loop, ms-scale),
+    * records the edit for turn-end retrieval precision telemetry.
+
+    Every step is failure-isolated — write/edit must never fail because of
+    retrieval bookkeeping.
+    """
+    with contextlib.suppress(Exception):
+        from kimi_cli.tools.file.read_cache import invalidate_read_cache_path
+
+        invalidate_read_cache_path(session, path)
+    if work_dir is not None:
+        with contextlib.suppress(Exception):
+            from kimi_cli.repo.repo_map import arefresh_repo_map_file
+
+            await arefresh_repo_map_file(work_dir, path)
+    with contextlib.suppress(Exception):
+        from kimi_cli.repo.metrics import record_file_edit
+
+        record_file_edit(session, path)
+
+
 def invalidate_fs_scan_after_write(path: str) -> None:
     """Bust scan caches after a successful write to *path*.
 

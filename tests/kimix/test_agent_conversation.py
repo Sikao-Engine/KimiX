@@ -253,7 +253,7 @@ async def test_collector_empty_output() -> None:
 async def test_agent_recursive_guard(mock_session: MagicMock) -> None:
     mock_session.custom_config = {"is_sub_agent": True}
     agent = Agent(mock_session)
-    result = await agent(SubAgentParams(prompt="test"))
+    result = await agent(SubAgentParams(name="agent-256", prompt="test"))
     assert result.is_error
     assert "Recursive sub-agent call detected" in result.message
 
@@ -273,7 +273,7 @@ async def test_agent_new_session(
                 "kimix.utils.close_session_async", new_callable=AsyncMock
             ):
                 agent = Agent(mock_session)
-                result = await agent(SubAgentParams(prompt="do X"))
+                result = await agent(SubAgentParams(name="agent-276", prompt="do X"))
     assert not result.is_error
     assert result.extras is not None
     assert "session_id" in result.extras
@@ -310,7 +310,7 @@ async def test_agent_forwards_main_agent_show_thinking_stream(
                 agent = Agent(
                     mock_session, Config(show_thinking_stream=show_thinking_stream)
                 )
-                result = await agent(SubAgentParams(prompt="do X"))
+                result = await agent(SubAgentParams(name="agent-313", prompt="do X"))
     assert not result.is_error
     assert (
         mock_prompt.await_args.kwargs["show_thinking_stream"] is show_thinking_stream
@@ -333,7 +333,7 @@ async def test_agent_unknown_parent_config_leaves_thinking_stream_unset(
                 "kimix.utils.close_session_async", new_callable=AsyncMock
             ):
                 agent = Agent(mock_session)
-                result = await agent(SubAgentParams(prompt="do X"))
+                result = await agent(SubAgentParams(name="agent-336", prompt="do X"))
     assert not result.is_error
     assert mock_prompt.await_args.kwargs["show_thinking_stream"] is None
     mock_prompt.assert_awaited_once()
@@ -355,7 +355,7 @@ async def test_agent_keep_alive_stores_session(
                 "kimix.utils.close_session_async", new_callable=AsyncMock
             ) as mock_close:
                 agent = Agent(mock_session)
-                result = await agent(SubAgentParams(prompt="do X", close_session=False))
+                result = await agent(SubAgentParams(name="agent-358", prompt="do X", close_session=False))
 
     assert not result.is_error
     assert result.extras["status"] == "continued"
@@ -388,7 +388,7 @@ async def test_agent_reuse_session(
         ):
             agent = Agent(mock_session)
             result = await agent(
-                SubAgentParams(prompt="follow up", session_id="reuse-id", close_session=False)
+                SubAgentParams(name="reuse-id", prompt="follow up", session_id="reuse-id", close_session=False)
             )
 
     assert not result.is_error
@@ -424,7 +424,7 @@ async def test_agent_close_session_param(
             ) as mock_close:
                 agent = Agent(mock_session)
                 result = await agent(
-                    SubAgentParams(
+                    SubAgentParams(name="close-id", 
                         prompt="do X", session_id="close-id", close_session=True)
                 )
 
@@ -450,7 +450,7 @@ async def test_agent_return_history(
                 "kimix.utils.close_session_async", new_callable=AsyncMock
             ):
                 agent = Agent(mock_session)
-                result = await agent(SubAgentParams(prompt="do X", return_history=True))
+                result = await agent(SubAgentParams(name="agent-453", prompt="do X", return_history=True))
 
     assert not result.is_error
     assert "conversation_history" in result.extras
@@ -476,7 +476,7 @@ async def test_agent_error_path(
                 "kimix.utils.close_session_async", new_callable=AsyncMock
             ) as mock_close:
                 agent = Agent(mock_session)
-                result = await agent(SubAgentParams(prompt="do X", close_session=False))
+                result = await agent(SubAgentParams(name="agent-479", prompt="do X", close_session=False))
 
     assert result.is_error
     assert "boom" in result.message
@@ -520,7 +520,7 @@ async def test_agent_error_saves_prompt_file(
                 ):
                     agent = Agent(mock_session)
                     result = await agent(
-                        SubAgentParams(prompt="do X", close_session=False)
+                        SubAgentParams(name="agent-523", prompt="do X", close_session=False)
                     )
 
     assert result.is_error
@@ -561,7 +561,7 @@ async def test_agent_prompt_from_file(
             ):
                 agent = Agent(mock_session)
                 result = await agent(
-                    SubAgentParams(prompt="@task.md", close_session=False)
+                    SubAgentParams(name="agent-564", prompt="@task.md", close_session=False)
                 )
 
     assert not result.is_error
@@ -581,7 +581,7 @@ async def test_agent_prompt_file_missing(
     ) as mock_create:
         mock_create.return_value = mock_sub_session
         agent = Agent(mock_session)
-        result = await agent(SubAgentParams(prompt="@missing.md"))
+        result = await agent(SubAgentParams(name="agent-584", prompt="@missing.md"))
 
     assert result.is_error
     assert "prompt file not found" in result.message
@@ -632,7 +632,7 @@ async def test_agent_long_prompt_offloads_to_temp_file(
                     side_effect=fake_create_script_file,
                 ):
                     agent = Agent(mock_session)
-                    result = await agent(SubAgentParams(prompt=prompt_text))
+                    result = await agent(SubAgentParams(name="agent-635", prompt=prompt_text))
 
     assert not result.is_error
     # The prompt is offloaded before the session is created; the run's own
@@ -668,7 +668,7 @@ async def test_agent_lru_eviction(
                     mock_sub.close = AsyncMock()
                     mock_create.return_value = mock_sub
                     await agent(
-                        SubAgentParams(prompt=f"task {i}", close_session=False)
+                        SubAgentParams(name=f"task-{i}", prompt=f"task {i}", close_session=False)
                     )
 
     assert len(store.entries) == 2
@@ -701,7 +701,7 @@ async def test_agent_inherit_context_copies_parent_session(
                 ):
                     agent = Agent(mock_session)
                     result = await agent(
-                        SubAgentParams(prompt="do X", inherit_context=True)
+                        SubAgentParams(name="agent-704", prompt="do X", inherit_context=True)
                     )
 
     assert not result.is_error
@@ -739,7 +739,7 @@ async def test_agent_inherit_context_with_explicit_session_id(
                 ):
                     agent = Agent(mock_session)
                     result = await agent(
-                        SubAgentParams(
+                        SubAgentParams(name="fresh-sub", 
                             prompt="do X",
                             session_id="fresh-sub",
                             inherit_context=True)
@@ -781,7 +781,7 @@ async def test_agent_inherit_context_ignored_on_reuse(
             ):
                 agent = Agent(mock_session)
                 result = await agent(
-                    SubAgentParams(
+                    SubAgentParams(name="reuse-id", 
                         prompt="follow up",
                         session_id="reuse-id",
                         inherit_context=True,
@@ -806,7 +806,7 @@ async def test_agent_inherit_context_without_parent_id_errors(
         "kimi_cli.tools.subagent.Session.copy", new_callable=AsyncMock
     ) as mock_copy:
         agent = Agent(mock_session)
-        result = await agent(SubAgentParams(prompt="do X", inherit_context=True))
+        result = await agent(SubAgentParams(name="agent-809", prompt="do X", inherit_context=True))
 
     assert result.is_error
     assert "Cannot inherit parent context" in result.message
@@ -1009,7 +1009,7 @@ async def test_agent_resolve_session_registers_parent_and_child(
                 "kimix.utils.close_session_async", new_callable=AsyncMock
             ):
                 agent = Agent(mock_session)
-                result = await agent(SubAgentParams(prompt="do X", close_session=False))
+                result = await agent(SubAgentParams(name="agent-1012", prompt="do X", close_session=False))
 
     assert not result.is_error
     child_id = result.extras["session_id"]
@@ -1047,7 +1047,7 @@ async def test_agent_work_dir_inherited_by_sub_session(
                 "kimix.utils.close_session_async", new_callable=AsyncMock
             ):
                 agent = Agent(mock_session)
-                await agent(SubAgentParams(prompt="do X"))
+                await agent(SubAgentParams(name="agent-1050", prompt="do X"))
 
     assert mock_create.await_args is not None
     _, kwargs = mock_create.await_args
@@ -1079,7 +1079,7 @@ async def test_agent_work_dir_sdk_wrapped_session(
                 "kimix.utils.close_session_async", new_callable=AsyncMock
             ):
                 agent = Agent(mock_session)
-                await agent(SubAgentParams(prompt="do X"))
+                await agent(SubAgentParams(name="agent-1082", prompt="do X"))
 
     assert mock_create.await_args is not None
     _, kwargs = mock_create.await_args
@@ -1105,7 +1105,7 @@ async def test_agent_work_dir_none_falls_back_to_cwd(
                 "kimix.utils.close_session_async", new_callable=AsyncMock
             ):
                 agent = Agent(mock_session)
-                result = await agent(SubAgentParams(prompt="do X"))
+                result = await agent(SubAgentParams(name="agent-1108", prompt="do X"))
 
     assert not result.is_error
     assert mock_create.await_args is not None
@@ -1150,7 +1150,7 @@ async def test_agent_keeps_session_open_when_asked(
         mock_create.return_value = mock_sub_session
         mock_prompt.side_effect = _capturing_prompt(captured, "answer")
         agent = Agent(mock_session)
-        result = await agent(SubAgentParams(prompt="do X", close_session=False))
+        result = await agent(SubAgentParams(name="agent-1153", prompt="do X", close_session=False))
         session_id = result.extras["session_id"]
 
     # The prompt was executed before the tool returned (no detached runs).
@@ -1192,7 +1192,7 @@ async def test_agent_foreground_default_still_closes(
         mock_create.return_value = mock_sub_session
         mock_prompt.side_effect = _capturing_prompt([], "answer")
         agent = Agent(mock_session)
-        result = await agent(SubAgentParams(prompt="do X"))
+        result = await agent(SubAgentParams(name="agent-1195", prompt="do X"))
 
     assert not result.is_error
     assert result.extras["status"] == "closed"
@@ -1224,7 +1224,7 @@ async def test_agent_resume_while_running_rejected(
 
     agent = Agent(mock_session)
     result = await agent(
-        SubAgentParams(
+        SubAgentParams(name="busy-1", 
             prompt="more work", session_id="busy-1"
         )
     )

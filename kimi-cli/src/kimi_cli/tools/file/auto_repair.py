@@ -421,6 +421,13 @@ async def _resolve_completer(session: Session) -> CompleteFn | None:
         if not provider:
             return None
 
+        try:
+            from kimi_cli.soul.token_ledger import ledger_from_session
+
+            ledger = ledger_from_session(session)
+        except Exception:
+            ledger = None
+
         async def _complete(prompt: str) -> str:
             response = await generate(
                 chat_provider=provider,
@@ -432,6 +439,17 @@ async def _resolve_completer(session: Session) -> CompleteFn | None:
             for block in response.content:
                 if block.type == "text":
                     content += block.text
+            if ledger is not None and getattr(response, "usage", None) is not None:
+                try:
+                    ledger.record_usage(
+                        response.usage,
+                        call_kind="auto_repair",
+                        model=getattr(provider, "model_name", "") or "",
+                        agent_id="auto_repair",
+                        status="ok",
+                    )
+                except Exception:
+                    pass
             return content
 
         return _complete

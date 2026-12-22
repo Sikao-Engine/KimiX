@@ -486,11 +486,11 @@ def kimi(
             await instance.run_wire_stdio()
             exit_code = ExitCode.SUCCESS
         finally:
-            # --- SessionEnd cross-session memory extraction ---
+            # --- SessionEnd cross-session memory extraction (Phase 5 D9) ---
             with contextlib.suppress(Exception):
-                extract_fn = getattr(instance.soul, "extract_session_memories", None)
-                if callable(extract_fn):
-                    await asyncio.wait_for(extract_fn(), timeout=4)
+                from kimi_cli.memory.lifecycle import finalize_session_memories
+
+                await finalize_session_memories(instance.soul, timeout=4.0)
 
             # --- SessionEnd hook ---
             with contextlib.suppress(Exception):
@@ -638,6 +638,11 @@ def _warm_retrieval_stack() -> None:
         from kimi_cli.tools.tool_search.index import warm_retrieval_import
 
         warm_retrieval_import()
+        # Phase 3: bind the repo hybrid-retrieval backend classes on the main
+        # thread too, so worker-thread searches never trigger a lazy import.
+        from kimi_cli.repo.hybrid_search import warm_hybrid_search_import
+
+        warm_hybrid_search_import()
     except Exception:  # pragma: no cover - warmup must never break startup
         logger.debug("kimix.retrieval warmup unavailable; using pure-Python BM25")
 

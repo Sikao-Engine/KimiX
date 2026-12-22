@@ -15,6 +15,11 @@ agent:
     - "kimi_cli.tools.file:Grep"
     - "kimi_cli.tools.file:WriteFile"
     - "kimi_cli.tools.file:EditFile"
+    - "kimi_cli.tools.file:ApplyPatch"
+    - "kimi_cli.tools.file.bash:Bash"
+    - "kimi_cli.tools.file.bash:Powershell"
+    - "kimi_cli.tools.py:python"
+    - "kimi_cli.tools.background:job_output"
     - "kimi_cli.tools.web:SearchWeb"
     - "kimi_cli.tools.web:fetch_url"
     - "kimi_cli.tools.web:WebExtract"
@@ -23,6 +28,7 @@ agent:
     - "kimi_cli.tools.skill:SkillTool"
     - "kimi_cli.tools.recall:RecallTool"
     - "kimi_cli.tools.recall:MemoryTool"
+    - "kimi_cli.tools.code_intel:code_intel"
   subagents:
     coder:
       path: ./coder.yaml

@@ -588,7 +588,126 @@ def _cmd_exit(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
 
 
 def _cmd_context(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
-    print_usage()
+    """Inspect active context usage, breakdown, top items and task spend."""
+    from kimi_cli.soul.context_inspector import (
+        collect_context_report,
+        render_context_report,
+    )
+
+    session = get_default_session()
+    if session is None:
+        print_error('No active session. Start a conversation first.')
+        return None, False
+    soul = getattr(getattr(session, '_cli', None), 'soul', None)
+    if soul is None:
+        print_error('Session runtime is unavailable.')
+        return None, False
+    raw_args = ':'.join(task_split[1:]).strip() if len(task_split) >= 2 else ''
+    json_mode = '--json' in raw_args.split() or 'json' in raw_args.lower().split()
+    try:
+        report = collect_context_report(soul)
+        print(render_context_report(report, json_mode=json_mode))
+    except Exception as exc:
+        print_error(f'Context inspection failed: {exc}')
+    return None, False
+
+
+def _cmd_rollback(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
+    """Roll back workspace files to a filesystem checkpoint."""
+    session = get_default_session()
+    if session is None:
+        print_error('No active session. Start a conversation first.')
+        return None, False
+    soul = getattr(getattr(session, '_cli', None), 'soul', None)
+    if soul is None:
+        print_error('Session runtime is unavailable.')
+        return None, False
+    raw_args = ':'.join(task_split[1:]).strip() if len(task_split) >= 2 else ''
+    run_on_event_loop(_rollback_async(soul, session, raw_args))
+    return None, False
+
+
+async def _rollback_async(soul: Any, session: Any, raw_args: str) -> None:
+    store = getattr(soul, 'fs_checkpoint_store', None)
+    if store is None:
+        from kimi_cli.soul.fs_checkpoint import get_fs_checkpoint_store
+
+        cli_session = getattr(getattr(session, '_cli', None), 'session', None)
+        store = get_fs_checkpoint_store(cli_session)
+    if store is None:
+        print_error('Filesystem checkpoints are unavailable for this session.')
+        return
+    if raw_args in ('--list', 'list'):
+        items = store.list_checkpoints()
+        if not items:
+            print('No filesystem checkpoints recorded.')
+            return
+        for info in items:
+            print(f"- {info.checkpoint_id}  {info.label}  (files tracked: {len(info.files)})")
+        return
+    checkpoint_id: Any = raw_args or None
+    if isinstance(checkpoint_id, str) and checkpoint_id.isdigit():
+        checkpoint_id = int(checkpoint_id)
+    try:
+        restore = getattr(soul, 'restore_checkpoint', None)
+        report = await restore(checkpoint_id) if callable(restore) else await store.restore_checkpoint(checkpoint_id)
+    except Exception as exc:
+        print_error(f'/rollback failed: {exc}')
+        return
+    if report is not None:
+        print(report.render())
+
+
+def _cmd_summary(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
+    """Show the structured completion report for the last turn."""
+    from kimi_cli.soul.context_inspector import (
+        get_soul_completion_report,
+        render_completion_report,
+    )
+
+    session = get_default_session()
+    if session is None:
+        print_error('No active session. Start a conversation first.')
+        return None, False
+    soul = getattr(getattr(session, '_cli', None), 'soul', None)
+    if soul is None:
+        print_error('Session runtime is unavailable.')
+        return None, False
+    raw_args = ':'.join(task_split[1:]).strip() if len(task_split) >= 2 else ''
+    json_mode = '--json' in raw_args.split() or 'json' in raw_args.lower().split()
+    try:
+        report = get_soul_completion_report(soul)
+        print(render_completion_report(report, json_mode=json_mode))
+    except Exception as exc:
+        print_error(f'Summary failed: {exc}')
+    return None, False
+
+
+def _cmd_skill_save(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
+    """Promote an extracted solution recipe candidate to .agents/skills/."""
+    from kimi_cli.memory.lifecycle import load_skill_candidates, promote_skill_candidate
+
+    session = get_default_session()
+    if session is None:
+        print_error('No active session. Start a conversation first.')
+        return None, False
+    cli_session = getattr(getattr(session, '_cli', None), 'session', None)
+    if cli_session is None:
+        print_error('Session is unavailable.')
+        return None, False
+    session_dir = getattr(cli_session, 'dir', None)
+    work_dir = getattr(cli_session, 'work_dir', None)
+    raw_args = ':'.join(task_split[1:]).strip() if len(task_split) >= 2 else ''
+    candidates = load_skill_candidates(session_dir)
+    if not raw_args:
+        if not candidates:
+            print('No solution candidates saved for this session.')
+            return None, False
+        for cand in candidates[-10:]:
+            print(f"- {cand.get('candidate_id')}  {cand.get('name')}  — {str(cand.get('description') or '')[:120]}")
+        return None, False
+    _path, message = promote_skill_candidate(session_dir, work_dir, raw_args.split()[0])
+    print(message)
     return None, False
 
 
@@ -715,6 +834,174 @@ def _cmd_api(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
     return None, False
 
 
+def _parse_budget_value(text: str) -> float | None:
+    raw = text.strip().lower().replace(',', '').replace('_', '').replace(' ', '')
+    if not raw:
+        return None
+    if raw.startswith('$'):
+        raw = raw[1:]
+    if raw.endswith('usd'):
+        raw = raw[:-3]
+    multiplier = 1.0
+    if raw.endswith('k'):
+        multiplier = 1_000.0
+        raw = raw[:-1]
+    elif raw.endswith('m'):
+        multiplier = 1_000_000.0
+        raw = raw[:-1]
+    elif raw.endswith('b'):
+        multiplier = 1_000_000_000.0
+        raw = raw[:-1]
+    try:
+        return float(raw) * multiplier
+    except ValueError:
+        return None
+
+
+def _cmd_budget(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
+    """Show task token/cost usage and limits: /budget, /budget:<tokens>, /budget:cost <usd>, /budget:forecast
+    """
+    from kimi_cli.soul.budget_forecast import collect_repo_stats, forecast_task_budget
+    from kimi_cli.soul.budget_guard import format_budget_report
+    from kimi_cli.soul.pricing import pricing_overrides_from_config
+
+    session = get_default_session()
+    if session is None:
+        print_error('No active session. Start a conversation first.')
+        return None, False
+    soul = getattr(getattr(session, '_cli', None), 'soul', None)
+    runtime = getattr(soul, 'runtime', None) or getattr(soul, '_runtime', None)
+    if runtime is None:
+        print_error('Session runtime is unavailable.')
+        return None, False
+    loop_control = runtime.config.loop_control
+    ledger = getattr(runtime, 'token_ledger', None)
+    raw_args = ':'.join(task_split[1:]).strip() if len(task_split) >= 2 else ''
+    parts = raw_args.split()
+
+    def _reset_guard() -> None:
+        guard = getattr(soul, '_budget_guard', None)
+        if guard is not None:
+            try:
+                guard.reset_turn(getattr(soul, '_current_turn_id', None) or None)
+            except Exception:
+                pass
+
+    if parts:
+        head = parts[0].lower()
+        if head in ('off', 'none', 'unlimited', 'clear'):
+            loop_control.task_token_budget = None
+            loop_control.task_cost_budget_usd = None
+            _reset_guard()
+            print('Task budgets cleared (unlimited).')
+            return None, False
+        if head in ('cost', 'usd') or raw_args.startswith('$'):
+            value = _parse_budget_value(
+                ' '.join(parts[1:]) if head in ('cost', 'usd') else raw_args
+            )
+            if value is None or value < 0:
+                print_error('Command must be /budget:cost <usd>')
+                return None, False
+            if value == 0:
+                loop_control.task_cost_budget_usd = None
+                print('Task cost budget cleared (unlimited).')
+            else:
+                loop_control.task_cost_budget_usd = float(value)
+                print(f'Task cost budget set to ${float(value):.4f}.')
+            _reset_guard()
+            return None, False
+        if head in ('token', 'tokens'):
+            value = _parse_budget_value(' '.join(parts[1:]))
+            if value is None or value < 0:
+                print_error('Command must be /budget:<tokens>')
+                return None, False
+            if value == 0:
+                loop_control.task_token_budget = None
+                print('Task token budget cleared (unlimited).')
+            else:
+                loop_control.task_token_budget = int(value)
+                print(f'Task token budget set to {int(value):,} tokens.')
+            _reset_guard()
+            return None, False
+        if head == 'forecast':
+            work_dir = getattr(getattr(session, '_cli', None), 'session', None)
+            work_dir = getattr(work_dir, 'work_dir', None) or Path.cwd()
+            prompt = ' '.join(parts[1:]).strip() or getattr(soul, '_current_turn_user_text', '') or ''
+            try:
+                repo_stats = collect_repo_stats(str(work_dir))
+                model_name = getattr(getattr(runtime, 'llm', None), 'model_name', None)
+                overrides = pricing_overrides_from_config(runtime.config, work_dir)
+                forecast = forecast_task_budget(
+                    prompt,
+                    repo_stats,
+                    None,
+                    work_dir=str(work_dir),
+                    model=model_name if isinstance(model_name, str) else None,
+                    pricing_overrides=overrides,
+                )
+                totals = ledger.totals() if ledger is not None else None
+                print(format_budget_report(totals, loop_control, forecast=forecast))
+            except Exception as exc:
+                print_error(f'Forecast failed: {exc}')
+            return None, False
+        lowered = raw_args.lower()
+        is_cost = raw_args.startswith('$') or 'usd' in lowered or (
+            '.' in raw_args and not lowered.endswith(('k', 'm', 'b'))
+        )
+        value = _parse_budget_value(raw_args)
+        if value is None or value < 0:
+            print_error('Command must be /budget, /budget:<tokens>, /budget:cost <usd>, or /budget:forecast')
+            return None, False
+        if is_cost:
+            if value == 0:
+                loop_control.task_cost_budget_usd = None
+                print('Task cost budget cleared (unlimited).')
+            else:
+                loop_control.task_cost_budget_usd = float(value)
+                print(f'Task cost budget set to ${float(value):.4f}.')
+        else:
+            if value == 0:
+                loop_control.task_token_budget = None
+                print('Task token budget cleared (unlimited).')
+            else:
+                loop_control.task_token_budget = int(value)
+                print(f'Task token budget set to {int(value):,} tokens.')
+        _reset_guard()
+        return None, False
+
+    totals = ledger.totals() if ledger is not None else None
+    turn_totals = None
+    if ledger is not None:
+        turn_id = getattr(soul, '_current_turn_id', '') or ''
+        if turn_id:
+            turn_totals = ledger.totals(turn_id=turn_id)
+    forecast = None
+    prompt = getattr(soul, '_current_turn_user_text', '') or ''
+    if prompt:
+        try:
+            work_dir = getattr(getattr(session, '_cli', None), 'session', None)
+            work_dir = getattr(work_dir, 'work_dir', None) or Path.cwd()
+            repo_stats = collect_repo_stats(str(work_dir))
+            model_name = getattr(getattr(runtime, 'llm', None), 'model_name', None)
+            overrides = pricing_overrides_from_config(runtime.config, work_dir)
+            forecast = forecast_task_budget(
+                prompt,
+                repo_stats,
+                None,
+                work_dir=str(work_dir),
+                model=model_name if isinstance(model_name, str) else None,
+                pricing_overrides=overrides,
+            )
+        except Exception:
+            forecast = None
+    print(
+        format_budget_report(
+            totals, loop_control, turn_totals=turn_totals, forecast=forecast
+        )
+    )
+    return None, False
+
+
 def _cmd_usage(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
     """Report per-account token usage: /usage or /usage:<number>."""
     from kimix.utils.api_usage import collect_api_key_usage, format_usage_report
@@ -786,6 +1073,31 @@ def _cmd_fix(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
 
 
 def _cmd_plan(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
+    # ``/plan:resume`` reopens the interrupted plan run persisted in the
+    # default session state (planner session id + plan file path + requirement).
+    if len(task_split) >= 2 and task_split[1].strip().lower() in ('resume', '--resume', 'r'):
+        session = get_default_session()
+        saved = None
+        if session is not None:
+            try:
+                from kimi_cli.soul.task_plan import load_plan_resume_state
+                saved = load_plan_resume_state(session)
+            except Exception:
+                saved = None
+        if saved is None or not getattr(saved, 'plan_file', None):
+            print_error('No interrupted /plan session to resume. Start one with /plan.')
+            return None, False
+        print_success(
+            f'Resuming plan session {saved.plan_session_id or "(new planner)"} '
+            f'— plan file: {saved.plan_file}'
+        )
+        prompt_plan(
+            saved.requirement or '',
+            saved.plan_file,
+            resume_session_id=saved.plan_session_id,
+        )
+        return None, False
+
     file_path: str | None = None
     if len(task_split) >= 2:
         file_path = ':'.join(task_split[1:]).strip()
@@ -804,6 +1116,22 @@ def _cmd_plan(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
     if not requirement:
         print_warning('No requirement provided.')
         return None, False
+    # Persist the resume checkpoint before starting so an interrupted run can
+    # be resumed with /plan:resume (prompt_plan_async updates it with the real
+    # planner session id and review/implementing stages).
+    session = get_default_session()
+    if session is not None:
+        try:
+            from kimi_cli.soul.task_plan import save_plan_resume_state
+            save_plan_resume_state(
+                session,
+                plan_file=str(file_path),
+                requirement=requirement,
+                stage='planning',
+                plan_session_id=None,
+            )
+        except Exception:
+            pass
     prompt_plan(requirement, file_path)
     return None, False
 
@@ -3973,7 +4301,12 @@ _command_map = {
     'todo': _cmd_todo,
     'code': _cmd_code,
     'api': _cmd_api,
-    'usage': _cmd_usage
+    'usage': _cmd_usage,
+    'budget': _cmd_budget,
+    'rollback': _cmd_rollback,
+    'summary': _cmd_summary,
+    'skill-save': _cmd_skill_save,
+    'skill_save': _cmd_skill_save,
 }
 # The generic /reflection_<tool>:<path> commands are generated from the spec table
 # so every builtin tool shares one implementation and one document skeleton.

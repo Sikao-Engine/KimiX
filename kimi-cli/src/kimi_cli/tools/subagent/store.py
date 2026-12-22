@@ -30,9 +30,11 @@ class AgentSessionEntry:
         total_turns: int,
         is_active: bool = True,
         state: Literal["running", "completed"] = "running",
+        name: str | None = None,
     ) -> None:
         self.session = session
         self.session_id = session_id
+        self.name = name or session_id
         self.created_at = created_at
         self.last_accessed = last_accessed
         self.conversation_history = conversation_history
@@ -83,6 +85,12 @@ class AgentSessionStore:
     def get(self, session_id: str) -> AgentSessionEntry | None:
         return self.entries.get(session_id)
 
+    def get_by_name(self, name: str) -> AgentSessionEntry | None:
+        for entry in self.entries.values():
+            if entry.name == name:
+                return entry
+        return None
+
     def put(self, entry: AgentSessionEntry) -> None:
         self.entries[entry.session_id] = entry
         # A fresh put means the id is alive again: drop any stale tombstone so
@@ -116,6 +124,7 @@ class AgentSessionStore:
         for entry in self.entries.values():
             if entry.is_active:
                 result.append({
+                    "name": entry.name,
                     "session_id": entry.session_id,
                     "created_at": entry.created_at,
                     "last_accessed": entry.last_accessed,

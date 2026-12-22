@@ -7,7 +7,7 @@ import importlib
 import inspect
 import orjson
 import os
-import re
+import regex as re
 import sys
 import threading
 import time
@@ -125,6 +125,8 @@ _READ_ONLY_BLOCKED_TOOLS: frozenset[str] = frozenset({
     "python",
     "edit",
     "write",
+    "apply_patch",
+    "ApplyPatch",
     "subagent",
     "interrupt_agent",
     "workflow",
@@ -206,6 +208,37 @@ def _output_to_dump_text(output: str | ContentPart | list[ContentPart]) -> str:
         else:
             chunks.append(str(part))
     return "\n".join(chunks)
+
+
+def _store_output_artifact(
+    session: Any,
+    output: str | ContentPart | list[ContentPart],
+    tool_name: str,
+) -> str:
+    """Persist an oversized output into the durable ArtifactStore (guarded).
+
+    Returns the ``[artifact: ...]`` reference marker or ``""`` on any failure.
+    """
+    try:
+        from kimi_cli.soul.artifact_store import (
+            format_artifact_reference,
+            get_artifact_store,
+        )
+
+        store = get_artifact_store(session)
+        if store is None:
+            return ""
+        text = _output_to_dump_text(output)
+        artifact_id = store.store_text(text, kind="tool_output", tool_name=tool_name)
+        if not artifact_id:
+            return ""
+        meta = store.get_meta(artifact_id)
+        if meta is None:
+            return ""
+        durable = str(store.payload_path(artifact_id)).replace("\\", "/")
+        return f"{format_artifact_reference(meta)} durable_path={durable}"
+    except Exception:  # noqa: BLE001 — artifact storage must never break a tool call
+        return ""
 
 
 def _output_dump_dir(runtime: Runtime | None) -> Path | None:
@@ -949,6 +982,63 @@ _MAX_CYCLE_LENGTH = 5
 _CYCLE_REMINDER_AT = 3
 _CYCLE_FORCE_STOP = 6
 
+# 4. Identical failing tool results (same call key + same normalized error
+# signature) repeating across steps. A reasoning (thinking) block does NOT
+# reset this ladder: thinking between identical failures is not progress.
+_IDENTICAL_FAILURE_WARN_AT = 3
+_IDENTICAL_FAILURE_STOP_AT = 5
+
+
+def _make_identical_failure_warning(tool_name: str, count: int) -> str:
+    return (
+        "\n\n<system-reminder>\n"
+        f"Repeated identical failure: '{tool_name}' failed {count} times in a row "
+        "with the same error (reasoning does not change a failing result). "
+        "Change the approach or inputs instead of retrying the same call; "
+        f"the turn is stopped at {_IDENTICAL_FAILURE_STOP_AT} identical failures.\n"
+        "</system-reminder>"
+    )
+
+
+def _make_identical_failure_stop_text(tool_name: str, count: int) -> str:
+    return (
+        "\n\n<system-reminder>\n"
+        f"Repeated identical failure loop detected: '{tool_name}' failed {count} "
+        "times with the same error. Stop all tool calls. Return a text-only "
+        "summary of what is failing and what is needed next.\n"
+        "</system-reminder>"
+    )
+
+
+def _normalize_failure_signature(return_value: Any) -> str:
+    """Normalize a failing tool result to a stable comparison signature."""
+    message = getattr(return_value, "message", "") or ""
+    brief = getattr(return_value, "brief", "") or ""
+    output = getattr(return_value, "output", "")
+    if not isinstance(output, str):
+        try:
+            output = " ".join(
+                str(getattr(part, "text", ""))
+                for part in output
+                if getattr(part, "text", None)
+            )
+        except Exception:
+            output = str(output)
+    # Loop/dedup reminders injected by handle() are not part of the failure
+    # itself: strip them so repeated steps keep comparing the same signature.
+    output = re.sub(
+        r"\n\n<system-(?:reminder|warning)>.*?</system-(?:reminder|warning)>",
+        "",
+        output,
+        flags=re.DOTALL,
+    )
+    raw = f"{brief}\n{message}\n{output[:400]}"
+    normalized = re.sub(r"\s+", " ", raw).strip().lower()
+    # Collapse volatile numbers (line/column/offset/timing) so the same failure
+    # at a shifted line still counts as the same identical failure.
+    normalized = re.sub(r"\d+", "#", normalized)
+    return normalized[:500]
+
 _STREAK_REMINDER_TEXT = (
     "\n\n<system-reminder>\n"
     "Stop repeating the same tool call with identical parameters. "
@@ -1463,14 +1553,22 @@ class KimiToolset:
         # Ordered log of the exact calls executed this turn.  It is the only
         # input of the repeat/cycle ladders: the adjacent streak, the per-tool
         # call count and the per-key cycle occurrences are all derived from it.
-        # Cleared by a new turn, a retried/rewound step and by
-        # ``reset_loop_detectors`` (a reasoning step means progress, so nothing
-        # is detected across it).
+        # Cleared by a new turn, a retried/rewound step and (only while the
+        # step made observable progress) by reasoning-aware step outcomes
+        # (``record_step_outcomes``).
         self._turn_call_history: list[ToolCallKey] = []
         # Calls executed per tool this turn (different-args ladder).
         self._tool_call_counts: dict[str, int] = {}
         self._turn_id: str = ""
         self._step_no: int = 0
+        # Per-step tool_call_id -> canonical call key / tool name, used by
+        # ``record_step_outcomes`` to attribute results to their call.
+        self._step_call_key_by_id: dict[str, ToolCallKey] = {}
+        self._step_tool_name_by_id: dict[str, str] = {}
+        # Identical-failure ladder: (call_key, combined error signature) and
+        # how many consecutive steps reproduced it. Never reset by reasoning.
+        self._failure_signature_state: tuple[ToolCallKey, str] | None = None
+        self._failure_signature_count: int = 0
 
     def _hook_cwd(self) -> str:
         """Return the cwd to report in lifecycle hook events."""
@@ -1602,10 +1700,12 @@ class KimiToolset:
     ) -> str | None:
         """Save a full oversized tool output under the session directory.
 
-        The file lands in ``<session dir>/tool_output`` (i.e. inside the work
-        directory's ``.kimix_cache``), which is removed together with the
-        session.  Returns the display path (cwd-relative when possible) or
-        ``None`` when no session dump directory is available or the write
+        Phase 5 D10: in addition to the human-readable ``<session dir>/tool_output``
+        dump (kept for backward compatibility), the full output is stored as a
+        durable content-addressed artifact in ``<session dir>/artifacts/`` when
+        a session is available, and the returned pointer quotes the stable
+        ``art_...`` id.  Returns the display path (cwd-relative when possible)
+        or ``None`` when no session dump directory is available or the write
         failed — callers then fall back to truncating the output inline.
         """
         dump_dir = _output_dump_dir(self._runtime)
@@ -1623,7 +1723,19 @@ class KimiToolset:
         work_dir = getattr(
             getattr(self._runtime, "session", None), "work_dir", None
         )
-        return _display_dump_path(path, work_dir)
+        display = _display_dump_path(path, work_dir)
+        artifact_marker = ""
+        session = getattr(self._runtime, "session", None)
+        if session is not None:
+            try:
+                artifact_marker = await asyncio.to_thread(
+                    _store_output_artifact, session, output, tool_name
+                )
+            except Exception:  # artifact storage is best-effort
+                artifact_marker = ""
+        if artifact_marker:
+            return f"{display} {artifact_marker}"
+        return display
 
     def add_mutation_callback(self, callback: Callable[[str, str, str], None]) -> None:
         """Register a listener invoked as ``callback(kind, tool_name, detail)`` on mutations."""
@@ -2099,6 +2211,8 @@ class KimiToolset:
         ]
         self._current_step_calls = []
         self._current_step_tasks = {}
+        self._step_call_key_by_id = {}
+        self._step_tool_name_by_id = {}
         self._step_closed = False
         self._dedup_triggered = False
         self._force_stop_turn = False
@@ -2111,12 +2225,16 @@ class KimiToolset:
             self._turn_call_history.clear()
             self._tool_call_counts.clear()
             self._turn_total_calls = 0
+            self._failure_signature_state = None
+            self._failure_signature_count = 0
 
         self._turn_id = turn_id
         if not self._previous_step_calls:
             self._seen_call_keys = set()
             self._turn_call_history.clear()
             self._tool_call_counts.clear()
+            self._failure_signature_state = None
+            self._failure_signature_count = 0
             if not turn_id:
                 # No turn id provided: rely on previous_calls emptiness
                 self._turn_total_calls = 0
@@ -2130,34 +2248,163 @@ class KimiToolset:
             self._step_closed = True
         return list(self._current_step_calls)
 
-    def reset_loop_detectors(self) -> None:
-        """Reset all turn-scoped loop-detection counters.
+    def _reset_loop_progress_counters(self) -> None:
+        """Reset the no-thinking repeat ladders (observable progress seen).
 
-        Called by KimiSoul whenever the previous assistant step produced a
-        non-empty reasoning (ThinkPart) block: a model that thinks between tool
-        calls is making progress, so a thinking block between two tool calls
-        must clear the counters and no repeat may be detected across it.  The
-        ordered call history is cleared together with every counter and with
-        any loop force-stop trip state.
-
-        ``_previous_step_calls``/``_current_step_calls`` are intentionally not
-        cleared here — ``begin_step``/``end_step`` already handle the per-step
-        window and ``end_step()`` must still return this step's calls to
-        KimiSoul.  ``_dedup_triggered`` is also left alone: it is a per-step
-        flag owned by the current step and cleared by the next ``begin_step``.
+        The identical-failure ladder (``_failure_signature_*``) is separate: a
+        progress step resolves it explicitly, while a reasoning block on top of
+        an identical failing result never resets it.
         """
         self._seen_call_keys = set()
         self._turn_call_history.clear()
         self._tool_call_counts.clear()
         self._turn_total_calls = 0
-        # A reasoned step may itself have tripped the detectors mid-stream
-        # (``handle()`` marks the trip while parts stream).  The requirement
-        # says a thinking block between tool calls means progress, so clear the
-        # trip too — KimiSoul invokes this reset BEFORE consulting
-        # ``force_stop_turn``.
         self._force_stop_turn = False
         self._force_stop_reason = None
         self._force_stop_key = None
+
+    def reset_loop_detectors(self) -> None:
+        """Reset all turn-scoped loop-detection counters (full reset).
+
+        Kept as an explicit full reset (turn boundary / tests). The reasoning
+        path no longer calls this blindly: ``record_step_outcomes`` resets the
+        ordinary repeat ladders only when a reasoned step made observable
+        progress, and never clears the identical-failure ladder for a repeated
+        failing signature.
+        """
+        self._reset_loop_progress_counters()
+        self._failure_signature_state = None
+        self._failure_signature_count = 0
+
+    def _identical_failure_thresholds(self) -> tuple[int, int]:
+        warn_at = _IDENTICAL_FAILURE_WARN_AT
+        stop_at = _IDENTICAL_FAILURE_STOP_AT
+        config = getattr(self._runtime, "config", None)
+        loop_control = getattr(config, "loop_control", None)
+        cfg_warn = getattr(loop_control, "identical_failure_warn_at", None)
+        cfg_stop = getattr(loop_control, "identical_failure_stop_at", None)
+        if isinstance(cfg_warn, int) and not isinstance(cfg_warn, bool) and cfg_warn >= 1:
+            warn_at = cfg_warn
+        if isinstance(cfg_stop, int) and not isinstance(cfg_stop, bool) and cfg_stop >= 1:
+            stop_at = max(cfg_stop, warn_at)
+        return warn_at, max(stop_at, warn_at)
+
+    @staticmethod
+    def _append_outcome_reminder(results: Any, reminder_text: str) -> None:
+        """Append *reminder_text* to the error outputs of this step's results."""
+        if not isinstance(results, list):
+            return
+        for index, result in enumerate(results):
+            try:
+                return_value = result.return_value
+                if not bool(getattr(return_value, "is_error", False)):
+                    continue
+                updated = _append_reminder_to_return_value(return_value, reminder_text)
+                results[index] = result.model_copy(update={"return_value": updated})
+            except Exception:
+                continue
+
+    def record_step_outcomes(
+        self,
+        results: Sequence[Any],
+        *,
+        has_reasoning: bool = False,
+    ) -> None:
+        """Track step outcomes for reasoning-aware loop detection.
+
+        Called by KimiSoul right after tool execution with this step's results
+        (and whether the assistant message carried a thinking block).
+
+        * Observable progress (any non-error result, or a changed error
+          signature) clears the identical-failure ladder; when the step was
+          reasoned, it also resets the ordinary no-thinking repeat ladders.
+        * The same failing ``(call_key, error_signature)`` repeating (even
+          with reasoning between calls) increments the identical-failure count:
+          a targeted warning is appended at the warn threshold (default 3) and
+          the turn is force-stopped at the stop threshold (default 5).
+        """
+        try:
+            result_list = list(results or ())
+            failed_entries: list[tuple[ToolCallKey, str]] = []
+            has_success = False
+            for result in result_list:
+                return_value = getattr(result, "return_value", None)
+                if return_value is None:
+                    continue
+                if bool(getattr(return_value, "is_error", False)):
+                    call_id = getattr(result, "tool_call_id", None)
+                    call_key = (
+                        self._step_call_key_by_id.get(call_id) if call_id else None
+                    )
+                    if call_key is None:
+                        tool_name = (
+                            self._step_tool_name_by_id.get(call_id, "unknown")
+                            if call_id
+                            else "unknown"
+                        )
+                        call_key = (tool_name, "")
+                    failed_entries.append(
+                        (call_key, _normalize_failure_signature(return_value))
+                    )
+                else:
+                    has_success = True
+
+            if has_success:
+                # Observable progress: at least one non-error result. Resolve
+                # the identical-failure ladder and honor reasoning progress.
+                self._failure_signature_state = None
+                self._failure_signature_count = 0
+                if has_reasoning:
+                    self._reset_loop_progress_counters()
+                return
+
+            if failed_entries:
+                unique = sorted({f"{key}::{sig}" for key, sig in failed_entries})
+                combined = " || ".join(unique)
+                primary_key = failed_entries[0][0]
+                state = (primary_key, combined)
+                if self._failure_signature_state == state:
+                    self._failure_signature_count += 1
+                    changed_signature = False
+                else:
+                    previous_state = self._failure_signature_state
+                    self._failure_signature_state = state
+                    self._failure_signature_count = 1
+                    # Only a *changed* error signature is observable progress;
+                    # a brand-new failure is not progress over anything.
+                    changed_signature = previous_state is not None
+                warn_at, stop_at = self._identical_failure_thresholds()
+                if changed_signature and has_reasoning:
+                    # A *changed* error signature is observable progress even
+                    # though every result failed: reset the no-thinking ladders
+                    # but keep counting the identical-failure ladder.
+                    self._reset_loop_progress_counters()
+                if self._failure_signature_count >= stop_at:
+                    self._append_outcome_reminder(
+                        result_list,
+                        _make_identical_failure_stop_text(
+                            primary_key[0], self._failure_signature_count
+                        ),
+                    )
+                    self._mark_force_stop("identical-failure", primary_key)
+                elif self._failure_signature_count == warn_at:
+                    self._append_outcome_reminder(
+                        result_list,
+                        _make_identical_failure_warning(
+                            primary_key[0], self._failure_signature_count
+                        ),
+                    )
+                # Replace the caller's list entries in-place so the reminder
+                # reaches the tool messages grown into context next.
+                if result_list is not results and isinstance(results, list):
+                    results[:] = result_list
+                return
+
+            # No tool results (e.g. text-only step): reasoning is progress.
+            if has_reasoning:
+                self._reset_loop_progress_counters()
+        except Exception:  # noqa: BLE001 — loop bookkeeping must never break a step
+            logger.debug("record_step_outcomes failed", exc_info=True)
 
     @property
     def dedup_triggered(self) -> bool:
@@ -2253,6 +2500,7 @@ class KimiToolset:
         token = current_tool_call.set(tool_call)
         try:
             tool_name = tool_call.function.name
+            self._step_tool_name_by_id[tool_call.id] = tool_name
             warning_text: str | None = None
 
             from kosong.utils.jsonx import loads_relaxed
@@ -2345,6 +2593,7 @@ class KimiToolset:
             arguments = _maybe_unwrap_nested_arguments(arguments, tool)
             canonical_args = _canonical_tool_arguments(arguments)
             call_key = (tool_name, canonical_args)
+            self._step_call_key_by_id[tool_call.id] = call_key
             self._current_step_calls.append(call_key)
             self._turn_total_calls += 1
 
@@ -2730,7 +2979,36 @@ class KimiToolset:
 
                 return ToolResult(tool_call_id=tool_call.id, return_value=ret)
 
-            task = asyncio.create_task(_call())
+            async def _call_bound():
+                """Bind the active tool session so persisted outputs route to
+                the durable ArtifactStore (Phase 5 D10)."""
+                session = (
+                    getattr(self._runtime, "session", None)
+                    if self._runtime is not None
+                    else None
+                )
+                token = None
+                if session is not None:
+                    try:
+                        from kimi_cli.soul.artifact_store import set_active_session
+
+                        token = set_active_session(session)
+                    except Exception:  # noqa: BLE001
+                        token = None
+                try:
+                    return await _call()
+                finally:
+                    if token is not None:
+                        try:
+                            from kimi_cli.soul.artifact_store import (
+                                reset_active_session,
+                            )
+
+                            reset_active_session(token)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+            task = asyncio.create_task(_call_bound())
 
             # Combine warning (auto-correct), unsupported-args warning and reminder (dedup) texts
             append_text = ""
@@ -3464,10 +3742,17 @@ def convert_mcp_tool_result(
         if dump_dir is not None:
             dumped = _write_output_dump(dump_dir, full_content, tool_name)
             if dumped is not None:
+                artifact_marker = ""
+                session = getattr(runtime, "session", None)
+                if session is not None:
+                    artifact_marker = _store_output_artifact(
+                        session, full_content, tool_name
+                    )
+                marker_suffix = f" {artifact_marker}" if artifact_marker else ""
                 note = (
                     f"\n\n[Output truncated: exceeded {MCP_MAX_OUTPUT_CHARS} character limit. "
                     f"The full output was saved to `{_display_dump_path(dumped)}` — read or grep "
-                    "that file to get the remaining content.]"
+                    f"that file to get the remaining content.]{marker_suffix}"
                 )
         content.append(TextPart(text=note))
 

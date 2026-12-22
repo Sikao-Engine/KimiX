@@ -4,13 +4,12 @@ import asyncio
 import contextlib
 import threading
 import time
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 import orjson
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 from kaos.path import KaosPath
 from kimi_cli.config import Config
@@ -59,33 +58,95 @@ _REGISTRY_LOCK = threading.RLock()
 # check-then-set runs under ``_REGISTRY_LOCK``.
 _active_runs: dict[str, object] = {}
 
+# Active sub-agent *name* reservations: (parent session scope, name) -> token.
+#
+# A sub-agent name is unique among the sub-agents that are currently working
+# under one main agent session.  The reservation is taken before the session is
+# created (so two racing calls with the same name cannot both materialize a
+# session) and released as soon as the run finishes, making the name available
+# to later sub-agents.  Names in different main sessions are independent.
+_active_names: dict[tuple[str, str], object] = {}
 
-def _claim_session_run(session_id: str) -> object:
+# Separator used to namespace module-global registry keys by parent session so
+# two main sessions may run sub-agents with the same name concurrently without
+# clobbering each other's registrations.
+_SCOPE_SEP = "\x1f"
+
+
+def _scoped_key(scope: str, value: str) -> str:
+    return f"{scope}{_SCOPE_SEP}{value}" if scope else value
+
+
+def _parent_scope(session: Any) -> str:
+    """Stable per-parent-session key used to scope name/run registrations."""
+    parent_id = _cli_session_id(session)
+    return parent_id or f"session-object:{id(session)}"
+
+
+def _claim_subagent_name(parent_scope: str, name: str) -> object:
+    """Reserve *name* for one working sub-agent of *parent_scope*.
+
+    Raises ``RuntimeError`` while another sub-agent with that name is still
+    working under the same main session.  Finished sub-agents release their
+    name, so a later sub-agent may use it again.
+    """
+    with _REGISTRY_LOCK:
+        key = (parent_scope, name)
+        if key in _active_names:
+            raise RuntimeError(
+                f"Sub-agent name '{name}' is already in use by another currently "
+                "running (working) subagent; wait for it to finish before starting "
+                f"another subagent named '{name}'."
+            )
+        token = object()
+        _active_names[key] = token
+        return token
+
+
+def _release_subagent_name(
+    parent_scope: str, name: str, token: object
+) -> None:
+    """Release a name claim taken by :func:`_claim_subagent_name` (idempotent)."""
+    with _REGISTRY_LOCK:
+        key = (parent_scope, name)
+        if _active_names.get(key) is token:
+            _active_names.pop(key, None)
+
+
+def _run_claim_key(session_id: str, scope: str = "") -> str:
+    return _scoped_key(scope, session_id)
+
+
+def _claim_session_run(session_id: str, scope: str = "") -> object:
     """Reserve *session_id* for one run and return its release token.
 
     Raises ``RuntimeError`` when another run already drives that session, which
     ``_prepare_run`` surfaces as a ``ToolError`` naming the conflict.
     """
+    key = _run_claim_key(session_id, scope)
     with _REGISTRY_LOCK:
-        if session_id in _active_runs:
+        if key in _active_runs:
             raise RuntimeError(
                 f"Sub-agent '{session_id}' is currently running; wait for it to "
                 "finish before resuming it with more work."
             )
         token = object()
-        _active_runs[session_id] = token
+        _active_runs[key] = token
         return token
 
 
-def _release_session_run(session_id: str, token: object) -> None:
+def _release_session_run(
+    session_id: str, token: object, scope: str = ""
+) -> None:
     """Release a claim taken by :func:`_claim_session_run` (idempotent).
 
     The token comparison makes a late release from a superseded run a no-op, so
     a newer run's claim is never dropped by an older one finishing late.
     """
+    key = _run_claim_key(session_id, scope)
     with _REGISTRY_LOCK:
-        if _active_runs.get(session_id) is token:
-            _active_runs.pop(session_id, None)
+        if _active_runs.get(key) is token:
+            _active_runs.pop(key, None)
 
 
 def _session_is_closed(session: Any) -> bool:
@@ -101,7 +162,7 @@ def _session_is_closed(session: Any) -> bool:
 
 
 async def _abandon_unlaunched(
-    session: Any, session_id: str, is_reused: bool
+    session: Any, session_id: str, is_reused: bool, scope: str = ""
 ) -> None:
     """Discard a resolved session whose run was rejected before it started.
 
@@ -115,7 +176,7 @@ async def _abandon_unlaunched(
 
     with contextlib.suppress(Exception):
         await close_session_async(session)
-    _forget_child_session_record(session_id)
+    _forget_child_session_record(session_id, scope)
 
 
 # Live sub-agent session registry: sub-agent session id -> live SDK Session.
@@ -125,10 +186,14 @@ async def _abandon_unlaunched(
 _agent_sessions: dict[str, SdkSession] = {}
 
 
-def _register_agent_session(session_id: str, session: SdkSession | None) -> None:
+def _register_agent_session(
+    session_id: str, session: SdkSession | None, scope: str = ""
+) -> None:
     if session_id and session is not None:
         with _REGISTRY_LOCK:
             _agent_sessions[session_id] = session
+            if scope:
+                _agent_sessions[_scoped_key(scope, session_id)] = session
 
 
 # Parent session id -> ids of the sub-agent sessions it spawned that are still
@@ -154,18 +219,27 @@ def _register_child_session(parent_id: str, child_id: str) -> None:
         _child_parent[child_id] = parent_id
 
 
-def _forget_child_session(child_id: str) -> None:
+def _forget_child_session(child_id: str, parent_id: str | None = None) -> None:
     """Drop *child_id* from its parent's registry (it is closed/forgotten)."""
     with _REGISTRY_LOCK:
-        parent_id = _child_parent.pop(child_id, None)
-        if parent_id is None:
+        if parent_id is not None:
+            siblings = _children_by_parent.get(parent_id)
+            if siblings is not None:
+                siblings.discard(child_id)
+                if not siblings:
+                    _children_by_parent.pop(parent_id, None)
+            if _child_parent.get(child_id) == parent_id:
+                _child_parent.pop(child_id, None)
             return
-        siblings = _children_by_parent.get(parent_id)
+        owner_id = _child_parent.pop(child_id, None)
+        if owner_id is None:
+            return
+        siblings = _children_by_parent.get(owner_id)
         if siblings is None:
             return
         siblings.discard(child_id)
         if not siblings:
-            _children_by_parent.pop(parent_id, None)
+            _children_by_parent.pop(owner_id, None)
 
 
 def _take_child_sessions(parent_id: str) -> list[str]:
@@ -175,23 +249,27 @@ def _take_child_sessions(parent_id: str) -> list[str]:
     with _REGISTRY_LOCK:
         child_ids = sorted(_children_by_parent.pop(parent_id, set()))
         for child_id in child_ids:
-            _child_parent.pop(child_id, None)
+            if _child_parent.get(child_id) == parent_id:
+                _child_parent.pop(child_id, None)
         return child_ids
 
 
-def _forget_child_session_record(child_id: str) -> None:
+def _forget_child_session_record(child_id: str, scope: str = "") -> None:
     """Drop every bookkeeping record of *child_id* (its session is gone)."""
     with _REGISTRY_LOCK:
         _unregister_entry(child_id)
-        _unregister_agent_session(child_id)
-        _forget_child_session(child_id)
+        _unregister_agent_session(child_id, scope)
+        _forget_child_session(child_id, scope or None)
 
 
-def _release_child_session(child_id: str) -> SdkSession | None:
+def _release_child_session(
+    child_id: str, parent_id: str = ""
+) -> SdkSession | None:
     """Forget *child_id* and return the live session that has to be closed."""
+    scope = parent_id
     with _REGISTRY_LOCK:
-        session = _agent_sessions.get(child_id)
-        _forget_child_session_record(child_id)
+        session = _get_agent_session(child_id, scope)
+        _forget_child_session_record(child_id, scope)
     return session if session is not None else _sdk_session_by_id(child_id)
 
 
@@ -208,11 +286,15 @@ async def _destroy_child_sessions_async(parent_id: str) -> list[str]:
 
     destroyed: list[str] = []
     for child_id in _take_child_sessions(parent_id):
-        session = _release_child_session(child_id)
+        session = _release_child_session(child_id, parent_id)
         if session is not None:
             with contextlib.suppress(Exception):
                 await close_session_async(session)
         destroyed.append(child_id)
+    with _REGISTRY_LOCK:
+        stale_keys = [key for key in _active_names if key[0] == parent_id]
+        for key in stale_keys:
+            _active_names.pop(key, None)
     return destroyed
 
 
@@ -249,15 +331,21 @@ def _ensure_close_hook_registered() -> None:
         _close_hook_registered = True
 
 
-def _get_agent_session(session_id: str) -> SdkSession | None:
+def _get_agent_session(session_id: str, scope: str = "") -> SdkSession | None:
     if not session_id:
         return None
     with _REGISTRY_LOCK:
+        if scope:
+            scoped = _agent_sessions.get(_scoped_key(scope, session_id))
+            if scoped is not None:
+                return scoped
         return _agent_sessions.get(session_id)
 
 
-def _unregister_agent_session(session_id: str) -> None:
+def _unregister_agent_session(session_id: str, scope: str = "") -> None:
     with _REGISTRY_LOCK:
+        if scope:
+            _agent_sessions.pop(_scoped_key(scope, session_id), None)
         _agent_sessions.pop(session_id, None)
 
 
@@ -435,6 +523,34 @@ def _write_subagent_output(session: Any, session_id: str, content: str) -> str:
         return ""
 
 
+def _persist_subagent_report_artifact(
+    session: Any, session_id: str, output_text: str, output_file: str
+) -> str | None:
+    """Guarded Phase 5 D10: persist the sub-agent report in the ArtifactStore.
+
+    The primary output file/message stays byte-identical; this only adds a
+    durable content-addressed copy (``kind="subagent_report"``) when the
+    parent session exposes a session directory.
+    """
+    try:
+        if session is None or not output_text:
+            return None
+        from kimi_cli.soul.artifact_store import store_artifact
+
+        return store_artifact(
+            session,
+            kind="subagent_report",
+            text=output_text,
+            meta={
+                "source_path": output_file,
+                "session_id": session_id,
+                "tool_name": "subagent",
+            },
+        )
+    except Exception:  # noqa: BLE001 — artifact archival never breaks subagent runs
+        return None
+
+
 def _display_output_path(path: Path) -> str:
     """Short forward-slashed form of *path*, relative to the process cwd.
 
@@ -462,6 +578,15 @@ def _output_message(session_id: str, saved: str) -> str:
 class SubAgentParams(BaseModel):
     model_config = {"populate_by_name": True}
 
+    name: str = Field(
+        description=(
+            "Required unique name for this sub-agent session, e.g. 'researcher'. "
+            "The name is the session name used in outputs, output file names and "
+            "list_agents. Within one main agent session a name cannot be shared "
+            "by two currently working sub-agents; the name is released as soon as "
+            "a sub-agent is done and can then be used again."
+        ),
+    )
     prompt: str = Field(
         validation_alias=AliasChoices("prompt", "task"),
         description=(
@@ -510,6 +635,23 @@ class SubAgentParams(BaseModel):
         ),
     )
 
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        name = value.strip()
+        if not name:
+            raise ValueError("name must not be empty")
+        if len(name) > _OUTPUT_ID_MAX:
+            raise ValueError(f"name must be at most {_OUTPUT_ID_MAX} characters")
+        forbidden = set('<>:"/\\|?*')
+        if any(ch in forbidden or ord(ch) < 32 for ch in name):
+            raise ValueError(
+                "name must not contain path separators, wildcards or control characters"
+            )
+        if name in {".", ".."} or name.endswith((" ", ".")):
+            raise ValueError("name must be a safe non-empty session name")
+        return name
+
 
 @dataclass
 class _PreparedRun:
@@ -526,10 +668,15 @@ class _PreparedRun:
     is_reused: bool
     prompt: str
     claim: object
+    name: str = ""
+    name_claim: object | None = None
+    claim_scope: str = ""
 
 
-def _is_session_run_active(session_id: str) -> bool:
+def _is_session_run_active(session_id: str, scope: str = "") -> bool:
     with _REGISTRY_LOCK:
+        if scope and _run_claim_key(session_id, scope) in _active_runs:
+            return True
         return session_id in _active_runs
 
 
@@ -540,9 +687,10 @@ def _get_store(session: Session) -> AgentSessionStore:
         # module registries when it releases one (LRU eviction) so nothing keeps
         # pointing at a closed session, and keep eviction away from a session a
         # run is currently driving.
+        scope = _parent_scope(session)
         store = AgentSessionStore(
-            on_close=_forget_child_session_record,
-            is_busy=_is_session_run_active,
+            on_close=lambda child_id: _forget_child_session_record(child_id, scope),
+            is_busy=lambda child_id: _is_session_run_active(child_id, scope),
         )
         session.custom_data["agent_conversation_store"] = store
     return store
@@ -752,17 +900,16 @@ def _parent_show_thinking_stream(session: Any, config: Config | None) -> bool | 
 class Agent(CallableTool2):
     name: str = "subagent"
     description: str = (
-                       "Delegate a self-contained task to a subagent (a separate agent with its "
-                       "own context) — research, a scoped implementation, an analysis — without "
-                       "consuming this conversation's context. Every run blocks and returns only "
-                       "the path `.kimix_cache/temp_<session_id>.md`, so read that file for the "
-                       "result; the run never sees this conversation, so pass a complete "
-                       "standalone prompt. One call drives exactly one subagent: to delegate "
-                       "several tasks, make separate tool calls, one run per session id at a "
-                       "time. `close_session: false` keeps the session resumable via "
-                       "subagent(session_id='<id>'). Sub-agents belong to the session that "
-                       "spawned them: closing or clearing it closes them all and deletes their "
-                       "scratch dirs, so ids work only while the parent lives."
+                       "Delegate a self-contained task to a subagent (own context; blocks "
+                       "until done). `name` is required (session name/id): unique among "
+                       "working subagents in this session, released when done. One call "
+                       "runs exactly one subagent, returning only "
+                       "`.kimix_cache/temp_<session_id>.md` (named by `name`); read it "
+                       "for the result. The subagent cannot see this conversation, so "
+                       "pass a complete prompt. For multiple tasks, make separate tool "
+                       "calls; one run per name. `close_session: false` keeps the session "
+                       "resumable via subagent(name=...); otherwise it closes, and closing "
+                       "the parent deletes its subagents' scratch dirs."
                        )
     params: type[SubAgentParams] = SubAgentParams
 
@@ -832,6 +979,15 @@ class Agent(CallableTool2):
                 message='Recursive sub-agent call detected',
                 brief='sub-agent recursively'
             )
+        # Budget guard: refuse to spawn a subagent once the hard task budget
+        # is exhausted.
+        if self._runtime is not None:
+            soul = getattr(self._runtime, "soul", None)
+            block_reason = getattr(soul, "budget_dispatch_block_reason", None)
+            if callable(block_reason):
+                reason = block_reason()
+                if isinstance(reason, str) and reason:
+                    return ToolError(output="", message=reason, brief="budget exhausted")
         try:
             async with self._semaphore:
                 prepared = await self._prepare_run(params)
@@ -896,52 +1052,66 @@ class Agent(CallableTool2):
                             else 500
                         )
                         rendered = ledger.render_for_prompt(max_tokens=max_tokens)
-                        if rendered:
+                        if isinstance(rendered, str) and rendered:
                             prompt = f"{rendered}\n\n{prompt}"
             except Exception:  # noqa: BLE001 — failure-isolated
                 pass
 
-        session, session_id, is_reused = await self._resolve_session(params)
-        _get_store(self._session)
-
-        # A session mid-run cannot take another prompt (the SDK raises
-        # ``SessionStateError("Session is already running")`` which
-        # ``prompt_async`` turns into a cancel of that session) — reject it up
-        # front with real guidance.
-        if isinstance(getattr(session, "_cancel_event", None), asyncio.Event):
-            await _abandon_unlaunched(session, session_id, is_reused)
-            raise RuntimeError(
-                f"Sub-agent '{session_id}' is currently running; wait for it "
-                "to finish before resuming it with more work."
-            )
-
-        # Reserve the session for this run *before* returning.  Two runs on one
-        # session would fight over the same SDK cancel event: the second
-        # prompt() raises "Session is already running", and prompt_async reacts
-        # to any prompt error by cancelling the session — aborting the sibling
-        # run, whose session is then closed by the finishing run, leaving the
-        # loser with an opaque "Session is closed".  The ``_cancel_event`` check
-        # above cannot see every race between concurrent tool calls preparing
-        # and starting their runs.
+        # Reserve the sub-agent name *before* creating or resuming any session:
+        # two racing calls with the same name would otherwise both materialize a
+        # session before the one-run-per-session claim rejects the loser, and
+        # the loser's cleanup could clobber the winner's registrations.  Names
+        # are scoped to this main session and released when the run finishes.
+        scope = _parent_scope(self._session)
+        name_claim = _claim_subagent_name(scope, params.name)
         try:
-            claim = _claim_session_run(session_id)
-        except RuntimeError:
-            await _abandon_unlaunched(session, session_id, is_reused)
-            raise
+            session, session_id, is_reused = await self._resolve_session(params)
+            _get_store(self._session)
 
-        # Effective close policy: a sub-agent session is scratch space, so the
-        # run closes it unless the caller explicitly asked to keep it (an open
-        # session stays listed by list_agents and resumable).
-        effective_close = True if params.close_session is None else params.close_session
-        effective_params = params.model_copy(update={"close_session": effective_close})
-        return _PreparedRun(
-            params=effective_params,
-            session=session,
-            session_id=session_id,
-            is_reused=is_reused,
-            prompt=prompt,
-            claim=claim,
-        )
+            # A session mid-run cannot take another prompt (the SDK raises
+            # ``SessionStateError("Session is already running")`` which
+            # ``prompt_async`` turns into a cancel of that session) — reject it up
+            # front with real guidance.
+            if isinstance(getattr(session, "_cancel_event", None), asyncio.Event):
+                await _abandon_unlaunched(session, session_id, is_reused, scope)
+                raise RuntimeError(
+                    f"Sub-agent '{session_id}' is currently running; wait for it "
+                    "to finish before resuming it with more work."
+                )
+
+            # Reserve the session for this run *before* returning.  Two runs on one
+            # session would fight over the same SDK cancel event: the second
+            # prompt() raises "Session is already running", and prompt_async reacts
+            # to any prompt error by cancelling the session — aborting the sibling
+            # run, whose session is then closed by the finishing run, leaving the
+            # loser with an opaque "Session is closed".  The ``_cancel_event`` check
+            # above cannot see every race between concurrent tool calls preparing
+            # and starting their runs.
+            try:
+                claim = _claim_session_run(session_id, scope)
+            except RuntimeError:
+                await _abandon_unlaunched(session, session_id, is_reused, scope)
+                raise
+
+            # Effective close policy: a sub-agent session is scratch space, so the
+            # run closes it unless the caller explicitly asked to keep it (an open
+            # session stays listed by list_agents and resumable).
+            effective_close = True if params.close_session is None else params.close_session
+            effective_params = params.model_copy(update={"close_session": effective_close})
+            return _PreparedRun(
+                params=effective_params,
+                session=session,
+                session_id=session_id,
+                is_reused=is_reused,
+                prompt=prompt,
+                claim=claim,
+                name=params.name,
+                name_claim=name_claim,
+                claim_scope=scope,
+            )
+        except BaseException:
+            _release_subagent_name(scope, params.name, name_claim)
+            raise
 
     async def _execute(self, prepared: _PreparedRun) -> ToolReturnValue:
         import kimix.utils as utils
@@ -950,6 +1120,7 @@ class Agent(CallableTool2):
         session = prepared.session
         session_id = prepared.session_id
         params = prepared.params
+        scope = prepared.claim_scope or _parent_scope(self._session)
         store = _get_store(self._session)
 
         try:
@@ -1019,6 +1190,9 @@ class Agent(CallableTool2):
             # (see "Sub-agent output files"), so a long report never floods the
             # parent's context.
             output_file = _write_subagent_output(self._session, session_id, output_text)
+            _persist_subagent_report_artifact(
+                self._session, session_id, output_text, output_file
+            )
             output = _output_message(session_id, output_file)
 
             if err_msg:
@@ -1059,8 +1233,8 @@ class Agent(CallableTool2):
                 await close_session_async(session)
                 store.close(session_id)
                 _unregister_entry(session_id)
-                _unregister_agent_session(session_id)
-                _forget_child_session(session_id)
+                _unregister_agent_session(session_id, scope)
+                _forget_child_session(session_id, scope)
                 return result
 
             extras = self._build_extras(
@@ -1089,9 +1263,14 @@ class Agent(CallableTool2):
                 brief="Failed to create sub-agent session",
             )
         finally:
-            # The run owns the session from preparation until here; releasing it
-            # lets a later call resume the same id.
-            _release_session_run(session_id, prepared.claim)
+            # The run owns the session (and its name) from preparation until
+            # here; releasing both lets later calls resume the same session and
+            # reuse the name.
+            _release_session_run(session_id, prepared.claim, prepared.claim_scope)
+            if prepared.name_claim is not None and prepared.name:
+                _release_subagent_name(
+                    scope, prepared.name, prepared.name_claim
+                )
 
     def _build_extras(
         self,
@@ -1111,6 +1290,7 @@ class Agent(CallableTool2):
         keyword extras (e.g. ``question`` for the awaiting-response branch).
         """
         extras: dict[str, Any] = {
+            "name": params.name,
             "session_id": session_id,
             "status": status,
             "turn_count": len(turns),
@@ -1140,9 +1320,15 @@ class Agent(CallableTool2):
         from kimix.utils.system_prompt import SystemPromptType
 
         store = _get_store(self._session)
+        scope = _parent_scope(self._session)
 
-        if params.session_id:
-            entry = store.get(params.session_id)
+        # The explicit session id is still honoured for resuming sessions that
+        # were created before names became the identifier, but a fresh start
+        # uses the required sub-agent name as its session name / id instead of
+        # generating a hex uuid.
+        target_id = params.session_id or params.name
+        if target_id:
+            entry = store.get(target_id)
             # ``entry.is_active`` alone is not enough: an entry can still be
             # registered while its session object is already closed (closed
             # externally, or clobbered by a late update from an older run).
@@ -1155,12 +1341,13 @@ class Agent(CallableTool2):
                 and not _session_is_closed(entry.session)
             ):
                 entry.last_accessed = time.time()
-                _register_entry(params.session_id, entry)
-                self._register_agent_sessions(entry.session, params.session_id)
+                entry.name = params.name
+                _register_entry(target_id, entry)
+                self._register_agent_sessions(entry.session, target_id)
                 self._refresh_reused_ask_bridge(entry.session)
-                return entry.session, params.session_id, True
+                return entry.session, target_id, True
 
-        session_id = params.session_id or str(uuid.uuid4())
+        session_id = target_id
 
         # Sub-agent sessions are scratch space owned by this tool: it creates
         # them here and closes them again on ``close_session`` (the default), on
@@ -1197,6 +1384,13 @@ class Agent(CallableTool2):
             or custom_config.get("provider_dict", base._default_provider)
         )
 
+        from kimi_cli.soul.token_ledger import ledger_from_session
+
+        parent_ledger = None
+        if self._runtime is not None:
+            parent_ledger = getattr(self._runtime, "token_ledger", None)
+        if parent_ledger is None:
+            parent_ledger = ledger_from_session(self._session)
         session = await _create_session_async(
             session_id=session_id,
             work_dir=_session_work_dir(self._session),
@@ -1214,6 +1408,9 @@ class Agent(CallableTool2):
             # runtime-only bridge in custom_data: inject it before the child
             # toolset is built so the sub-agent can ask the parent/main agent.
             custom_data=self._ask_bridge_custom_data(),
+            token_ledger=parent_ledger,
+            token_ledger_agent_id=session_id,
+            token_ledger_call_kind="subagent",
         )
 
         sub_custom_config = session.get_custom_config()
@@ -1353,11 +1550,12 @@ class Agent(CallableTool2):
         it.
         """
         parent_id = _cli_session_id(self._session)
+        scope = _parent_scope(self._session)
         parent_sdk = _sdk_session_by_id(parent_id)
         if parent_id and parent_sdk is not None:
             _register_agent_session(parent_id, parent_sdk)
         if child_session_id:
-            _register_agent_session(child_session_id, child_session)
+            _register_agent_session(child_session_id, child_session, scope)
             _register_child_session(parent_id, child_session_id)
 
     async def _update_store(
@@ -1371,12 +1569,13 @@ class Agent(CallableTool2):
         from kimix.utils import close_session_async
 
         store = _get_store(self._session)
+        scope = _parent_scope(self._session)
         if params.close_session:
             await close_session_async(session)
             store.close(session_id)
             _unregister_entry(session_id)
-            _unregister_agent_session(session_id)
-            _forget_child_session(session_id)
+            _unregister_agent_session(session_id, scope)
+            _forget_child_session(session_id, scope)
         else:
             existing = store.get(session_id)
             if existing is not None and existing.session is not session:
@@ -1405,6 +1604,7 @@ class Agent(CallableTool2):
                 is_active=True,
                 # A finished run is "completed".
                 state="completed",
+                name=params.name,
             )
             store.put(entry)
             _register_entry(session_id, entry)
@@ -1422,13 +1622,11 @@ class AgentList(CallableTool2):
     name: str = "list_agents"
     first_class: ClassVar[bool] = False
     description: str = (
-        "List the subagents of this session that are still open, by durable id "
-        "and label. A subagent is listed while it runs and stays listed after a "
-        "run that was kept open with `close_session: false`. Each entry reports "
-        "session_id, created_at, last_accessed, total_turns, state, is_active; "
-        "sessions closed via interrupt_agent are removed. A listed child stays "
-        "resumable: subagent(session_id=..., ...) starts a new turn on the same "
-        "conversation."
+        "List the subagents of this session that are still open, by durable id and "
+        "label. Lists running subagents and completed ones kept with "
+        "`close_session: false`; each reports name, session_id, created_at, "
+        "last_accessed, total_turns, state, is_active. Interrupted/closed sessions "
+        "are removed. Listed children stay resumable via subagent(name=..., ...)."
     )
     params: type[BaseModel] = AgentListParams
 
@@ -1459,13 +1657,11 @@ class AgentCloseParams(BaseModel):
 class AgentClose(CallableTool2):
     name: str = "interrupt_agent"
     description: str = (
-        "Request cancellation of a running subagent's current turn by its agent "
-        "id. The target may be your direct child or a deeper agent under you. "
-        "Its current turn stops (agents it started keep running) and the "
-        "subagent session is closed and removed from the active list. Returns "
-        "as soon as the stop is accepted, so the target may run briefly; "
-        "interrupting an already-finished agent still closes its session, which "
-        "is how a session kept open with `close_session: false` is discarded."
+        "Request cancellation of a running subagent's current turn by its agent id. "
+        "Works for direct or deeper agents; stops only its current turn (its own "
+        "subagents keep running) and closes/removes its session. Returns once "
+        "accepted. Closing an already-finished agent discards a session kept open "
+        "with `close_session: false`."
     )
     params: type[BaseModel] = AgentCloseParams
 
@@ -1478,17 +1674,22 @@ class AgentClose(CallableTool2):
         from kimix.utils import close_session_async
 
         store = _get_store(self._session)
+        scope = _parent_scope(self._session)
         entry = store.get(params.agent_id)
+        if entry is None:
+            entry = store.get_by_name(params.agent_id)
         if entry is None:
             return ToolError(
                 output="",
                 message="Session not found",
                 brief="Session not found",
             )
+        session_id = entry.session_id
         await close_session_async(entry.session)
-        store.close(params.agent_id)
-        _unregister_agent_session(params.agent_id)
-        _forget_child_session(params.agent_id)
+        store.close(session_id)
+        _unregister_entry(session_id)
+        _unregister_agent_session(session_id, scope)
+        _forget_child_session(session_id, scope)
         return ToolOk(
             output=f"Session {params.agent_id} closed.",
             brief="Session closed",

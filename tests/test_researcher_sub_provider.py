@@ -61,6 +61,7 @@ class TestResearcherDefaultAgentFile:
             "kimi_cli.tools.web.kimix_fetch:fetch_url",
             "kimi_cli.tools.web:web_search",
             "kimi_cli.tools.skill:skill",
+            "kimi_cli.tools.code_intel:code_intel",
         }
 
     def test_only_known_roles_have_default_manifests(self) -> None:

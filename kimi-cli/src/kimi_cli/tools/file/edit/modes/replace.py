@@ -25,6 +25,7 @@ from kimi_cli.tools.file.conflict_detect import (
 from kimi_cli.tools.file.edit.params import EditParams, ReplaceEditItem
 from kimi_cli.tools.file.edit_safety import create_edit_parse_guard
 from kimi_cli.tools.file.fs_cache import invalidate_fs_scan_after_write
+from kimi_cli.tools.file.session_bridge import merge_message
 from kimi_cli.tools.file.snapshot_store import (
     detect_line_ending,
     get_file_snapshot_store,
@@ -309,6 +310,9 @@ class ReplaceModeExecutor:
                 message="File path cannot be empty.",
                 brief="Empty file path",
             )
+        replay = tool.idempotent_replay(params)
+        if replay is not None:
+            return replay
 
         try:
             p, cache_rel, path_error = tool.resolve_tool_path(file_path)
@@ -353,6 +357,11 @@ class ReplaceModeExecutor:
 
                 content = await tool._read_text(p)
                 original_content = content
+                stale_err = tool.expected_version_error(
+                    display_logical_path, content, params
+                )
+                if stale_err is not None:
+                    return stale_err
 
                 # Plan 24: register any existing conflict blocks so edit/history
                 # ids match the ids surfaced by `read`.
@@ -480,8 +489,13 @@ class ReplaceModeExecutor:
                 except Exception:
                     pass
 
-                await tool._write_text(p, new_content)
+                post_write_info = await tool._write_text(
+                    p, new_content, connect=getattr(params, "connect", True)
+                )
                 record_tool_file_write(p, new_content)
+                new_content, fmt_note = await tool.apply_post_edit_formatter(
+                    p, original_content, new_content
+                )
                 if tool.cache_only:
                     # Report artifacts are the point of the cache-only mode: always
                     # report the sandbox path so the parent agent can read it.
@@ -494,6 +508,22 @@ class ReplaceModeExecutor:
                     )
                 with contextlib.suppress(Exception):
                     invalidate_fs_scan_after_write(str(p))
+                # Phase 4 §2.3: reusable edit artifact + patch-id commit + scope guard.
+                try:
+                    commit_warnings = tool.record_commit(
+                        p,
+                        display_logical_path,
+                        original_content,
+                        new_content,
+                        params,
+                        tool="edit",
+                    )
+                except Exception:
+                    commit_warnings = []
+                for warning in commit_warnings:
+                    result_msg_parts.append(f"\n\n{warning}")
+                if fmt_note:
+                    result_msg_parts.append(f" {fmt_note}")
 
                 # Plan 24: post-apply conflict bookkeeping.
                 new_blocks = scan_conflict_lines(
@@ -525,7 +555,7 @@ class ReplaceModeExecutor:
                     if notes:
                         msg += "\n\n" + "\n\n".join(notes)
                     return ToolError(
-                        message=msg,
+                        message=merge_message(msg, post_write_info),
                         brief="Format validation failed",
                     )
 
@@ -536,7 +566,7 @@ class ReplaceModeExecutor:
                 return ToolReturnValue(
                     is_error=False,
                     output="",
-                    message="".join(result_msg_parts),
+                    message=merge_message("".join(result_msg_parts), post_write_info),
                     display=[],
                 )
 

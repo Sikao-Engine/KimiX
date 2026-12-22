@@ -1171,7 +1171,7 @@ async def test_probe16d_write_failure_is_a_tool_error(
     async def boom(*args: Any, **kwargs: Any) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(KaosPath, "write_text", boom)
+    monkeypatch.setattr("kimi_cli.tools.file.edit.base.atomic_write_text_async", boom)
     result = await edit_file_tool(
         EditParams(path=str(target), edits=[ReplaceEditItem(old="old", new="new")])
     )

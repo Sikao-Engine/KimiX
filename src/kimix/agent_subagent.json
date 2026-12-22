@@ -10,6 +10,7 @@
       "kimi_cli.tools.file:read_image",
       "kimi_cli.tools.file:edit",
       "kimi_cli.tools.file:write",
+      "kimi_cli.tools.file:apply_patch",
       "kimi_cli.tools.file:glob",
       "kimi_cli.tools.file:grep",
       "kimi_cli.tools.web.kimix_fetch:fetch_url",
@@ -19,6 +20,7 @@
       "kimi_cli.tools.broadcast:Broadcast",
       "kimi_cli.tools.skill:skill",
       "kimi_cli.tools.recall:recall",
+      "kimi_cli.tools.code_intel:code_intel",
       "kimi_cli.tools.ask:ask"
       ],
     "disabled_tools": [

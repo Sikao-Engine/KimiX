@@ -161,15 +161,71 @@ def test_handler_defaults_action() -> None:
     assert result["action"] == "pre" and result["message"] == ""
 
 
+# ── Unit: syntax_after_tool (the after_tool handler) ─────────────────────────
+
+
+def test_after_tool_reports_newly_created_bad_file(tmp_path: Path) -> None:
+    new_bad = tmp_path / "brand_new_bad.py"
+    # During before_tool this file does not exist yet → silent.
+    assert _call_handler("write", "write", str(new_bad))["message"] == ""
+    new_bad.write_text(BAD_PY, encoding="utf-8")
+    result = kimix_lsp.syntax_after_tool(
+        {"tool": "write", "action": "write", "path": str(new_bad), "paths": None, "cwd": None}
+    )
+    assert result["message"]
+    assert str(new_bad) in result["message"]
+    assert "invalid syntax" in result["message"]
+    assert result["handled"] is True
+
+
+def test_after_tool_invalidates_stale_cache_even_with_same_mtime_size(tmp_path: Path) -> None:
+    f = tmp_path / "stale.py"
+    bad_bytes = BAD_PY.encode("utf-8")
+    f.write_bytes(bad_bytes)
+    stale_size = len(bad_bytes)
+    assert kimix_lsp.syntax_after_tool(
+        {"tool": "edit", "action": "edit", "path": str(f), "paths": None, "cwd": None}
+    )["message"]
+
+    # Rewrite with valid content of the same byte size and restore the exact
+    # mtime so only cache invalidation can produce the fresh clean result.
+    stat_before = f.stat()
+    good_same_size = b"x = 1\n" + b"\n" * (stale_size - 6)
+    assert len(good_same_size) == stale_size
+    f.write_bytes(good_same_size)
+    import os
+
+    os.utime(f, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
+    result = kimix_lsp.syntax_after_tool(
+        {"tool": "edit", "action": "edit", "path": str(f), "paths": None, "cwd": None}
+    )
+    assert result["message"] == ""
+
+
+def test_after_tool_silent_on_read_action(good_py: Path) -> None:
+    result = kimix_lsp.syntax_after_tool(
+        {"tool": "read", "action": "read", "path": str(good_py), "paths": None, "cwd": None}
+    )
+    assert result["message"] == ""
+
+
+def test_after_tool_reports_clean_file_as_empty(good_py: Path) -> None:
+    result = kimix_lsp.syntax_after_tool(
+        {"tool": "write", "action": "write", "path": str(good_py), "paths": None, "cwd": None}
+    )
+    assert result["message"] == ""
+
+
 # ── Unit: method registry ────────────────────────────────────────────────────
 
 
 def test_method_set_matches_builtin_contract() -> None:
-    """Same method names as the session-server DEFAULT_REGISTRY (docs §5)."""
+    """Same method names as the session-server DEFAULT_REGISTRY (docs §5) + after_tool."""
     assert set(kimix_lsp.METHODS) == {
-        "ping", "echo", "read_file", "write_file", "add", "before_tool",
+        "ping", "echo", "read_file", "write_file", "add", "before_tool", "after_tool",
     }
     assert kimix_lsp.METHODS["before_tool"] is kimix_lsp.syntax_before_tool
+    assert kimix_lsp.METHODS["after_tool"] is kimix_lsp.syntax_after_tool
 
 
 # ── E2E: real sub-process over TCP via --config-out ──────────────────────────
@@ -257,6 +313,24 @@ async def test_e2e_before_tool_wire(server: dict[str, Any], tmp_path: Path) -> N
         )
         assert isinstance(result, dict)
         assert result["message"] == ""  # no syntax error → nothing returned
+
+        # after_tool sees a brand-new bad file written after before_tool ran.
+        new_bad = tmp_path / "wire_new_bad.py"
+        new_bad.write_text(BAD_PY, encoding="utf-8")
+        result = await client.call(
+            "after_tool",
+            {
+                "tool": "write",
+                "action": "write",
+                "path": str(new_bad),
+                "paths": None,
+                "cwd": None,
+            },
+            timeout=CALL_TIMEOUT,
+        )
+        assert isinstance(result, dict)
+        assert "wire_new_bad.py" in result["message"]
+        assert ":1:" in result["message"]
     finally:
         await client.close()
 

@@ -49,18 +49,45 @@ def _reminder(text: str) -> Message:
     )
 
 
-def _assistant_call(tool_name: str, args: dict[str, Any]) -> Message:
+def _assistant_call(tool_name: str, args: dict[str, Any], *, call_id: str = "c1") -> Message:
     return Message(
         role="assistant",
         content=[],
         tool_calls=[
             ToolCall(
-                id="c1",
+                id=call_id,
                 function=ToolCall.FunctionBody(
                     name=tool_name, arguments=orjson.dumps(args).decode()
                 ),
             )
         ],
+    )
+
+
+def _tool_result(call_id: str, block: str = "", *, is_error: bool = False) -> Message:
+    if is_error:
+        content = [
+            TextPart(text="<system>ERROR: tool failed</system>"),
+            TextPart(text=block),
+        ]
+    else:
+        content = [
+            TextPart(text="<system>success</system>"),
+            TextPart(text=block),
+        ]
+    return Message(role="tool", content=content, tool_call_id=call_id)
+
+
+def _exit_block(exit_code: int, output: str = "test output") -> str:
+    return (
+        "task_id: t1\n"
+        "status: completed\n"
+        f"exit_code: {exit_code}\n"
+        "exit_code_meaning: null\n"
+        "failure_hint: null\n"
+        "output: |\n"
+        f"  {output}\n"
+        "output_truncated: false\n"
     )
 
 
@@ -109,29 +136,94 @@ async def test_edits_without_verification_block() -> None:
     assert "no verification" in msg
 
 
+async def test_apply_patch_code_edit_triggers_gate_and_tracks_paths() -> None:
+    gate = VerificationGate(max_nudges=2)
+    patch = (
+        "--- a/src/mod.py\n"
+        "+++ b/src/mod.py\n"
+        "@@ -1 +1 @@\n"
+        "-x = 1\n"
+        "+x = 2\n"
+    )
+    history = [
+        _user("patch mod.py"),
+        _assistant_call("apply_patch", {"patch": patch}, call_id="ap1"),
+        _tool_result("ap1", "Applied patch to 1 file(s)"),
+    ]
+    soul = _make_soul(history=history)
+    msg = await gate.check(soul)
+    assert msg is not None
+    assert "no verification" in msg
+
+
+async def test_apply_patch_docs_only_edit_no_nudge() -> None:
+    gate = VerificationGate(max_nudges=2)
+    patch = (
+        "--- a/README.md\n"
+        "+++ b/README.md\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+    history = [
+        _user("patch docs"),
+        _assistant_call("apply_patch", {"patch": patch}, call_id="ap2"),
+        _tool_result("ap2", "Applied patch to 1 file(s)"),
+    ]
+    soul = _make_soul(history=history)
+    assert await gate.check(soul) is None
+
+
 async def test_edits_with_test_run_no_block() -> None:
     gate = VerificationGate(max_nudges=2)
     history = [
         _user("implement the feature"),
-        _assistant_call("write", {"path": "a.py", "content": "x"}),
-        _assistant_call("pwsh", {"command": "pytest tests/ -q"}),
+        _assistant_call("write", {"path": "a.py", "content": "x"}, call_id="w1"),
+        _tool_result("w1"),
+        _assistant_call(
+            "pwsh", {"command": "pytest tests/ -q"}, call_id="p1"
+        ),
+        _tool_result("p1", _exit_block(0, "1 passed")),
     ]
     soul = _make_soul(history=history)
     assert await gate.check(soul) is None
 
 
-async def test_edits_with_todolist_done_no_block() -> None:
+async def test_edits_with_todolist_done_alone_still_blocks() -> None:
+    """todo_list(done) is not a substitute for running tests on edited code."""
     gate = VerificationGate(max_nudges=2)
     history = [
         _user("implement the feature"),
-        _assistant_call("write", {"path": "a.py", "content": "x"}),
+        _assistant_call("write", {"path": "a.py", "content": "x"}, call_id="w1"),
+        _tool_result("w1"),
         _assistant_call(
             RETIRED_TODO_TOOL_NAMES[0],
             {"todos": [{"title": "impl", "status": "done"}]},
+            call_id="t1",
         ),
+        _tool_result("t1"),
     ]
     soul = _make_soul(history=history)
-    assert await gate.check(soul) is None
+    msg = await gate.check(soul)
+    assert msg is not None
+    assert "no verification" in msg
+
+
+async def test_todo_list_done_alone_after_code_edit_blocks() -> None:
+    gate = VerificationGate(max_nudges=2)
+    history = [
+        _user("implement the feature"),
+        _assistant_call("edit", {"path": "src/app.py", "old_string": "a", "new_string": "b"}, call_id="e1"),
+        _tool_result("e1"),
+        _assistant_call(
+            "todo_list",
+            {"todos": [{"title": "impl", "status": "done"}]},
+            call_id="t1",
+        ),
+        _tool_result("t1"),
+    ]
+    soul = _make_soul(history=history)
+    assert await gate.check(soul) is not None
 
 
 async def test_previous_turn_edits_do_not_block_current_turn() -> None:
@@ -260,3 +352,136 @@ async def test_unknown_tool_table_keeps_edit_nudge() -> None:
     soul = _make_soul(history=history)  # MagicMock toolset -> unknown tools
     gate = VerificationGate(max_nudges=2)
     assert await gate.check(soul) is not None
+
+
+# ---------------------------------------------------------------------------
+# Result-aware objective classification (D2)
+# ---------------------------------------------------------------------------
+
+
+def _edit_then(tool_name: str, args: dict[str, Any], result_block: str = "", *, is_error: bool = False) -> list[Message]:
+    return [
+        _user("implement the feature"),
+        _assistant_call("write", {"path": "a.py", "content": "x"}, call_id="w1"),
+        _tool_result("w1"),
+        _assistant_call(tool_name, args, call_id="v1"),
+        _tool_result("v1", result_block, is_error=is_error),
+    ]
+
+
+async def test_bash_echo_is_not_verification() -> None:
+    gate = VerificationGate(max_nudges=2)
+    history = _edit_then("bash", {"command": "echo hi"}, _exit_block(0, "hi"))
+    soul = _make_soul(history=history)
+    msg = await gate.check(soul)
+    assert msg is not None
+    assert "no verification" in msg
+
+
+async def test_bash_ls_is_not_verification() -> None:
+    gate = VerificationGate(max_nudges=2)
+    history = _edit_then("bash", {"command": "ls -la"}, _exit_block(0, "a.py"))
+    soul = _make_soul(history=history)
+    assert await gate.check(soul) is not None
+
+
+async def test_bash_pytest_exit_1_is_failing_verification() -> None:
+    gate = VerificationGate(max_nudges=2)
+    history = _edit_then(
+        "bash",
+        {"command": "pytest tests/ -q"},
+        _exit_block(1, "FAILED tests/test_a.py::test_x"),
+        is_error=True,
+    )
+    soul = _make_soul(history=history)
+    msg = await gate.check(soul)
+    assert msg is not None
+    assert "pytest tests/ -q" in msg
+    assert "1" in msg
+    assert "no verification" not in msg
+
+
+async def test_bash_pytest_is_error_marker_is_not_verification() -> None:
+    gate = VerificationGate(max_nudges=2)
+    history = _edit_then(
+        "bash",
+        {"command": "pytest tests/ -q"},
+        _exit_block(0, "mislabelled"),
+        is_error=True,
+    )
+    soul = _make_soul(history=history)
+    assert await gate.check(soul) is not None
+
+
+async def test_bash_pytest_exit_0_is_passing_verification() -> None:
+    gate = VerificationGate(max_nudges=2)
+    history = _edit_then(
+        "bash",
+        {"command": "pytest tests/ -q"},
+        _exit_block(0, "3 passed"),
+    )
+    soul = _make_soul(history=history)
+    assert await gate.check(soul) is None
+    evidence = gate.last_evidence
+    assert evidence is not None
+    assert evidence["verified"] is True
+    check = evidence["passing_checks"][-1]
+    assert check["command"] == "pytest tests/ -q"
+    assert check["exit_code"] == 0
+    assert check["files"] == ["a.py"]
+    assert isinstance(check["timestamp"], (int, float))
+    assert soul._last_verification_evidence["verified"] is True
+
+
+async def test_python_assert_exit_0_is_passing_verification() -> None:
+    gate = VerificationGate(max_nudges=2)
+    history = _edit_then(
+        "python",
+        {"code": "assert 1 == 1"},
+        _exit_block(0, ""),
+    )
+    soul = _make_soul(history=history)
+    assert await gate.check(soul) is None
+    assert gate.last_evidence is not None
+    check = gate.last_evidence["passing_checks"][-1]
+    assert check["tool"] == "python"
+    assert check["exit_code"] == 0
+
+
+async def test_python_trivial_print_is_not_verification() -> None:
+    gate = VerificationGate(max_nudges=2)
+    history = _edit_then("python", {"code": "print('hi')"}, _exit_block(0, "hi"))
+    soul = _make_soul(history=history)
+    assert await gate.check(soul) is not None
+
+
+async def test_docs_only_edit_no_nudge() -> None:
+    gate = VerificationGate(max_nudges=2)
+    history = [
+        _user("update the docs"),
+        _assistant_call(
+            "write",
+            {"path": "README.md", "content": "# Docs"},
+            call_id="w1",
+        ),
+        _tool_result("w1"),
+    ]
+    soul = _make_soul(history=history)
+    assert await gate.check(soul) is None
+
+
+async def test_verification_before_last_edit_does_not_count() -> None:
+    gate = VerificationGate(max_nudges=2)
+    history = [
+        _user("implement the feature"),
+        _assistant_call("write", {"path": "a.py", "content": "x"}, call_id="w1"),
+        _tool_result("w1"),
+        _assistant_call("bash", {"command": "pytest"}, call_id="p1"),
+        _tool_result("p1", _exit_block(0, "passed")),
+        _assistant_call("edit", {"path": "a.py", "old_string": "x", "new_string": "y"}, call_id="e1"),
+        _tool_result("e1"),
+    ]
+    soul = _make_soul(history=history)
+    msg = await gate.check(soul)
+    assert msg is not None
+    assert "no verification" in msg

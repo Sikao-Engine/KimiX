@@ -56,6 +56,63 @@ _ROLE_CONFIG_FLAGS: dict[str, str] = {
 }
 
 
+#: Task budget CLI flags. Like ``--config`` / role flags these are extracted
+#: from leftover args so ``kimix --help`` keeps its golden output while both
+#: ``--token-budget=2m`` and ``--token-budget 200000`` work (before or after
+#: any subcommand).
+_BUDGET_FLAGS: dict[str, str] = {
+    "--token-budget": "token_budget",
+    "--token_budget": "token_budget",
+    "--cost-budget": "cost_budget",
+    "--cost_budget": "cost_budget",
+}
+
+
+def _parse_budget_flag_value(dest: str, raw: str) -> int | float | None:
+    text = raw.strip().lower().replace(",", "").replace("_", "")
+    if not text:
+        return None
+    if dest == "token_budget":
+        multiplier = 1.0
+        if text.endswith("k"):
+            multiplier = 1_000.0
+            text = text[:-1]
+        elif text.endswith("m"):
+            multiplier = 1_000_000.0
+            text = text[:-1]
+        try:
+            value = int(float(text) * multiplier)
+        except ValueError:
+            return None
+        return value if value > 0 else None
+    text = text.lstrip("$")
+    if text.endswith("usd"):
+        text = text[:-3]
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _extract_budget_flags_from_remaining(
+    args: argparse.Namespace, remaining: list[str]
+) -> None:
+    """Extract ``--token-budget`` / ``--cost-budget`` from leftover args."""
+    for dest in ("token_budget", "cost_budget"):
+        if getattr(args, dest, None) is None:
+            setattr(args, dest, None)
+    for i, token in enumerate(remaining):
+        flag, eq, value = token.partition("=")
+        dest = _BUDGET_FLAGS.get(flag)
+        if dest is None:
+            continue
+        raw = value if eq else (remaining[i + 1] if i + 1 < len(remaining) else "")
+        parsed = _parse_budget_flag_value(dest, raw)
+        if parsed is not None:
+            setattr(args, dest, parsed)
+
+
 def _extract_role_configs_from_remaining(args: argparse.Namespace, remaining: list[str]) -> None:
     """Extract ``--sub_agent`` / ``--planner`` / ``--researcher`` from leftover args.
 
@@ -87,6 +144,7 @@ def _extract_config_from_remaining(args: argparse.Namespace, remaining: list[str
         ``kimix --qwen_flash.json``)
     """
     _extract_role_configs_from_remaining(args, remaining)
+    _extract_budget_flags_from_remaining(args, remaining)
 
     for i, token in enumerate(remaining):
         if token.startswith("--config="):
@@ -166,6 +224,8 @@ def _maybe_run_default_config_init(args: argparse.Namespace) -> None:
             sub_agent=getattr(args, "sub_agent", None),
             planner=getattr(args, "planner", None),
             researcher=getattr(args, "researcher", None),
+            token_budget=getattr(args, "token_budget", None),
+            cost_budget_usd=getattr(args, "cost_budget", None),
         )
 
 
@@ -345,6 +405,8 @@ def set_arg() -> tuple[str | None, argparse.Namespace]:
     # already set (handles the case where they appear after the subcommand)
     if getattr(args, "config", None) is None:
         _extract_config_from_remaining(args, remaining)
+    # Budget flags are extracted independently of --config presence.
+    _extract_budget_flags_from_remaining(args, remaining)
 
     if getattr(args, "middle", False):
         # Middle has its own alias-map config; never pass it to kimix_init/_create_config.
@@ -369,6 +431,8 @@ def set_arg() -> tuple[str | None, argparse.Namespace]:
             sub_agent=getattr(args, "sub_agent", None),
             planner=getattr(args, "planner", None),
             researcher=getattr(args, "researcher", None),
+            token_budget=getattr(args, "token_budget", None),
+            cost_budget_usd=getattr(args, "cost_budget", None),
         )
 
     # If no provider config was loaded, run the interactive init flow (or fall

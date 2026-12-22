@@ -13,11 +13,15 @@ agent:
     - "kimi_cli.tools.file:Grep"
     - "kimi_cli.tools.file:WriteFile"
     - "kimi_cli.tools.file:EditFile"
+    - "kimi_cli.tools.file.bash:Bash"
+    - "kimi_cli.tools.file.bash:Powershell"
+    - "kimi_cli.tools.py:python"
+    - "kimi_cli.tools.background:job_output"
     - "kimi_cli.tools.web:SearchWeb"
     - "kimi_cli.tools.web:fetch_url"
     - "kimi_cli.tools.web:WebExtract"
   exclude_tools:
     - "kimi_cli.tools.agent:Agent"
     - "kimi_cli.tools.ask_user:AskUserQuestion"
-    - "kimi_cli.tools.todo:TodoList"
+    - "kimi_cli.tools.todo:todo_list"
   subagents:

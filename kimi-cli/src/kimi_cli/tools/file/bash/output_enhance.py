@@ -92,7 +92,7 @@ def is_expected_exit(command: str, exit_code: int | None) -> bool:
 
     Covers grep/diff/test/find exit 1 ("no matches", "files differ", …) and
     SIGPIPE (141) inside a pipeline (``producer | head`` truncation).  Shell
-    tools use this to report such commands as an informative success instead of
+    tool implementations use this to report such commands as an informative success instead of
     a hard failure — previously a grep that simply found nothing was surfaced
     as ``failed ... Edit the saved script and run it again``, which misled the
     agent into retrying a command that ran exactly as intended.

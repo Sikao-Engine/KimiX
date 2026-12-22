@@ -281,6 +281,70 @@ def clone_provider_with_generation_kwargs(
     return cloned
 
 
+def with_thinking_effort(
+    chat_provider: ChatProvider, effort: str | None
+) -> ChatProvider:
+    """Return a per-step provider clone with ``thinking_effort`` set, guarded.
+
+    Used by adaptive reasoning (Phase 6) on the per-step clone only: the shared
+    runtime provider is never mutated.  Preserves the multi-account rotation
+    guard (re-wraps the cloned inner provider) and rebinds the loop-detection
+    wrapper to the clone, mirroring :func:`clone_provider_with_generation_kwargs`.
+    """
+    try:
+        if not isinstance(effort, str) or not effort.strip():
+            return chat_provider
+        guard: Any | None = None
+        inner: Any = chat_provider
+        try:
+            from kimix.utils.api_key_guard import ApiKeyRotationGuard
+
+            if isinstance(chat_provider, ApiKeyRotationGuard):
+                guard = chat_provider
+                inner = chat_provider.inner
+        except Exception:
+            guard = None
+        with_thinking = getattr(inner, "with_thinking", None)
+        if not callable(with_thinking):
+            return chat_provider
+        cloned_inner = with_thinking(effort)  # type: ignore[arg-type]
+        if cloned_inner is None or cloned_inner is inner:
+            return chat_provider
+        state = getattr(inner, "_loop_detection_state", None)
+        if isinstance(state, tuple) and len(state) in (5, 6):
+            original_func, original_bound, char_threshold, word_threshold, word_window = (
+                state[:5]
+            )
+            phrase_threshold = (
+                state[5] if len(state) == 6 else _DEFAULT_PHRASE_THRESHOLD
+            )
+            if original_func is not None:
+                bound = types.MethodType(original_func, cloned_inner)
+            else:
+                original_method_func = getattr(original_bound, "__func__", None)
+                bound = (
+                    types.MethodType(original_method_func, cloned_inner)
+                    if original_method_func is not None
+                    else original_bound
+                )
+            _install_loop_detection_wrapper(
+                cloned_inner,
+                bound,
+                char_threshold=char_threshold,
+                word_threshold=word_threshold,
+                word_window=word_window,
+                phrase_threshold=phrase_threshold,
+            )
+        if guard is not None:
+            try:
+                return type(guard)(cloned_inner, guard.provider_dict)
+            except Exception:
+                return cloned_inner
+        return cloned_inner
+    except Exception:  # noqa: BLE001 — adaptive reasoning is best-effort
+        return chat_provider
+
+
 _DEFAULT_PHRASE_THRESHOLD = 1000
 _DEFAULT_MAX_PHRASE_CHARS = 512
 _MAX_TRACKED_SENTENCES = 4096

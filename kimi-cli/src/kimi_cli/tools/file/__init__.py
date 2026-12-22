@@ -13,6 +13,7 @@ class FileActions(StrEnum):
     EDIT_OUTSIDE = "edit file outside working directory"
 
 
+lazy from .apply_patch import ApplyPatch  # noqa: E402
 lazy from .edit import EditFile  # noqa: E402
 lazy from .glob import Glob  # noqa: E402
 lazy from .grep_local import Grep  # noqa: E402
@@ -28,6 +29,7 @@ _TOOL_CLASS_BY_NAME: dict[str, str] = {
     "grep": "Grep",
     "write": "WriteFile",
     "edit": "EditFile",
+    "apply_patch": "ApplyPatch",
     "hash_line": "HashLine",
     "hash_read": "HashRead",
     "hash_edit": "HashEdit",
@@ -40,6 +42,7 @@ __all__ = (
     "Grep",
     "WriteFile",
     "EditFile",
+    "ApplyPatch",
     "HashLine",
     "HashRead",
     "HashEdit",

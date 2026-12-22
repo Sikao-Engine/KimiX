@@ -285,6 +285,172 @@ async def cmd_clear(soul: KimiSoul, args: str):
     )
 
 
+def _parse_budget_number(text: str) -> float | None:
+    """Parse ``250000`` / ``250k`` / ``2m`` / ``$1.50`` / ``1.5usd``."""
+    raw = text.strip().lower().replace(",", "").replace("_", "").replace(" ", "")
+    if not raw:
+        return None
+    if raw.startswith("$"):
+        raw = raw[1:]
+    if raw.endswith("usd"):
+        raw = raw[:-3]
+    multiplier = 1.0
+    if raw.endswith("k"):
+        multiplier = 1_000.0
+        raw = raw[:-1]
+    elif raw.endswith("m"):
+        multiplier = 1_000_000.0
+        raw = raw[:-1]
+    elif raw.endswith("b"):
+        multiplier = 1_000_000_000.0
+        raw = raw[:-1]
+    try:
+        return float(raw) * multiplier
+    except ValueError:
+        return None
+
+
+def _reset_budget_guard(soul: KimiSoul) -> None:
+    guard = getattr(soul, "_budget_guard", None)
+    if guard is None:
+        return
+    try:
+        guard.reset_turn(getattr(soul, "_current_turn_id", None) or None)
+    except Exception:
+        pass
+
+
+async def _build_budget_forecast(soul: KimiSoul, prompt: str):
+    from kimi_cli.soul.budget_forecast import collect_repo_stats, forecast_task_budget
+
+    work_dir = soul.runtime.session.work_dir
+    repo_stats = await asyncio.to_thread(collect_repo_stats, str(work_dir))
+    overrides = None
+    try:
+        from kimi_cli.soul.pricing import pricing_overrides_from_config
+
+        overrides = pricing_overrides_from_config(soul.runtime.config, work_dir)
+    except Exception:
+        overrides = None
+    model = soul.model_name or None
+    return await asyncio.to_thread(
+        forecast_task_budget,
+        prompt,
+        repo_stats,
+        None,
+        work_dir=str(work_dir),
+        model=model,
+        pricing_overrides=overrides,
+    )
+
+
+async def cmd_budget(soul: KimiSoul, args: str):
+    """Show task token/cost usage, limits and forecast; set limits with /budget <tokens>, /budget cost <usd>, /budget off
+    """
+    from kimi_cli.soul.budget_guard import format_budget_report
+
+    loop_control = soul.runtime.config.loop_control
+    ledger = getattr(soul.runtime, "token_ledger", None)
+    raw_args = (args or "").strip()
+    parts = raw_args.split()
+
+    if parts:
+        head = parts[0].lower()
+        if head in ("off", "none", "unlimited", "clear"):
+            loop_control.task_token_budget = None
+            loop_control.task_cost_budget_usd = None
+            _reset_budget_guard(soul)
+            wire_send(TextPart(text="Task budgets cleared (unlimited)."))
+            return
+        if head in ("cost", "usd") or raw_args.startswith("$"):
+            value = _parse_budget_number(
+                " ".join(parts[1:]) if head in ("cost", "usd") else raw_args
+            )
+            if value is None or value < 0:
+                wire_send(TextPart(text="Usage: /budget cost <usd>   (e.g. /budget cost 1.50)"))
+                return
+            if value == 0:
+                loop_control.task_cost_budget_usd = None
+                message = "Task cost budget cleared (unlimited)."
+            else:
+                loop_control.task_cost_budget_usd = float(value)
+                message = f"Task cost budget set to ${float(value):.4f}."
+            _reset_budget_guard(soul)
+            wire_send(TextPart(text=message))
+            return
+        if head in ("token", "tokens"):
+            value = _parse_budget_number(" ".join(parts[1:]))
+            if value is None or value < 0:
+                wire_send(TextPart(text="Usage: /budget <tokens>   (e.g. /budget 250000 or /budget 2m)"))
+                return
+            if value == 0:
+                loop_control.task_token_budget = None
+                message = "Task token budget cleared (unlimited)."
+            else:
+                loop_control.task_token_budget = int(value)
+                message = f"Task token budget set to {int(value):,} tokens."
+            _reset_budget_guard(soul)
+            wire_send(TextPart(text=message))
+            return
+        if head == "forecast":
+            prompt = " ".join(parts[1:]).strip() or soul._current_turn_user_text or ""
+            forecast = await _build_budget_forecast(soul, prompt)
+            totals = ledger.totals() if ledger is not None else None
+            wire_send(TextPart(text=format_budget_report(totals, loop_control, forecast=forecast)))
+            return
+        # Bare value: "$1.5" / "1.5" -> cost, integer / k/m suffix -> tokens.
+        lowered = raw_args.lower()
+        is_cost = raw_args.startswith("$") or "usd" in lowered or (
+            "." in raw_args and not lowered.endswith(("k", "m", "b"))
+        )
+        value = _parse_budget_number(raw_args)
+        if value is None or value < 0:
+            wire_send(
+                TextPart(
+                    text=(
+                        "Usage: /budget [<tokens> | cost <usd> | forecast [prompt] | off]"
+                    )
+                )
+            )
+            return
+        if is_cost:
+            if value == 0:
+                loop_control.task_cost_budget_usd = None
+                message = "Task cost budget cleared (unlimited)."
+            else:
+                loop_control.task_cost_budget_usd = float(value)
+                message = f"Task cost budget set to ${float(value):.4f}."
+        else:
+            if value == 0:
+                loop_control.task_token_budget = None
+                message = "Task token budget cleared (unlimited)."
+            else:
+                loop_control.task_token_budget = int(value)
+                message = f"Task token budget set to {int(value):,} tokens."
+        _reset_budget_guard(soul)
+        wire_send(TextPart(text=message))
+        return
+
+    totals = ledger.totals() if ledger is not None else None
+    turn_totals = None
+    if ledger is not None and getattr(soul, "_current_turn_id", ""):
+        turn_totals = ledger.totals(turn_id=soul._current_turn_id)
+    prompt = soul._current_turn_user_text or ""
+    forecast = None
+    if prompt:
+        try:
+            forecast = await _build_budget_forecast(soul, prompt)
+        except Exception:
+            forecast = None
+    wire_send(
+        TextPart(
+            text=format_budget_report(
+                totals, loop_control, turn_totals=turn_totals, forecast=forecast
+            )
+        )
+    )
+
+
 async def cmd_yolo(soul: KimiSoul, args: str):
     """Toggle YOLO mode (auto-approve all actions)"""
 
@@ -489,17 +655,132 @@ async def cmd_import(soul: KimiSoul, args: str):
         )
 
 
+async def cmd_context(soul: KimiSoul, args: str):
+    """Inspect active context usage, breakdown, top items and task spend (/context [--json])"""
+    from kimi_cli.soul.context_inspector import (
+        collect_context_report,
+        render_context_report,
+    )
+
+    json_mode = "--json" in (args or "").split()
+    try:
+        report = collect_context_report(soul)
+        text = render_context_report(report, json_mode=json_mode)
+    except Exception as exc:  # noqa: BLE001 — inspector must never break the shell
+        text = f"/context failed: {exc}"
+    wire_send(TextPart(text=text))
+
+
+async def cmd_rollback(soul: KimiSoul, args: str):
+    """Roll back workspace files to a filesystem checkpoint (/rollback [checkpoint_id|--list])"""
+    raw = (args or "").strip()
+    store = getattr(soul, "fs_checkpoint_store", None)
+    if store is None:
+        wire_send(TextPart(text="Filesystem checkpoints are unavailable for this session."))
+        return
+    if raw in ("--list", "list"):
+        try:
+            items = store.list_checkpoints()
+        except Exception as exc:  # noqa: BLE001
+            wire_send(TextPart(text=f"/rollback failed: {exc}"))
+            return
+        if not items:
+            wire_send(TextPart(text="No filesystem checkpoints recorded."))
+            return
+        lines = ["Filesystem checkpoints:"]
+        for info in items:
+            lines.append(
+                f"- `{info.checkpoint_id}` {info.label} (files tracked: {len(info.files)})"
+            )
+        wire_send(TextPart(text="\n".join(lines)))
+        return
+    checkpoint_id: str | int | None = raw or None
+    if isinstance(checkpoint_id, str) and checkpoint_id.isdigit():
+        checkpoint_id = int(checkpoint_id)
+    try:
+        restore = getattr(soul, "restore_checkpoint", None)
+        if callable(restore):
+            report = await restore(checkpoint_id)
+        else:
+            report = await store.restore_checkpoint(checkpoint_id)
+    except Exception as exc:  # noqa: BLE001
+        wire_send(TextPart(text=f"/rollback failed: {exc}"))
+        return
+    if report is None:
+        wire_send(TextPart(text="/rollback failed: no report returned."))
+        return
+    wire_send(TextPart(text=report.render()))
+
+
+async def cmd_summary(soul: KimiSoul, args: str):
+    """Show the structured completion report: criteria, changes, checks, risks, cost (/summary [--json])"""
+    from kimi_cli.soul.context_inspector import (
+        get_soul_completion_report,
+        render_completion_report,
+    )
+
+    json_mode = "--json" in (args or "").split()
+    try:
+        report = get_soul_completion_report(soul)
+        text = render_completion_report(report, json_mode=json_mode)
+    except Exception as exc:  # noqa: BLE001
+        text = f"/summary failed: {exc}"
+    wire_send(TextPart(text=text))
+
+
+async def cmd_skill_save(soul: KimiSoul, args: str):
+    """Promote an extracted solution recipe candidate to .agents/skills/ (/skill-save [candidate_id])"""
+    from kimi_cli.memory.lifecycle import (
+        load_skill_candidates,
+        promote_skill_candidate,
+    )
+
+    runtime = getattr(soul, "runtime", None) or getattr(soul, "_runtime", None)
+    session = getattr(runtime, "session", None)
+    if session is None:
+        wire_send(TextPart(text="No active session available."))
+        return
+    session_dir = getattr(session, "dir", None)
+    work_dir = getattr(session, "work_dir", None)
+    raw = (args or "").strip()
+    candidates = load_skill_candidates(session_dir)
+    if not raw:
+        if not candidates:
+            wire_send(TextPart(text="No solution candidates saved for this session."))
+            return
+        lines = [
+            "Solution candidates (run /skill-save <candidate_id> to promote to .agents/skills/):"
+        ]
+        for cand in candidates[-10:]:
+            lines.append(
+                f"- `{cand.get('candidate_id')}` {cand.get('name')} — "
+                f"{str(cand.get('description') or '')[:120]}"
+            )
+        wire_send(TextPart(text="\n".join(lines)))
+        return
+    candidate_id = raw.split()[0]
+    _path, message = promote_skill_candidate(
+        session_dir, work_dir, candidate_id
+    )
+    wire_send(TextPart(text=message))
+
+
 COMMANDS: dict[str, SoulSlashCmdFunc] = {
     "init": cmd_init,
     "compact": cmd_compact,
     "prune": cmd_prune,
     "clear": cmd_clear,
+    "budget": cmd_budget,
     "yolo": cmd_yolo,
     "afk": cmd_afk,
     "add-dir": cmd_add_dir,
     "export": cmd_export,
     "refresh-env": cmd_refresh_env,
     "import": cmd_import,
+    "context": cmd_context,
+    "rollback": cmd_rollback,
+    "summary": cmd_summary,
+    "skill-save": cmd_skill_save,
 }
 """Primary command name -> handler."""
 

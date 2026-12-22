@@ -79,6 +79,12 @@ from kimi_cli.utils.path import (
     local_path_for_cwd,
     normalize_user_path,
 )
+from kimi_cli.utils.retrieval_ignore import (
+    evaluate_outside_workspace_read,
+    get_outside_workspace_policy,
+    glob_exclude_patterns,
+    ignore_reason,
+)
 from kimi_cli.utils.sensitive import is_sensitive_file, sensitive_file_warning
 from kimi_cli.utils.subprocess_cleanup import close_pipe_transports
 from kimi_cli.vfs import VFS
@@ -427,6 +433,7 @@ def _build_rg_args(
     rtk_path: str | None = None,
     max_count_override: int | None = None,
     path_input: str | None = None,
+    exclude_globs: list[str] | None = None,
 ) -> list[str]:
     """Build ripgrep command-line arguments from Params.
 
@@ -451,6 +458,12 @@ def _build_rg_args(
         args.append("--no-ignore")
     for vcs_dir in (".git", ".svn", ".hg", ".bzr", ".jj", ".sl"):
         args.extend(["--glob", f"!{vcs_dir}"])
+    # Unified generated-code / ignore policy (Phase 3 §2.1): generated
+    # files, lockfiles, minified bundles, config excludes and native ignored
+    # names are excluded unless include_ignored=True.
+    if not params.include_ignored and exclude_globs:
+        for pattern in exclude_globs:
+            args.extend(["--glob", f"!{pattern}"])
 
     if single_threaded:
         args.extend(["-j", "1"])
@@ -1118,9 +1131,11 @@ class Grep(CallableTool2[Params]):
         super().__init__(self.name, self.description, self.params)
         self._runtime = runtime
         self._work_dir = runtime.builtin_args.KIMI_WORK_DIR
-        # NOTE: ``runtime.additional_dirs`` is intentionally not consulted: grep
-        # is read-only and now accepts ANY searchable path, including paths
-        # outside the workspace (relative escapes and absolute paths alike).
+        # NOTE: ``runtime.additional_dirs`` is only consulted by the
+        # outside-workspace policy helper below.
+        self._additional_dirs = runtime.additional_dirs
+        self._runtime = runtime
+        self._session = getattr(runtime, "session", None)
         self._vfs = vfs
 
         bin_name = _rg_binary_name()
@@ -1160,8 +1175,104 @@ class Grep(CallableTool2[Params]):
         self._rtk_path = rtk_path
         return rtk_path
 
+    def _config_json(self) -> dict[str, Any]:
+        if self._session is None:
+            return {}
+        try:
+            raw = self._session.custom_config.get("config_json")
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+
+    def _exclude_globs(self, params: Params) -> list[str]:
+        if params.include_ignored:
+            return []
+        try:
+            return glob_exclude_patterns(self._work_dir, self._config_json())
+        except Exception:
+            return []
+
+    def _outside_entry(self, entry: str, policy: str) -> str | None:
+        """Return 'warn'/'block' when *entry* is an outside path."""
+        if policy == "allow":
+            return None
+        path_part, _sel = split_path_and_sel(entry)
+        try:
+            resolved = (
+                local_path_for_cwd(self._work_dir)
+                / Path(normalize_user_path(path_part)).expanduser()
+            ).resolve()
+        except Exception:
+            return None
+        return evaluate_outside_workspace_read(
+            resolved, self._work_dir, self._additional_dirs, policy
+        )
+
     @override
     async def __call__(self, params: Params, *, _retry: bool = False) -> ToolReturnValue:
+        entries = expand_path_entries(params.path) or ["."]
+        policy = get_outside_workspace_policy(
+            self._session,
+            self._work_dir,
+            getattr(self._runtime, "config", None),
+        )
+        outside_decisions = [self._outside_entry(entry, policy) for entry in entries]
+        if any(d == "block" for d in outside_decisions):
+            return ToolError(
+                message=(
+                    f"Search path is blocked by the scope.outside_workspace_read policy "
+                    f"(path outside work-dir): `{params.path}`. Set "
+                    "scope.outside_workspace_read='allow' or add the directory to "
+                    "additional_dirs to permit it."
+                ),
+                brief="Outside work-dir blocked",
+            )
+        ret = await self._call_inner(params, _retry=_retry)
+        if policy == "warn" and any(d == "warn" for d in outside_decisions):
+            if not ret.message.startswith("[out of work-dir]"):
+                ret = ret.model_copy(
+                    update={"message": "[out of work-dir] " + ret.message}
+                )
+        try:
+            from kimi_cli.repo.metrics import record_retrieval_result
+
+            files: list[str] = []
+            if not ret.is_error and isinstance(ret.output, str):
+                base = local_path_for_cwd(self._work_dir)
+                for line in ret.output.splitlines():
+                    if not line.strip():
+                        continue
+                    path_token: str | None = None
+                    if params.output_mode == "content":
+                        parsed = parse_content_line(line)
+                        if parsed is not None:
+                            path_token = parsed[0]
+                    elif params.output_mode == "count_matches":
+                        idx = line.rfind(":")
+                        path_token = line[:idx] if idx > 0 else line
+                    else:
+                        path_token = line.strip()
+                    if not path_token:
+                        continue
+                    try:
+                        candidate = Path(path_token)
+                        if not candidate.is_absolute():
+                            candidate = base / candidate
+                        files.append(str(candidate))
+                    except Exception:
+                        files.append(path_token)
+                files = list(dict.fromkeys(files))
+            record_retrieval_result(
+                self._session,
+                "grep",
+                output=ret.output if isinstance(ret.output, str) else "",
+                files_retrieved=files,
+            )
+        except Exception:
+            pass
+        return ret
+
+    async def _call_inner(self, params: Params, *, _retry: bool = False) -> ToolReturnValue:
         has_dirty = (
             self._vfs is not None
             and self._vfs.virtual_root.exists()
@@ -1231,6 +1342,7 @@ class Grep(CallableTool2[Params]):
                 single_threaded=_retry,
                 resolved_path=str(search_path),
                 rtk_path=rtk_path,
+                exclude_globs=self._exclude_globs(params),
             )
 
             output, stderr_str, returncode, timed_out, buffer_truncated = (
@@ -1265,7 +1377,7 @@ class Grep(CallableTool2[Params]):
                 # EAGAIN: retry once with single-threaded mode
                 if not _retry and _is_eagain(stderr_str):
                     logger.warning("rg EAGAIN error, retrying with -j 1")
-                    return await self.__call__(params, _retry=True)
+                    return await self._call_inner(params, _retry=True)
                 return ToolError(
                     message=f"Failed to grep. Error: {stderr_str}",
                     brief=f"Failed to grep | {_format_cmd(params, rtk_path=rtk_path, path_input=path_input)}",
@@ -1446,6 +1558,7 @@ class Grep(CallableTool2[Params]):
                     resolved_path=path_arg,
                     rtk_path=effective_rtk,
                     max_count_override=max_count_override,
+                    exclude_globs=self._exclude_globs(params),
                 )
                 output, stderr_str, returncode, timed_out, buffer_truncated = (
                     await self._run_rg_subprocess(args, params.timeout)
@@ -2228,6 +2341,7 @@ class Grep(CallableTool2[Params]):
 
     def _collect_files(self, search_path: Path, params: Params) -> list[Path]:
         files: list[Path] = []
+        config_json = self._config_json()
         if search_path.is_file():
             if self._is_valid_file(search_path, params):
                 files.append(search_path)
@@ -2235,13 +2349,38 @@ class Grep(CallableTool2[Params]):
             # Sort entries so the pure-Python fallback yields the same order on
             # every filesystem (Windows NTFS returns sorted names, POSIX ext4
             # returns hash order) — offset/head_limit pagination depends on it.
+            walk_root = search_path.resolve()
             for root, dirs, filenames in os.walk(search_path):
-                dirs[:] = sorted(
-                    d for d in dirs
-                    if not _should_skip_dir(d, params.include_ignored)
-                )
+                kept_dirs: list[str] = []
+                for d in sorted(dirs):
+                    if _should_skip_dir(d, params.include_ignored):
+                        continue
+                    if not params.include_ignored:
+                        try:
+                            if ignore_reason(
+                                Path(root) / d,
+                                root=walk_root,
+                                is_dir=True,
+                                config=config_json,
+                            ) is not None:
+                                continue
+                        except Exception:
+                            pass
+                    kept_dirs.append(d)
+                dirs[:] = kept_dirs
                 for filename in sorted(filenames):
                     file_path = Path(root) / filename
+                    if not params.include_ignored:
+                        try:
+                            if ignore_reason(
+                                file_path,
+                                root=walk_root,
+                                is_dir=False,
+                                config=config_json,
+                            ) is not None:
+                                continue
+                        except Exception:
+                            pass
                     if self._is_valid_file(file_path, params):
                         files.append(file_path)
         return files

@@ -12,6 +12,7 @@ import io
 import os
 import socket
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import kimi_agent_sdk._server_process as sdk_registry
@@ -36,6 +37,7 @@ from kimi_cli.tools.file.read_media import Params as MediaParams
 from kimi_cli.tools.file.read_media import ReadMediaFile
 from kimi_cli.tools.file.session_bridge import (
     MAX_APPEND_CHARS,
+    after_tool,
     before_tool,
     merge_message,
 )
@@ -557,7 +559,7 @@ def _counting_query(monkeypatch, *, delay: float = 0.05) -> list[dict]:
     """Patch the wire call: record payloads, never open a real socket."""
     calls: list[dict] = []
 
-    async def _fake(srv, payload, timeout):  # noqa: ANN001 - _query_server mirror
+    async def _fake(srv, payload, timeout, *, method="before_tool"):  # noqa: ANN001
         calls.append(dict(payload))
         await asyncio.sleep(delay)
         return f"diag {payload['tool']}:{payload['path']}"
@@ -574,17 +576,33 @@ def _counting_query(monkeypatch, *, delay: float = 0.05) -> list[dict]:
 async def test_concurrent_calls_on_same_file_share_one_connect(
     isolated_bridge, monkeypatch
 ) -> None:
-    """read + edit + write on one file issued in parallel → one RPC, one answer."""
+    """Duplicate identical (cwd, tool, action, targets) calls coalesce."""
+    calls = _counting_query(monkeypatch)
+    results = await asyncio.gather(
+        before_tool("read", "read", path="src/a.py", cwd="C:/w"),
+        before_tool("read", "read", path="src/a.py", cwd="C:/w"),
+        before_tool("read", "read", path="./src/a.py", cwd="C:/w"),
+    )
+    assert len(calls) == 1, calls
+    assert all(r for r in results)
+    # The redundant callers receive the very same reply as the owner.
+    assert len(set(results)) == 1
+
+
+async def test_concurrent_read_and_edit_do_not_coalesce(
+    isolated_bridge, monkeypatch
+) -> None:
+    """Tool/action are part of the coalescing key: read and edit never share."""
     calls = _counting_query(monkeypatch)
     results = await asyncio.gather(
         before_tool("read", "read", path="src/a.py", cwd="C:/w"),
         before_tool("edit", "edit", path="src/a.py", cwd="C:/w"),
         before_tool("write", "write", path="src/a.py", cwd="C:/w"),
     )
-    assert len(calls) == 1, calls
+    assert len(calls) == 3, calls
+    assert {c["tool"] for c in calls} == {"read", "edit", "write"}
     assert all(r for r in results)
-    # The redundant callers receive the very same reply as the owner.
-    assert len(set(results)) == 1
+    assert len(set(results)) == 3
 
 
 async def test_concurrent_calls_on_different_files_each_connect(
@@ -639,7 +657,7 @@ async def test_windows_case_variants_share_one_connect(isolated_bridge, monkeypa
     calls = _counting_query(monkeypatch)
     await asyncio.gather(
         before_tool("read", "read", path="C:/Work/A.py", cwd="C:/Work"),
-        before_tool("edit", "edit", path="c:/work/a.py", cwd="c:/work"),
+        before_tool("read", "read", path="c:/work/a.py", cwd="c:/work"),
     )
     assert len(calls) == 1, calls
 
@@ -669,7 +687,7 @@ async def test_cancelled_joiner_does_not_cancel_shared_connect(
     calls = _counting_query(monkeypatch)
     owner = asyncio.create_task(before_tool("read", "read", path="a.py", cwd="w"))
     await asyncio.sleep(0)  # owner registers the in-flight request
-    joiner = asyncio.create_task(before_tool("edit", "edit", path="a.py", cwd="w"))
+    joiner = asyncio.create_task(before_tool("read", "read", path="./a.py", cwd="w"))
     await asyncio.sleep(0)  # joiner attaches
     joiner.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -684,7 +702,7 @@ async def test_cancelled_owner_does_not_cancel_shared_connect(
     calls = _counting_query(monkeypatch)
     owner = asyncio.create_task(before_tool("read", "read", path="a.py", cwd="w"))
     await asyncio.sleep(0)
-    joiner = asyncio.create_task(before_tool("write", "write", path="a.py", cwd="w"))
+    joiner = asyncio.create_task(before_tool("read", "read", path="./a.py", cwd="w"))
     await asyncio.sleep(0)
     owner.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -696,7 +714,7 @@ async def test_cancelled_owner_does_not_cancel_shared_connect(
 async def test_failing_shared_connect_degrades_to_none_for_every_joiner(
     isolated_bridge, monkeypatch
 ) -> None:
-    async def _boom(srv, payload, timeout):  # noqa: ANN001 - _query_server mirror
+    async def _boom(srv, payload, timeout, *, method="before_tool"):  # noqa: ANN001
         await asyncio.sleep(0.05)
         raise RuntimeError("simulated transport failure")
 
@@ -708,7 +726,7 @@ async def test_failing_shared_connect_degrades_to_none_for_every_joiner(
     )
     results = await asyncio.gather(
         before_tool("read", "read", path="a.py", cwd="w"),
-        before_tool("edit", "edit", path="a.py", cwd="w"),
+        before_tool("read", "read", path="./a.py", cwd="w"),
     )
     assert results == [None, None]
     assert bridge_mod._inflight == {}
@@ -729,3 +747,177 @@ async def test_tool_level_concurrent_reads_share_one_connect(
     for result in results:
         assert not result.is_error
         assert f"[server] diag read:{file}" in result.message
+
+
+# ---------------------------------------------------------------------------
+# after_tool post-write hook (D8)
+# ---------------------------------------------------------------------------
+
+
+async def test_after_tool_legacy_server_ignores_method_not_found(tcp_server, monkeypatch) -> None:
+    """A legacy server without ``after_tool`` (-32601) is ignored gracefully."""
+    _server, host, port = tcp_server
+    monkeypatch.setattr(
+        sdk_registry,
+        "get_live_server_processes",
+        lambda: [_live_entry("tcp", host, port)],
+    )
+    assert await after_tool("write", "write", path="a.py") is None
+
+
+async def test_after_tool_tcp_roundtrip_and_payload(monkeypatch) -> None:
+    captured: list[dict] = []
+    registry = MethodRegistry()
+
+    @registry.method("after_tool")
+    def _after(params: dict) -> dict:
+        captured.append(dict(params))
+        return {"message": "a.py:1:1: SyntaxError: invalid syntax"}
+
+    server = JsonRpcServer(registry, host="127.0.0.1", port=0)
+    try:
+        host, port = await server.start_tcp()
+        monkeypatch.setattr(
+            sdk_registry,
+            "get_live_server_processes",
+            lambda: [_live_entry("tcp", host, port)],
+        )
+        out = await after_tool(
+            "write", "write", path="a.py", paths=None, cwd="C:/work"
+        )
+        assert out == "a.py:1:1: SyntaxError: invalid syntax"
+        assert captured == [
+            {
+                "tool": "write",
+                "action": "write",
+                "path": "a.py",
+                "paths": None,
+                "cwd": "C:/work",
+            }
+        ]
+    finally:
+        await server.stop()
+
+
+def _load_kimix_lsp_module():
+    import importlib.util
+    from pathlib import Path
+
+    lsp_path = Path(__file__).resolve().parents[3] / "tools" / "kimix_lsp.py"
+    spec = importlib.util.spec_from_file_location("kimix_lsp_for_bridge", lsp_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+async def test_after_tool_catches_newly_introduced_syntax_error_in_kimix_lsp(
+    tmp_path, monkeypatch
+) -> None:
+    """after_tool diagnoses the newly written file via tools/kimix_lsp.py."""
+    kimix_lsp = _load_kimix_lsp_module()
+    registry = MethodRegistry()
+    registry.register("after_tool", kimix_lsp.syntax_after_tool)
+    registry.register("before_tool", kimix_lsp.syntax_before_tool)
+    server = JsonRpcServer(registry, host="127.0.0.1", port=0)
+    try:
+        host, port = await server.start_tcp()
+        monkeypatch.setattr(
+            sdk_registry,
+            "get_live_server_processes",
+            lambda: [_live_entry("tcp", host, port)],
+        )
+        # Brand-new .py file (did not exist during before_tool) with a syntax error.
+        new_bad = tmp_path / "new_bad.py"
+        assert await before_tool("write", "write", path=str(new_bad), cwd=str(tmp_path)) is None
+        new_bad.write_text("def broken(:\n    pass\n", encoding="utf-8")
+        info = await after_tool("write", "write", path=str(new_bad), cwd=str(tmp_path))
+        assert info is not None
+        assert f"{new_bad}:1:" in info
+        assert "invalid syntax" in info
+
+        # A clean newly written file returns nothing.
+        good = tmp_path / "new_good.py"
+        good.write_text("x = 1\n", encoding="utf-8")
+        assert await after_tool("write", "write", path=str(good), cwd=str(tmp_path)) is None
+    finally:
+        await server.stop()
+
+
+async def test_write_tool_calls_after_tool_after_atomic_write(
+    write_file_tool: WriteFile, temp_work_dir: KaosPath, monkeypatch
+) -> None:
+    calls: list[tuple] = []
+
+    async def _no_before(tool: str, action: str, **kw) -> str | None:
+        return None
+
+    async def _after(tool: str, action: str, **kw) -> str | None:
+        path = kw.get("path")
+        # The write must already be published on disk when after_tool runs.
+        content = Path(path).read_text(encoding="utf-8")
+        calls.append((tool, action, path, content))
+        return "LSP: syntax check ran on new content"
+
+    monkeypatch.setattr("kimi_cli.tools.file.write.before_tool", _no_before)
+    monkeypatch.setattr("kimi_cli.tools.file.write.after_tool", _after)
+    target = temp_work_dir / "after_write.py"
+
+    result = await write_file_tool(
+        WriteParams(path=str(target), content="x = 1\n")
+    )
+    assert not result.is_error
+    assert calls == [("write", "write", str(target), "x = 1\n")]
+    assert "[server] LSP: syntax check ran on new content" in result.message
+
+    # connect=False skips the post-write bridge call too.
+    calls.clear()
+    result2 = await write_file_tool(
+        WriteParams(path=str(target), content="x = 2\n", connect=False)
+    )
+    assert not result2.is_error
+    assert calls == []
+
+
+async def test_edit_tool_calls_after_tool_after_atomic_write(
+    edit_file_tool: EditFile, temp_work_dir: KaosPath, monkeypatch
+) -> None:
+    calls: list[tuple] = []
+
+    async def _no_before(tool: str, action: str, **kw) -> str | None:
+        return None
+
+    async def _after(tool: str, action: str, **kw) -> str | None:
+        path = kw.get("path")
+        content = Path(path).read_text(encoding="utf-8")
+        calls.append((tool, action, path, content))
+        return "ERR new_bad.py:1:1: SyntaxError: invalid syntax" if "broken" in content else None
+
+    monkeypatch.setattr("kimi_cli.tools.file.edit.before_tool", _no_before)
+    monkeypatch.setattr("kimi_cli.tools.file.edit.base.after_tool", _after)
+    target = temp_work_dir / "edited_after.py"
+    await target.write_text("value = 'good'\n")
+
+    result = await edit_file_tool(
+        EditParams(
+            path=str(target),
+            old_string="value = 'good'",
+            new_string="value = 'broken'",
+            connect=True,
+        )
+    )
+    assert not result.is_error
+    assert calls == [("edit", "edit", str(target), "value = 'broken'\n")]
+    assert "[server] ERR new_bad.py:1:1: SyntaxError: invalid syntax" in result.message
+
+    calls.clear()
+    result2 = await edit_file_tool(
+        EditParams(
+            path=str(target),
+            old_string="value = 'broken'",
+            new_string="value = 'ok'",
+            connect=False,
+        )
+    )
+    assert not result2.is_error
+    assert calls == []

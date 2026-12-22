@@ -54,7 +54,7 @@ echo "Using local kimi-cli wheel: ${KIMI_CLI_WHEEL_PATH}"
 mkdir -p "${JOBS_DIR}"
 SUMMARY_TSV="${BASE_DIR}/accuracy_smoke_rewards_$(date +%Y%m%d_%H%M%S).tsv"
 {
-  echo -e "task\treward_mean\tn_errors\tjob_dir\tresult_json"
+  echo -e "task\treward_mean\tn_errors\tinput_tokens\toutput_tokens\tcache_read_tokens\ttotal_tokens\tcost_usd\tverified_success_per_mtok\tjob_dir\tresult_json"
 } > "${SUMMARY_TSV}"
 echo "Writing reward summary to ${SUMMARY_TSV}"
 
@@ -85,7 +85,8 @@ import pathlib
 import sys
 
 task, job_dir, out_tsv = sys.argv[1:4]
-result_path = pathlib.Path(job_dir) / "result.json"
+job_path = pathlib.Path(job_dir)
+result_path = job_path / "result.json"
 data = json.loads(result_path.read_text(encoding="utf-8"))
 evals = data.get("stats", {}).get("evals", {})
 if evals:
@@ -96,12 +97,101 @@ if evals:
 else:
     reward_mean = None
     n_errors = data.get("stats", {}).get("n_errors")
+
+
+def _int_or_zero(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return int(value)
+
+
+def _collect_token_totals(root):
+    """Sum llm_call entries from every agent token_ledger.jsonl in the trial dir."""
+    input_tokens = 0
+    output_tokens = 0
+    cache_read_tokens = 0
+    total_tokens = 0
+    cost_usd = 0.0
+    found = False
+    for ledger_path in sorted(root.rglob("token_ledger.jsonl")):
+        found = True
+        try:
+            lines = ledger_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            kind = entry.get("kind")
+            if kind not in (None, "llm_call"):
+                continue
+            inp = (
+                _int_or_zero(entry.get("input_other"))
+                + _int_or_zero(entry.get("input_cache_read"))
+                + _int_or_zero(entry.get("input_cache_creation"))
+            )
+            out = _int_or_zero(entry.get("output"))
+            input_tokens += inp
+            output_tokens += out
+            cache_read_tokens += _int_or_zero(entry.get("input_cache_read"))
+            total_tokens += inp + out
+            cost_raw = entry.get("cost_usd", 0.0)
+            if isinstance(cost_raw, (int, float)) and not isinstance(cost_raw, bool):
+                cost_usd += float(cost_raw)
+    if not found:
+        return None
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "total_tokens": total_tokens,
+        "cost_usd": round(cost_usd, 6),
+    }
+
+
+token_totals = _collect_token_totals(job_path)
+if token_totals is not None:
+    input_tokens = str(token_totals["input_tokens"])
+    output_tokens = str(token_totals["output_tokens"])
+    cache_read_tokens = str(token_totals["cache_read_tokens"])
+    total_tokens = str(token_totals["total_tokens"])
+    cost_usd = f"{token_totals['cost_usd']:.6f}"
+else:
+    input_tokens = ""
+    output_tokens = ""
+    cache_read_tokens = ""
+    total_tokens = ""
+    cost_usd = ""
+
+reward_num = (
+    reward_mean
+    if isinstance(reward_mean, (int, float)) and not isinstance(reward_mean, bool)
+    else None
+)
+if reward_num is not None and token_totals is not None and token_totals["total_tokens"] > 0:
+    verified_success_per_mtok = f"{reward_num * 1_000_000.0 / token_totals['total_tokens']:.4f}"
+else:
+    verified_success_per_mtok = ""
+
 with open(out_tsv, "a", encoding="utf-8") as f:
     f.write(
         f"{task}\t{reward_mean if reward_mean is not None else ''}\t"
-        f"{n_errors if n_errors is not None else ''}\t{job_dir}\t{result_path}\n"
+        f"{n_errors if n_errors is not None else ''}\t"
+        f"{input_tokens}\t{output_tokens}\t{cache_read_tokens}\t{total_tokens}\t"
+        f"{cost_usd}\t{verified_success_per_mtok}\t{job_dir}\t{result_path}\n"
     )
-print(f"Collected reward: task={task}, mean={reward_mean}, errors={n_errors}")
+print(
+    f"Collected reward: task={task}, mean={reward_mean}, errors={n_errors}, "
+    f"total_tokens={total_tokens or 'n/a'}, cost_usd={cost_usd or 'n/a'}, "
+    f"verified_success_per_mtok={verified_success_per_mtok or 'n/a'}"
+)
 PY
 done < "${TASK_FILE}"
 

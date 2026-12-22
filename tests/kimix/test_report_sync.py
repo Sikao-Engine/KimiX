@@ -89,7 +89,7 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
         "desc_lead": "Execute a pwsh command",
         "param_desc": {
             "command": "pwsh command or path to an existing `.ps1` script file (executed via pwsh). Accepts `command` or `cmd`.",
-            "timeout": "Timeout in seconds; kills the command on expiry. Accepts `timeout` or `timeoutMs`.",
+            "timeout": "Timeout in seconds; stops the command on expiry. Accepts `timeout` or `timeoutMs`.",
         },
     },
     "web_search": {
@@ -148,7 +148,7 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
         "class": "AgentSwarm",
         "canonical": [],  # name/description only (params intentionally not re-shaped)
         "aliases": {},
-        "desc_lead": "Run a JavaScript workflow script that orchestrates subagents at scale.",
+        "desc_lead": "Dispatch parallel subagents for homogeneous fan-out or isolated best-of-N sampling.",
         "param_desc": {},
     },
 }
@@ -333,6 +333,8 @@ def test_legacy_shell_names_resolve_to_pwsh_on_windows(monkeypatch) -> None:
         win_redirects = _build_platform_redirects()
     assert win_redirects[normalize_tool_name("Powershell")] == "pwsh"
     assert win_redirects[normalize_tool_name("Bash")] == "pwsh"
+    # Legacy generic `Shell` name still resolves to the platform shell tool.
+    assert win_redirects[normalize_tool_name("Shell")] == "pwsh"
 
     with monkeypatch.context() as posix_platform:
         posix_platform.setattr(sys, "platform", "linux")
@@ -340,6 +342,7 @@ def test_legacy_shell_names_resolve_to_pwsh_on_windows(monkeypatch) -> None:
     # A PowerShell reference still resolves to a shell that exists on POSIX.
     assert posix_redirects[normalize_tool_name("Powershell")] == "bash"
     assert posix_redirects[normalize_tool_name("Pwsh")] == "bash"
+    assert posix_redirects[normalize_tool_name("Shell")] == "bash"
 
 
 def test_todo_item_schema_uses_title() -> None:

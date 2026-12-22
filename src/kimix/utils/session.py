@@ -128,6 +128,9 @@ async def _create_session_async(
     anonymous: bool = False,
     custom_data: dict[str, Any] | None = None,
     weaker_provider: bool = False,
+    token_ledger: Any = None,
+    token_ledger_agent_id: str | None = None,
+    token_ledger_call_kind: str | None = None,
 ) -> Session:
     # create cache dir
     if work_dir:
@@ -137,6 +140,18 @@ async def _create_session_async(
         work_dir = KaosPath('.')
     with startup_profile.span("_create_config"):
         cfg, provider_dict = _create_config(provider_dict)
+
+    # Share the parent task token/cost ledger (and its agent tag) with this
+    # child session so subagent / swarm / summarizer / auto-repair calls roll
+    # up into the root task ledger.  Private attrs are runtime-only and never
+    # serialized into config files.
+    if token_ledger is not None:
+        try:
+            cfg._shared_token_ledger = token_ledger
+            cfg._token_ledger_agent_id = token_ledger_agent_id
+            cfg._token_ledger_call_kind = token_ledger_call_kind
+        except Exception:
+            pass
 
     # Background compaction may run on a dedicated provider (sub_providers role
     # ``compaction``); registering is idempotent and never raises.
@@ -224,6 +239,9 @@ def create_session(
     anonymous: bool = False,
     custom_data: dict[str, Any] | None = None,
     weaker_provider: bool = False,
+    token_ledger: Any = None,
+    token_ledger_agent_id: str | None = None,
+    token_ledger_call_kind: str | None = None,
 ) -> Session:
     return run_on_event_loop(_create_session_async(
         session_id=session_id,
@@ -239,6 +257,9 @@ def create_session(
         anonymous=anonymous,
         custom_data=custom_data,
         weaker_provider=weaker_provider,
+        token_ledger=token_ledger,
+        token_ledger_agent_id=token_ledger_agent_id,
+        token_ledger_call_kind=token_ledger_call_kind,
     ))
 
 

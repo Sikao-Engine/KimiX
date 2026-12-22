@@ -91,10 +91,11 @@ def is_model_accepted_image_mime(mime_type: str) -> bool:
 def build_image_conversion_guidance(path: str, mime_type: str, os_kind: str) -> str:
     """Refusal for an unsupported image, with a per-OS conversion command.
 
-    ``os_kind`` describes where the Shell tool actually runs (e.g.
+    ``os_kind`` describes where the platform shell tool actually runs (e.g.
     ``"macOS"``, ``"Linux"``, ``"Windows"``), so SSH/container sessions get
-    the right command too. The model can run the command through Shell
-    (under the normal permission flow) and read the converted file.
+    the right command too. The model can run the command through the platform
+    shell tool (``pwsh`` on Windows, ``bash`` on POSIX) under the normal
+    permission flow and read the converted file.
 
     macOS converts with the built-in ``sips``; Linux and Windows have no
     built-in decoder for these formats, so the guidance names ImageMagick

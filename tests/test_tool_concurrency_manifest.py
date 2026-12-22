@@ -25,6 +25,7 @@ CONCURRENCY_POLICY: dict[str, str] = {
     "read_image": "path-lock+atomic",
     "write": "path-lock+atomic",
     "edit": "path-lock+atomic",
+    "apply_patch": "path-lock+atomic",
     "write_plan": "path-lock+atomic",
     "edit_plan": "path-lock+atomic",
     "read_plan": "path-lock+atomic",
@@ -50,6 +51,7 @@ CONCURRENCY_POLICY: dict[str, str] = {
     "research": "parallel-safe",
     "skill": "parallel-safe",
     "web_search": "parallel-safe",
+    "code_intel": "parallel-safe",
 }
 
 

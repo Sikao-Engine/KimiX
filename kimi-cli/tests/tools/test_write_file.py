@@ -263,13 +263,16 @@ async def test_write_approval_rejected(runtime: Runtime, session, temp_work_dir:
 async def test_write_exception_during_write(runtime: Runtime, session, temp_work_dir: KaosPath):
     """Test that an exception during write is handled gracefully."""
     file_path = temp_work_dir / "test.txt"
-
     with tool_call_context("WriteFile"):
         tool = WriteFile(runtime, Approval(yolo=True), session)
-        with patch("kaos.path.KaosPath.write_text", side_effect=OSError("disk full")):
+        # Local writes go through the atomic helper (temp sibling + replace).
+        with patch(
+            "kimi_cli.utils.io.atomic_write_text", side_effect=OSError("disk full")
+        ):
             result = await tool(Params(path=str(file_path), content="content"))
-
     assert result.is_error
+    assert "Failed to write" in result.message
+    assert "disk full" in result.message
     assert "Failed to write" in result.message
     assert "disk full" in result.message
 

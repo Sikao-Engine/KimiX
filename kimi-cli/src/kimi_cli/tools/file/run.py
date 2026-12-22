@@ -476,6 +476,9 @@ class Run(CallableTool2[RunParams]):
                 # export/summarize pipeline never sees credentials.
                 if self._redact_secrets and output:
                     output = redact_sensitive_output(output)
+                # Phase 4 §2.4/§2.5: keep the redacted-but-unfiltered stream for
+                # structured diagnostic extraction + repeated-command deltas.
+                raw_output = output
 
                 # Apply token filter pipeline (dedup, truncate)
                 output, original_path, filter_truncated = await _token_filter_output(
@@ -538,6 +541,18 @@ class Run(CallableTool2[RunParams]):
                         output_truncated=output_truncated,
                         original_path=original_path,
                     )
+                    try:
+                        from kimi_cli.tools.file.cmd_diff import attach_output_footer
+
+                        block = await attach_output_footer(
+                            params.command,
+                            raw_output,
+                            real_exit_code,
+                            block,
+                            self._session,
+                        )
+                    except Exception:
+                        pass
                     msg = "[rtk] failed" if rtk_rewritten else "failed"
                     if hint:
                         msg += f" Hint: {hint}"
@@ -566,6 +581,18 @@ class Run(CallableTool2[RunParams]):
                     output_truncated=output_truncated,
                     original_path=original_path,
                 )
+                try:
+                    from kimi_cli.tools.file.cmd_diff import attach_output_footer
+
+                    block = await attach_output_footer(
+                        params.command,
+                        raw_output,
+                        real_exit_code,
+                        block,
+                        self._session,
+                    )
+                except Exception:
+                    pass
                 msg = (meaning or "expected non-zero exit") if not success else ("[rtk] success" if rtk_rewritten else "success")
                 suffix = _original_saved_message(original_path)
                 if suffix:

@@ -50,11 +50,13 @@ def _compat_tools():
 
 __all__ = [
     "check_hardline_blocked",
+    "check_read_only_command",
     "command_detection_variants",
     "detect_hardline_command",
     "detect_self_kill",
     "foreground_background_guidance",
     "neutralize_tool_text",
+    "read_only_command_violation",
     "safe_block_description",
     "self_kill_hint",
     "validate_workdir",
@@ -133,9 +135,9 @@ _PROCESS_WORDING_REWRITES = (
 def neutralize_tool_text(text: str | None) -> str | None:
     """Return *text* with process-termination wording made neutral.
 
-    Shell exit-code explanations (native or pure-Python) can say a process
-    was "killed" or "terminated".  Those words can trip provider content
-    filters, so tool-facing messages use neutral wording instead.
+    Shell-tool exit-code explanations (native or pure-Python) can say a
+    process was "killed" or "terminated".  Those words can trip provider
+    content filters, so tool-facing messages use neutral wording instead.
     """
     if text is None:
         return None
@@ -712,3 +714,493 @@ def self_kill_hint(command: str) -> str | None:
                 + _SELF_KILL_GUIDANCE
             )
     return None
+
+
+# ── Read-only command guard (explore subagents / read-only runtimes) ────────
+#
+# Explore subagents load the real bash/pwsh tools so read-only inspection
+# (git status/log/diff/show, ls, find, wc, head, tail, rg, python -c ...) works,
+# but they must never mutate the workspace.  The guard is a strict allowlist:
+# every pipeline/sequence segment must invoke a known read-only command with
+# safe arguments; anything unknown or risky (file redirection, command
+# substitution, backgrounding, subshell grouping, write flags, ...) is
+# rejected with an explanation.
+
+_RO_BASH_COMMANDS = frozenset({
+    "ls", "dir", "pwd", "tree", "stat", "file", "du", "df", "which", "where",
+    "whereis", "type", "realpath", "readlink", "basename", "dirname", "find",
+    "wc", "head", "tail", "cat", "less", "more", "nl", "tac", "rev", "cut",
+    "sort", "uniq", "tr", "column", "paste", "comm", "diff", "cmp", "md5sum",
+    "sha1sum", "sha256sum", "cksum", "od", "hexdump", "strings", "jq", "rg",
+    "grep", "egrep", "fgrep", "echo", "printf", "cd", "test", "git", "python",
+    "python3", "py",
+})
+
+_RO_PWSH_COMMANDS = frozenset({
+    "get-childitem", "dir", "ls", "gci", "get-content", "cat", "gc", "type",
+    "get-item", "gi", "get-location", "pwd", "gl", "get-process", "gps", "ps",
+    "get-command", "gcm", "get-help", "help", "man", "get-filehash", "get-date",
+    "get-member", "gm", "measure-object", "measure", "select-object", "select",
+    "select-string", "sls", "sort-object", "sort", "where-object", "where", "?",
+    "format-table", "ft", "format-list", "fl", "out-string", "write-output",
+    "echo", "write", "write-host", "convertto-json", "convertfrom-json",
+    "test-path", "resolve-path", "join-path", "split-path", "compare-object",
+    "diff", "compare", "get-unique", "gu", "group-object", "group",
+    "get-history", "history", "get-variable", "gv", "get-module", "cd",
+    "set-location", "sl", "git", "python", "python3", "py",
+})
+
+_RO_FORBIDDEN_PYTHON_RE = re.compile(
+    r"(?i)(\bopen\s*\(|\bexec\s*\(|\beval\s*\(|\bcompile\s*\(|__import__|"
+    r"\bwrite\b|\bwritelines\b|\bunlink\b|\bremove\b|\brmdir\b|\brmtree\b|"
+    r"\brename\b|\breplace\b|\bmkdir\b|\bmakedirs\b|\bchmod\b|\bchown\b|"
+    r"\bsystem\b|\bpopen\b|\bsubprocess\b|\bshutil\b|\bos\.|\bsocket\b|"
+    r"\btruncate\b|\btouch\b|\bchdir\b|\bsymlink\b|\bhardlink\b)"
+)
+
+_RO_DANGEROUS_ARG_PREFIXES: dict[str, tuple[str, ...]] = {
+    "find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls"),
+    "sort": ("-o", "--output"),
+    "tree": ("-o",),
+    "rg": ("--pre",),
+    "grep": ("--pre",),
+    "egrep": ("--pre",),
+    "fgrep": ("--pre",),
+}
+
+_RO_GIT_READ_SUBCOMMANDS = frozenset({
+    "status", "log", "diff", "show", "blame", "grep", "ls-files", "ls-tree",
+    "ls-remote", "rev-parse", "rev-list", "describe", "shortlog", "reflog",
+    "cat-file", "name-rev", "merge-base", "whatchanged", "show-ref",
+    "for-each-ref", "symbolic-ref", "check-ignore", "check-attr",
+    "count-objects", "diff-tree", "diff-files", "diff-index", "range-diff",
+    "show-branch", "help", "version", "verify-commit", "verify-tag", "cherry",
+    "branch", "remote", "tag", "config", "stash", "worktree", "submodule",
+})
+_RO_GIT_GLOBAL_VALUE_OPTS = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
+    "--super-prefix",
+})
+_RO_GIT_BRANCH_MUTATION_FLAGS = frozenset({
+    "-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy",
+    "--create", "--rename", "--edit-description", "-u", "--set-upstream",
+    "--unset-upstream",
+})
+_RO_GIT_BRANCH_READ_FLAGS = frozenset({
+    "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--list", "-l",
+    "--show-current", "--contains", "--merged", "--no-merged", "--no-contains",
+    "--points-at", "--sort", "--format", "--column", "--color", "--no-color",
+    "--omit-empty", "--abbrev", "--no-abbrev",
+})
+_RO_GIT_TAG_READ_FLAGS = frozenset({
+    "-l", "--list", "-n", "--contains", "--no-contains", "--merged",
+    "--no-merged", "--points-at", "--sort", "--format", "--verify", "-v",
+    "--column", "--color", "--no-color", "--omit-empty",
+})
+_RO_GIT_CONFIG_READ_FLAGS = frozenset({
+    "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color",
+    "--get-colorbool", "-l", "--list", "--show-origin", "--show-scope",
+    "--name-only", "--includes", "--no-includes",
+})
+
+
+def _ro_flag_matches(arg: str, flags: frozenset[str] | tuple[str, ...]) -> bool:
+    if arg in flags:
+        return True
+    base = arg.split("=", 1)[0]
+    return base in flags
+
+
+def _ro_git_subcommand_violation(sub: str, rest: list[str]) -> str | None:
+    if sub == "branch":
+        for tok in rest:
+            if tok in _RO_GIT_BRANCH_MUTATION_FLAGS or tok.startswith(
+                ("--set-upstream-to", "--unset-upstream")
+            ):
+                return f"`git branch {tok}` would modify a branch"
+        positional = [tok for tok in rest if not tok.startswith("-")]
+        has_read_flag = any(
+            _ro_flag_matches(tok, _RO_GIT_BRANCH_READ_FLAGS) for tok in rest
+        )
+        if positional and not has_read_flag:
+            return "`git branch <name>` would create a branch; use a read-only branch listing"
+        return None
+    if sub == "remote":
+        if not rest:
+            return None
+        first = rest[0]
+        if first in ("-v", "--verbose", "show", "get-url"):
+            return None
+        return f"`git remote {first}` is not a read-only operation"
+    if sub == "tag":
+        if not rest:
+            return None
+        if any(_ro_flag_matches(tok, _RO_GIT_TAG_READ_FLAGS) for tok in rest):
+            return None
+        return "`git tag` without a read-only listing flag could create a tag"
+    if sub == "config":
+        positional = [tok for tok in rest if not tok.startswith("-")]
+        if any(_ro_flag_matches(tok, _RO_GIT_CONFIG_READ_FLAGS) for tok in rest):
+            return None
+        if len(positional) <= 1:
+            return None
+        return "`git config` with a value argument would write configuration"
+    if sub == "stash":
+        if rest and rest[0] in ("list", "show"):
+            return None
+        return "only `git stash list` / `git stash show` are read-only"
+    if sub == "worktree":
+        if not rest or rest[0] == "list":
+            return None
+        return f"`git worktree {rest[0]}` would modify worktrees"
+    if sub == "submodule":
+        if rest and rest[0] in ("status", "summary"):
+            return None
+        return "only `git submodule status` / `summary` are read-only"
+    if sub == "reflog":
+        if rest and rest[0] in ("expire", "delete", "remove"):
+            return f"`git reflog {rest[0]}` would modify the reflog"
+        return None
+    if sub == "symbolic-ref":
+        positional = [tok for tok in rest if not tok.startswith("-")]
+        if len(positional) > 1:
+            return "`git symbolic-ref` with a new target would modify HEAD"
+        return None
+    if sub in ("diff", "log", "show"):
+        for tok in rest:
+            if tok == "--output" or tok.startswith("--output="):
+                return "`--output` writes a file and is not allowed in read-only mode"
+        return None
+    return None
+
+
+def _ro_git_violation(args: list[str]) -> str | None:
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok.startswith("-"):
+            if tok in _RO_GIT_GLOBAL_VALUE_OPTS:
+                i += 2
+                continue
+            if tok.startswith(
+                ("--git-dir=", "--work-tree=", "--namespace=", "--config-env=")
+            ):
+                i += 1
+                continue
+            i += 1
+            continue
+        break
+    if i >= n:
+        return None  # bare `git` / `git --version`
+    sub = args[i].lower()
+    rest = args[i + 1 :]
+    if sub not in _RO_GIT_READ_SUBCOMMANDS:
+        return f"`git {sub}` is not a read-only git command"
+    return _ro_git_subcommand_violation(sub, rest)
+
+
+def _ro_python_violation(args: list[str]) -> str | None:
+    if not args:
+        return "`python` without arguments is not allowed in read-only mode"
+    if len(args) == 1 and args[0] in ("--version", "-V"):
+        return None
+    if len(args) >= 2 and args[0] == "-c":
+        code = args[1]
+        if _RO_FORBIDDEN_PYTHON_RE.search(code):
+            return "`python -c` code contains file-writing or process-spawning operations"
+        return None
+    return (
+        "only `python -c <read-only code>` or `python --version` is allowed "
+        "in read-only mode"
+    )
+
+
+def _ro_has_command_substitution(command: str) -> bool:
+    quote: str | None = None
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch == '"':
+                quote = None
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "`" or (ch == "$" and i + 1 < n and command[i + 1] == "("):
+                return True
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "`":
+            return True
+        if ch == "$" and i + 1 < n and command[i + 1] == "(":
+            return True
+        if ch in ("<", ">") and i + 1 < n and command[i + 1] == "(":
+            return True
+        i += 1
+    return False
+
+
+def _ro_redirection_violation(command: str) -> str | None:
+    quote: str | None = None
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote:
+            if quote == "'" and ch == "'":
+                quote = None
+            elif quote == '"' and ch == '"':
+                quote = None
+            elif ch == "\\" and quote == '"' and i + 1 < n:
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "<":
+            return "input redirection/heredocs ('<') are not allowed in read-only mode"
+        if ch == ">":
+            j = i + 1
+            while j < n and command[j] == ">":
+                j += 1
+            # fd duplication: >&1, 2>&1, >&-
+            if j < n and command[j] == "&":
+                k = j + 1
+                if k < n and (command[k].isdigit() or command[k] == "-"):
+                    while k < n and (command[k].isdigit() or command[k] == "-"):
+                        k += 1
+                    i = k
+                    continue
+                return "file redirection is not allowed in read-only mode"
+            while j < n and command[j] in " \t":
+                j += 1
+            start = j
+            while j < n and command[j] not in " \t\r\n;|&<>)":
+                j += 1
+            target = command[start:j].strip("\"'")
+            if target not in ("/dev/null", "$null"):
+                shown = target or "(missing target)"
+                return (
+                    f"redirection to '{shown}' is not allowed in read-only mode "
+                    "(only /dev/null or $null may be used to discard output)"
+                )
+            i = j
+            continue
+        i += 1
+    return None
+
+
+def _ro_split_segments(command: str) -> tuple[list[list[str]], str | None]:
+    segments: list[list[str]] = []
+    current: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(command)
+
+    def flush_word() -> None:
+        if buf:
+            current.append("".join(buf))
+            buf.clear()
+
+    def flush_segment() -> None:
+        flush_word()
+        if current:
+            segments.append(list(current))
+            current.clear()
+
+    while i < n:
+        ch = command[i]
+        if quote:
+            if quote == "'":
+                if ch == "'":
+                    quote = None
+                else:
+                    buf.append(ch)
+                i += 1
+                continue
+            # double quote
+            if ch == '"':
+                quote = None
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n and command[i + 1] in '"\\$`\n':
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(command[i + 1])
+            i += 2
+            continue
+        if ch in " \t\r":
+            flush_word()
+            i += 1
+            continue
+        if ch == "\n":
+            flush_segment()
+            i += 1
+            continue
+        if ch == ">":
+            if not buf and current and current[-1].isdigit():
+                current.pop()  # fd prefix, e.g. 2>/dev/null
+            flush_word()
+            j = i + 1
+            while j < n and command[j] == ">":
+                j += 1
+            if j < n and command[j] == "&":
+                j += 1
+                while j < n and (command[j].isdigit() or command[j] == "-"):
+                    j += 1
+                i = j
+                continue
+            while j < n and command[j] in " \t":
+                j += 1
+            while j < n and command[j] not in " \t\r\n;|&<>)":
+                j += 1
+            i = j
+            continue
+        if ch == "<":
+            flush_word()
+            j = i + 1
+            while j < n and command[j] not in " \t\r\n;|&<>)":
+                j += 1
+            i = j
+            continue
+        if ch == ";":
+            flush_segment()
+            i += 1
+            continue
+        if ch == "|":
+            flush_segment()
+            i += 2 if i + 1 < n and command[i + 1] == "|" else 1
+            continue
+        if ch == "&":
+            if i + 1 < n and command[i + 1] == "&":
+                flush_segment()
+                i += 2
+                continue
+            return [], "background operator '&' is not allowed in read-only mode"
+        if ch in "()":
+            return [], f"subshell/grouping syntax '{ch}' is not allowed in read-only mode"
+        buf.append(ch)
+        i += 1
+    if quote:
+        return [], "unterminated quote in command"
+    flush_segment()
+    return segments, None
+
+
+def _ro_normalize_command(token: str) -> str:
+    name = token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+    return name
+
+
+def _ro_segment_violation(tokens: list[str], shell: str) -> str | None:
+    tokens = list(tokens)
+    if shell == "bash":
+        while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
+            tokens.pop(0)
+    if not tokens:
+        return None
+    if _ro_normalize_command(tokens[0]) == "rtk":
+        tokens = tokens[1:]
+        if shell == "bash":
+            while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
+                tokens.pop(0)
+        if not tokens:
+            return None
+    cmd = _ro_normalize_command(tokens[0])
+    args = tokens[1:]
+    allowed = _RO_BASH_COMMANDS if shell == "bash" else _RO_PWSH_COMMANDS
+    if cmd not in allowed:
+        return f"`{tokens[0]}` is not an allowed read-only command in {shell} mode"
+    if shell == "pwsh" and any(
+        tok in ("{", "}") or tok.startswith("{") or tok.startswith("}")
+        for tok in args
+    ):
+        return "PowerShell script blocks (`{ ... }`) are not allowed in read-only mode"
+    if cmd == "git":
+        return _ro_git_violation(args)
+    if cmd in ("python", "python3", "py"):
+        return _ro_python_violation(args)
+    for flag in _RO_DANGEROUS_ARG_PREFIXES.get(cmd, ()):
+        for arg in args:
+            if arg == flag or arg.startswith(flag + "=") or (
+                flag.startswith("--") and arg.startswith(flag)
+            ):
+                return f"`{cmd} {flag}` is not allowed in read-only mode"
+    if cmd == "sort":
+        for arg in args:
+            if arg == "-o" or arg.startswith("-o") or arg.startswith("--output"):
+                return "`sort -o` writes a file and is not allowed in read-only mode"
+    if cmd == "uniq":
+        positional = [a for a in args if not a.startswith("-")]
+        if len(positional) > 1:
+            return "`uniq` with an output file argument is not allowed in read-only mode"
+    if cmd == "xxd":
+        return "`xxd` is not allowed in read-only mode"
+    return None
+
+
+def read_only_command_violation(command: str, *, shell: str) -> str | None:
+    """Return why *command* is not read-only, or ``None`` when allowed.
+
+    Strict allowlist guard for read-only contexts (``runtime.read_only`` or
+    the ``explore`` subagent): every segment of the command must invoke a
+    known read-only command with safe arguments; shell redirections to real
+    files, command substitution, backgrounding, subshells, and script blocks
+    are rejected.
+    """
+    if not command or not command.strip():
+        return None
+    if shell not in ("bash", "pwsh"):
+        return f"unsupported shell for read-only guard: {shell}"
+    if _ro_has_command_substitution(command):
+        return "command substitution (`$(...)` / backticks) is not allowed in read-only mode"
+    redirect_violation = _ro_redirection_violation(command)
+    if redirect_violation is not None:
+        return redirect_violation
+    segments, split_error = _ro_split_segments(command)
+    if split_error is not None:
+        return split_error
+    for segment in segments:
+        violation = _ro_segment_violation(segment, shell)
+        if violation is not None:
+            return violation
+    return None
+
+
+# Alias with the same naming convention as the hardline check.
+check_read_only_command = read_only_command_violation

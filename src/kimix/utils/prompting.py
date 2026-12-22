@@ -350,6 +350,10 @@ def _record_step_usage(session: Session, message: Any) -> None:
     token_usage = getattr(message, "token_usage", None)
     if token_usage is None:
         return
+    # The soul already recorded this step (StatusUpdate.usage_recorded=True);
+    # skip the duplicate so the per-key ledger is not double-counted.
+    if getattr(message, "usage_recorded", False) is True:
+        return
     provider_dict = _get_active_provider_dict(session)
     if not provider_dict:
         return
@@ -361,6 +365,7 @@ def _record_step_usage(session: Session, message: Any) -> None:
             token_usage=token_usage,
             stream_seconds=getattr(message, "stream_seconds", None),
             tokens_per_second=getattr(message, "tokens_per_second", None),
+            dedup_key=getattr(message, "message_id", None),
         )
     except Exception:  # pragma: no cover - ledger I/O must never break a turn
         pass
@@ -1646,6 +1651,7 @@ async def prompt_plan_async(
     plan_file: str | Path = "plan.md",
     *,
     show_thinking_stream: bool | None = None,
+    resume_session_id: str | None = None,
 ) -> None:
     """Run plan mode: generate a plan, review it, then implement it.
 
@@ -1658,15 +1664,56 @@ async def prompt_plan_async(
     created fresh for every run, so without that indirection its own config
     would always answer with the schema default and plan mode would ignore the
     user's setting.
+
+    ``resume_session_id`` resumes an interrupted ``/plan`` run: the saved
+    planner session is reopened (when present), an existing non-empty plan
+    file is kept (skipping re-generation) and the flow continues at the review
+    step. The resume checkpoint (planner session id + plan file path +
+    requirement + stage) is persisted in the calling session's state so
+    ``/plan:resume`` can pick up after a crash or Ctrl+C.
     """
     import kimi_cli.tools.note as note
 
     plan_file = Path(plan_file)
-    if plan_file.is_file():
-        plan_file.unlink()
+    resuming = bool(resume_session_id)
+    try:
+        from kimix.utils import _globals as _plan_globals
+
+        owner_session = _plan_globals._default_session
+    except Exception:
+        owner_session = None
+
+    def _save_resume(**fields: Any) -> None:
+        try:
+            from kimi_cli.soul.task_plan import save_plan_resume_state
+
+            if owner_session is not None:
+                save_plan_resume_state(owner_session, **fields)
+        except Exception:
+            pass
+
+    def _clear_resume() -> None:
+        try:
+            from kimi_cli.soul.task_plan import clear_plan_resume_state
+
+            if owner_session is not None:
+                clear_plan_resume_state(owner_session)
+        except Exception:
+            pass
+
+    if not resuming:
+        if plan_file.is_file():
+            plan_file.unlink()
+        _save_resume(
+            plan_file=str(plan_file),
+            requirement=requirement,
+            stage="planning",
+            plan_session_id=None,
+        )
 
     note._enable_plan = True
     planner_session: Session | None = None
+    completed_cleanly = False
 
     try:
         planner_provider = build_planner_provider_dict()
@@ -1689,13 +1736,33 @@ async def prompt_plan_async(
                     planner_work_dir = raw if isinstance(raw, KaosPath) else KaosPath(str(raw))
         except Exception:
             planner_work_dir = None
-        planner_session = await _create_session_async(
-            agent_type=SystemPromptType.TodoMaker,
-            agent_file='agent_planner.json',
-            provider_dict=planner_provider,
-            work_dir=planner_work_dir,
-        )
+        planner_session = None
+        if resuming:
+            try:
+                planner_session = await _create_session_async(
+                    session_id=resume_session_id,
+                    agent_type=SystemPromptType.TodoMaker,
+                    agent_file='agent_planner.json',
+                    provider_dict=planner_provider,
+                    work_dir=planner_work_dir,
+                    resume=True,
+                )
+            except Exception:
+                planner_session = None
+        if planner_session is None:
+            planner_session = await _create_session_async(
+                agent_type=SystemPromptType.TodoMaker,
+                agent_file='agent_planner.json',
+                provider_dict=planner_provider,
+                work_dir=planner_work_dir,
+            )
         planner_session.get_custom_data()["plan_writing_path"] = plan_file
+        _save_resume(
+            plan_session_id=getattr(planner_session, "id", None),
+            plan_file=str(plan_file),
+            requirement=requirement,
+            stage="planning",
+        )
 
         # Reasoning display is a preference of the session that owns the
         # terminal; the planner is a fresh session, so resolve it from its
@@ -1724,29 +1791,37 @@ async def prompt_plan_async(
         # the turn can die mid-stream AFTER write_plan already succeeded
         # (e.g. a transient provider error on the closing summary step). That
         # plan is complete and valid — salvage it instead of failing the run.
-        try:
+        plan_generated = plan_file.exists() and plan_file.stat().st_size > 0
+        if resuming and plan_generated:
             base._stream.colorful_print_word(
-                "Generating plan...\n",
+                f"Resuming plan session — existing plan file: {plan_file.absolute()}\n",
                 fg=Color.BRIGHT_CYAN,
                 require_new_line=True,
             )
-            await _run_planner_turn(
-                planner_session,
-                reminder,
-                display_session=planner_display_session,
-                show_thinking_stream=show_thinking_stream,
-            )
-            base._stream.print_word("\n", require_new_line=True)
-        except KeyboardInterrupt:
-            if planner_session:
-                planner_session.cancel()
-        except Exception:
-            if planner_session:
-                planner_session.cancel()
-            # No plan on disk -> the generation truly failed; surface the error.
-            if not plan_file.exists() or plan_file.stat().st_size == 0:
-                raise
-        plan_generated = plan_file.exists() and plan_file.stat().st_size > 0
+        else:
+            try:
+                base._stream.colorful_print_word(
+                    "Generating plan...\n",
+                    fg=Color.BRIGHT_CYAN,
+                    require_new_line=True,
+                )
+                await _run_planner_turn(
+                    planner_session,
+                    reminder,
+                    display_session=planner_display_session,
+                    show_thinking_stream=show_thinking_stream,
+                )
+                base._stream.print_word("\n", require_new_line=True)
+            except KeyboardInterrupt:
+                if planner_session:
+                    planner_session.cancel()
+            except Exception:
+                if planner_session:
+                    planner_session.cancel()
+                # No plan on disk -> the generation truly failed; surface the error.
+                if not plan_file.exists() or plan_file.stat().st_size == 0:
+                    raise
+            plan_generated = plan_file.exists() and plan_file.stat().st_size > 0
         if not plan_generated:
             base._stream.colorful_print_word(
                 "Plan generation failed: plan file not found.",
@@ -1755,6 +1830,12 @@ async def prompt_plan_async(
                 require_new_line=True,
             )
             return
+        _save_resume(
+            plan_session_id=getattr(planner_session, "id", None),
+            plan_file=str(plan_file),
+            requirement=requirement,
+            stage="review",
+        )
 
         def _open_plan_file(filepath: Path) -> None:
             """Open the plan file with the system default application."""
@@ -1855,6 +1936,12 @@ async def prompt_plan_async(
 
         plan_content = plan_file.read_text(encoding="utf-8", errors="replace")
         plan_size = len(plan_content.encode("utf-8"))
+        _save_resume(
+            plan_session_id=getattr(planner_session, "id", None),
+            plan_file=str(plan_file),
+            requirement=requirement,
+            stage="implementing",
+        )
         regular_session = await _create_default_session_async()
         if plan_size > 100 * 1024:
             impl_prompt = f"Read this plan `{plan_file}`, carefully research, read all related files first, call todo_list to record, then implement the plan step-by-step."
@@ -1866,6 +1953,7 @@ async def prompt_plan_async(
             ensure_todo_finished=False,
             format_output=True
         )
+        completed_cleanly = True
     except Exception as exc:
         base._stream.colorful_print_word(
             f"prompt_plan failed: {exc}",
@@ -1877,6 +1965,8 @@ async def prompt_plan_async(
         note._enable_plan = False
         if planner_session:
             await close_session_async(planner_session)
+        if completed_cleanly:
+            _clear_resume()
 
 
 def prompt_plan(
@@ -1884,20 +1974,20 @@ def prompt_plan(
     plan_file: str | Path = "plan.md",
     *,
     show_thinking_stream: bool | None = None,
+    resume_session_id: str | None = None,
 ) -> None:
     """Synchronous :func:`prompt_plan_async`.
 
     ``show_thinking_stream`` is forwarded verbatim, so an embedding caller can
     pin the planner's reasoning display instead of letting it resolve from the
     session that spawned the planner (the usual case).
+    ``resume_session_id`` resumes an interrupted plan run (see
+    :func:`prompt_plan_async`).
     """
     # Same event loop as ``prompt``: the planner session is prompted repeatedly
     # (plan generation, revisions, implementation) and must keep its loop-bound
     # state across those conversations.
-    run_on_event_loop(
-        prompt_plan_async(
-            requirement,
-            plan_file,
-            show_thinking_stream=show_thinking_stream,
-        )
-    )
+    kwargs: dict[str, Any] = {"show_thinking_stream": show_thinking_stream}
+    if resume_session_id is not None:
+        kwargs["resume_session_id"] = resume_session_id
+    run_on_event_loop(prompt_plan_async(requirement, plan_file, **kwargs))

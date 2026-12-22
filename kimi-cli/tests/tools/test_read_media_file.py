@@ -358,7 +358,7 @@ async def test_read_image_decode_cap_precheck_region(
         "Image is too large to process safely for region or full_resolution "
         f"({len(data)} bytes; safe decode limit 100 bytes). "
         "The original image was not sent to the model. Do not retry the same file unchanged. "
-        "Use Bash or an available image-processing tool to create a smaller copy or crop the "
+        "Use bash or an available image-processing tool to create a smaller copy or crop the "
         "needed region into a separate image, then call read_image on the resulting file."
     )
     assert read_calls == [512]

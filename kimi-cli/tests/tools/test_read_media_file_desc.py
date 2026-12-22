@@ -25,7 +25,7 @@ Read a PNG/JPEG/WebP/GIF file and return the image itself. Requires a model that
 Tips:
 - A <system> tag gives mime type, byte size, original pixel dimensions, and delivery mode (untouched, downsampled, cropped, native). Report coordinates against the original size, never the displayed copy. After generating or editing media, read the result back before continuing.
 - Images are downsampled by default (blurs fine detail). When the tag reports downsampling, re-read with region (original-image pixels) for a full-fidelity crop, or full_resolution=true when the whole file fits the per-image byte limit; re-reading without these repeats the same image.
-- If compression cannot safely fit model limits, the tool errors and sends nothing: resize via Shell or an image tool, then read the copy — do not retry the unchanged file.
+- If compression cannot safely fit model limits, the tool errors and sends nothing: resize via bash or an image tool, then read the copy — do not retry the unchanged file.
 - Images and video only. Use read for text files, glob for pattern search.
 
 Capabilities
@@ -42,7 +42,7 @@ Read a PNG/JPEG/WebP/GIF file and return the image itself. Requires a model that
 Tips:
 - A <system> tag gives mime type, byte size, original pixel dimensions, and delivery mode (untouched, downsampled, cropped, native). Report coordinates against the original size, never the displayed copy. After generating or editing media, read the result back before continuing.
 - Images are downsampled by default (blurs fine detail). When the tag reports downsampling, re-read with region (original-image pixels) for a full-fidelity crop, or full_resolution=true when the whole file fits the per-image byte limit; re-reading without these repeats the same image.
-- If compression cannot safely fit model limits, the tool errors and sends nothing: resize via Shell or an image tool, then read the copy — do not retry the unchanged file.
+- If compression cannot safely fit model limits, the tool errors and sends nothing: resize via bash or an image tool, then read the copy — do not retry the unchanged file.
 - Images and video only. Use read for text files, glob for pattern search.
 
 Capabilities
@@ -59,7 +59,7 @@ Read a PNG/JPEG/WebP/GIF file and return the image itself. Requires a model that
 Tips:
 - A <system> tag gives mime type, byte size, original pixel dimensions, and delivery mode (untouched, downsampled, cropped, native). Report coordinates against the original size, never the displayed copy. After generating or editing media, read the result back before continuing.
 - Images are downsampled by default (blurs fine detail). When the tag reports downsampling, re-read with region (original-image pixels) for a full-fidelity crop, or full_resolution=true when the whole file fits the per-image byte limit; re-reading without these repeats the same image.
-- If compression cannot safely fit model limits, the tool errors and sends nothing: resize via Shell or an image tool, then read the copy — do not retry the unchanged file.
+- If compression cannot safely fit model limits, the tool errors and sends nothing: resize via bash or an image tool, then read the copy — do not retry the unchanged file.
 - Images and video only. Use read for text files, glob for pattern search.
 
 Capabilities
@@ -74,6 +74,8 @@ def test_read_media_file_description_by_capabilities(
 ) -> None:
     assert runtime.llm is not None
     runtime.llm.capabilities = cast(set[ModelCapability], capabilities)
+    # conftest's builtin_args fixture sets KIMI_OS="macOS" -> KIMI_SHELL="bash".
+    assert runtime.builtin_args.KIMI_SHELL == "bash"
     assert ReadMediaFile(runtime).base.description == expected
 
 

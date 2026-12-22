@@ -109,7 +109,7 @@ class _MockSubagentAskProvider(MockChatProvider):
             parts = [TextPart(text=self.answer)]
         elif last is not None and last.role == "user" and MAIN_PROMPT in last_text:
             kind = "main_dispatch"
-            arguments = orjson.dumps({"prompt": CHILD_TASK}).decode("utf-8")
+            arguments = orjson.dumps({"name": "fruit-picker", "prompt": CHILD_TASK}).decode("utf-8")
             parts = [
                 ToolCall(
                     id="sub-1",
@@ -265,7 +265,7 @@ async def test_idle_parent_tool_call_falls_back_to_the_live_sdk_session(
         # The tool receives the CLI session (no ``prompt()`` method); the
         # idle-parent fallback must prompt the live SDK wrapper by session id.
         tool = Agent(main_soul.runtime.session, main_soul.runtime.config, main_soul.runtime)
-        result = await tool(SubAgentParams(prompt=CHILD_TASK))
+        result = await tool(SubAgentParams(name="agent-268", prompt=CHILD_TASK))
         assert not result.is_error, result.message
     finally:
         if session is not None:

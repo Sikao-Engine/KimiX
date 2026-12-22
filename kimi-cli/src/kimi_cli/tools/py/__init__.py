@@ -1029,3 +1029,9 @@ class python(CallableTool2[Params]):  # noqa: N801
             if suffix:
                 msg = f"{msg} {suffix}"
         return processed, msg, original_path, output_path, output_truncated
+
+
+# Module-scope imports so ``typing.get_type_hints`` can resolve the injected
+# ``Runtime`` / ``KimiToolset`` annotations on ``Python.__init__``.
+from kimi_cli.soul.agent import Runtime  # noqa: E402,F811
+from kimi_cli.soul.toolset import KimiToolset  # noqa: E402,F811

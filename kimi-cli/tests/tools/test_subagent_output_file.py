@@ -176,7 +176,7 @@ async def test_execute_writes_result_and_returns_the_path(tmp_path, monkeypatch)
     result = await tool._execute(
         _prepared(
             _FakeSession(tmp_path, "child-1"),
-            SubAgentParams(prompt="do it"),
+            SubAgentParams(name="agent-179", prompt="do it"),
             "do it",
         )
     )
@@ -196,7 +196,7 @@ async def test_execute_writes_partial_result_and_reports_the_error(tmp_path, mon
     child = _FakeSession(tmp_path, "child-1")
 
     result = await tool._execute(
-        _prepared(child, SubAgentParams(prompt="do it"), "do it")
+        _prepared(child, SubAgentParams(name="agent-199", prompt="do it"), "do it")
     )
 
     assert result.is_error
@@ -219,7 +219,7 @@ async def test_execute_never_returns_the_text_when_the_primary_save_fails(
     result = await tool._execute(
         _prepared(
             _FakeSession(tmp_path, "child-1"),
-            SubAgentParams(prompt="do it"),
+            SubAgentParams(name="agent-222", prompt="do it"),
             "do it",
         )
     )
@@ -246,7 +246,7 @@ async def test_execute_reports_a_failed_save_without_echoing_the_text(tmp_path, 
     result = await tool._execute(
         _prepared(
             _FakeSession(tmp_path, "child-1"),
-            SubAgentParams(prompt="do it"),
+            SubAgentParams(name="agent-249", prompt="do it"),
             "do it",
         )
     )
@@ -327,7 +327,7 @@ async def test_execute_prints_thinking_live_while_merged_wire_buffers_reasoning(
     wire.soul_side.send(ThinkPart(think="pondering the task"))
 
     task = asyncio.create_task(
-        tool._execute(_prepared(child, SubAgentParams(prompt="do it"), "do it"))
+        tool._execute(_prepared(child, SubAgentParams(name="agent-330", prompt="do it"), "do it"))
     )
     try:
         await asyncio.sleep(0.08)

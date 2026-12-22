@@ -207,6 +207,55 @@ def is_windows() -> bool:
     return platform.system() == "Windows"
 
 
+def resolve_platform_shell_name(
+    os_kind: str, configured_shell: str | None = None
+) -> Literal["bash", "pwsh"]:
+    """Resolve the platform-appropriate shell tool name (``bash`` or ``pwsh``).
+
+    Resolution order:
+      1. An explicit ``configured_shell`` wins: ``"bash"`` -> ``"bash"``;
+         ``"powershell"`` / ``"pwsh"`` -> ``"pwsh"``.
+      2. Otherwise ``os_kind == "Windows"`` -> ``"pwsh"``; any POSIX OS
+         (``"Linux"``, ``"macOS"``, ...) -> ``"bash"``.
+
+    Used for ``BuiltinSystemPromptArgs.KIMI_SHELL`` so agent prompts name the
+    platform's default shell tool instead of a generic "Shell".
+    """
+    if configured_shell:
+        normalized = configured_shell.strip().lower()
+        if normalized == "bash":
+            return "bash"
+        if normalized in ("powershell", "pwsh"):
+            return "pwsh"
+    return "pwsh" if os_kind == "Windows" else "bash"
+
+
+def configured_agent_shell_name() -> str | None:
+    """Return the shell configured under ``agent.shell``, or ``None``.
+
+    Reads the default agent manifest (``kimix.base._default_agent_file``,
+    e.g. ``src/kimix/agent_worker.json``) lazily so ``kimi_cli`` never
+    imports ``kimix`` at module load.  Only ``"bash"`` and
+    ``"powershell"`` / ``"pwsh"`` are recognized; a missing key, unreadable
+    manifest, or unknown value returns ``None`` (platform default applies).
+    """
+    try:
+        import orjson
+
+        from kimix.base import _default_agent_file
+
+        data = orjson.loads(_default_agent_file.read_text(encoding="utf-8"))
+        shell = data.get("agent", {}).get("shell")
+    except Exception:
+        return None
+    if not isinstance(shell, str):
+        return None
+    normalized = shell.strip().lower()
+    if normalized in ("bash", "powershell", "pwsh"):
+        return normalized
+    return None
+
+
 def refresh_windows_env() -> None:
     """Refresh ``os.environ["PATH"]`` and ``os.environ["PATHEXT"]``
     from the Windows registry.

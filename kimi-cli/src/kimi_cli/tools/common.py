@@ -767,6 +767,86 @@ atexit.register(cleanup_temp_folder)
 
 
 
+# ── Durable artifact routing (Phase 5 D10) ────────────────────────────────
+# When a tool executes inside a session (bound by KimiToolset), persisted
+# outputs and shell originals go to the durable content-addressed
+# ArtifactStore instead of the ephemeral ``.kimix_cache/tmp_<pid>`` folder.
+# The temp folder stays strictly for true ephemeral scratch scripts.
+
+_ARTIFACT_KEY_MAP: dict[tuple[str, str], str] = {}
+_ARTIFACT_KEY_LOCK = threading.Lock()
+
+
+def _store_to_active_artifact(
+    content: str,
+    *,
+    kind: str = "tool_output",
+    tool_name: str = "",
+    command: str = "",
+    source_path: str = "",
+    key: Path | None = None,
+) -> tuple[str, bool] | None:
+    """Persist *content* to the active session's ArtifactStore when available.
+
+    Returns ``(durable_path, new_id)`` or ``None`` when no session is bound /
+    the store failed (callers then fall back to the shared temp folder).
+    Failure-isolated: never raises.
+    """
+    try:
+        from kimi_cli.soul.artifact_store import (
+            format_artifact_reference,
+            get_active_session,
+            get_artifact_store,
+        )
+
+        session = get_active_session()
+        if session is None:
+            return None
+        store = get_artifact_store(session)
+        if store is None:
+            return None
+        combined = content
+        map_key: tuple[str, str] | None = None
+        if key is not None:
+            resolved_key = key.resolve() if isinstance(key, Path) else Path(key).resolve()
+            map_key = (str(store.root), canonical_file_key(resolved_key))
+            with _ARTIFACT_KEY_LOCK:
+                prior_id = _ARTIFACT_KEY_MAP.get(map_key)
+            if prior_id:
+                with contextlib.suppress(Exception):
+                    combined = store.read_all(prior_id) + content
+        raw = combined.encode("utf-8", errors="replace")
+        artifact_id = store.store_bytes(
+            raw,
+            kind=kind,
+            tool_name=tool_name or None,
+            command=command or None,
+            source_path=source_path or None,
+        )
+        if not artifact_id:
+            return None
+        if map_key is not None:
+            with _ARTIFACT_KEY_LOCK:
+                _ARTIFACT_KEY_MAP[map_key] = artifact_id
+        _ = format_artifact_reference
+        return str(store.payload_path(artifact_id)), True
+    except Exception:  # noqa: BLE001 — routing must never break a tool call
+        return None
+
+
+def _artifact_marker_for_path(path: str | Path | None) -> str:
+    """Return the ``[artifact: ...]`` marker when *path* is a durable artifact."""
+    if not path:
+        return ""
+    try:
+        from kimi_cli.soul.artifact_store import format_artifact_reference_for_path
+
+        marker = format_artifact_reference_for_path(path)
+        return marker or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _allocate_temp_file_locked(ext: str, key: Path | None) -> tuple[Path, bool]:
     """Allocate/resolve a temp path.  Caller must hold ``_TEMP_LOCK``."""
     global _temp_idx
@@ -812,8 +892,27 @@ def _create_temp_file_name(ext: str = '.md') -> str:
     return str(_temp_folder / (str(id) + ext))
 
 
-def _export_to_temp_file(key: Path | None, content: str, ext: str = '.txt') -> tuple[str, bool]:
+def _export_to_temp_file(
+    key: Path | None,
+    content: str,
+    ext: str = '.txt',
+    *,
+    kind: str = "tool_output",
+    tool_name: str = "",
+    command: str = "",
+    source_path: str = "",
+) -> tuple[str, bool]:
     """Export content to a temporary file and return the file path."""
+    routed = _store_to_active_artifact(
+        content,
+        kind=kind,
+        tool_name=tool_name,
+        command=command,
+        source_path=source_path,
+        key=key,
+    )
+    if routed is not None:
+        return routed
     with _TEMP_LOCK:
         name, new_id = _allocate_temp_file_locked(ext, key)
     _temp_folder.mkdir(parents=True, exist_ok=True)
@@ -842,8 +941,27 @@ def _export_to_temp_file(key: Path | None, content: str, ext: str = '.txt') -> t
     return str(name), new_id
 
 
-async def _export_to_temp_file_async(key: Path | None, content: str, ext: str = '.txt') -> tuple[str, bool]:
+async def _export_to_temp_file_async(
+    key: Path | None,
+    content: str,
+    ext: str = '.txt',
+    *,
+    kind: str = "tool_output",
+    tool_name: str = "",
+    command: str = "",
+    source_path: str = "",
+) -> tuple[str, bool]:
     """Async version: Export content to a temporary file and return the file path."""
+    routed = _store_to_active_artifact(
+        content,
+        kind=kind,
+        tool_name=tool_name,
+        command=command,
+        source_path=source_path,
+        key=key,
+    )
+    if routed is not None:
+        return routed
     with _TEMP_LOCK:
         name, new_id = _allocate_temp_file_locked(ext, key)
     # Keep the async path consistent with the sync variant above: the temp
@@ -920,11 +1038,14 @@ def _original_saved_message(original_path: str | None) -> str:
     """Return a short suffix noting where the original output was saved.
 
     Returns an empty string when *original_path* is None, so callers can
-    append the result unconditionally.
+    append the result unconditionally.  Durable artifacts also quote their
+    stable ``art_...`` id.
     """
     if not original_path:
         return ""
-    return f"[original saved to {_display_temp_path(original_path)}]"
+    base = f"[original saved to {_display_temp_path(original_path)}]"
+    marker = _artifact_marker_for_path(original_path)
+    return f"{base} {marker}" if marker else base
 
 
 def _command_saved_message(command: str, ext: str, tool_name: str) -> str:
@@ -967,7 +1088,9 @@ def _maybe_export_output(output: str, key: Path | None = None) -> str:
                 key = Path(key)
             key = key.resolve()
         temp_path, new_id = _export_to_temp_file(key, output)
-        return f"Output too large, {'exported' if new_id else 'added'} to file `{temp_path}`"
+        base = f"Output too large, {'exported' if new_id else 'added'} to file `{temp_path}`"
+        marker = _artifact_marker_for_path(temp_path)
+        return f"{base} {marker}" if marker else base
     return output
 
 
@@ -989,16 +1112,124 @@ async def _maybe_export_output_async(output: str, key: Path | None = None) -> st
                 key = Path(key)
             key = key.resolve()
         temp_path, new_id = await _export_to_temp_file_async(key, output)
-        return f"[Output too large, {'exported' if new_id else 'added'} to file: {temp_path}]"
+        base = f"[Output too large, {'exported' if new_id else 'added'} to file: {temp_path}]"
+        marker = _artifact_marker_for_path(temp_path)
+        return f"{base} {marker}" if marker else base
     return output
+
+
+_SUMMARIZER_ERROR_LINES_MAX = 25
+_SUMMARIZER_ERROR_LINE_MAX_CHARS = 400
+_SUMMARIZER_ERROR_LINE_SCAN_CHARS = 2000
+_SUMMARIZER_ERROR_MARKERS = (
+    "traceback",
+    "error",
+    "exception",
+    "failed",
+    "failure",
+    "assert",
+    "fatal",
+    "panic",
+    "segmentation fault",
+)
+_SUMMARIZER_EXIT_NONZERO_RE = re.compile(r"(?i)exit code [1-9]")
+
+
+def _summarizer_error_lines(output: str, limit: int = _SUMMARIZER_ERROR_LINES_MAX) -> list[str]:
+    """First *limit* distinct error-looking lines from *output* (deterministic)."""
+    lines: list[str] = []
+    seen: set[str] = set()
+    if not output:
+        return lines
+    for raw in output.splitlines():
+        scan = raw.strip()[:_SUMMARIZER_ERROR_LINE_SCAN_CHARS].lower()
+        if not scan:
+            continue
+        if not (
+            any(marker in scan for marker in _SUMMARIZER_ERROR_MARKERS)
+            or _SUMMARIZER_EXIT_NONZERO_RE.search(raw)
+        ):
+            continue
+        line = raw.strip()[:_SUMMARIZER_ERROR_LINE_MAX_CHARS]
+        if not line or line in seen:
+            continue
+        seen.add(line)
+        lines.append(line)
+        if len(lines) >= limit:
+            break
+    return lines
+
+
+def _fold_summarizer_failure(
+    exc: BaseException,
+    output: str,
+    artifact_path: str | None = None,
+    *,
+    limit: int = OUTPUT_LIMIT,
+) -> str:
+    """Deterministic head+tail+error-lines fold bounded to *limit* characters.
+
+    Used when long-output summarization fails (e.g. provider offline): never
+    echo a 70KB+ payload verbatim into the context. Head, tail, distinct
+    error-looking lines, a short warning and the artifact path (when known)
+    are kept within the OUTPUT_LIMIT budget.
+    """
+    limit = max(512, limit)
+    warning = (
+        f"[Summarization failed: {type(exc).__name__}: {exc}] "
+        f"Raw output ({len(output)} chars) folded to fit the context budget."
+    )
+    if artifact_path:
+        warning += f" Full output saved to `{_display_temp_path(artifact_path)}`."
+        marker = _artifact_marker_for_path(artifact_path)
+        if marker:
+            warning += f" {marker}"
+    warning += " Error lines, head and tail are preserved below."
+
+    error_lines = _summarizer_error_lines(output)
+    error_block = ""
+    if error_lines:
+        error_block = "Error/warning lines:\n" + "\n".join(error_lines)
+
+    # Reserve room for the section labels and separators.
+    labels = "\n\nError/warning lines:\n\nHead:\n\nTail:\n"
+    reserved = len(warning) + len(labels)
+    if reserved >= limit - 128:
+        warning = warning[: max(0, limit - 256)]
+        reserved = len(warning) + len(labels)
+    error_budget = min(len(error_block), max(0, (limit - reserved) // 3))
+    if len(error_block) > error_budget:
+        error_block = error_block[:error_budget].rstrip()
+    remaining = max(0, limit - reserved - len(error_block))
+
+    if len(output) <= remaining:
+        head = output
+        tail = ""
+    else:
+        head_len = remaining // 2
+        tail_len = remaining - head_len
+        head = output[:head_len]
+        tail = output[-tail_len:] if tail_len > 0 else ""
+
+    parts = [warning]
+    if error_block:
+        parts.append(error_block)
+    parts.append("Head:\n" + head)
+    if tail:
+        parts.append("Tail:\n" + tail)
+    result = "\n\n".join(parts)
+    if len(result) > limit:
+        result = result[:limit]
+    return result
 
 
 async def _summarize_long_output_async(session: Session, command: str, output: str) -> str:
     """Process a long command output through an anonymous sub-agent.
 
-    The sub-agent is launched with ``agent_useless.json`` and is asked to
-    produce a concise summary of the command output for the parent coding
-    agent.
+    The sub-agent is launched with ``agent_summarizer.json`` (read + grep only;
+    falls back to ``agent_readonly.json`` when the summarizer manifest is
+    missing) and is asked to produce a concise summary of the command output for
+    the parent coding agent.
 
     Args:
         session: The parent tool session.
@@ -1006,8 +1237,9 @@ async def _summarize_long_output_async(session: Session, command: str, output: s
         output: The full command output.
 
     Returns:
-        A concise summary, or the original output with a note if the
-        sub-agent could not be used.
+        A concise summary. When summarization is unavailable/fails, returns a
+        deterministic head+tail+error-lines fold bounded to ``OUTPUT_LIMIT``
+        (never the raw payload) plus a brief warning and artifact path.
     """
     import kimix.base as base
     from kimix.ui.printing import MessageType
@@ -1021,17 +1253,30 @@ async def _summarize_long_output_async(session: Session, command: str, output: s
         or custom_config.get("provider_dict", base._default_provider)
     )
 
+    agent_dir = base._default_agent_file_dir
+    agent_file = agent_dir / "agent_summarizer.json"
+    if not agent_file.exists():
+        agent_file = agent_dir / "agent_readonly.json"
+
     sub_session_id = str(uuid.uuid4())
     sub_session = None
+    artifact_path: str | None = None
     try:
+        from kimi_cli.soul.token_ledger import ledger_from_session
+
+        parent_ledger = ledger_from_session(session)
         sub_session = await _create_session_async(
             session_id=sub_session_id,
-            agent_file=base._default_agent_file_dir / "agent_useless.json",
+            work_dir=getattr(session, "work_dir", None),
+            agent_file=agent_file,
             agent_type=SystemPromptType.Reader,
             provider_dict=default_sub_provider,
             chat_provider=chat_provider,
             resume=False,
             anonymous=True,
+            token_ledger=parent_ledger,
+            token_ledger_agent_id=sub_session_id,
+            token_ledger_call_kind="summarizer",
         )
         sub_custom_config = sub_session.get_custom_config()
         if sub_custom_config is not None:
@@ -1040,8 +1285,9 @@ async def _summarize_long_output_async(session: Session, command: str, output: s
         _OUTPUT_FILE_THRESHOLD = 100 * 1024  # noqa: N806
         if len(output) > _OUTPUT_FILE_THRESHOLD:
             temp_path, _ = await _export_to_temp_file_async(
-                key=None, content=output, ext=".txt"
+                key=None, content=output, ext=".txt", kind="shell_original"
             )
+            artifact_path = temp_path
             display_temp_path = temp_path.replace("\\", "/")
             output_section = (
                 f"Output saved to `{display_temp_path}` (>100KB). "
@@ -1073,10 +1319,17 @@ async def _summarize_long_output_async(session: Session, command: str, output: s
         )
         summary = "".join(collected).strip()
         if not summary:
-            summary = "(no text output)"
+            raise RuntimeError(
+                "summarizer produced no text output (provider error or empty response)"
+            )
         return summary
     except Exception as exc:
-        return f"[Summarization failed: {exc}]\n\n{output}"
+        if artifact_path is None and len(output) > OUTPUT_LIMIT:
+            with contextlib.suppress(Exception):
+                artifact_path, _ = await _export_to_temp_file_async(
+                    key=None, content=output, ext=".txt", kind="shell_original"
+                )
+        return _fold_summarizer_failure(exc, output, artifact_path)
     finally:
         if sub_session is not None:
             with contextlib.suppress(Exception):
@@ -1084,9 +1337,21 @@ async def _summarize_long_output_async(session: Session, command: str, output: s
 
 
 def _extract_export_path(output: str) -> str | None:
-    """If ``output`` is an export-to-temp-file message, return the file path."""
+    """If ``output`` is an export-to-file message, return the file path."""
     if not output:
         return None
+    patterns = (
+        r"exported to file `([^`]+)`",
+        r"added to file `([^`]+)`",
+        r"exported to file: ([^\]\s]+)",
+        r"added to file: ([^\]\s]+)",
+        r"exported to durable artifact `([^`]+)`",
+        r"added to durable artifact `([^`]+)`",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, output)
+        if match is not None:
+            return match.group(1)
     markers = [
         "exported to file `",
         "added to file `",
@@ -1095,7 +1360,7 @@ def _extract_export_path(output: str) -> str | None:
     ]
     for marker in markers:
         if marker in output:
-            return output.split(marker, 1)[-1].rstrip("]`")
+            return output.split(marker, 1)[-1].split("]", 1)[0].rstrip("`")
     return None
 
 
@@ -1849,7 +2114,7 @@ async def _token_filter_output(
         return output, None, False
 
     original_path, _ = await _export_to_temp_file_async(
-        key=None, content=original_output, ext=".txt"
+        key=None, content=original_output, ext=".txt", kind="shell_original"
     )
     truncated = output != content_baseline
     return output, original_path, truncated
@@ -1866,7 +2131,9 @@ async def _save_original_output_async(output: str, original_path: str | None) ->
     """
     if not output or original_path is not None:
         return original_path
-    temp_path, _ = await _export_to_temp_file_async(key=None, content=output, ext=".txt")
+    temp_path, _ = await _export_to_temp_file_async(
+        key=None, content=output, ext=".txt", kind="shell_original"
+    )
     return temp_path
 
 
@@ -1893,7 +2160,7 @@ async def _maybe_export_rtk_original_async(output: str) -> tuple[str | None, boo
     if not (meta.get("folded_files") or meta.get("skipped_files")):
         return None, False
     temp_path, _ = await _export_to_temp_file_async(
-        key=None, content=output, ext=".txt"
+        key=None, content=output, ext=".txt", kind="shell_original"
     )
     return temp_path, True
 

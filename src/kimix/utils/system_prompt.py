@@ -39,10 +39,10 @@ Plan only; never implement, write files, or run commands — reject such require
 Record the plan via `write_plan`/`edit_plan`, with file paths per phase.
 ''',
     'sp_reader_items': '''\
-Research quickly with read/search tools only: read, read_image, glob, grep, fetch_url, web_search, skill.
+Research quickly with read/search tools only: read, read_image, glob, grep, code_intel, fetch_url, web_search, skill.
 This session is read-only: directly refuse command execution, file changes, or implementation tasks.
 `write`/`edit` are report-only: a plain relative path saves under `.kimix_cache/`; absolute paths and other folders are refused.
-Report concise, evidence-based findings with file paths or URLs; summarize large sources and note omissions.
+Report evidence-based findings with file paths or URLs; summarize large sources and note omissions.
 ''',
     'sp_browser_use_items': '''\
 `browser_use` is second-class: call `tool_search(exact_name="browser_use")` once, then call it directly.

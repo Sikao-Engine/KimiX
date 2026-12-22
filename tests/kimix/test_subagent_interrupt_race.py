@@ -86,7 +86,7 @@ async def _prepare(
         mock_create.return_value = mock_sub_session
         agent = Agent(mock_session)
         return await agent._prepare_run(
-            SubAgentParams(prompt="do X", session_id=session_id, close_session=False)
+            SubAgentParams(name="agent-89", prompt="do X", session_id=session_id, close_session=False)
         )
 
 
@@ -211,7 +211,7 @@ async def test_fresh_resume_after_close_registers_normally(
     ):
         mock_create.return_value = mock_sub_session
         result = await Agent(mock_session)(
-            SubAgentParams(prompt="again", session_id="resume-id", close_session=False)
+            SubAgentParams(name="resume-id", prompt="again", session_id="resume-id", close_session=False)
         )
 
     assert not result.is_error
@@ -275,7 +275,11 @@ async def test_run_closed_mid_prompt_is_reported_as_an_interruption(
     prepared = await _prepare(mock_session, mock_sub_session, "closed-mid-id")
     try:
         with (
-            patch("kimix.utils.prompt_async", side_effect=closing_prompt) as prompt,
+            patch(
+                "kimix.utils.prompt_async",
+                new_callable=AsyncMock,
+                side_effect=closing_prompt,
+            ) as prompt,
             patch("kimix.utils.close_session_async", new_callable=AsyncMock),
         ):
             result = await Agent(mock_session)._execute(prepared)

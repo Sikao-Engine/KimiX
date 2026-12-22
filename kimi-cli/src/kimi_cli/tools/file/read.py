@@ -19,8 +19,14 @@ from kimi_cli.tools.utils import load_desc, truncate_line
 from kimi_cli.tools.concurrency import file_lock_keys
 from kimi_cli.utils.logging import logger
 from kimi_cli.utils.keyed_lock import keyed_locks
+import xxhash
 from kimi_cli.utils.path import (
+    is_within_workspace,
     kaos_path_from_tool_input,
+)
+from kimi_cli.utils.retrieval_ignore import (
+    evaluate_outside_workspace_read,
+    get_outside_workspace_policy,
 )
 from kimi_cli.utils.sensitive import is_sensitive_file
 from kimi_cli.vfs import VFS
@@ -42,6 +48,23 @@ lazy from .conflict_detect import (
     render_conflict_region,
     scan_conflict_lines,
     scan_file_for_conflicts,
+)
+lazy from .outline import (
+    available_symbol_names,
+    extract_outline,
+    fallback_message,
+    render_outline,
+    resolve_symbol_span,
+)
+lazy from .read_cache import (
+    ReadCacheEntry,
+    format_pointer,
+    get_read_cache,
+    make_cache_key,
+    read_cache_enabled,
+)
+from kimi_cli.repo.metrics import (
+    record_retrieval_result,
 )
 lazy from .glob import (
     _get_gitignore_rules,
@@ -81,6 +104,49 @@ from .utils import resolve_vfs
 MAX_LINES = 5000
 MAX_LINE_LENGTH = 4000
 MAX_FILES = 32
+SYMBOL_CONTEXT_LINES = 2
+_MAX_CACHE_BYTES = 5 * 1024 * 1024
+_NON_CACHE_SUFFIXES = frozenset(
+    {
+        ".pdf",
+        ".docx",
+        ".doc",
+        ".xlsx",
+        ".xls",
+        ".pptx",
+        ".ppt",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".bz2",
+        ".xz",
+        ".7z",
+        ".sqlite",
+        ".sqlite3",
+        ".db",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".bmp",
+        ".ico",
+        ".mp4",
+        ".mp3",
+        ".wav",
+        ".ogg",
+        ".exe",
+        ".dll",
+        ".so",
+        ".wasm",
+        ".cpuprofile",
+    }
+)
+
+
+def _cache_eligible_path(path: str) -> bool:
+    return Path(path).suffix.lower() not in _NON_CACHE_SUFFIXES
 
 _DEFAULT_READ_MAX_BYTES = 100 << 10  # 100 KiB fallback
 
@@ -211,6 +277,27 @@ class Params(BaseModel):
         description=(
             "Render supported documents (.docx as markdown; .md/.html as plain text) "
             "by default; False = legacy extractor."
+        ),
+    )
+    outline: bool = Field(
+        default=False,
+        description=(
+            "Return a compact structural outline (classes, methods, functions, "
+            "signatures, L12-L48 line ranges, imports summary) instead of the "
+            "full body. Unavailable for non-code files."
+        ),
+    )
+    symbol: str | None = Field(
+        default=None,
+        description=(
+            "Read ONLY the named symbol's span (`ClassName.method_name` or a "
+            "top-level function/class), with small context, line-numbered."
+        ),
+    )
+    force_reread: bool = Field(
+        default=False,
+        description=(
+                            "Ignore the cross-turn read dedup cache and re-emit full content."
         ),
     )
     connect: bool = Field(
@@ -786,6 +873,227 @@ class ReadFile(CallableTool2[Params]):
         *,  # keyword-only from here
         show_line_numbers: bool = True,
     ) -> ToolReturnValue:
+        """Policy + cross-turn dedup wrapper around the core read pipeline."""
+        display_path = raw_path.replace("\\", "/")
+        if not raw_path:
+            return ToolError(
+                message="File path cannot be empty.",
+                brief="Empty file path",
+            )
+        try:
+            check_path = kaos_path_from_tool_input(raw_path, self._work_dir)
+            canonical_path = str(check_path.canonical())
+        except Exception:
+            # Let the inner pipeline produce its detailed invalid-path error.
+            return await self._read_single_file_inner(
+                raw_path,
+                line_offset,
+                n_lines,
+                char_offset,
+                max_char,
+                params,
+                show_line_numbers=show_line_numbers,
+            )
+
+        policy = get_outside_workspace_policy(
+            self._session, self._work_dir, getattr(self._runtime, "config", None)
+        )
+        outside = False
+        try:
+            outside = not is_within_workspace(
+                check_path.canonical(), self._work_dir, self._additional_dirs
+            )
+        except Exception:
+            outside = False
+        if outside:
+            decision = evaluate_outside_workspace_read(
+                check_path.canonical(), self._work_dir, self._additional_dirs, policy
+            )
+            if decision == "block":
+                return ToolError(
+                    message=(
+                        f"Reading `{display_path}` is blocked by the "
+                        "scope.outside_workspace_read policy (path outside work-dir). "
+                        "Set scope.outside_workspace_read='allow' or add the directory "
+                        "to additional_dirs to permit it."
+                    ),
+                    brief="Outside work-dir blocked",
+                )
+
+        cache = None
+        cache_key = None
+        cache_hit = None
+        turn_no = 0
+        stat_result = None
+        stat_mtime_ns = 0
+        stat_size = 0
+        content_xxh = ""
+        # The dedup cache is only meaningful inside an active conversation
+        # context (a KimiSoul with a live Context); standalone/direct tool
+        # invocations without a soul behave exactly like before (no caching).
+        soul_obj = getattr(self._runtime, "soul", None)
+        context_obj = getattr(soul_obj, "_context", None) if soul_obj is not None else None
+        turn_id_obj = (
+            getattr(soul_obj, "_current_turn_id", None) if soul_obj is not None else None
+        )
+        current_history_len: int | None = None
+        if context_obj is not None:
+            try:
+                current_history_len = len(context_obj.history)
+            except Exception:
+                current_history_len = None
+        if (
+            context_obj is not None
+            and not params.force_reread
+            and read_cache_enabled(self._runtime)
+            and params.pdf_page is None
+            and params.archive_member is None
+            and params.sql_query is None
+            and params.sql_table is None
+            and not is_sensitive_file(str(check_path))
+            and _cache_eligible_path(canonical_path)
+        ):
+            try:
+                if await check_path.exists() and await check_path.is_file():
+                    stat_result = await check_path.stat()
+                    try:
+                        real_st = os.stat(str(check_path))
+                        stat_mtime_ns = real_st.st_mtime_ns
+                        stat_size = real_st.st_size
+                    except OSError:
+                        stat_mtime_ns = int(stat_result.st_mtime * 1_000_000_000)
+                        stat_size = stat_result.st_size
+                    if 0 < stat_size <= _MAX_CACHE_BYTES:
+                        data = await check_path.read_bytes()
+                        content_xxh = xxhash.xxh64(data).hexdigest()
+                        cache = get_read_cache(self._session)
+                        if cache is not None:
+                            cache_key = make_cache_key(
+                                canonical_path,
+                                offset=line_offset,
+                                limit=n_lines,
+                                outline=params.outline,
+                                symbol=params.symbol,
+                                mtime_ns=stat_mtime_ns,
+                                size=stat_size,
+                                content_xxh64=content_xxh,
+                                max_char=max_char,
+                                char_offset=char_offset,
+                                show_line_numbers=show_line_numbers,
+                            )
+                            turn_no = cache.turn_number(
+                                turn_id_obj
+                                if isinstance(turn_id_obj, str) and turn_id_obj
+                                else None
+                            )
+                            cache_hit = cache.lookup(
+                                cache_key,
+                                current_history_len=current_history_len,
+                            )
+            except Exception:
+                cache_hit = None
+
+        if cache_hit is not None:
+            pointer = format_pointer(cache_hit)
+            try:
+                from kimi_cli.utils.tokens import count_tokens
+
+                saved = max(0, cache_hit.tokens - count_tokens(pointer))
+            except Exception:
+                saved = max(0, cache_hit.tokens)
+            result = ToolOk(
+                output=pointer,
+                message=(
+                    f"File unchanged since turn {cache_hit.turn} "
+                    f"(deduplicated read; saved ~{saved} tokens). "
+                    f"Path: {display_path}"
+                ),
+                brief="Unchanged (cached)",
+            )
+            if outside and policy == "warn":
+                result = result.model_copy(
+                    update={"message": "[out of work-dir] " + result.message}
+                )
+            record_retrieval_result(
+                self._session,
+                "read",
+                output=pointer,
+                files_retrieved=[cache_hit.canonical_path],
+                duplicate_read_saved_tokens=saved,
+            )
+            return result
+
+        result = await self._read_single_file_inner(
+            raw_path,
+            line_offset,
+            n_lines,
+            char_offset,
+            max_char,
+            params,
+            show_line_numbers=show_line_numbers,
+        )
+        if outside and policy == "warn" and not result.message.startswith("[out of work-dir]"):
+            result = result.model_copy(
+                update={"message": "[out of work-dir] " + result.message}
+            )
+        if (
+            cache is not None
+            and cache_key is not None
+            and stat_result is not None
+            and isinstance(result, ToolOk)
+        ):
+            try:
+                from kimi_cli.utils.tokens import count_tokens
+
+                output_text = result.output if isinstance(result.output, str) else ""
+                lines_count = output_text.count("\n") + (
+                    1 if output_text and not output_text.endswith("\n") else 0
+                )
+                cache.record(
+                    ReadCacheEntry(
+                        key=cache_key,
+                        canonical_path=canonical_path,
+                        offset=line_offset,
+                        limit=n_lines,
+                        outline=params.outline,
+                        symbol=params.symbol,
+                        mtime_ns=stat_mtime_ns,
+                        size=stat_size,
+                        content_xxh64=content_xxh,
+                        turn=turn_no,
+                        lines=lines_count,
+                        bytes_count=len(output_text.encode("utf-8", errors="replace")),
+                        tokens=count_tokens(output_text),
+                        history_len=current_history_len or 0,
+                        max_char=max_char,
+                        char_offset=char_offset,
+                        show_line_numbers=show_line_numbers,
+                    )
+                )
+            except Exception:
+                pass
+        try:
+            record_retrieval_result(
+                self._session,
+                "read",
+                output=result.output if isinstance(result.output, str) else "",
+                files_retrieved=[canonical_path] if not result.is_error else [],
+            )
+        except Exception:
+            pass
+        return result
+
+    async def _read_single_file_inner(
+        self,
+        raw_path: str,
+        line_offset: int,
+        n_lines: int,
+        char_offset: int,
+        max_char: int,
+        params: Params,
+        *,  # keyword-only from here
+        show_line_numbers: bool = True,
+    ) -> ToolReturnValue:
         display_path = raw_path.replace("\\", "/")
         if not raw_path:
             return ToolError(
@@ -852,6 +1160,25 @@ class ReadFile(CallableTool2[Params]):
                 )
                 if rich_result is not None:
                     return rich_result
+
+                if params.outline or params.symbol:
+                    if file_type.kind != "text":
+                        message = fallback_message(
+                            display_path, reason=f"file type: {file_type.kind}"
+                        )
+                        return ToolOk(
+                            output=message,
+                            message=f"Outline unavailable for `{display_path}`.",
+                            brief="Outline unavailable",
+                        )
+                    return await self._read_outline_or_symbol(
+                        p,
+                        logical_path,
+                        display_path,
+                        params,
+                        max_char=max_char,
+                        show_line_numbers=show_line_numbers,
+                    )
 
                 if is_extractable_document(str(logical_path)):
                     suffix = Path(str(logical_path)).suffix.lower()
@@ -1213,6 +1540,85 @@ class ReadFile(CallableTool2[Params]):
                 f"(conflictCount={len(entries)})."
             ),
             brief="Read conflicts",
+        )
+
+    async def _read_outline_or_symbol(
+        self,
+        p: KaosPath,
+        logical_path: KaosPath,
+        display_path: str,
+        params: Params,
+        *,
+        max_char: int,
+        show_line_numbers: bool,
+    ) -> ToolReturnValue:
+        """Progressive disclosure: compact outline or exact symbol span read."""
+        try:
+            text = await p.read_text(errors="replace")
+        except Exception as e:
+            return ToolError(
+                message=f"Failed to read {display_path}. Error: {e}",
+                brief="Failed to read file",
+            )
+        if len(text) > 4 * 1024 * 1024:
+            return ToolOk(
+                output=fallback_message(display_path, reason="file too large"),
+                message=f"Outline unavailable for `{display_path}`.",
+                brief="Outline unavailable",
+            )
+        try:
+            outline = await asyncio.to_thread(extract_outline, text, str(logical_path))
+        except Exception as e:
+            logger.warning("outline extraction failed: {path}: {error}", path=display_path, error=e)
+            return ToolOk(
+                output=fallback_message(display_path, reason="parse failed"),
+                message=f"Outline unavailable for `{display_path}`.",
+                brief="Outline unavailable",
+            )
+        if not outline.supported or (not outline.parsed and not outline.symbols):
+            reason = "not a supported code file" if not outline.supported else "parse failed"
+            return ToolOk(
+                output=fallback_message(display_path, reason=reason),
+                message=f"Outline unavailable for `{display_path}`.",
+                brief="Outline unavailable",
+            )
+        if params.symbol:
+            sym = resolve_symbol_span(outline, params.symbol)
+            if sym is None:
+                names = available_symbol_names(outline)
+                hint = f" Available symbols: {', '.join(names)}." if names else ""
+                return ToolError(
+                    message=f"Symbol `{params.symbol}` not found in `{display_path}`.{hint}",
+                    brief="Symbol not found",
+                )
+            start = max(1, sym.line - SYMBOL_CONTEXT_LINES)
+            end = min(
+                max(outline.line_count, sym.end_line),
+                sym.end_line + SYMBOL_CONTEXT_LINES,
+            )
+            count = max(1, end - start + 1)
+            result = await self._read_content(
+                text,
+                display_path,
+                start,
+                count,
+                0,
+                max_char if max_char > 0 else 16000,
+                show_line_numbers=show_line_numbers,
+            )
+            if isinstance(result, ToolOk):
+                result.message += f" (symbol `{sym.full_name}` L{sym.line}-L{sym.end_line})"
+                self._session.file_mtime.clean_file(str(logical_path))
+            return result
+        rendered = render_outline(outline, display_path=display_path)
+        self._session.file_mtime.clean_file(str(logical_path))
+        return ToolOk(
+            output=rendered,
+            message=(
+                f"Outline of `{display_path}`: {len(outline.symbols)} symbol(s), "
+                f"{outline.line_count} lines. Path: {display_path}"
+            ),
+            brief="Read outline",
         )
 
     async def _read_rich_format(

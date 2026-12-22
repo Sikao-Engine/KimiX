@@ -51,6 +51,7 @@ from kimi_cli.tools.file.bash.process_pwsh import pwsh_transform
 from kimi_cli.tools.file.bash.pwsh_fix import fix_pwsh_command
 from kimi_cli.tools.file.bash.safety import (
     check_hardline_blocked,
+    check_read_only_command,
     foreground_background_guidance,
     neutralize_tool_text,
     safe_block_description,
@@ -73,7 +74,7 @@ from kimi_cli.utils.environment import (
 )
 
 if TYPE_CHECKING:
-    pass
+    from kimi_cli.soul.agent import Runtime
 
 # Console initialization prepended to every PowerShell command. Sets UTF-8
 # output encoding and treats Ctrl+C as regular input so that console control
@@ -269,11 +270,12 @@ class Powershell(CallableTool2[PowershellParams]):
     description: str = ""
     params: type[PowershellParams] = PowershellParams
 
-    def __init__(self, session: Session):
+    def __init__(self, session: Session, runtime: "Runtime | None" = None):
         desc = load_desc(Path(__file__).parent / "pwsh_tool.md")
         super().__init__(description=desc)
         self.description += " " + _interactive_scope_text("mode='send' or mode='interactive'")
         self._session = session
+        self._runtime = runtime
 
         # The tool is enabled whenever a PowerShell executable actually exists
         # on this platform: PowerShell 7+ (``pwsh``) is preferred, with Windows
@@ -328,6 +330,39 @@ class Powershell(CallableTool2[PowershellParams]):
         self.description += (
             f" Safety: runs in the agent process (PID {os.getpid()}); never stop that PID, "
             "its parents, or this process's image — the agent-process guard blocks it."
+        )
+
+    def _is_read_only_shell(self) -> bool:
+        """True when this tool instance serves a read-only / explore runtime."""
+        runtime = self._runtime
+        if runtime is None:
+            return False
+        if getattr(runtime, "read_only", False):
+            return True
+        return getattr(runtime, "subagent_type", None) == "explore"
+
+    def _read_only_blocked(
+        self, command: str, *, mode: str, task_id: str | None
+    ) -> ToolError | None:
+        """Enforce the strict read-only command allowlist for explore/read-only runtimes."""
+        if not self._is_read_only_shell():
+            return None
+        if task_id is not None or mode != "execute":
+            return ToolError(
+                output="",
+                message=(
+                    "Read-only mode permits only foreground read-only commands "
+                    "(background and interactive shell sessions are not allowed)."
+                ),
+                brief="Read-only shell guard",
+            )
+        violation = check_read_only_command(command, shell="pwsh")
+        if violation is None:
+            return None
+        return ToolError(
+            output="",
+            message=f"Blocked (read-only guard): {violation}",
+            brief="Read-only shell guard",
         )
 
     def _hardline_blocked(self, command: str) -> ToolError | None:
@@ -407,6 +442,14 @@ class Powershell(CallableTool2[PowershellParams]):
             if isinstance(command, ToolError):
                 return command
             params = params.model_copy(update={"command": command})
+
+        # Read-only guard (explore subagent / read-only runtime): strict
+        # allowlist of inspection commands; blocks mutations before spawn.
+        readonly_blocked = self._read_only_blocked(
+            params.command, mode=params.mode, task_id=params.task_id
+        )
+        if readonly_blocked is not None:
+            return readonly_blocked
 
         # Hardline safety floor: never spawn a process for destructive commands.
         blocked = self._hardline_blocked(params.command)
@@ -729,6 +772,23 @@ class Powershell(CallableTool2[PowershellParams]):
             output_truncated=output_truncated,
             original_path=original_path,
         )
+        # Phase 4 §2.4/§2.5: append the structured diagnostics footer and
+        # repeated-command delta summary (failure-isolated; normal output kept).
+        try:
+            from kimi_cli.tools.file.cmd_diff import attach_output_footer
+
+            diagnostic_output = (
+                redact_sensitive_output(output) if self._redact_secrets else output
+            )
+            block = await attach_output_footer(
+                params.command,
+                diagnostic_output,
+                real_exit_code,
+                block,
+                self._session,
+            )
+        except Exception:
+            pass
 
         suffix = _original_saved_message(original_path)
         if not success and not expected:
@@ -1187,3 +1247,8 @@ class Powershell(CallableTool2[PowershellParams]):
             if suffix:
                 msg = f"{msg} {suffix}"
         return processed, msg, original_path, output_path, output_truncated
+
+
+# Module-scope import so ``typing.get_type_hints`` can resolve the injected
+# ``Runtime`` annotation on ``Powershell.__init__`` (tool dependency gate).
+from kimi_cli.soul.agent import Runtime  # noqa: E402,F811

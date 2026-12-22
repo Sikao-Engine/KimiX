@@ -852,6 +852,8 @@ def init(
     sub_agent: str | Path | None = None,
     planner: str | Path | None = None,
     researcher: str | Path | None = None,
+    token_budget: int | None = None,
+    cost_budget_usd: float | None = None,
 ) -> None:
     """Initialize kimix global state. Must be called before ``prompt()`` in non-CLI scripts.
 
@@ -891,6 +893,7 @@ def init(
     base.set_default_thinking(think)
     base.set_default_yolo(yolo)
     base.set_default_manually_cot(manually_cot)
+    base.set_default_budget_limits(token_budget, cost_budget_usd)
 
     # 3. Clean mode
     constants.CLEAN_MODE = clean
@@ -1391,6 +1394,23 @@ def _create_config(provider_dict: dict[str, Any] | None = None) -> tuple[Config,
         config_data["provider"] = _build_llm_provider(provider_dict)
 
         cfg = Config.model_validate(config_data)
+
+    token_budget = getattr(base, "_default_token_budget", None)
+    if isinstance(token_budget, int) and not isinstance(token_budget, bool) and token_budget > 0:
+        try:
+            cfg.loop_control.task_token_budget = token_budget
+        except Exception:
+            pass
+    cost_budget = getattr(base, "_default_cost_budget_usd", None)
+    if (
+        isinstance(cost_budget, (int, float))
+        and not isinstance(cost_budget, bool)
+        and cost_budget > 0
+    ):
+        try:
+            cfg.loop_control.task_cost_budget_usd = float(cost_budget)
+        except Exception:
+            pass
 
     # Hand the raw provider dict to the provider model so multi-account
     # rotation can reach the ``api_key`` array and ``_cached_index``: the

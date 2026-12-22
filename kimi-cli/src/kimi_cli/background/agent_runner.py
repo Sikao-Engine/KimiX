@@ -97,7 +97,9 @@ class BackgroundAgentRunner:
                 output.error(str(exc))
         except asyncio.CancelledError:
             self._runtime.subagent_store.update_instance(self._agent_id, status="killed")
-            self._manager._mark_task_killed(self._task_id, "Stopped by TaskStop")
+            self._manager._mark_task_killed(
+            self._task_id, 'Stopped via job_output(action="stop")'
+        )
             output.stage("cancelled")
             raise
         except RunCancelled:
@@ -189,6 +191,34 @@ class BackgroundAgentRunner:
             output.stage("failed: empty output")
             return
         output.summary(final_response)
+        try:
+            from kimi_cli.subagents.runner import (
+                _record_subagent_report,
+                _subagent_handoff_text,
+                _subagent_structured_handoff_text,
+            )
+
+            report_artifact = _record_subagent_report(
+                self._runtime,
+                self._runtime.subagent_store.output_path(self._agent_id),
+                subagent_type=self._subagent_type,
+                agent_id=self._agent_id,
+            )
+            handoff = _subagent_handoff_text(soul, self._runtime)
+            if handoff:
+                output.text("\n\n" + handoff + "\n")
+            structured = _subagent_structured_handoff_text(
+                soul,
+                self._runtime,
+                final_response=final_response,
+                agent_id=self._agent_id,
+                subagent_type=self._subagent_type,
+                transcript_artifact_id=report_artifact,
+            )
+            if structured:
+                output.text("\n\n" + structured + "\n")
+        except Exception:  # noqa: BLE001 — archival/handoff never breaks completion
+            pass
         self._runtime.subagent_store.update_instance(self._agent_id, status="idle")
         self._manager._mark_task_completed(self._task_id)
 

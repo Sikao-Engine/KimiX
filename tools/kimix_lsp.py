@@ -24,16 +24,23 @@ What it does:
   content is compiled with :func:`compile` — the same check performed by
   ``python -m py_compile`` and ``tools/syntax_check.py``. Any syntax error is
   returned as ``message`` (``path:line:offset: msg``).
-* No syntax error, a non-Python file, or a ``write`` creating a brand-new
-  file that does not exist yet → empty ``message`` → the bridge adds nothing
-  to the tool result ("return nothing if there is no syntax error").
+* ``after_tool`` runs right after an atomic write/edit succeeded: it
+  invalidates any stale ``(path, mtime, size)`` cache entry for the target and
+  re-checks the **newly written** on-disk content (including a brand-new
+  ``.py`` file that did not exist during ``before_tool``).
+* Both handlers return the human-readable ``message`` (unchanged
+  ``path:line:col: msg`` format) **plus** a structured ``diagnostics`` list
+  (``{"path", "line", "col", "severity", "code", "message"}``, Phase 3 §2.4)
+  consumed by ``session_bridge.after_tool_details`` and Phase 4 repair.
+* No syntax error, a non-Python file → empty ``message`` and ``diagnostics`` →
+  the bridge adds nothing to the tool result.
 
-Semantics note: the bridge fires *before* the tool runs and does not forward
-the tool's content parameter (only ``tool``/``action``/``path``/``paths``/
-``cwd``, bridge contract §5), so the check reflects the file as it is on disk
-at call time (the pre-write / pre-edit state), never the content about to be
-applied. Results are cached per (path, mtime, size) so repeated calls on an
-untouched file stay well inside the bridge's ~5 s per-server budget.
+Semantics note: ``before_tool`` fires before the tool runs and cannot see the
+content about to be written, so for a new file (or an edit that fixes or
+introduces an error) the authoritative check is ``after_tool``, which sees
+the published bytes. Results are cached per (path, mtime, size) so repeated
+reads on an untouched file stay well inside the bridge's ~5 s per-server
+budget.
 
 CLI contract is identical to ``python -m kimi_cli.session_server``
 (``--network``, ``--host``, ``--port``, ``--stop-file``, ``--root``,
@@ -84,6 +91,12 @@ _CACHE_MAX = 128
 #: message | None per resolved path, keyed by (path, mtime_ns, size).
 _result_cache: dict[tuple[str, int, int], str | None] = {}
 
+#: structured diagnostics per resolved path, keyed by (path, mtime_ns, size).
+_diagnostic_cache: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
+
+#: last compile error code per resolved path ("SyntaxError" / "ValueError").
+_last_error_codes: dict[str, str] = {}
+
 _SERVER_ROOT: Path | None = None
 
 
@@ -108,6 +121,25 @@ def _resolve_target(path_str: str, cwd: str | None) -> Path:
     return path
 
 
+def _make_diagnostic(
+    path: Path,
+    line: int,
+    col: int,
+    code: str,
+    message: str,
+    severity: str = "error",
+) -> dict[str, Any]:
+    """One structured diagnostic entry (Phase 3 §2.4)."""
+    return {
+        "path": str(path),
+        "line": int(line),
+        "col": int(col),
+        "severity": severity,
+        "code": code,
+        "message": message,
+    }
+
+
 def _compile_source(path: Path) -> str | None:
     """Compile the file like ``python -m py_compile``; return a diagnostic or None.
 
@@ -115,29 +147,78 @@ def _compile_source(path: Path) -> str | None:
     interpreter does. ``SyntaxError`` / ``ValueError`` (e.g. null bytes) are
     reported as ``path:line:offset: msg``; anything else escapes so the JSON
     RPC layer maps it to -32603 (bridge failure isolation, §7).
+
+    The error class is also recorded in :data:`_last_error_codes` so the
+    structured-diagnostics path can label the entry without changing the
+    human-readable ``message`` contract.
     """
     try:
         with tokenize.open(str(path)) as f:
             source = f.read()
     except (SyntaxError, ValueError) as exc:  # bad encoding cookie etc.
+        _last_error_codes[str(path)] = type(exc).__name__
         return f"{path}:1:1: {type(exc).__name__}: {exc}"
     try:
         compile(source, str(path), "exec")
     except SyntaxError as exc:
+        _last_error_codes[str(path)] = "SyntaxError"
         line = exc.lineno or 0
         offset = exc.offset or 0
         return f"{path}:{line}:{offset}: {exc.msg}"
     except ValueError as exc:  # e.g. source code string cannot contain null bytes
+        _last_error_codes[str(path)] = "ValueError"
         return f"{path}:1:1: {type(exc).__name__}: {exc}"
+    _last_error_codes.pop(str(path), None)
     return None
 
 
-def syntax_check_file(path: Path) -> str | None:
+def _diagnostics_from_message(
+    path: Path, message: str | None, code: str | None = None
+) -> list[dict[str, Any]]:
+    """Parse ``path:line:col: msg`` back into a structured diagnostic list."""
+    if not message:
+        return []
+    prefix = f"{path}:"
+    rest = message[len(prefix) :] if message.startswith(prefix) else message
+    parts = rest.split(":", 2)
+    line = 1
+    col = 1
+    detail = message
+    if len(parts) == 3:
+        try:
+            line = max(1, int(parts[0].strip()))
+            col = max(1, int(parts[1].strip()))
+            detail = parts[2].strip() or message
+        except ValueError:
+            line, col, detail = 1, 1, message
+    else:
+        line, col, detail = 1, 1, message
+    resolved_code = code or _last_error_codes.get(str(path)) or "SyntaxError"
+    return [_make_diagnostic(path, line, col, resolved_code, detail)]
+
+
+def _invalidate_cache_for_path(path: Path) -> None:
+    """Drop every cached result for *path* (the file is about to be checked fresh)."""
+    key = str(path)
+    stale = [k for k in _result_cache if k[0] == key]
+    for k in stale:
+        _result_cache.pop(k, None)
+    stale_diag = [k for k in _diagnostic_cache if k[0] == key]
+    for k in stale_diag:
+        _diagnostic_cache.pop(k, None)
+    _last_error_codes.pop(key, None)
+
+
+def syntax_check_file(path: Path, *, force_recheck: bool = False) -> str | None:
     """Syntax-check ``path`` (cached by mtime/size); None when nothing to say.
 
     Returns None for missing/non-file targets and for files that compile
     cleanly, so callers can treat None as "append nothing to the tool result".
+    ``force_recheck`` drops any stale cache entries for the path first so a
+    post-write check always compiles the newly published content.
     """
+    if force_recheck:
+        _invalidate_cache_for_path(path)
     try:
         st = path.stat()
     except OSError:
@@ -150,8 +231,34 @@ def syntax_check_file(path: Path) -> str | None:
     message = _compile_source(path)
     if len(_result_cache) >= _CACHE_MAX:
         _result_cache.pop(next(iter(_result_cache)))
+    if len(_diagnostic_cache) >= _CACHE_MAX:
+        _diagnostic_cache.pop(next(iter(_diagnostic_cache)))
     _result_cache[key] = message
+    _diagnostic_cache[key] = _diagnostics_from_message(
+        path, message, _last_error_codes.get(str(path))
+    )
     return message
+
+
+def syntax_check_diagnostics(
+    path: Path, *, force_recheck: bool = False
+) -> list[dict[str, Any]]:
+    """Structured diagnostics for ``path`` (empty when clean/missing)."""
+    message = syntax_check_file(path, force_recheck=force_recheck)
+    if message is None:
+        return []
+    try:
+        st = path.stat()
+    except OSError:
+        return []
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    diagnostics = _diagnostic_cache.get(key)
+    if diagnostics is None:
+        diagnostics = _diagnostics_from_message(
+            path, message, _last_error_codes.get(str(path))
+        )
+        _diagnostic_cache[key] = diagnostics
+    return [dict(item) for item in diagnostics]
 
 
 def syntax_check_target(path_str: str, cwd: str | None) -> str | None:
@@ -162,19 +269,73 @@ def syntax_check_target(path_str: str, cwd: str | None) -> str | None:
     return syntax_check_file(path)
 
 
+def _target_from_params(params: Any) -> tuple[str | None, str | None]:
+    """Return ``(target_path, cwd)`` from a bridge payload (or ``(None, None)``)."""
+    if not isinstance(params, dict):
+        return None, None
+    target = params.get("path")
+    if target is None and params.get("paths"):
+        target = params["paths"][0]
+    cwd = params.get("cwd")
+    return (
+        target if isinstance(target, str) else None,
+        cwd if isinstance(cwd, str) else None,
+    )
+
+
 def syntax_before_tool(params: Any) -> dict[str, Any]:
-    """``before_tool`` handler: syntax-check on write/edit, else stay silent."""
+    """``before_tool`` handler: syntax-check on write/edit, else stay silent.
+
+    Returns the human-readable ``message`` (unchanged contract) plus the
+    structured ``diagnostics`` list (Phase 3 §2.4 item 3).
+    """
     tool = _require(params, "tool", str)
     action = _optional(params, "action", str, "pre")
     message = ""
+    diagnostics: list[dict[str, Any]] = []
     if action in _CHECK_ACTIONS:
-        target = params.get("path") if isinstance(params, dict) else None
-        if target is None and isinstance(params, dict) and params.get("paths"):
-            target = params["paths"][0]
-        if isinstance(target, str):
-            cwd = params.get("cwd") if isinstance(params, dict) else None
-            message = syntax_check_target(target, cwd if isinstance(cwd, str) else None) or ""
-    return {"message": message, "tool": tool, "action": action, "handled": True}
+        target, cwd = _target_from_params(params)
+        if target is not None:
+            path = _resolve_target(target, cwd)
+            if path.suffix == ".py":
+                message = syntax_check_file(path) or ""
+                diagnostics = syntax_check_diagnostics(path)
+    return {
+        "message": message,
+        "diagnostics": diagnostics,
+        "tool": tool,
+        "action": action,
+        "handled": True,
+    }
+
+
+def syntax_after_tool(params: Any) -> dict[str, Any]:
+    """``after_tool`` handler: re-check the newly written file (cache-busted).
+
+    Runs after a write/edit succeeded. Only ``*.py`` targets are checked, and
+    a newly created ``.py`` file is checked now (it did not exist during the
+    pre-write ``before_tool`` call). Any stale cached entry for the target is
+    invalidated first so the diagnostic always reflects the new on-disk bytes.
+    Returns both the human-readable ``message`` and structured ``diagnostics``.
+    """
+    tool = _require(params, "tool", str)
+    action = _optional(params, "action", str, "post")
+    message = ""
+    diagnostics: list[dict[str, Any]] = []
+    if action in _CHECK_ACTIONS:
+        target, cwd = _target_from_params(params)
+        if target is not None:
+            path = _resolve_target(target, cwd)
+            if path.suffix == ".py":
+                message = syntax_check_file(path, force_recheck=True) or ""
+                diagnostics = syntax_check_diagnostics(path)
+    return {
+        "message": message,
+        "diagnostics": diagnostics,
+        "tool": tool,
+        "action": action,
+        "handled": True,
+    }
 
 
 # ── builtin methods (docs/session_server_rpc.md §5) ──────────────────────────
@@ -266,6 +427,7 @@ METHODS: dict[str, Any] = {
     "write_file": rpc_write_file,
     "add": rpc_add,
     "before_tool": syntax_before_tool,
+    "after_tool": syntax_after_tool,
 }
 
 # ── JSON-RPC 2.0 message handling (§2) ───────────────────────────────────────

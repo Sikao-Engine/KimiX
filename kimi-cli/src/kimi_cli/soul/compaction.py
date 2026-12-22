@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, runtime_checkable
 
 import kosong
 from kosong.chat_provider import TokenUsage
@@ -36,6 +36,10 @@ from kimi_cli.soul.tool_pairing import (
     balanced_cut_indices,
     message_tool_call_delta,
     nearest_balanced_cut_before,
+)
+from kimi_cli.soul.working_state import (
+    WORKING_STATE_ANCHOR_HEADING,
+    validate_compaction_summary,
 )
 from kimi_cli.utils.logging import logger
 from kimi_cli.utils.tokens import (
@@ -704,14 +708,19 @@ if TYPE_CHECKING:
 
 _DECISION_SECTION_GUIDANCE = (
     "\n\n**Required Summary Sections:**\n"
-    "Your summary MUST include these two sections with exact headings:\n"
+    "Your summary MUST include these two sections with exact headings. "
+    "Every decision and verification claim MUST carry an evidence anchor — "
+    "a `path:line` reference, a `cmd -> exit N` result, or an `art_...` / "
+    "`turn_id` reference:\n"
     "## Decisions & Conclusions\n"
     "- Decisions already made and their rationale; approaches already "
     "evaluated and rejected (with the rejection reason); assumptions "
-    "currently treated as valid.\n"
+    "currently treated as valid. Include evidence anchors such as "
+    "`path/to/file.py:42`, `pytest -q -> exit 0`, or `art_...` / `turn_id`.\n"
     "## Verification Status\n"
     "- What has been verified to work (and how it was verified); what "
-    "remains unverified."
+    "remains unverified. Cite each check as `cmd -> exit N` (with "
+    "`path:line` and `art_...` / `turn_id` when available)."
 )
 
 
@@ -841,6 +850,8 @@ class SimpleCompaction:
         aligned_tools: Sequence[Tool] | None = None,
         ledger: CompactionLedger | None = None,
         trigger: Literal["auto", "manual", "overflow"] = "auto",
+        working_state: Any | None = None,
+        working_state_loader: Callable[[], Any] | None = None,
     ) -> CompactionResult:
         """Compact *messages* into a summary + preserved tail.
 
@@ -1176,6 +1187,40 @@ class SimpleCompaction:
             summary_parts: list[ContentPart] = _visible_summary_parts(
                 result.message.content, summary_cap, model=model_name
             )
+            # Phase 5: evidence-linked summary validation.  Deterministic,
+            # zero extra LLM calls, failure-isolated; if the summary omitted
+            # changed files / latest check status / acceptance criteria from the
+            # structured working state, a compact `## Working State Anchor`
+            # footer is appended inside the same summary message (preserving
+            # ledger transactions and balanced tool-pair boundaries).
+            try:
+                ws = working_state
+                if ws is None and working_state_loader is not None:
+                    ws = working_state_loader()
+                if ws is not None:
+                    summary_text = "\n".join(
+                        part.text
+                        for part in summary_parts
+                        if isinstance(part, TextPart)
+                    )
+                    validated_summary = validate_compaction_summary(
+                        summary_text, ws
+                    )
+                    if validated_summary != summary_text:
+                        non_text = [
+                            part
+                            for part in summary_parts
+                            if not isinstance(part, TextPart)
+                        ]
+                        summary_parts = [
+                            *non_text,
+                            TextPart(text=validated_summary),
+                        ]
+            except Exception as exc:  # noqa: BLE001 — never break compaction
+                logger.warning(
+                    "Compaction summary working-state validation failed: {err}",
+                    err=exc,
+                )
             summary_tokens = count_message_tokens(
                 [Message(role="assistant", content=summary_parts)], model=model_name
             )

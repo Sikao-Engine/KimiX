@@ -47,6 +47,9 @@ class AgentSpec(BaseModel):
     exclude_tools: list[str] | None | Inherit = Field(
         default=inherit, description="Tools to exclude"
     )
+    disabled_tools: list[str] | None | Inherit = Field(
+        default=inherit, description="Tools to disable (excluded at load time)"
+    )
     subagents: dict[str, SubagentSpec] | None | Inherit = Field(
         default=inherit, description="Subagents"
     )
@@ -71,6 +74,7 @@ class ResolvedAgentSpec:
     tools: list[str]
     allowed_tools: list[str] | None
     exclude_tools: list[str]
+    disabled_tools: list[str]
     subagents: dict[str, SubagentSpec]
 
 
@@ -94,6 +98,8 @@ def load_agent_spec(agent_file: Path) -> ResolvedAgentSpec:
         agent_spec.allowed_tools = None
     if isinstance(agent_spec.exclude_tools, Inherit):
         agent_spec.exclude_tools = []
+    if isinstance(agent_spec.disabled_tools, Inherit):
+        agent_spec.disabled_tools = []
     if isinstance(agent_spec.subagents, Inherit):
         agent_spec.subagents = {}
     return ResolvedAgentSpec(
@@ -105,6 +111,7 @@ def load_agent_spec(agent_file: Path) -> ResolvedAgentSpec:
         tools=agent_spec.tools or [],
         allowed_tools=agent_spec.allowed_tools,
         exclude_tools=agent_spec.exclude_tools or [],
+        disabled_tools=agent_spec.disabled_tools or [],
         subagents=agent_spec.subagents or {},
     )
 
@@ -161,6 +168,19 @@ def _load_agent_spec(agent_file: Path) -> AgentSpec:
             base_agent_spec.allowed_tools = agent_spec.allowed_tools
         if not isinstance(agent_spec.exclude_tools, Inherit):
             base_agent_spec.exclude_tools = agent_spec.exclude_tools
+        if not isinstance(agent_spec.disabled_tools, Inherit):
+            # Disabled tools are additive across extension: a child manifest
+            # can disable more tools without re-listing the parent's list.
+            base_disabled = base_agent_spec.disabled_tools
+            merged_disabled: list[str] = (
+                [] if isinstance(base_disabled, Inherit) or base_disabled is None
+                else list(base_disabled)
+            )
+            if agent_spec.disabled_tools is not None:
+                for entry in agent_spec.disabled_tools:
+                    if entry not in merged_disabled:
+                        merged_disabled.append(entry)
+            base_agent_spec.disabled_tools = merged_disabled
         if not isinstance(agent_spec.subagents, Inherit):
             base_agent_spec.subagents = agent_spec.subagents
         agent_spec = base_agent_spec

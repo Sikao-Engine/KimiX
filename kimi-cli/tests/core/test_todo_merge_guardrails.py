@@ -129,6 +129,10 @@ class TestSingleToolShape:
             "complete",
             "fuzzy",
             "force",
+            # Evidence-linked plan revision fields (Phase 4).
+            "criteria_id",
+            "evidence",
+            "supersedes_reason",
         }
         assert set(Params.model_fields) == {
             "todos",

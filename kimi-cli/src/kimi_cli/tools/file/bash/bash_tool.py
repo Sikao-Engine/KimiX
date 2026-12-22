@@ -49,6 +49,7 @@ from kimi_cli.tools.file.bash.output_enhance import (
 )
 from kimi_cli.tools.file.bash.safety import (
     check_hardline_blocked,
+    check_read_only_command,
     foreground_background_guidance,
     neutralize_tool_text,
     safe_block_description,
@@ -71,6 +72,7 @@ from kimi_cli.utils.environment import (
 )
 
 if TYPE_CHECKING:
+    from kimi_cli.soul.agent import Runtime
     from kimi_cli.tools.background.utils import BackgroundStream
 
 USE_SYSTEM_SHELL = True
@@ -743,11 +745,12 @@ class Bash(CallableTool2[BashParams]):
     )
     params: type[BashParams] = BashParams
 
-    def __init__(self, session: Session):
+    def __init__(self, session: Session, runtime: "Runtime | None" = None):
         super().__init__()
         if not _should_enable_bash():
             raise SkipThisTool()
         self._session = session
+        self._runtime = runtime
         bash = find_bash()
         if bash is None:
             raise SkipThisTool()
@@ -788,6 +791,39 @@ class Bash(CallableTool2[BashParams]):
         self.description += (
             f" Safety: runs in the agent process (PID {os.getpid()}); never stop that PID, "
             "its parents, or this process's image — the agent-process guard blocks it."
+        )
+
+    def _is_read_only_shell(self) -> bool:
+        """True when this tool instance serves a read-only / explore runtime."""
+        runtime = self._runtime
+        if runtime is None:
+            return False
+        if getattr(runtime, "read_only", False):
+            return True
+        return getattr(runtime, "subagent_type", None) == "explore"
+
+    def _read_only_blocked(
+        self, command: str, *, mode: str, task_id: str | None
+    ) -> ToolError | None:
+        """Enforce the strict read-only command allowlist for explore/read-only runtimes."""
+        if not self._is_read_only_shell():
+            return None
+        if task_id is not None or mode != "execute":
+            return ToolError(
+                output="",
+                message=(
+                    "Read-only mode permits only foreground read-only commands "
+                    "(background and interactive shell sessions are not allowed)."
+                ),
+                brief="Read-only shell guard",
+            )
+        violation = check_read_only_command(command, shell="bash")
+        if violation is None:
+            return None
+        return ToolError(
+            output="",
+            message=f"Blocked (read-only guard): {violation}",
+            brief="Read-only shell guard",
         )
 
     def _hardline_blocked(self, command: str) -> ToolError | None:
@@ -871,6 +907,14 @@ class Bash(CallableTool2[BashParams]):
             if isinstance(command, ToolError):
                 return command
             params = params.model_copy(update={"cmd": command})
+
+        # Read-only guard (explore subagent / read-only runtime): strict
+        # allowlist of inspection commands; blocks mutations before spawn.
+        readonly_blocked = self._read_only_blocked(
+            params.cmd, mode=params.mode, task_id=params.task_id
+        )
+        if readonly_blocked is not None:
+            return readonly_blocked
 
         # Hardline safety floor: never spawn a process for destructive commands.
         blocked = self._hardline_blocked(params.cmd)
@@ -1154,6 +1198,23 @@ class Bash(CallableTool2[BashParams]):
             output_truncated=output_truncated,
             original_path=original_path,
         )
+        # Phase 4 §2.4/§2.5: append the structured diagnostics footer and
+        # repeated-command delta summary (failure-isolated; normal output kept).
+        try:
+            from kimi_cli.tools.file.cmd_diff import attach_output_footer
+
+            diagnostic_output = (
+                redact_sensitive_output(output) if self._redact_secrets else output
+            )
+            block = await attach_output_footer(
+                params.cmd,
+                diagnostic_output,
+                real_exit_code,
+                block,
+                self._session,
+            )
+        except Exception:
+            pass
         suffix = _original_saved_message(original_path)
         if not success and not expected:
             msg = "failed" + (f" Hint: {hint}" if hint else "")
@@ -1618,3 +1679,8 @@ class Bash(CallableTool2[BashParams]):
             if suffix:
                 msg = f"{msg} {suffix}"
         return processed, msg, original_path, output_path, output_truncated
+
+
+# Module-scope import so ``typing.get_type_hints`` can resolve the injected
+# ``Runtime`` annotation on ``Bash.__init__`` (tool dependency gate).
+from kimi_cli.soul.agent import Runtime  # noqa: E402,F811

@@ -190,6 +190,8 @@ _default_skill_dirs: list[Any] = []
 _default_provider: dict[str, Any] | None = None
 _default_sub_providers: list[dict[str, Any]] = []
 _default_manually_cot: bool = False
+_default_token_budget: int | None = None
+_default_cost_budget_usd: float | None = None
 
 # Common skill directory paths (relative to current working directory)
 COMMON_SKILL_DIRS: list[str] = [
@@ -241,6 +243,16 @@ def set_default_provider(value: dict[str, Any] | None) -> None:
 def set_default_sub_providers(providers: list[dict[str, Any]] | None) -> None:
     global _default_sub_providers
     _default_sub_providers = list(providers or [])
+
+
+def set_default_budget_limits(
+    token_budget: int | None = None,
+    cost_budget_usd: float | None = None,
+) -> None:
+    """Set process-wide task budget overrides (CLI --token-budget/--cost-budget)."""
+    global _default_token_budget, _default_cost_budget_usd
+    _default_token_budget = token_budget
+    _default_cost_budget_usd = cost_budget_usd
 
 
 def get_default_sub_provider(role: str = "sub_agent") -> dict[str, Any] | None:

@@ -47,6 +47,7 @@ from kimi_cli.tools.file.utils import MEDIA_SNIFF_BYTES, FileType, detect_file_t
 from kimi_cli.tools.utils import load_desc
 from kimi_cli.utils.io import atomic_write_bytes_async
 from kimi_cli.utils.keyed_lock import keyed_locks
+from kimi_cli.utils.environment import resolve_platform_shell_name
 from kimi_cli.utils.image_compress import (
     IMAGE_BYTE_BUDGET,
     MAX_IMAGE_DECODE_BYTES,
@@ -89,12 +90,22 @@ if TYPE_CHECKING:
 MAX_MEDIA_MEGABYTES = 100
 
 
-def _build_image_decode_limit_error(final_bytes: int) -> str:
+def _platform_shell_name(runtime: Runtime) -> str:
+    """Return the platform shell tool name (``bash`` / ``pwsh``) for *runtime*."""
+    shell = getattr(runtime.builtin_args, "KIMI_SHELL", "")
+    if isinstance(shell, str) and shell in ("bash", "pwsh"):
+        return shell
+    return resolve_platform_shell_name(
+        runtime.environment.os_kind or runtime.builtin_args.KIMI_OS
+    )
+
+
+def _build_image_decode_limit_error(final_bytes: int, shell_tool: str = "bash") -> str:
     return (
         "Image is too large to process safely for region or full_resolution "
         f"({final_bytes} bytes; safe decode limit {MAX_IMAGE_DECODE_BYTES} bytes). "
         "The original image was not sent to the model. Do not retry the same file unchanged. "
-        "Use Bash or an available image-processing tool to create a smaller copy or crop the "
+        f"Use {shell_tool} or an available image-processing tool to create a smaller copy or crop the "
         "needed region into a separate image, then call read_image on the resulting file."
     )
 
@@ -240,6 +251,7 @@ class ReadMediaFile(CallableTool2[Params]):
             {
                 "MAX_MEDIA_MEGABYTES": MAX_MEDIA_MEGABYTES,
                 "capabilities": capabilities,
+                "SHELL_TOOL": _platform_shell_name(runtime),
             },
         )
         super().__init__(description=description)
@@ -583,13 +595,13 @@ class ReadMediaFile(CallableTool2[Params]):
                     ),
                     brief="Unsupported media type",
                 )
-            # Formats outside the provider-accepted set (AVIF, HEIC, BMP,
-            # TIFF, ICO, …) must never reach the model: once the image_url
-            # lands in the history every subsequent request in the session
-            # is rejected. Refuse with a conversion command for the
-            # execution environment instead — the model can run it through
-            # Shell (under the normal permission flow) and read the
-            # converted file.
+              # Formats outside the provider-accepted set (AVIF, HEIC, BMP,
+              # TIFF, ICO, …) must never reach the model: once the image_url
+              # lands in the history every subsequent request in the session
+              # is rejected. Refuse with a conversion command for the
+              # execution environment instead — the model can run it through
+              # the platform shell tool (`bash` / `pwsh`) under the normal
+              # permission flow and read the converted file.
             if file_type.kind == "image" and not is_model_accepted_image_mime(
                 file_type.mime_type
             ):
@@ -671,7 +683,9 @@ class ReadMediaFile(CallableTool2[Params]):
                 and (params.region is not None or params.full_resolution)
             ):
                 return ToolError(
-                    message=_build_image_decode_limit_error(size),
+                    message=_build_image_decode_limit_error(
+                        size, _platform_shell_name(self._runtime)
+                    ),
                     brief="Image too large",
                 )
 
