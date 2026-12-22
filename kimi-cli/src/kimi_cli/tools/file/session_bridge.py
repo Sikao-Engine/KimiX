@@ -32,8 +32,7 @@ still gets a fresh answer — no TTL cache, no stale diagnostics.
 ``after_tool`` RPC (never coalesced) so the server can diagnose the newly
 written on-disk content.  :func:`after_tool_details` returns the same reply as
 a structured :class:`BridgeReply` (message + diagnostics list) and records the
-latest diagnostics per target for :func:`get_last_diagnostics` (consumed by
-Phase 4 verification/repair).  :func:`after_tool` keeps its ``str | None``
+latest diagnostics per target for :func:`get_last_diagnostics`.  :func:`after_tool` keeps its ``str | None``
 contract byte-identical for existing callers.
 """
 
@@ -49,10 +48,10 @@ import orjson
 
 from kimi_cli.utils.logging import logger
 
-#: Per-message cap on text appended to a tool result (contract §5).
+#: Per-message cap on text appended to a tool result.
 MAX_APPEND_CHARS = 4096
 
-#: Default per-server JSON-RPC call timeout, seconds (contract §5).
+#: Default per-server JSON-RPC call timeout, seconds.
 DEFAULT_TIMEOUT = 5.0
 
 #: Cap on structured diagnostics retained per server reply / cache entry.
@@ -62,7 +61,7 @@ _LAST_DIAGNOSTICS_MAX = 128
 
 @dataclass(frozen=True, slots=True)
 class BridgeDiagnostic:
-    """One structured diagnostic returned by a session server (Phase 3 §2.4)."""
+    """One structured diagnostic returned by a session server."""
 
     path: str
     line: int = 0
@@ -90,7 +89,7 @@ class BridgeReply:
     diagnostics: list[BridgeDiagnostic] = field(default_factory=list)
 
 
-#: Latest post-write diagnostics per normalized target (Phase 4 verification/repair).
+#: Latest post-write diagnostics per normalized target.
 _last_diagnostics: OrderedDict[str, list[BridgeDiagnostic]] = OrderedDict()
 
 #: Coalescing key: ``(cwd, tool_name, action, sorted normalised targets)``.
@@ -106,8 +105,7 @@ _inflight: dict[_CoalesceKey, asyncio.Task[str | None]] = {}
 def _normalize_target(value: Any) -> str:
     """Best-effort normalisation used *only* for the coalescing key.
 
-    The payload sent to the server keeps the caller's raw strings (contract
-    §2); this helper just makes ``a\\b.py``, ``a/b.py`` and ``./a/b.py`` share
+    The payload sent to the server keeps the caller's raw strings; this helper just makes ``a\\b.py``, ``a/b.py`` and ``./a/b.py`` share
     one key. It never raises and never touches the wire payload.
     """
     try:
@@ -442,7 +440,7 @@ async def _query_all_replies(
 
 
 def merge_message(existing: str, info: str | None) -> str:
-    """Append ``[server] <info>`` to a tool message (contract §6).
+    """Append ``[server] <info>`` to a tool message.
 
     ``info`` None/empty → ``existing`` returned byte-identical. An empty
     ``existing`` gets just the marker line; otherwise the block is separated

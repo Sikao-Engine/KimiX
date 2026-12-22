@@ -63,7 +63,7 @@ class fetch_url(CallableTool2[Params]):  # noqa: N801
                     brief=f"Failed to write {display_path}"
                 )
 
-        # Micro-compress the fetched markdown (plan.md §8.1): prose-mode
+        # Micro-compress the fetched markdown: prose-mode
         # compression — encoding normalisation, whitespace collapse, prefix
         # fold.  Idempotent and annotated (markers keep any fold visible).
         # Only the model-facing output is compacted; an explicit output_path

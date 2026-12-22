@@ -1,4 +1,4 @@
-"""Benchmark regression monitoring / CI gate (Phase 6 §2.9).
+"""Benchmark regression monitoring / CI gate.
 
 Compares a candidate benchmark summary against a baseline JSON snapshot
 (``tools/bench/baseline.json`` or ``--baseline``) and checks:
@@ -52,7 +52,6 @@ _SUMMARY_KEYS = (
     "ci_low",
     "ci_high",
     "avg_total_tokens",
-    "total_cost_usd",
     "verified_success_per_mtok",
     "cost_adjusted_solve_rate",
     "waste_rate",

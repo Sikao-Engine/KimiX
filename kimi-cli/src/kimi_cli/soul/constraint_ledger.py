@@ -1,4 +1,4 @@
-"""Live working-state constraint ledger (MiniMax Code §3.5).
+"""Live working-state constraint ledger.
 
 Stores active user constraints, corrections, and open questions outside any
 compaction summary so they survive context rebuilds verbatim and can be
@@ -499,7 +499,7 @@ class ConstraintLedger:
 class ScopedConstraintLedger(ConstraintLedger):
     """Branch-specific copy-on-write view over a parent :class:`ConstraintLedger`.
 
-    Phase 5 §2.3: each subagent inherits the parent's active constraints
+    Each subagent inherits the parent's active constraints
     *read-only* and writes its own local constraints to its own subagent
     directory without ever mutating the parent's live ledger.
 

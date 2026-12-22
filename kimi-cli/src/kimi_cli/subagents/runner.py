@@ -112,7 +112,7 @@ def _subagent_structured_handoff_text(
     transcript_artifact_id: str | None = None,
     failure: Any | None = None,
 ) -> str | None:
-    """Render the Phase 6 structured handoff block (failure-isolated)."""
+    """Render the structured handoff block (failure-isolated)."""
     try:
         from kimi_cli.subagents.handoff import build_handoff_for_soul
 
@@ -421,7 +421,7 @@ class ForegroundSubagentRunner:
                 output_writer.stage(f"failed: {failure.brief}")
                 return ToolError(message=failure.message, brief=failure.brief)
             output_writer.stage("run_soul_finished")
-            # Phase 5 D9: subagent completion → verified-only memories scoped
+            # Subagent completion → verified-only memories scoped
             # to this agent_id (never blocks the result; failure-isolated).
             await _finalize_subagent_memories(soul, agent_id)
 

@@ -40,7 +40,7 @@ class EditParseGuard:
     loop. All failures are best-effort and never turn a committed edit into an
     error.
 
-    Phase 4 §2.6 early smoke checks: after the parse guard runs, ``finish()``
+    Early smoke checks: after the parse guard runs, ``finish()``
     surfaces (a) structured post-write diagnostics recorded by the session
     bridge (:func:`session_bridge.get_last_diagnostics`, cheap dict lookup) and
     (b) when ``edit.smoke_check_enabled`` is configured, a bounded single-file

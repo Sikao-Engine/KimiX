@@ -2,7 +2,7 @@
 
 Implements character / word / line-level transforms that run on tool output
 and stale history text to reduce token consumption without destroying
-information.  See ``plan.md`` for the full design.
+information.
 
 All stages are:
 
@@ -11,13 +11,13 @@ All stages are:
 * **Cheap** — O(n) single-pass or near-linear string ops.
 * **Independently toggleable** via :class:`MicroCompressConfig`.
 
-The nine stages mirror the catalogue in plan.md §6::
+The nine stages are::
 
     Stage 1  normalize_encoding       (Class E, lossless)
     Stage 2  strip_control_noise      (Class E, lossless)
     Stage 3  collapse_whitespace      (Class A, lossless-or-annotated)
     Stage 4  fold_per_line_prefix     (Class B, annotated)
-    Stage 5  renumber_lines           (Class B3, lossless)
+    Stage 5  renumber_lines
     Stage 6  drop_boilerplate         (Class C, annotated)
     Stage 7  intra_line_dedup         (Class F1, annotated)
     Stage 8  near_duplicate_collapse  (Class F2, annotated)
@@ -40,6 +40,22 @@ from pathlib import Path
 import regex as re
 import xxhash
 from rapidfuzz import fuzz
+
+# ReadFile-style line-number prefix (``{n:6d}\t``).
+_READFILE_LINENO_RE = re.compile(r"^\s*\d+\t")
+
+
+def looks_like_readfile_output(text: str) -> bool:
+    """True when *text* is ReadFile-style (every substantial line is ``N\t...``)."""
+    substantial = 0
+    numbered = 0
+    for ln in text.split("\n"):
+        if not ln.strip():
+            continue
+        substantial += 1
+        if _READFILE_LINENO_RE.match(ln):
+            numbered += 1
+    return substantial > 0 and numbered == substantial
 
 from kimi_cli.native_loader import (
     get_compat as _native_get_compat,
@@ -73,7 +89,7 @@ def _compat_tools():
 class MicroCompressConfig:
     """Toggleable configuration for the micro-compression pipeline.
 
-    Defaults match the safe values from plan.md §10.
+    Defaults are chosen to be safe.
     """
 
     enabled: bool = True
@@ -130,7 +146,7 @@ class MicroCompressConfig:
 
 
 # ---------------------------------------------------------------------------
-# Content-kind inference (plan.md §7)
+# Content-kind inference
 # ---------------------------------------------------------------------------
 
 _CODE_EXTS: set[str] = {
@@ -515,7 +531,7 @@ def drop_boilerplate(
     if not lines:
         return text
 
-    # C1/C2 — find leading banner lines (log kind only, per plan §6)
+    # C1/C2 — find leading banner lines
     banner_end = 0
     for i, ln in enumerate(lines):
         if _is_banner_line(ln):
@@ -872,7 +888,7 @@ def _is_lockfile(path: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Pipeline orchestrator (plan.md §5, Layer 0)
+# Pipeline orchestrator
 # ---------------------------------------------------------------------------
 
 

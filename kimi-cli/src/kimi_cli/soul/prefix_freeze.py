@@ -1,4 +1,4 @@
-"""KV-cache prefix freeze window (MiniMax Code §3.4).
+"""KV-cache prefix freeze window.
 
 Freezes the rendered ``(system_prompt, tool_declarations)`` pair for the life
 of a cache window so mid-session tool additions/hiding/removals or skill

@@ -1,4 +1,4 @@
-"""LSP intelligence package (Phase 3 §2.4).
+"""LSP intelligence package.
 
 * :mod:`kimi_cli.lsp.client` — async stdio JSON-RPC 2.0 LSP client manager with
   lazy per-language server discovery, bounded request timeouts, idle shutdown

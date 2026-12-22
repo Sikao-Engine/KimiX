@@ -486,7 +486,7 @@ def kimi(
             await instance.run_wire_stdio()
             exit_code = ExitCode.SUCCESS
         finally:
-            # --- SessionEnd cross-session memory extraction (Phase 5 D9) ---
+            # --- SessionEnd cross-session memory extraction ---
             with contextlib.suppress(Exception):
                 from kimi_cli.memory.lifecycle import finalize_session_memories
 
@@ -638,7 +638,7 @@ def _warm_retrieval_stack() -> None:
         from kimi_cli.tools.tool_search.index import warm_retrieval_import
 
         warm_retrieval_import()
-        # Phase 3: bind the repo hybrid-retrieval backend classes on the main
+        # Bind the repo hybrid-retrieval backend classes on the main
         # thread too, so worker-thread searches never trigger a lazy import.
         from kimi_cli.repo.hybrid_search import warm_hybrid_search_import
 

@@ -1,7 +1,7 @@
-"""Built-in fallback intelligence engine (Phase 3 §2.4 item 2).
+"""Built-in fallback intelligence engine.
 
 Guarantees that repository intelligence works with **zero external LSP
-binaries installed**.  It is powered by the Phase 3A APSW repo map
+binaries installed**.  It is powered by the APSW repo map
 (:mod:`kimi_cli.repo.repo_map`) plus direct AST/regex parsing of the queried
 files:
 
@@ -2099,7 +2099,7 @@ def format_diagnostic(diagnostic: Diagnostic) -> str:
     return f"{diagnostic.path}:{diagnostic.line}:{diagnostic.col}:{code} {diagnostic.message}"
 
 
-#: Convenience alias matching the plan's "fallback intelligence engine" name.
+#: Convenience alias for the fallback intelligence engine class name.
 FallbackEngine = FallbackIntelligence
 
 

@@ -1,4 +1,4 @@
-"""Incremental repeated-command diagnostic diffing (Phase 4 §2.4 item 2).
+"""Incremental repeated-command diagnostic diffing.
 
 Tracks the last run's structured diagnostics per normalized verification
 command in session memory.  When the same build/test command is re-run in the
@@ -9,7 +9,7 @@ a compact delta summary::
     Still failing (1):
       - tests/test_a.py:12 error [pytest]: AssertionError: boom (test: ...)
 
-The full raw output is preserved for Phase 5's durable artifact store when
+The full raw output is preserved for the durable artifact store when
 that module is available (guarded import — the hook is a no-op otherwise).
 Every entry point is failure-isolated: telemetry/diffing must never break a
 tool result.
@@ -169,9 +169,9 @@ def is_verification_command(command: str) -> bool:
 
 
 def _store_output_artifact(session: Any | None, command: str, output: str) -> str | None:
-    """Store the full output in Phase 5's artifact store when available.
+    """Store the full output in the artifact store when available.
 
-    Guarded: Phase 5 may not be installed yet; the hook is a no-op then.
+    Guarded: the artifact store may be unavailable; the hook is a no-op then.
     """
     if session is None or not output:
         return None

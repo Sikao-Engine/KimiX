@@ -27,7 +27,6 @@ from kimi_cli.exception import ConfigError
 from kimi_cli.hooks.config import HookDef
 from kimi_cli.llm import ModelCapability, ProviderType
 from kimi_cli.share import get_share_dir
-from kimi_cli.soul.pricing import ModelPricing
 from kimi_cli.utils.logging import logger
 
 
@@ -375,7 +374,7 @@ an empty/whitespace-only final response triggers the continuation turn."""
     adaptive retry policy emits a structured blocker report and escalates.
     Default is 3."""
 
-    # ── Phase 6 trace-driven orchestration ────────────────────────────────
+    # ── Trace-driven orchestration ────────────────────────────────
     routing_enabled: bool = Field(default=True)
     """When true (default), root turns classify the request profile and record
     a model-role routing decision (trivial/exploration -> fast role, standard
@@ -444,7 +443,7 @@ an empty/whitespace-only final response triggers the continuation turn."""
     'self_eval' (one model review call) or 'majority' (pairwise votes).
     Default is 'self_eval'."""
 
-    # ── Phase 3 retrieval features ────────────────────────────────────────
+    # ── Retrieval features ────────────────────────────────────────
     repo_map_enabled: bool = Field(default=False)
     """When true, build a compact semantic repository map at session start
     and inject a <= ``repo_map_max_tokens`` summary. Default false
@@ -549,14 +548,14 @@ an empty/whitespace-only final response triggers the continuation turn."""
     """Minimum token count for a tool output to be considered oversized
     and eligible for elision. Default is 512."""
 
-    # Tier C — micro-compress in place (plan.md §8.3, Phase 4)
+    # Tier C — micro-compress in place
     prune_micro_compress_enabled: bool = Field(default=False)
     """When true, re-run the deterministic ``micro_compress`` pipeline on
     stale surviving tool messages during the prune pass, shrinking redundant
     whitespace, prefixes, banners and repetition inside text that is
     otherwise kept verbatim. Default is false — Tier C mutates the
     LLM-visible history in place, which invalidates the provider-side
-    KV/prompt cache prefix, so it is opt-in (plan.md §10)."""
+    KV/prompt cache prefix, so it is opt-in."""
     prune_micro_compress_min_saved_chars: int = Field(default=64, ge=1)
     """Minimum characters a message must save for Tier C to rewrite it.
     Default is 64 (~16 tokens)."""
@@ -574,7 +573,7 @@ an empty/whitespace-only final response triggers the continuation turn."""
     """When true, apply pruning to subagent sessions as well.
     Default is true."""
 
-    # ── MiniMax Code Efficiency Settings (§3.2–§3.6) ─────────────────────
+    # ── Efficiency Settings ─────────────────────
     # Feature 1: Tool Search & Extension Schema Deferral
     tool_search_deferral_enabled: bool = Field(default=True)
     """When true, defer MCP/plugin/external tool schemas when extension count
@@ -646,7 +645,7 @@ an empty/whitespace-only final response triggers the continuation turn."""
     constraint_ledger_max_tokens: int = Field(default=500, ge=64, le=2_000)
     """Token cap for the injected active constraints block."""
 
-    # Feature 4b: Durable content-addressed artifact store (Phase 5 D10)
+    # Feature 4b: Durable content-addressed artifact store
     artifact_retention_days: int = Field(default=14, ge=1)
     """TTL (days) after which a durable artifact becomes eligible for LRU
     pruning. Active session artifacts are never deleted on atexit/cleanup.
@@ -670,12 +669,10 @@ an empty/whitespace-only final response triggers the continuation turn."""
     auto_memory_top_k: int = Field(default=5, ge=1, le=20)
     """Maximum number of memory hits injected per retrieval."""
 
-    # ── Task token & cost budgets ────────────────────────────────────────
+    # ── Task token budget ────────────────────────────────────────────────
     task_token_budget: int | None = Field(default=None, ge=1)
     """Total input+output tokens allowed per task/turn (root, compaction and
     subagents included). ``None`` = unlimited. Default is None."""
-    task_cost_budget_usd: float | None = Field(default=None, gt=0.0)
-    """Total USD allowed per task/turn. ``None`` = unlimited. Default is None."""
     budget_soft_warning_ratio: float = Field(default=0.8, ge=0.1, le=0.99)
     """Budget ratio at which a single one-shot soft warning is emitted.
     Default is 0.8 (80%)."""
@@ -912,14 +909,6 @@ class Config(BaseModel):
     top_p: float | None = Field(default=None, description='LLM top_p')
     top_k: int | None = Field(default=None, description='LLM top_k')
     thinking_effort: Literal["off", "low", "medium", "high", "xhigh", "max"] | None = Field(default=None, description='LLM thinking effort')
-    pricing: dict[str, ModelPricing] = Field(
-        default_factory=dict,
-        description=(
-            "Per-model USD pricing overrides keyed by model name/prefix "
-            "(input_per_mtok/output_per_mtok/cache_read_per_mtok/"
-            "cache_write_per_mtok/reasoning_per_mtok)."
-        ),
-    )
 
     # Runtime-only shared task token ledger (set by kimix when spawning a
     # child session so its calls roll up into the parent task ledger).

@@ -226,5 +226,5 @@ def detect_mode(params: EditParams) -> EditMode:
     raise ValueError(
         "Could not determine edit mode. Supported payloads: "
         "replace ({file_path, old_string, new_string}), "
-        "sloppy ({input: '§path ...'})."
+        "sloppy."
     )

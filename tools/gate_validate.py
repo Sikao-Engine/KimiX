@@ -1,6 +1,6 @@
 """G0 gate — validate the §2.2 JSON summary block of a per-tool review report.
 
-Every review report ends with a JSON block (plan §2.2).  This validator extracts
+Every review report ends with a JSON block.  This validator extracts
 the *last* fenced ```json block that looks like a review summary and checks it
 against the schema:
 

@@ -1,4 +1,4 @@
-"""Skill usage store with 30-day half-life exponential decay (MiniMax Code §3.4).
+"""Skill usage store with 30-day half-life exponential decay.
 
 Tracks skill load frequency across sessions so budgeted skill catalogs rank
 frequently and recently used skills ahead of rarely used ones.

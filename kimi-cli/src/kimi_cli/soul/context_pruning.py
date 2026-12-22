@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -18,6 +17,7 @@ from kimi_cli.soul.message import (
 from kimi_cli.tools.file.micro_compress import (
     MicroCompressConfig,
     compress as _mc_compress,
+    looks_like_readfile_output,
 )
 from kimi_cli.utils.tokens import count_message_tokens
 from kimi_cli.wire.types import ContentPart, TextPart
@@ -322,7 +322,7 @@ def _tier_a_candidates(
 
 
 # ---------------------------------------------------------------------------
-# Tier B — Substantive elision detectors (stubs, Phase 3)
+# Tier B — Substantive elision detectors
 # ---------------------------------------------------------------------------
 
 
@@ -544,12 +544,9 @@ def _tier_b_candidates(
 
 
 # ---------------------------------------------------------------------------
-# Tier C — Micro-compress in place (plan.md §8.3, Phase 4)
+# Tier C — Micro-compress in place
 # ---------------------------------------------------------------------------
 
-# ReadFile-style line-number prefix (``{n:6d}\t``), mirrored from
-# micro_compress.Stage 5 so history-time detection stays independent.
-_LINENO_RE = re.compile(r"^\s*(\d+)\t")
 
 # Markers emitted by the *annotated* micro-compress stages (3-A3, 4, 6, 7,
 # 8, 9).  Tier C emits an ElidedRecord only when one of these appears in the
@@ -570,16 +567,7 @@ _ANNOTATED_MARKERS = (
 
 def _looks_like_readfile_output(text: str) -> bool:
     """True when *text* is ReadFile-style (every substantial line is ``N\t…``)."""
-    lines = text.split("\n")
-    substantial = 0
-    numbered = 0
-    for ln in lines:
-        if not ln.strip():
-            continue
-        substantial += 1
-        if _LINENO_RE.match(ln):
-            numbered += 1
-    return substantial > 0 and numbered == substantial
+    return looks_like_readfile_output(text)
 
 
 def _output_text(message: Message) -> str:
@@ -651,7 +639,7 @@ def _apply_tier_c(
     min_saved_chars: int = 64,
     ref_counter: int = 0,
 ) -> tuple[list[Message], list[ElidedRecord], int, set[int], int]:
-    """Micro-compress stale tool messages in place (Tier C, plan.md §8.3).
+    """Micro-compress stale tool messages in place.
 
     Every ``role="tool"`` message outside *excluded* whose output text
     compresses by at least *min_saved_chars* characters is replaced by a
@@ -756,7 +744,7 @@ class ContextPruner:
       Drops consumed/superseded accumulating ephemera (notifications, task
       snapshots, D-Mail notices) from the LLM-visible history. No tool pairing,
       negligible long-term value → dropped outright.
-    * **Tier C — Micro-compress in place** (plan.md §8.3, Phase 4). Re-runs
+    * **Tier C — Micro-compress in place**. Re-runs
       the deterministic, idempotent ``micro_compress`` pipeline on *stale*
       surviving tool messages, shrinking redundant whitespace, prefixes,
       banners and repetition *inside* text that is otherwise kept verbatim.
@@ -775,7 +763,7 @@ class ContextPruner:
     5. Min-payoff gate.
     6. Deterministic + idempotent.
     7. Prefer Tier A over Tier B.
-    8. Real cache economics (cache-03): a prune pass invalidates the
+    8. Real cache economics: a prune pass invalidates the
        provider KV prefix from ``earliest_removed_index`` onward — NOT just
        the tail chunk like the per-step reminder churn. When
        ``cache_loss_penalty`` is set, a pass is only applied when
@@ -834,7 +822,7 @@ class ContextPruner:
         self._substantive_enabled = substantive_enabled
         self._tool_output_min_tokens = tool_output_min_tokens
 
-        # Tier C toggles (micro-compress in place, plan.md §8.3)
+        # Tier C toggles
         self._micro_compress_enabled = micro_compress_enabled
         self._micro_compress_min_saved_chars = micro_compress_min_saved_chars
 
@@ -921,7 +909,7 @@ class ContextPruner:
                 earliest_removed_index=None,
             )
 
-        # ── Tier C — micro-compress stale tool messages in place (plan §8.3) ──
+        # ── Tier C — micro-compress stale tool messages in place ──
         # Cheapest tier: deterministic, idempotent character-level compression
         # applied *before* any drop/elide decisions, so the A/B tiers operate
         # on already-compressed history.  Tier B candidates are excluded so
@@ -1210,7 +1198,7 @@ class ContextPruner:
             changes.add(base.earliest_removed_index)
 
         if self._micro_compress_enabled:
-            # Layer 1 (plan §8.2) — coalesce adjacent identical <system>
+            # Layer 1 — coalesce adjacent identical <system>
             # metadata (Class C3).  Operate on copies so the caller's history
             # list and its messages are never mutated (parts are shared).
             # Copy-on-write: ``coalesce_tool_metadata`` only replaces

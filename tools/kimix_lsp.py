@@ -3,14 +3,13 @@
 
 A standalone JSON-RPC 2.0 session server (``docs/session_server_rpc.md``) —
 pure stdlib, no ``kimi_cli`` import — following the reference pattern of
-``tests/dummy_rpc_server.py`` (docs §12: "any process speaking this protocol
-can act as a session server"). It implements the builtin method set
+``tests/dummy_rpc_server.py``. It implements the builtin method set
 (``ping``, ``echo``, ``read_file``, ``write_file``, ``add``) with the wire
 semantics of docs §5, but replaces the ``before_tool`` echo with a syntax
 check.
 
 Why standalone: the SDK spawns the entry's ``cmd`` directly
-(``create_subprocess_exec``, docs §8.1) and on Windows a bare ``python``
+ and on Windows a bare ``python``
 resolves to the system interpreter, not necessarily the environment that has
 ``kimi_cli`` installed. Depending only on the standard library makes the
 ``.kimix/config.json`` entry work under any interpreter.
@@ -30,8 +29,8 @@ What it does:
   ``.py`` file that did not exist during ``before_tool``).
 * Both handlers return the human-readable ``message`` (unchanged
   ``path:line:col: msg`` format) **plus** a structured ``diagnostics`` list
-  (``{"path", "line", "col", "severity", "code", "message"}``, Phase 3 §2.4)
-  consumed by ``session_bridge.after_tool_details`` and Phase 4 repair.
+
+  consumed by ``session_bridge.after_tool_details`` and the repair pipeline.
 * No syntax error, a non-Python file → empty ``message`` and ``diagnostics`` →
   the bridge adds nothing to the tool result.
 
@@ -46,7 +45,7 @@ CLI contract is identical to ``python -m kimi_cli.session_server``
 (``--network``, ``--host``, ``--port``, ``--stop-file``, ``--root``,
 ``--config-out``), so it drops into a ``.kimix/config.json`` server entry
 as-is: the SDK allocates a free port and substitutes ``<address>``/``<port>``
-into the arguments before the spawn (docs §8.2), and this script binds
+into the arguments before the spawn, and this script binds
 exactly what it is handed.
 
 Usage::
@@ -72,7 +71,7 @@ from typing import Any
 # interpreter (see module docstring), so the project's orjson/msgspec
 # performance rules do not apply here.
 
-# JSON-RPC 2.0 pre-defined error codes (docs/session_server_rpc.md §3).
+# JSON-RPC 2.0 pre-defined error codes.
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
 METHOD_NOT_FOUND = -32601
@@ -129,7 +128,7 @@ def _make_diagnostic(
     message: str,
     severity: str = "error",
 ) -> dict[str, Any]:
-    """One structured diagnostic entry (Phase 3 §2.4)."""
+    """One structured diagnostic entry."""
     return {
         "path": str(path),
         "line": int(line),
@@ -146,7 +145,7 @@ def _compile_source(path: Path) -> str | None:
     ``tokenize.open`` honors PEP 263 coding cookies exactly like the
     interpreter does. ``SyntaxError`` / ``ValueError`` (e.g. null bytes) are
     reported as ``path:line:offset: msg``; anything else escapes so the JSON
-    RPC layer maps it to -32603 (bridge failure isolation, §7).
+    RPC layer maps it to -32603.
 
     The error class is also recorded in :data:`_last_error_codes` so the
     structured-diagnostics path can label the entry without changing the
@@ -287,7 +286,7 @@ def syntax_before_tool(params: Any) -> dict[str, Any]:
     """``before_tool`` handler: syntax-check on write/edit, else stay silent.
 
     Returns the human-readable ``message`` (unchanged contract) plus the
-    structured ``diagnostics`` list (Phase 3 §2.4 item 3).
+    structured ``diagnostics`` list.
     """
     tool = _require(params, "tool", str)
     action = _optional(params, "action", str, "pre")
@@ -338,11 +337,11 @@ def syntax_after_tool(params: Any) -> dict[str, Any]:
     }
 
 
-# ── builtin methods (docs/session_server_rpc.md §5) ──────────────────────────
+# ── builtin methods ──────────────────────────
 
 
 def _resolve_path(raw_path: Any) -> Path:
-    """``--root`` confinement for the file methods (§6), mirroring the real one."""
+    """``--root`` confinement for the file methods, mirroring the real one."""
     if not isinstance(raw_path, str) or not raw_path:
         raise RpcError(INVALID_PARAMS, "'path' must be a non-empty string")
     if _SERVER_ROOT is None:
@@ -430,7 +429,7 @@ METHODS: dict[str, Any] = {
     "after_tool": syntax_after_tool,
 }
 
-# ── JSON-RPC 2.0 message handling (§2) ───────────────────────────────────────
+# ── JSON-RPC 2.0 message handling ───────────────────────────────────────
 
 
 def _sanitize_id(value: Any) -> int | str | None:
@@ -495,7 +494,7 @@ def handle_message(raw: bytes) -> Any:
     return _dispatch_one(msg)
 
 
-# ── transports (§1) ──────────────────────────────────────────────────────────
+# ── transports ──────────────────────────────────────────────────────────
 
 
 async def _tcp_client_connected(
@@ -581,7 +580,7 @@ class _HttpProtocol(asyncio.Protocol):
         self._transport.close()
 
 
-# ── lifecycle: config handshake + stop-file watcher (§7/§8.2) ─────────────────
+# ── lifecycle: config handshake + stop-file watcher ─────────────────
 
 
 def _atomic_write_json(data: Any, path: Path) -> None:

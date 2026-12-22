@@ -514,7 +514,7 @@ class Todo(BaseModel):
             "string is accepted and means a pending item."
         ),
     )
-    # ── Evidence-linked plan fields (Phase 4 Part B, optional) ──────────────
+    # ── Evidence-linked plan fields ──────────────
     criteria_id: str | None = Field(
         default=None,
         description="Optional acceptance criterion id this item satisfies (e.g. 'AC-1').",
@@ -1660,57 +1660,39 @@ class TodoList(CallableTool2[Params]):
             return f"Error: Failed to save subagent todos: {exc}"
         return None
 
-    def _load_subagent_todos(self) -> list[Todo]:
+    def _load_subagent_items(
+        self, key: str, model_cls: Any, label: str
+    ) -> list[Any]:
         state_file = self._subagent_state_file()
         if state_file is None:
             return []
         data = self._read_subagent_state(state_file)
-        raw_todos_val = data.get("todos", [])
-        raw_todos = cast(list[Any], raw_todos_val) if isinstance(raw_todos_val, list) else []
-        result: list[Todo] = []
-        for item in raw_todos:
-            try:
-                result.append(Todo.model_validate(item))
-            except Exception:
-                logger.warning("Skipping malformed todo item in subagent state: {item}", item=item)
-        return result
-
-    def _load_subagent_archived_todos(self) -> list[TodoItemState]:
-        state_file = self._subagent_state_file()
-        if state_file is None:
-            return []
-        data = self._read_subagent_state(state_file)
-        raw_archived_val = data.get("archived_todos", [])
-        raw_archived = (
-            cast(list[Any], raw_archived_val) if isinstance(raw_archived_val, list) else []
-        )
-        result: list[TodoItemState] = []
-        for item in raw_archived:
-            try:
-                result.append(TodoItemState.model_validate(item))
-            except Exception:
-                logger.warning(
-                    "Skipping malformed archived todo item in subagent state: {item}", item=item
-                )
-        return result
-
-    def _load_subagent_superseded_todos(self) -> list[SupersededTodoRecord]:
-        state_file = self._subagent_state_file()
-        if state_file is None:
-            return []
-        data = self._read_subagent_state(state_file)
-        raw_val = data.get("superseded_todos", [])
+        raw_val = data.get(key, [])
         raw = cast(list[Any], raw_val) if isinstance(raw_val, list) else []
-        result: list[SupersededTodoRecord] = []
+        result: list[Any] = []
         for item in raw:
             try:
-                result.append(SupersededTodoRecord.model_validate(item))
+                result.append(model_cls.model_validate(item))
             except Exception:
                 logger.warning(
-                    "Skipping malformed superseded todo record in subagent state: {item}",
+                    "Skipping malformed {label} in subagent state: {item}",
+                    label=label,
                     item=item,
                 )
         return result
+
+    def _load_subagent_todos(self) -> list[Todo]:
+        return self._load_subagent_items("todos", Todo, "todo item")
+
+    def _load_subagent_archived_todos(self) -> list[TodoItemState]:
+        return self._load_subagent_items(
+            "archived_todos", TodoItemState, "archived todo item"
+        )
+
+    def _load_subagent_superseded_todos(self) -> list[SupersededTodoRecord]:
+        return self._load_subagent_items(
+            "superseded_todos", SupersededTodoRecord, "superseded todo record"
+        )
 
     @staticmethod
     def _item_states(todos: list[Todo]) -> list[TodoItemState]:

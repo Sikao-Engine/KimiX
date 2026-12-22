@@ -1,4 +1,4 @@
-"""Per-tool mechanical gate harness for the built-in tools review (plan §3 G1/G3/G5).
+"""Per-tool mechanical gate harness for the built-in tools review.
 
 Runs the *mechanical* part of every per-tool gate block — the parts a machine can
 decide — and writes the raw output to `reviews/tools/gates/<ID>.txt` (which the

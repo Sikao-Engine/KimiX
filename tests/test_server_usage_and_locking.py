@@ -1,9 +1,8 @@
 """Phase 1 tests: server step-finish usage totals + locked api_usage ledger.
 
 Covers:
-  - SessionManager step-finish emits non-zero tokens/cache/cost and
-    ``prompt.total`` including cached input + ``pricing_known`` metadata
-  - unknown model marks ``pricing_known=False`` with zero cost
+  - SessionManager step-finish emits non-zero tokens/cache and
+    ``prompt.total`` including cached input
   - ``StatusUpdate.usage_recorded=True`` prevents double recording in the
     per-api-key ledger while totals still accumulate
   - ``prompting._record_step_usage`` honours ``usage_recorded``
@@ -196,7 +195,7 @@ class _UsageWithReasoning(TokenUsage):
 
 
 @pytest.mark.asyncio
-async def test_server_step_finish_emits_non_zero_tokens_and_cost(
+async def test_server_step_finish_emits_non_zero_tokens(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from kimi_cli.wire.types import StatusUpdate, StepBegin, TextPart
@@ -229,16 +228,14 @@ async def test_server_step_finish_emits_non_zero_tokens_and_cost(
     assert tokens["cache"]["write"] == 3
     # prompt.total includes cached input + output.
     assert final["prompt"]["total"] == 120 + 30 + 7 + 3
-    assert final["cost"] > 0
-    assert final["pricing_known"] is True
+    assert "cost" not in final
+    assert "pricing_known" not in final
     # The step-finish emitted at the StepBegin boundary also carries the
     # accumulated (non-zero) metrics from the previous step.
     assert finish_parts[0]["tokens"]["input"] == 120
-    assert finish_parts[0]["cost"] > 0
 
     # Assistant message info also reflects accumulated totals.
     info = result["info"]
-    assert info["cost"] > 0
     assert info["tokens"]["input"] == 120
     assert info["tokens"]["output"] == 30
     assert info["tokens"]["cache"]["read"] == 7
@@ -251,7 +248,7 @@ async def test_server_step_finish_emits_non_zero_tokens_and_cost(
 
 
 @pytest.mark.asyncio
-async def test_server_step_finish_unknown_model_reports_pricing_unknown(
+async def test_server_step_finish_emits_tokens_for_unknown_model(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from kimi_cli.wire.types import StatusUpdate, TextPart
@@ -276,8 +273,7 @@ async def test_server_step_finish_unknown_model_reports_pricing_unknown(
     final = finish_parts[-1]
     assert final["tokens"]["input"] == 50
     assert final["tokens"]["output"] == 10
-    assert final["pricing_known"] is False
-    assert final.get("cost", 0.0) == 0.0
+    assert "cost" not in final
 
 
 @pytest.mark.asyncio
@@ -438,12 +434,8 @@ def test_cli_budget_command_sets_and_reports(
     assert "Task budget & usage" in report
     assert "120" in report
 
-    commands._cmd_budget(["budget", "cost 1.5"], [])
-    assert runtime.config.loop_control.task_cost_budget_usd == pytest.approx(1.5)
-
     commands._cmd_budget(["budget", "off"], [])
     assert runtime.config.loop_control.task_token_budget is None
-    assert runtime.config.loop_control.task_cost_budget_usd is None
 
 
 _WORKER_SCRIPT = """

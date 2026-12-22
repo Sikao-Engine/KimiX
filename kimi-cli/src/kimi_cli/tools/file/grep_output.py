@@ -1,4 +1,4 @@
-"""Grouped/context output rendering for richer grep (plans/23-grep-rich.md §4.5).
+"""Grouped/context output rendering for richer grep.
 
 Ports oh-my-pi's ``match-line-format.ts`` (``*N|text`` / `` N|text`` markers)
 and the model-facing part of ``grouped-file-output.ts`` (``#``-prefixed file

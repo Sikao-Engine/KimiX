@@ -1,4 +1,4 @@
-"""Repository-wide hybrid retrieval (Phase 3 §2.5).
+"""Repository-wide hybrid retrieval.
 
 Indexes non-ignored workspace files/symbols and fuses four signals via
 Reciprocal Rank Fusion (RRF):
@@ -641,15 +641,15 @@ async def hybrid_search(
     git_boost: dict[str, float] | None = None,
 ) -> list[SearchResult]:
     """Async/off-loop hybrid search entry point."""
-    def _work() -> list[SearchResult]:
-        index = HybridSearchIndex(
-            work_dir,
-            dense_embedder=dense_embedder,
-            git_boost=git_boost,
-        )
-        return index.search(query, limit=limit, token_budget=token_budget)
-
-    return await asyncio.to_thread(_work)
+    return await asyncio.to_thread(
+        hybrid_search_sync,
+        work_dir,
+        query,
+        limit=limit,
+        token_budget=token_budget,
+        dense_embedder=dense_embedder,
+        git_boost=git_boost,
+    )
 
 
 def hybrid_search_sync(

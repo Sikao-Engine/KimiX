@@ -1,4 +1,4 @@
-"""Failure localization and classification (Phase 4 Part B, plan §2.5.3).
+"""Failure localization and classification.
 
 Unifies tool / test / verification failure output into a :class:`FailureAnalysis`:
 

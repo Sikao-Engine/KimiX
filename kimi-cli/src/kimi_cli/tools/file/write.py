@@ -454,7 +454,7 @@ class WriteFile(CallableTool2[Params]):
             file_existed = True
         except FileNotFoundError:
             pass
-        # Phase 4 §2.3: expected-version guard — reject a stale write before
+        # Expected-version guard — reject a stale write before
         # any snapshot/approval/mutation when the expected hash mismatches.
         if params.expected_hash or params.expected_sha256:
             detail = check_expected_version(
@@ -517,7 +517,7 @@ class WriteFile(CallableTool2[Params]):
                 pass
             # else: auto_fix_json=False — leave fmt_error as-is, error reported below
 
-        # Phase 4 §2.3: minimal-diff rewrite warning + editable-allowlist scope
+        # Minimal-diff rewrite warning + editable-allowlist scope
         # warning (computed before approval so the note is part of the result).
         rewrite_warning: str | None = None
         rewrite_assessment = None
@@ -619,7 +619,7 @@ class WriteFile(CallableTool2[Params]):
 
             record_pre_edit_for_session(self._session, str(p))
         await _atomic_write_kaos_text(p, new_text, errors="strict")
-        # Phase 4 §2.3: opt-in deterministic post-edit formatter (disabled by
+        # Opt-in deterministic post-edit formatter (disabled by
         # default). Failure-isolated; when it changed the file, bookkeeping and
         # size verification use the formatted text.
         fmt_note: str | None = None
@@ -683,7 +683,7 @@ class WriteFile(CallableTool2[Params]):
         with contextlib.suppress(Exception):
             await invalidate_retrieval_caches_after_write(self._work_dir, self._session, str(p))
         action_desc = "overwritten" if params.mode == "overwrite" else "appended to"
-        # Phase 4 §2.3: reusable edit artifact + patch-id commit + telemetry.
+        # Reusable edit artifact + patch-id commit + telemetry.
         with contextlib.suppress(Exception):
             record_edit_artifact(
                 self._session,

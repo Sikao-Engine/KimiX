@@ -9,7 +9,7 @@ Generic conventions (head+tail fold, output dedup, ``rtk`` usage, parameter
 aliases, ``wait_for_pattern`` semantics, ``timeout`` ranges, working-directory
 rules) live once in ``kimi-cli/src/kimi_cli/agents/default/system.md`` under
 "# Tool Conventions"; per-tool param descriptions stay minimal because the
-conventions block travels with every request.  See ``plan.md`` Part 1.
+conventions block travels with every request.
 """
 
 from typing import Any

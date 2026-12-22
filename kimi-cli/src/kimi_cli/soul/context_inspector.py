@@ -1,6 +1,6 @@
 """Context inspector (``/context``) and completion-report renderer (``/summary``).
 
-Phase 5 B6.  Renders (terminal Markdown or ``--json``):
+Renders (terminal Markdown or ``--json``):
 
 * total active context tokens vs the model window and compaction trigger;
 * a breakdown by category — system prompt, tool schemas (active vs deferred),
@@ -9,7 +9,7 @@ Phase 5 B6.  Renders (terminal Markdown or ``--json``):
 * the top 10 largest items with token cost and retention reason;
 * pruned/dropped counts and cumulative task spend from ``TaskTokenLedger``.
 
-It also renders Phase 4's :class:`CompletionReport` for ``/summary`` using
+It also renders the :class:`CompletionReport` for ``/summary`` using
 ``soul._last_completion_report`` when available, otherwise building one
 deterministically from the acceptance-criteria store, working state, edit
 artifacts and the token ledger.
@@ -462,8 +462,7 @@ def render_context_report(report: dict[str, Any], *, json_mode: bool = False) ->
     spend = report.get("spend") or {}
     if spend:
         lines.append(
-            f"- Cumulative task spend: {int(spend.get('total_tokens') or 0):,} tokens, "
-            f"${float(spend.get('total_cost_usd') or 0.0):.4f} "
+            f"- Cumulative task spend: {int(spend.get('total_tokens') or 0):,} tokens "
             f"({int(spend.get('calls') or 0)} call(s))"
         )
     else:
@@ -477,22 +476,13 @@ def render_context_report(report: dict[str, Any], *, json_mode: bool = False) ->
 
 
 def _ledger_totals(soul: Any) -> dict[str, Any] | None:
+    from kimi_cli.soul.token_ledger import ledger_totals_dict
+
     ledger = getattr(soul, "_token_ledger", None)
     if ledger is None:
         runtime = getattr(soul, "_runtime", None)
         ledger = getattr(runtime, "token_ledger", None)
-    if ledger is None or not hasattr(ledger, "totals"):
-        return None
-    totals = _safe(ledger.totals)
-    if totals is None:
-        return None
-    to_dict = getattr(totals, "to_dict", None)
-    if callable(to_dict):
-        data = _safe(to_dict)
-        return dict(data) if isinstance(data, dict) else None
-    if isinstance(totals, dict):
-        return dict(totals)
-    return None
+    return ledger_totals_dict(ledger)
 
 
 def _working_state_checks_as_evidence(ws: Any) -> list[dict[str, Any]]:
@@ -647,20 +637,16 @@ def render_completion_report(report: dict[str, Any], *, json_mode: bool = False)
     if pre:
         lines.append("Pre-existing failures:")
         lines.extend(f"- {item}" for item in pre[:10])
-    # Tokens & cost
+    # Tokens
     totals = report.get("token_totals") or {}
     total_tokens = report.get("total_tokens")
     if not total_tokens and isinstance(totals, dict):
         total_tokens = totals.get("total_tokens")
-    total_cost = report.get("total_cost_usd")
-    if not total_cost and isinstance(totals, dict):
-        total_cost = totals.get("total_cost_usd")
     lines.extend(
         [
             "",
-            "### Tokens & cost",
+            "### Tokens",
             f"- Total tokens: {int(total_tokens or 0):,}",
-            f"- USD cost: ${float(total_cost or 0.0):.4f}",
         ]
     )
     if report.get("blocker_report"):

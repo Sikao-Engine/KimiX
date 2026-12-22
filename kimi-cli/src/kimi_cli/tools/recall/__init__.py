@@ -1,4 +1,4 @@
-"""On-demand archived history recall and cross-session memory tools (MiniMax Code §3.5).
+"""On-demand archived history recall and cross-session memory tools.
 
 Exposes two lightweight tools:
 - ``recall``: Search compacted/archived session turns via ``HistoryIndex`` BM25
@@ -66,7 +66,7 @@ class RecallParams(BaseModel):
         default=False,
         description="When true, return full turn text (capped) instead of compact snippets.",
     )
-    # Phase 5 D10: durable content-addressed artifacts (survive process exit).
+    # Durable content-addressed artifacts (survive process exit).
     artifact_id: str | None = Field(
         default=None,
         description=(
@@ -303,7 +303,7 @@ class RecallTool(CallableTool2[RecallParams]):
         return text[:limit].rstrip() + f"\n... [truncated {len(text) - limit} chars]"
 
     async def __call__(self, params: RecallParams) -> ToolReturnValue:
-        # Phase 5 D10: durable artifact queries work even when no history index
+        # Durable artifact queries work even when no history index
         # is attached (e.g. right after a restart/resume).
         if params.artifact_id:
             return await self._recall_artifact(params)

@@ -1,4 +1,4 @@
-"""Benchmark / evaluation harness for Kimi Agent (Phase 6, D6, missing_features §2.9).
+"""Benchmark / evaluation harness for Kimi Agent.
 
 The package is intentionally importable as a standalone tools package
 (``tools`` is a PEP 420 namespace package rooted at the repository).  Modules:

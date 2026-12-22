@@ -1,7 +1,6 @@
-"""Phase 1 tests: pricing, task token ledger, budgets, budget guard, forecast.
+"""Phase 1 tests: task token ledger, budgets, budget guard, forecast.
 
 Covers:
-  - pricing table / overrides / unknown-model ``pricing_known=False``
   - TaskTokenLedger JSONL append for main/retry/compaction/subagent (+ restore)
   - Runtime.token_ledger creation/sharing via copy_for_subagent
   - KimiSoul step instrumentation (main, retry, subagent, compaction)
@@ -46,7 +45,6 @@ from kimi_cli.soul.budget_guard import (
 from kimi_cli.soul.compaction import CompactionResult
 from kimi_cli.soul.context import Context
 from kimi_cli.soul.kimisoul import KimiSoul
-from kimi_cli.soul.pricing import ModelPricing, estimate_cost_usd
 from kimi_cli.soul.token_ledger import LedgerTotals, TaskTokenLedger
 from kimi_cli.soul.toolset import KimiToolset
 from kimi_cli.wire.types import (
@@ -185,50 +183,6 @@ def _build_soul(
 
 
 # ---------------------------------------------------------------------------
-# Pricing
-# ---------------------------------------------------------------------------
-
-
-def test_estimate_cost_usd_known_and_unknown() -> None:
-    cost, known = estimate_cost_usd(
-        "kimi-k2-0905-preview", input_other=1_000_000, output=1_000_000
-    )
-    assert known is True
-    assert cost > 0
-
-    cost, known = estimate_cost_usd(
-        "totally-unknown-model-xyz",
-        input_other=1_000_000,
-        output=1_000_000,
-    )
-    assert (cost, known) == (0.0, False)
-
-
-def test_estimate_cost_usd_override_and_reasoning_split() -> None:
-    override = {
-        "my-custom-model": ModelPricing(
-            input_per_mtok=2.0,
-            output_per_mtok=10.0,
-            reasoning_per_mtok=1.0,
-            cache_read_per_mtok=0.5,
-            cache_write_per_mtok=1.5,
-        )
-    }
-    cost, known = estimate_cost_usd(
-        "my-custom-model-v1",
-        input_other=1_000_000,
-        output=1_000_000,
-        reasoning=500_000,
-        cache_read=1_000_000,
-        cache_write=1_000_000,
-        overrides=override,
-    )
-    assert known is True
-    # input 2 + cache_read 0.5 + cache_write 1.5 + (500k*10 + 500k*1)/1M = 2 + 0.5 + 1.5 + 5.5 = 9.5
-    assert cost == pytest.approx(9.5)
-
-
-# ---------------------------------------------------------------------------
 # TaskTokenLedger
 # ---------------------------------------------------------------------------
 
@@ -244,9 +198,7 @@ def _tokens(input_other: int, output: int, cache_read: int = 0) -> TokenUsage:
 
 def test_token_ledger_records_all_call_kinds_and_survives_restore(tmp_path: Path) -> None:
     session_dir = tmp_path / "session"
-    ledger = TaskTokenLedger.for_session(
-        session_dir, root_session_id="root-1", pricing_overrides=None
-    )
+    ledger = TaskTokenLedger.for_session(session_dir, root_session_id="root-1")
     ledger.record_usage(
         _tokens(100, 20), call_kind="main", model="kimi-k2", turn_id="t1", step_no=1
     )
@@ -291,8 +243,6 @@ def test_token_ledger_records_all_call_kinds_and_survives_restore(tmp_path: Path
     }
     assert totals.retries == 1
     assert totals.failed_calls == 1
-    assert totals.all_pricing_known is True
-    assert totals.total_cost_usd > 0
 
     # Filters
     no_sub = ledger.totals(include_subagents=False)
@@ -301,27 +251,12 @@ def test_token_ledger_records_all_call_kinds_and_survives_restore(tmp_path: Path
     assert ledger.totals(agent_id="a1").total_tokens == 340
 
     # Restore replays everything from disk (resumed-session behaviour)
-    restored = TaskTokenLedger.restore(
-        path, root_session_id="root-1", pricing_overrides=None
-    )
+    restored = TaskTokenLedger.restore(path, root_session_id="root-1")
     rt = restored.totals()
     assert rt.total_tokens == totals.total_tokens
-    assert rt.total_cost_usd == totals.total_cost_usd
     assert rt.calls_by_kind == totals.calls_by_kind
     assert len(restored.outcomes()) == 1
     assert restored.outcomes()[0]["verified_success"] is True
-
-
-def test_token_ledger_unknown_model_marks_pricing_unknown(tmp_path: Path) -> None:
-    ledger = TaskTokenLedger.restore(tmp_path / "token_ledger.jsonl", root_session_id="r")
-    entry = ledger.record_usage(
-        _tokens(500, 100), call_kind="main", model="mystery-model-zzz"
-    )
-    assert entry.pricing_known is False
-    assert entry.cost_usd == 0.0
-    totals = ledger.totals()
-    assert totals.all_pricing_known is False
-    assert totals.total_cost_usd == 0.0
 
 
 def test_runtime_token_ledger_shared_with_subagent_copy(
@@ -345,7 +280,6 @@ def test_runtime_token_ledger_shared_with_subagent_copy(
 def _loop_control(
     *,
     token_budget: int | None = None,
-    cost_budget: float | None = None,
     soft_ratio: float = 0.8,
     hard_stop: bool = True,
 ) -> Any:
@@ -354,7 +288,6 @@ def _loop_control(
         (),
         {
             "task_token_budget": token_budget,
-            "task_cost_budget_usd": cost_budget,
             "budget_soft_warning_ratio": soft_ratio,
             "budget_hard_stop_enabled": hard_stop,
         },
@@ -386,27 +319,23 @@ def test_budget_guard_soft_warning_fires_once_at_80_percent(tmp_path: Path) -> N
     assert second.status.tokens_used == 800
 
 
-def test_budget_guard_hard_threshold_and_cost_budget(tmp_path: Path) -> None:
+def test_budget_guard_hard_threshold(tmp_path: Path) -> None:
     ledger = TaskTokenLedger.restore(tmp_path / "token_ledger.jsonl", root_session_id="r")
-    guard = BudgetGuard(ledger, _loop_control(cost_budget=0.01, soft_ratio=0.8))
+    guard = BudgetGuard(ledger, _loop_control(token_budget=1000, soft_ratio=0.8))
     guard.begin_turn("t1")
-    # ~$0.008 of kimi-k2 output (0.008 / 2.5 * 1M ≈ 3200 tokens)
     ledger.record_usage(
-        _tokens(0, 4000), call_kind="main", model="kimi-k2", turn_id="t1"
+        _tokens(800, 0), call_kind="main", model="kimi-k2", turn_id="t1"
     )
     decision = guard.check("t1")
-    assert decision.kind in ("soft", "hard")
-    assert decision.status.binding == "cost"
-    if decision.kind == "soft":
-        second = guard.check("t1")
-        assert second.kind in ("ok", "hard")
-    # Push clearly over the cost budget.
+    assert decision.kind == "soft"
+    assert decision.status.binding == "tokens"
+    # Push clearly over the token budget.
     ledger.record_usage(
-        _tokens(0, 8000), call_kind="main", model="kimi-k2", turn_id="t1"
+        _tokens(300, 0), call_kind="main", model="kimi-k2", turn_id="t1"
     )
     hard = guard.check("t1")
     assert hard.kind == "hard"
-    assert "cost budget exhausted" in hard.message
+    assert "token budget exhausted" in hard.message
 
     # Hard stop disabled: never returns hard.
     ledger2 = TaskTokenLedger.restore(tmp_path / "l2.jsonl", root_session_id="r")
@@ -448,18 +377,14 @@ async def test_kimisoul_records_main_step_ledger_and_budget_status_update(
     assert entry.input_other == 100
     assert entry.output == 20
     assert entry.input_cache_read == 5
-    assert entry.pricing_known is True
-    assert entry.cost_usd > 0
     assert entry.turn_id == soul._current_turn_id
 
     status_updates = [m for m in wire if isinstance(m, StatusUpdate)]
     assert status_updates
     su = status_updates[0]
     assert su.token_usage is not None
-    assert su.total_cost_usd == pytest.approx(ledger.totals().total_cost_usd)
     assert su.budget_tokens_used == 125
     assert su.budget_tokens_limit == 2000
-    assert su.budget_cost_limit_usd is None
 
 
 @pytest.mark.asyncio
@@ -566,8 +491,6 @@ async def test_kimisoul_records_compaction_usage(
     entry = entries[0]
     assert entry.model == "kimi-k2-0905-preview"
     assert entry.total_tokens == 250 + 40 + 10
-    assert entry.pricing_known is True
-    assert entry.cost_usd > 0
     assert entry.message_id == "c" * 32
 
 
@@ -745,12 +668,10 @@ def test_budget_forecast_heuristic_tiers() -> None:
         "fix typo in README",
         RepoStats(file_count=5, total_bytes=1000),
         history_ledgers=[],
-        model="kimi-k2",
     )
     assert small.tier == "trivial"
     assert small.basis == "heuristic"
     assert 0 < small.estimated_tokens_p50 <= small.estimated_tokens_p90
-    assert small.estimated_cost_usd_p50 > 0
     assert small.recommended_soft_budget % 1000 == 0
     assert small.recommended_hard_budget >= small.recommended_soft_budget
 
@@ -758,7 +679,6 @@ def test_budget_forecast_heuristic_tiers() -> None:
         "fix typo in README",
         RepoStats(file_count=3000, total_bytes=10_000_000),
         history_ledgers=[],
-        model="kimi-k2",
     )
     assert big.recommended_hard_budget > small.recommended_hard_budget
 
@@ -766,10 +686,8 @@ def test_budget_forecast_heuristic_tiers() -> None:
 def test_budget_forecast_uses_historical_ledgers(tmp_path: Path) -> None:
     ledger_path = tmp_path / ".kimix_cache" / "sess-1" / "token_ledger.jsonl"
     ledger = TaskTokenLedger.restore(ledger_path, root_session_id="sess-1")
-    for index, (tokens, cost) in enumerate(
-        [(10_000, 0.1), (20_000, 0.2), (30_000, 0.3)]
-    ):
-        totals = LedgerTotals(total_tokens=tokens, total_cost_usd=cost, calls=2)
+    for index, tokens in enumerate([10_000, 20_000, 30_000]):
+        totals = LedgerTotals(total_tokens=tokens, calls=2)
         ledger.record_task_outcome(
             turn_id=f"t{index}",
             verified_success=True,
@@ -784,14 +702,12 @@ def test_budget_forecast_uses_historical_ledgers(tmp_path: Path) -> None:
         "records the elapsed time for each request and reports it in the debug log",
         RepoStats(file_count=10),
         work_dir=tmp_path,
-        model="kimi-k2",
     )
     assert forecast.tier == "standard"
     assert forecast.basis == "historical"
     assert forecast.sample_count == 3
     assert forecast.estimated_tokens_p50 == 20_000
     assert forecast.estimated_tokens_p90 == 30_000
-    assert forecast.estimated_cost_usd_p50 == pytest.approx(0.2)
     assert forecast.recommended_soft_budget == 20_000
     assert forecast.recommended_hard_budget == 30_000
 
@@ -807,30 +723,6 @@ def test_collect_repo_stats_counts_files(tmp_path: Path) -> None:
     assert stats.total_lines >= 3
 
 
-def test_pricing_overrides_load_from_repo_config(tmp_path: Path) -> None:
-    from kimi_cli.soul.pricing import load_pricing_overrides, resolve_pricing
-
-    cfg_dir = tmp_path / ".kimix"
-    cfg_dir.mkdir()
-    (cfg_dir / "config.json").write_text(
-        orjson.dumps(
-            {
-                "pricing": {
-                    "repo-model": {
-                        "input_per_mtok": 0.1,
-                        "output_per_mtok": 0.2,
-                    }
-                }
-            }
-        ).decode(),
-        encoding="utf-8",
-    )
-    overrides = load_pricing_overrides(tmp_path, {"config-model": {"input_per_mtok": 1, "output_per_mtok": 2}})
-    assert set(overrides) == {"repo-model", "config-model"}
-    assert resolve_pricing("repo-model-v2", overrides) is not None
-    assert resolve_pricing("unrelated-model", overrides) is None
-
-
 def test_create_config_applies_cli_budget_defaults() -> None:
     import kimix.base as base
     from kimix.utils.config import _create_config
@@ -842,13 +734,12 @@ def test_create_config_applies_cli_budget_defaults() -> None:
         "type": "openai_legacy",
         "api_key": "sk-test",
     }
-    base.set_default_budget_limits(token_budget=123456, cost_budget_usd=1.5)
+    base.set_default_budget_limits(token_budget=123456)
     try:
         cfg, _ = _create_config(provider)
     finally:
-        base.set_default_budget_limits(None, None)
+        base.set_default_budget_limits(None)
     assert cfg.loop_control.task_token_budget == 123456
-    assert cfg.loop_control.task_cost_budget_usd == pytest.approx(1.5)
 
 
 @pytest.mark.asyncio
@@ -873,9 +764,6 @@ async def test_budget_slash_command_sets_and_reports(
     assert runtime.config.loop_control.task_token_budget == 500000
     assert any("500,000" in text for text in sent)
 
-    await slash_mod.cmd_budget(soul, "cost 2.5")
-    assert runtime.config.loop_control.task_cost_budget_usd == pytest.approx(2.5)
-
     ledger.record_usage(
         _tokens(600, 100), call_kind="main", model="kimi-k2"
     )
@@ -883,7 +771,6 @@ async def test_budget_slash_command_sets_and_reports(
     await slash_mod.cmd_budget(soul, "")
     report = "\n".join(sent)
     assert "tokens:" in report and "700" in report
-    assert "cost:" in report
     assert "Forecast:" in report
 
     sent.clear()
@@ -892,7 +779,6 @@ async def test_budget_slash_command_sets_and_reports(
 
     await slash_mod.cmd_budget(soul, "off")
     assert runtime.config.loop_control.task_token_budget is None
-    assert runtime.config.loop_control.task_cost_budget_usd is None
 
 
 @pytest.mark.asyncio
@@ -911,3 +797,32 @@ async def test_budget_dispatch_block_reason_respects_hard_limit(
     ledger.record_usage(_tokens(150, 0), call_kind="main", model="kimi-k2")
     reason = soul.budget_dispatch_block_reason()
     assert isinstance(reason, str) and "budget exhausted" in reason
+
+
+def test_parse_token_budget_suffixes() -> None:
+    from kimi_cli.soul.budget_guard import parse_token_budget
+
+    assert parse_token_budget("250000") == 250_000
+    assert parse_token_budget("250k") == 250_000
+    assert parse_token_budget("2m") == 2_000_000
+    assert parse_token_budget("1.5b") == 1_500_000_000
+    assert parse_token_budget(" 1,000 ") == 1000
+    assert parse_token_budget("0") == 0
+    assert parse_token_budget("") is None
+    assert parse_token_budget("abc") is None
+
+
+def test_ledger_totals_dict_and_failure_isolation(tmp_path: Path) -> None:
+    from kimi_cli.soul.token_ledger import ledger_totals_dict
+
+    class _Boom:
+        def totals(self) -> Any:
+            raise RuntimeError("boom")
+
+    assert ledger_totals_dict(None) is None
+    assert ledger_totals_dict(_Boom()) is None
+
+    ledger = TaskTokenLedger.restore(tmp_path / "token_ledger.jsonl", root_session_id="r")
+    ledger.record_usage(_tokens(10, 5), call_kind="main", model="kimi-k2")
+    data = ledger_totals_dict(ledger)
+    assert data is not None and data["total_tokens"] == 15

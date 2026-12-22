@@ -1,4 +1,4 @@
-"""Per-task / per-attempt token and cost ledger.
+"""Per-task / per-attempt token ledger.
 
 Every LLM call across the whole task tree (main steps, retries, compaction,
 subagents, swarm samples, summarizers, auto-repair) appends one JSONL record
@@ -26,14 +26,14 @@ import threading
 import time
 import uuid
 from collections.abc import Iterable, Mapping
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import orjson
 
-from kimi_cli.soul.pricing import ModelPricing, estimate_cost_usd
+from kimi_cli.utils.file_lock import cross_process_lock
+
 
 __all__ = [
     "LedgerEntry",
@@ -41,80 +41,13 @@ __all__ = [
     "TaskTokenLedger",
     "ledger_from_session",
     "ledger_path_for_session",
+    "ledger_totals_dict",
 ]
 
 LEDGER_FILENAME = "token_ledger.jsonl"
 LOCK_FILENAME = ".token_ledger.lock"
 _LOCK_TIMEOUT_S = 2.0
 _LOCK_POLL_S = 0.002
-
-
-# ---------------------------------------------------------------------------
-# Cross-process advisory file lock (bounded retry, failure-isolated)
-# ---------------------------------------------------------------------------
-
-
-@contextmanager
-def _cross_process_lock(lock_path: Path, timeout: float = _LOCK_TIMEOUT_S) -> Iterator[bool]:
-    """Best-effort exclusive advisory lock on a sibling lock file.
-
-    Yields ``True`` when the lock was acquired, ``False`` when it timed out or
-    could not be created (callers still proceed in a failure-isolated way).
-    """
-    fd: int | None = None
-    locked = False
-    try:
-        try:
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-            if os.name == "nt":
-                try:
-                    if os.fstat(fd).st_size == 0:
-                        os.write(fd, b"\0")
-                except OSError:
-                    pass
-        except OSError:
-            fd = None
-            yield False
-            return
-        deadline = time.monotonic() + max(0.0, timeout)
-        while True:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                locked = True
-                break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(_LOCK_POLL_S)
-        yield locked
-    finally:
-        if fd is not None:
-            if locked:
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
 
 
 # ---------------------------------------------------------------------------
@@ -140,8 +73,6 @@ class LedgerEntry:
     input_cache_read: int = 0
     input_cache_creation: int = 0
     reasoning: int = 0
-    cost_usd: float = 0.0
-    pricing_known: bool = False
     elapsed_s: float | None = None
     step_no: int | None = None
     attempt: int | None = None
@@ -174,8 +105,6 @@ class LedgerEntry:
             "input_cache_read": self.input_cache_read,
             "input_cache_creation": self.input_cache_creation,
             "reasoning": self.reasoning,
-            "cost_usd": self.cost_usd,
-            "pricing_known": self.pricing_known,
             "elapsed_s": self.elapsed_s,
             "step_no": self.step_no,
             "attempt": self.attempt,
@@ -233,8 +162,6 @@ class LedgerEntry:
             input_cache_read=_int("input_cache_read"),
             input_cache_creation=_int("input_cache_creation"),
             reasoning=_int("reasoning"),
-            cost_usd=float(_opt_float("cost_usd") or 0.0),
-            pricing_known=bool(data.get("pricing_known", False)),
             elapsed_s=_opt_float("elapsed_s"),
             step_no=_opt_int("step_no"),
             attempt=_opt_int("attempt"),
@@ -255,8 +182,6 @@ class LedgerTotals:
     output: int = 0
     reasoning: int = 0
     total_tokens: int = 0
-    total_cost_usd: float = 0.0
-    all_pricing_known: bool = True
     calls: int = 0
     calls_by_kind: dict[str, int] = field(default_factory=dict)
     retries: int = 0
@@ -275,8 +200,6 @@ class LedgerTotals:
             "output": self.output,
             "reasoning": self.reasoning,
             "total_tokens": self.total_tokens,
-            "total_cost_usd": self.total_cost_usd,
-            "all_pricing_known": self.all_pricing_known,
             "calls": self.calls,
             "calls_by_kind": dict(self.calls_by_kind),
             "retries": self.retries,
@@ -287,7 +210,6 @@ class LedgerTotals:
 
 def _totals_from_entries(entries: Iterable[LedgerEntry]) -> LedgerTotals:
     totals = LedgerTotals()
-    all_known = True
     for entry in entries:
         totals.input_other += entry.input_other
         totals.input_cache_read += entry.input_cache_read
@@ -295,7 +217,6 @@ def _totals_from_entries(entries: Iterable[LedgerEntry]) -> LedgerTotals:
         totals.output += entry.output
         totals.reasoning += entry.reasoning
         totals.total_tokens += entry.total_tokens
-        totals.total_cost_usd += entry.cost_usd
         totals.calls += 1
         totals.calls_by_kind[entry.call_kind] = totals.calls_by_kind.get(entry.call_kind, 0) + 1
         if entry.call_kind == "retry" or (entry.attempt is not None and entry.attempt > 1):
@@ -304,10 +225,6 @@ def _totals_from_entries(entries: Iterable[LedgerEntry]) -> LedgerTotals:
             totals.failed_calls += 1
         if entry.elapsed_s:
             totals.elapsed_s += entry.elapsed_s
-        if not entry.pricing_known:
-            all_known = False
-    totals.all_pricing_known = all_known
-    totals.total_cost_usd = round(totals.total_cost_usd, 10)
     return totals
 
 
@@ -324,16 +241,9 @@ class TaskTokenLedger:
         path: Path | None,
         *,
         root_session_id: str = "",
-        pricing_overrides: Mapping[str, Any] | None = None,
     ) -> None:
         self._path: Path | None = Path(path) if path is not None else None
         self._root_session_id = root_session_id
-        self._pricing_overrides: dict[str, ModelPricing] = {}
-        if pricing_overrides:
-            for key, value in pricing_overrides.items():
-                pricing = ModelPricing.from_any(value)
-                if isinstance(key, str) and pricing is not None:
-                    self._pricing_overrides[key] = pricing
         self._lock = threading.RLock()
         self._entries: list[LedgerEntry] = []
         self._entry_ids: set[str] = set()
@@ -351,18 +261,13 @@ class TaskTokenLedger:
         session_dir: str | Path,
         *,
         root_session_id: str = "",
-        pricing_overrides: Mapping[str, Any] | None = None,
         restore_existing: bool = True,
     ) -> TaskTokenLedger:
         session_path = Path(session_dir)
         path = session_path / LEDGER_FILENAME
         if restore_existing:
-            return cls.restore(
-                path,
-                root_session_id=root_session_id,
-                pricing_overrides=pricing_overrides,
-            )
-        return cls(path, root_session_id=root_session_id, pricing_overrides=pricing_overrides)
+            return cls.restore(path, root_session_id=root_session_id)
+        return cls(path, root_session_id=root_session_id)
 
     @classmethod
     def restore(
@@ -370,14 +275,9 @@ class TaskTokenLedger:
         path: str | Path,
         *,
         root_session_id: str = "",
-        pricing_overrides: Mapping[str, Any] | None = None,
     ) -> TaskTokenLedger:
         """Create a ledger backed by *path*, replaying any existing records."""
-        ledger = cls(
-            Path(path),
-            root_session_id=root_session_id,
-            pricing_overrides=pricing_overrides,
-        )
+        ledger = cls(Path(path), root_session_id=root_session_id)
         with ledger._lock:
             ledger._refresh_from_disk_locked()
         return ledger
@@ -391,15 +291,6 @@ class TaskTokenLedger:
     @property
     def root_session_id(self) -> str:
         return self._root_session_id
-
-    def set_pricing_overrides(self, overrides: Mapping[str, Any] | None) -> None:
-        with self._lock:
-            self._pricing_overrides.clear()
-            if overrides:
-                for key, value in overrides.items():
-                    pricing = ModelPricing.from_any(value)
-                    if isinstance(key, str) and pricing is not None:
-                        self._pricing_overrides[key] = pricing
 
     def set_root_session_id(self, session_id: str) -> None:
         if session_id:
@@ -493,7 +384,7 @@ class TaskTokenLedger:
             path.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
             return False
-        with _cross_process_lock(lock_path):
+        with cross_process_lock(lock_path, timeout=_LOCK_TIMEOUT_S, poll_interval=_LOCK_POLL_S):
             fd: int | None = None
             try:
                 fd = os.open(
@@ -512,27 +403,45 @@ class TaskTokenLedger:
                     except OSError:
                         pass
 
-    def record(self, entry: LedgerEntry) -> None:
-        """Append *entry* to the ledger and in-memory totals (never raises)."""
+    @staticmethod
+    def _remember(bucket: list[Any], ids: set[str], key: str, item: Any) -> None:
+        if key not in ids:
+            bucket.append(item)
+            ids.add(key)
+
+    def _append_record(
+        self,
+        payload: dict[str, Any],
+        *,
+        bucket: list[Any],
+        ids: set[str],
+        key: str,
+        item: Any,
+    ) -> None:
+        """Persist *payload* and make *item* visible in memory (never raises)."""
         with self._lock:
             try:
-                line = orjson.dumps(entry.to_dict())
-                wrote = self._write_line(line)
+                wrote = self._write_line(orjson.dumps(payload))
                 if wrote:
                     self._refresh_from_disk_locked()
-                # Ensure the entry we just recorded is visible to in-memory
-                # totals even if a concurrent writer's line was read first or
-                # the disk write failed.
-                if entry.entry_id not in self._entry_ids:
-                    self._entries.append(entry)
-                    self._entry_ids.add(entry.entry_id)
+                # Ensure the record we just wrote is visible in memory even if a
+                # concurrent writer's line was read first or the write failed.
+                self._remember(bucket, ids, key, item)
             except Exception:  # noqa: BLE001 — ledger must never break a turn
                 try:
-                    if entry.entry_id not in self._entry_ids:
-                        self._entries.append(entry)
-                        self._entry_ids.add(entry.entry_id)
+                    self._remember(bucket, ids, key, item)
                 except Exception:
                     pass
+
+    def record(self, entry: LedgerEntry) -> None:
+        """Append *entry* to the ledger and in-memory totals (never raises)."""
+        self._append_record(
+            entry.to_dict(),
+            bucket=self._entries,
+            ids=self._entry_ids,
+            key=entry.entry_id,
+            item=entry,
+        )
 
     def record_usage(
         self,
@@ -575,19 +484,6 @@ class TaskTokenLedger:
         reasoning = _count("reasoning")
         if not reasoning:
             reasoning = _count("reasoning_tokens")
-        has_tokens = bool(input_other or output or cache_read or cache_write or reasoning)
-        if has_tokens:
-            cost, known = estimate_cost_usd(
-                model,
-                input_other=input_other,
-                output=output,
-                cache_read=cache_read,
-                cache_write=cache_write,
-                reasoning=reasoning,
-                overrides=self._pricing_overrides,
-            )
-        else:
-            cost, known = 0.0, True
         entry = LedgerEntry(
             ts=time.time(),
             turn_id=turn_id,
@@ -600,8 +496,6 @@ class TaskTokenLedger:
             input_cache_read=cache_read,
             input_cache_creation=cache_write,
             reasoning=reasoning,
-            cost_usd=cost,
-            pricing_known=known,
             elapsed_s=elapsed_s,
             step_no=step_no,
             attempt=attempt,
@@ -640,29 +534,20 @@ class TaskTokenLedger:
                 dict(completion_report) if completion_report is not None else None
             ),
         }
-        with self._lock:
-            try:
-                wrote = self._write_line(orjson.dumps(record))
-                if wrote:
-                    self._refresh_from_disk_locked()
-                outcome_id = record["outcome_id"]
-                if outcome_id not in self._outcome_ids:
-                    self._outcomes.append(record)
-                    self._outcome_ids.add(outcome_id)
-            except Exception:  # noqa: BLE001 — failure-isolated
-                try:
-                    if record["outcome_id"] not in self._outcome_ids:
-                        self._outcomes.append(record)
-                        self._outcome_ids.add(record["outcome_id"])
-                except Exception:
-                    pass
+        self._append_record(
+            record,
+            bucket=self._outcomes,
+            ids=self._outcome_ids,
+            key=record["outcome_id"],
+            item=record,
+        )
         return record
 
     def record_routing_decision(self, record: Mapping[str, Any]) -> dict[str, Any]:
         """Append a routing / capability-escalation decision record (never raises).
 
         Routing records use ``kind="_routing_decision"`` and do not contribute
-        to token/cost totals or ``entries()`` (which only returns LLM calls).
+        to token totals or ``entries()`` (which only returns LLM calls).
         They are co-located in ``token_ledger.jsonl`` so orchestration choices
         are observable alongside spend.
         """
@@ -672,23 +557,13 @@ class TaskTokenLedger:
         payload.setdefault("ts", time.time())
         if not payload.get("session_id"):
             payload["session_id"] = self._root_session_id or None
-        with self._lock:
-            try:
-                wrote = self._write_line(orjson.dumps(payload))
-                if wrote:
-                    self._refresh_from_disk_locked()
-                record_id = payload["record_id"]
-                if record_id not in self._routing_ids:
-                    self._routing_decisions.append(payload)
-                    self._routing_ids.add(record_id)
-            except Exception:  # noqa: BLE001 — ledger must never break a turn
-                try:
-                    record_id = payload["record_id"]
-                    if record_id not in self._routing_ids:
-                        self._routing_decisions.append(payload)
-                        self._routing_ids.add(record_id)
-                except Exception:
-                    pass
+        self._append_record(
+            payload,
+            bucket=self._routing_decisions,
+            ids=self._routing_ids,
+            key=payload["record_id"],
+            item=payload,
+        )
         return payload
 
     # ── reading ────────────────────────────────────────────────────────
@@ -728,7 +603,7 @@ class TaskTokenLedger:
         agent_id: str | None = None,
         since_ts: float | None = None,
     ) -> LedgerTotals:
-        """Aggregate token/cost totals (optionally filtered)."""
+        """Aggregate token totals (optionally filtered)."""
         with self._lock:
             self._refresh_locked()
             selected: list[LedgerEntry] = []
@@ -765,6 +640,23 @@ class TaskTokenLedger:
         with self._lock:
             self._refresh_locked()
             return [dict(item) for item in self._routing_decisions]
+
+
+def ledger_totals_dict(ledger: Any) -> dict[str, Any] | None:
+    """Return a plain-dict totals snapshot for *ledger* (failure-isolated)."""
+    if ledger is None or not hasattr(ledger, "totals"):
+        return None
+    try:
+        totals = ledger.totals()
+        if isinstance(totals, dict):
+            return dict(totals)
+        to_dict = getattr(totals, "to_dict", None)
+        if callable(to_dict):
+            data = to_dict()
+            return dict(data) if isinstance(data, dict) else None
+    except Exception:
+        pass
+    return None
 
 
 def ledger_path_for_session(session_dir: str | Path) -> Path:

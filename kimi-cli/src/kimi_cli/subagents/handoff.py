@@ -1,4 +1,4 @@
-"""Structured subagent handoff contract (Phase 6 Part B §2.7).
+"""Structured subagent handoff contract.
 
 Standardizes the completion payload a subagent hands back to its parent
 without forcing wasteful continuation turns:
@@ -6,10 +6,10 @@ without forcing wasteful continuation turns:
 * ``status`` — completed / partial / blocked / failed
 * ``summary`` — concise factual outcome
 * ``evidence_refs`` — file:line citations, artifact IDs, passing check commands
-* ``changed_files`` — from the child's Phase 5 ``WorkingStateStore``
+* ``changed_files`` — from the child's ``WorkingStateStore``
 * ``confidence`` — high / medium / low
 * ``remaining_questions_or_risks``
-* ``transcript_artifact_id`` — durable Phase 5 ArtifactStore ID instead of an
+* ``transcript_artifact_id`` — durable ArtifactStore ID instead of an
   ephemeral ``.kimix_cache/temp_*.md`` path
 
 Public helpers: :func:`serialize_handoff`, :func:`parse_handoff`,

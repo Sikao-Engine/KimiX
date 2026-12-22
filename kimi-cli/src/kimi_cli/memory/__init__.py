@@ -1,4 +1,4 @@
-"""Cross-session persistent memory store and idle/archive extractor (MiniMax Code §3.5)."""
+"""Cross-session persistent memory store and idle/archive extractor."""
 
 from __future__ import annotations
 

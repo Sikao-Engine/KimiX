@@ -1,4 +1,4 @@
-"""G-POLICY — stdlib-for-third-party AST import check (plan §3 G7).
+"""G-POLICY — stdlib-for-third-party AST import check.
 
 The project mandates third-party libraries over their stdlib counterparts
 (AGENTS.md "Performance rule"):

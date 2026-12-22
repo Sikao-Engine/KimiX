@@ -208,7 +208,6 @@ async def test_context_slash_command_reports_breakdown_json_and_markdown(
         assert report["pruning"]["pruned_or_dropped"] == 3
         assert report["pruning"]["compactions"] == 1
         assert report["spend"]["total_tokens"] == 1320
-        assert report["spend"]["total_cost_usd"] >= 0
 
         sent.clear()
         await command(soul, "")
@@ -266,9 +265,8 @@ async def test_summary_slash_command_renders_completion_report_fields(
         assert "Executed checks & exit codes" in text and "uv run pytest -q" in text
         assert "exit 0" in text
         assert "Unverified risks" in text
-        assert "Tokens & cost" in text
+        assert "Tokens" in text
         assert "Total tokens: 2,200" in text
-        assert "USD cost" in text
 
         sent.clear()
         await command(soul, "--json")
@@ -277,7 +275,7 @@ async def test_summary_slash_command_renders_completion_report_fields(
         assert data["total_tokens"] == 2200
         assert any(c["command"] == "uv run pytest -q" for c in data["verification_commands"])
 
-        # Cached completion report (risks, failures, diff stats, cost) renders too.
+        # Cached completion report (risks, failures, diff stats) renders too.
         soul._last_completion_report = {
             "turn_id": "t-cached",
             "criteria": [],
@@ -294,7 +292,6 @@ async def test_summary_slash_command_renders_completion_report_fields(
             "pre_existing_failures": ["pre-existing flaky test"],
             "token_totals": None,
             "total_tokens": 999,
-            "total_cost_usd": 0.1234,
             "verified_success": False,
         }
         sent.clear()
@@ -303,7 +300,6 @@ async def test_summary_slash_command_renders_completion_report_fields(
         assert "a.py" in cached_text and "+3/-1" in cached_text
         assert "FAIL (exit 1)" in cached_text
         assert "pre-existing flaky test" in cached_text
-        assert "0.1234" in cached_text
         assert "code edits without passing verification" in cached_text
     finally:
         await soul.close()
@@ -358,7 +354,7 @@ def test_policy_loads_legacy_and_extended_config(tmp_path: Path) -> None:
             "test_scope": ["tests/**"],
             "max_subagents": 4,
         },
-        "budgets": {"task_token_budget": 100_000, "task_cost_budget_usd": 2.5},
+        "budgets": {"task_token_budget": 100_000},
         "routing": {"preferred_models": {"complex": "provider/model"}},
     }
     (extended / ".kimix" / "config.json").write_text(
@@ -378,7 +374,6 @@ def test_policy_loads_legacy_and_extended_config(tmp_path: Path) -> None:
     assert extended_policy.scope.test_scope == ["tests/**"]
     assert extended_policy.scope.max_subagents == 4
     assert extended_policy.budgets.task_token_budget == 100_000
-    assert extended_policy.budgets.task_cost_budget_usd == pytest.approx(2.5)
     assert extended_policy.routing.preferred_models == {"complex": "provider/model"}
     assert policy_max_subagents(extended) == 4
 
@@ -399,7 +394,7 @@ def test_policy_rejects_invalid_types_and_load_degrades(tmp_path: Path) -> None:
     with pytest.raises(ValidationError):
         parse_repo_policy({"build_commands": 123})
     with pytest.raises(ValidationError):
-        parse_repo_policy({"budgets": {"task_cost_budget_usd": -1}})
+        parse_repo_policy({"budgets": {"task_token_budget": 0}})
     with pytest.raises(ValidationError):
         parse_repo_policy({"routing": {"preferred_models": {"tier": 123}}})
 

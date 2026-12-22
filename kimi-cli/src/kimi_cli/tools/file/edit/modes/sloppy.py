@@ -319,7 +319,7 @@ class SloppyModeExecutor:
                         brief="File not found",
                     )
 
-            # Phase 4 §2.3: expected-version guard on the primary target.
+            # Expected-version guard on the primary target.
             try:
                 primary_prep = prepared[0] if prepared else None
                 if params.file_path:

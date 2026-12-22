@@ -1,4 +1,4 @@
-"""Typed per-repository policy for ``.kimix/config.json`` (Phase 5 §2.5).
+"""Typed per-repository policy for ``.kimix/config.json``.
 
 The model is backward compatible with every legacy key already consumed by
 the CLI/server (``protected_write_paths``, ``protected_read_paths``,
@@ -6,7 +6,7 @@ the CLI/server (``protected_write_paths``, ``protected_read_paths``,
 ``edit`` ...) and accepts unknown extension keys (``extra="allow"``) so newer
 or third-party sections never fail validation.
 
-New typed sections added in Phase 5:
+Typed sections:
 
 * top-level ``build_commands`` / ``test_commands`` /
   ``format_commands`` (extension → argv list) / ``required_checks`` /
@@ -14,7 +14,7 @@ New typed sections added in Phase 5:
 * ``scope`` (``editable_allowlist``, ``outside_workspace_read``,
   ``test_scope``, ``max_subagents`` — default 16, replacing the old
   unconstrained 128 in the swarm tool)
-* ``budgets`` (``task_token_budget``, ``task_cost_budget_usd``)
+* ``budgets`` (``task_token_budget``)
 * ``routing`` (``preferred_models`` complexity tier → provider/model role)
 
 :func:`load_repo_policy` is failure-isolated and cached by file
@@ -45,6 +45,7 @@ __all__ = [
     "load_repo_policy",
     "parse_repo_policy",
     "policy_max_subagents",
+    "read_repo_config_raw",
 ]
 
 DEFAULT_MAX_SUBAGENTS = 16
@@ -95,9 +96,8 @@ class BudgetPolicy(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     task_token_budget: int | None = Field(default=None, ge=1)
-    task_cost_budget_usd: float | None = Field(default=None, gt=0.0)
 
-    @field_validator("task_token_budget", "task_cost_budget_usd", mode="before")
+    @field_validator("task_token_budget", mode="before")
     @classmethod
     def _reject_bool(cls, value: Any, info: Any) -> Any:
         if isinstance(value, bool):
@@ -106,7 +106,7 @@ class BudgetPolicy(BaseModel):
 
 
 class RoutingPolicy(BaseModel):
-    """Trace-driven routing hints (consumed by Phase 6)."""
+    """Trace-driven routing hints."""
 
     model_config = ConfigDict(extra="allow")
 
@@ -142,7 +142,7 @@ class RepoPolicy(BaseModel):
     shell: Any = Field(default=None)
     edit: dict[str, Any] = Field(default_factory=dict)
 
-    # ── Phase 4/5 workflow keys ──────────────────────────────────────────
+    # ── Workflow keys ──────────────────────────────────────────
     build_commands: list[str] = Field(default_factory=list)
     test_commands: list[str] = Field(default_factory=list)
     format_commands: dict[str, list[str]] = Field(default_factory=dict)
@@ -286,6 +286,20 @@ def load_repo_policy(work_dir: str | Path | None) -> RepoPolicy:
             err=exc,
         )
         return RepoPolicy()
+
+
+def read_repo_config_raw(work_dir: str | Path | None) -> dict[str, Any]:
+    """Read the raw ``<work_dir>/.kimix/config.json`` object ({} on any error)."""
+    path = policy_path(work_dir)
+    if path is None:
+        return {}
+    try:
+        if not path.is_file():
+            return {}
+        data = orjson.loads(path.read_bytes())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 def policy_max_subagents(work_dir: str | Path | None) -> int:

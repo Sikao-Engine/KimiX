@@ -1,4 +1,4 @@
-"""Unified generated-code & scope exclusion policy (Phase 3 §2.1).
+"""Unified generated-code & scope exclusion policy.
 
 Single source of truth used by the repository map, hybrid retrieval,
 dependency graph, glob and grep (unless the caller explicitly opts into

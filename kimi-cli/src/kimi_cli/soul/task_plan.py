@@ -1,6 +1,5 @@
 """Structured task planning, acceptance criteria and completion reports.
 
-Phase 4 Part B (plan §2.1 / §2.6):
 
 * :func:`classify_task_profile` — deterministic, zero-LLM classifier scoring a
   prompt + workspace signals into a :class:`TaskProfile` (complexity, risk
@@ -11,7 +10,7 @@ Phase 4 Part B (plan §2.1 / §2.6):
   through :mod:`kimi_cli.utils.io` (orjson).
 * :class:`CompletionReport` — structured completion summary (criteria →
   changed files & diff stats → verification commands & outcomes → unverified
-  risks / pre-existing failures → total tokens & USD cost), attached to the
+  risks / pre-existing failures → total tokens), attached to the
   turn outcome and ``TaskTokenLedger.record_task_outcome(...)``.
 * Plan-resume helpers — persist the planner session id + plan file path in the
   session state (:class:`kimi_cli.session_state.PlanResumeState`) so an
@@ -182,7 +181,7 @@ def _high_fan_in_modules(
     *,
     threshold: int = 8,
 ) -> set[str]:
-    """Best-effort set of high-fan-in module paths (Phase 3 dep_graph)."""
+    """Best-effort set of high-fan-in module paths."""
     result: set[str] = set()
     if dep_graph is not None:
         raw: Any = None
@@ -256,7 +255,7 @@ def classify_task_profile(
     """Classify a request deterministically (zero LLM) into a planning profile.
 
     Signals considered: security/auth, DB schema/migrations, concurrency/locks,
-    build/native C++, protected paths, high-fan-in modules from the Phase 3
+    build/native C++, protected paths, high-fan-in modules from the
     dependency graph, prompt complexity markers, mentioned files and ambiguity
     cues. Never raises.
     """
@@ -1135,22 +1134,23 @@ class AcceptanceCriteriaStore:
 
     # ── automatic evidence helpers ─────────────────────────────────────────
 
-    def apply_passing_evidence(
+    def _apply_evidence(
         self,
         checks: Sequence[Any],
         *,
-        eligible_ids: Iterable[str] | None = None,
-        turn_id: str | None = None,
+        target_status: str,
+        eligible_ids: Iterable[str] | None,
+        turn_id: str | None,
     ) -> list[AcceptanceCriterion]:
-        """Verify eligible open criteria with the latest passing check."""
+        passed = target_status == "verified"
         evidence_entries = [
             CheckEvidence.from_check(check, turn_id=turn_id)
             for check in checks
         ]
-        passing = [entry for entry in evidence_entries if entry.passed]
-        if not passing:
+        matching = [entry for entry in evidence_entries if entry.passed is passed]
+        if not matching:
             return []
-        chosen = passing[-1]
+        chosen = matching[-1]
         eligible = set(eligible_ids) if eligible_ids is not None else None
         changed: list[AcceptanceCriterion] = []
         now = time.time()
@@ -1159,10 +1159,15 @@ class AcceptanceCriteriaStore:
                 continue
             if criterion.status in ("waived", "blocked"):
                 continue
-            latest = criterion.latest_passing_evidence()
+            latest = (
+                criterion.latest_passing_evidence()
+                if passed
+                else criterion.latest_evidence()
+            )
             if (
-                criterion.status == "verified"
+                criterion.status == target_status
                 and latest is not None
+                and latest.passed is passed
                 and latest.command == chosen.command
                 and latest.exit_code == chosen.exit_code
             ):
@@ -1172,7 +1177,7 @@ class AcceptanceCriteriaStore:
                     command=chosen.command,
                     exit_code=chosen.exit_code,
                     timestamp=chosen.timestamp or now,
-                    passed=True,
+                    passed=passed,
                     path_refs=list(chosen.path_refs),
                     detail=chosen.detail,
                     tool=chosen.tool,
@@ -1182,24 +1187,39 @@ class AcceptanceCriteriaStore:
             if len(criterion.evidence) > _MAX_EVIDENCE_PER_CRITERION:
                 del criterion.evidence[: len(criterion.evidence) - _MAX_EVIDENCE_PER_CRITERION]
             old_status = criterion.status
-            criterion.status = "verified"
+            criterion.status = target_status
             criterion.updated_at = now
             criterion.history.append(
                 {
                     "ts": now,
                     "action": "status_changed",
                     "from_status": old_status,
-                    "to_status": "verified",
-                    "note": f"passing check: {chosen.command[:160]}".strip(),
+                    "to_status": target_status,
+                    "note": f"{'passing' if passed else 'failing'} check: {chosen.command[:160]}".strip(),
                 }
             )
             self._record_audit(
-                "verified", criterion.id, command=chosen.command[:300], exit_code=chosen.exit_code
+                target_status, criterion.id, command=chosen.command[:300], exit_code=chosen.exit_code
             )
             changed.append(criterion)
         if changed:
             self.save()
         return changed
+
+    def apply_passing_evidence(
+        self,
+        checks: Sequence[Any],
+        *,
+        eligible_ids: Iterable[str] | None = None,
+        turn_id: str | None = None,
+    ) -> list[AcceptanceCriterion]:
+        """Verify eligible open criteria with the latest passing check."""
+        return self._apply_evidence(
+            checks,
+            target_status="verified",
+            eligible_ids=eligible_ids,
+            turn_id=turn_id,
+        )
 
     def apply_failing_evidence(
         self,
@@ -1209,64 +1229,12 @@ class AcceptanceCriteriaStore:
         turn_id: str | None = None,
     ) -> list[AcceptanceCriterion]:
         """Mark eligible open criteria failed using the latest failing check."""
-        evidence_entries = [
-            CheckEvidence.from_check(check, turn_id=turn_id)
-            for check in checks
-        ]
-        failing = [entry for entry in evidence_entries if not entry.passed]
-        if not failing:
-            return []
-        chosen = failing[-1]
-        eligible = set(eligible_ids) if eligible_ids is not None else None
-        changed: list[AcceptanceCriterion] = []
-        now = time.time()
-        for criterion in self.active_criteria():
-            if eligible is not None and criterion.id not in eligible:
-                continue
-            if criterion.status in ("waived", "blocked"):
-                continue
-            latest = criterion.latest_evidence()
-            if (
-                criterion.status == "failed"
-                and latest is not None
-                and not latest.passed
-                and latest.command == chosen.command
-                and latest.exit_code == chosen.exit_code
-            ):
-                continue
-            criterion.evidence.append(
-                CheckEvidence(
-                    command=chosen.command,
-                    exit_code=chosen.exit_code,
-                    timestamp=chosen.timestamp or now,
-                    passed=False,
-                    path_refs=list(chosen.path_refs),
-                    detail=chosen.detail,
-                    tool=chosen.tool,
-                    turn_id=turn_id or chosen.turn_id,
-                )
-            )
-            if len(criterion.evidence) > _MAX_EVIDENCE_PER_CRITERION:
-                del criterion.evidence[: len(criterion.evidence) - _MAX_EVIDENCE_PER_CRITERION]
-            old_status = criterion.status
-            criterion.status = "failed"
-            criterion.updated_at = now
-            criterion.history.append(
-                {
-                    "ts": now,
-                    "action": "status_changed",
-                    "from_status": old_status,
-                    "to_status": "failed",
-                    "note": f"failing check: {chosen.command[:160]}".strip(),
-                }
-            )
-            self._record_audit(
-                "failed", criterion.id, command=chosen.command[:300], exit_code=chosen.exit_code
-            )
-            changed.append(criterion)
-        if changed:
-            self.save()
-        return changed
+        return self._apply_evidence(
+            checks,
+            target_status="failed",
+            eligible_ids=eligible_ids,
+            turn_id=turn_id,
+        )
 
     def clear(self) -> None:
         self.criteria = []
@@ -1342,7 +1310,6 @@ class CompletionReport:
     pre_existing_failures: list[str] = field(default_factory=list)
     token_totals: dict[str, Any] | None = None
     total_tokens: int = 0
-    total_cost_usd: float = 0.0
     blocker_report: dict[str, Any] | None = None
 
     @property
@@ -1362,7 +1329,6 @@ class CompletionReport:
             "pre_existing_failures": list(self.pre_existing_failures),
             "token_totals": dict(self.token_totals) if self.token_totals else None,
             "total_tokens": self.total_tokens,
-            "total_cost_usd": self.total_cost_usd,
             "blocker_report": dict(self.blocker_report) if self.blocker_report else None,
         }
 
@@ -1398,9 +1364,7 @@ class CompletionReport:
             lines.append(
                 "Pre-existing failures: " + ", ".join(self.pre_existing_failures[:8])
             )
-        lines.append(
-            f"Tokens: {self.total_tokens} | Cost: ${self.total_cost_usd:.4f}"
-        )
+        lines.append(f"Tokens: {self.total_tokens}")
         if self.blocker_report:
             lines.append(
                 f"Blocker: {self.blocker_report.get('blocker_type', 'unknown')} — "
@@ -1548,16 +1512,13 @@ def build_completion_report(
         str(item) for item in (pre_existing_failures or []) if str(item).strip()
     ]
 
-    # ── token totals & cost ────────────────────────────────────────────────
+    # ── token totals ───────────────────────────────────────────────────────
     if token_totals is not None:
         totals = dict(token_totals)
         report.token_totals = totals
         raw_tokens = totals.get("total_tokens")
         if isinstance(raw_tokens, (int, float)) and not isinstance(raw_tokens, bool):
             report.total_tokens = int(raw_tokens)
-        raw_cost = totals.get("total_cost_usd")
-        if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
-            report.total_cost_usd = float(raw_cost)
     if blocker_report:
         report.blocker_report = dict(blocker_report)
     return report

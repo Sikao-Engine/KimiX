@@ -1,4 +1,4 @@
-"""Measure the wire-visible tool-prompt budget (plan.md §5).
+"""Measure the wire-visible tool-prompt budget.
 
 Serializes the four shell/python tools the way the chat provider does
 (``tool.description`` + ``tool.params.model_json_schema()``, see
@@ -166,7 +166,7 @@ def full_main() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Measure the wire-visible tool-prompt budget (plan.md §5)."
+        description="Measure the wire-visible tool-prompt budget."
     )
     parser.add_argument(
         "--full",

@@ -458,7 +458,7 @@ def _build_rg_args(
         args.append("--no-ignore")
     for vcs_dir in (".git", ".svn", ".hg", ".bzr", ".jj", ".sl"):
         args.extend(["--glob", f"!{vcs_dir}"])
-    # Unified generated-code / ignore policy (Phase 3 §2.1): generated
+    # Unified generated-code / ignore policy: generated
     # files, lockfiles, minified bundles, config excludes and native ignored
     # names are excluded unless include_ignored=True.
     if not params.include_ignored and exclude_globs:
@@ -1535,8 +1535,8 @@ class Grep(CallableTool2[Params]):
 
             _build_ranges_map(ctx, resolved, specs, absolute_keys=False)
             # rtk's near-duplicate folding would silently drop in-range lines
-            # of repetitive files BEFORE range filtering can keep them (plan
-            # 23 §9.3) — run ranged searches through plain rg.
+            # of repetitive files BEFORE range filtering can keep them — run ranged
+            # searches through plain rg.
             effective_rtk = None if ranged else rtk_path
             # The displayed command must match the argv actually used.
             brief_cmd = _format_cmd(params, rtk_path=effective_rtk, path_input=entries[0])
@@ -1719,7 +1719,7 @@ class Grep(CallableTool2[Params]):
         # Rich searches (selectors/archives): normalize separators, remap
         # archive scratch paths to their ``archive:member`` display form.
         # Both happen BEFORE sensitive filtering and range filtering so the
-        # keys match (plan 23 §9.9 ordering).
+        # keys match.
         is_rich = bool(ctx.display_map) or bool(ctx.ranges)
         if is_rich:
             lines = _normalize_slashes_content(lines, params.output_mode)
@@ -1913,7 +1913,7 @@ class Grep(CallableTool2[Params]):
                     lossless_only=False,
                     near_dup_collapse=False,
                     # Stage 4 prefix fold would distort `#` headers in
-                    # grouped output — disable it there (plan 23 §9.8).
+                    # grouped output — disable it there.
                     prefix_fold=not ctx.grouped,
                 ),
             )

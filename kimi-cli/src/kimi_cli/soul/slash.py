@@ -178,7 +178,7 @@ async def cmd_compact(soul: KimiSoul, args: str):
     try:
         await soul.compact_context(manual=True, custom_instruction=instruction)
     except ManualCompactionError as e:
-        # Phase 3 (§5.3): map classified manual-compaction failures to
+        # Map classified manual-compaction failures to
         # user-facing messages instead of dumping a raw traceback.
         messages = {
             "busy": "Compaction already in progress.",
@@ -285,29 +285,7 @@ async def cmd_clear(soul: KimiSoul, args: str):
     )
 
 
-def _parse_budget_number(text: str) -> float | None:
-    """Parse ``250000`` / ``250k`` / ``2m`` / ``$1.50`` / ``1.5usd``."""
-    raw = text.strip().lower().replace(",", "").replace("_", "").replace(" ", "")
-    if not raw:
-        return None
-    if raw.startswith("$"):
-        raw = raw[1:]
-    if raw.endswith("usd"):
-        raw = raw[:-3]
-    multiplier = 1.0
-    if raw.endswith("k"):
-        multiplier = 1_000.0
-        raw = raw[:-1]
-    elif raw.endswith("m"):
-        multiplier = 1_000_000.0
-        raw = raw[:-1]
-    elif raw.endswith("b"):
-        multiplier = 1_000_000_000.0
-        raw = raw[:-1]
-    try:
-        return float(raw) * multiplier
-    except ValueError:
-        return None
+BUDGET_USAGE = "Usage: /budget [<tokens> | forecast [prompt] | off]"
 
 
 def _reset_budget_guard(soul: KimiSoul) -> None:
@@ -320,114 +298,90 @@ def _reset_budget_guard(soul: KimiSoul) -> None:
         pass
 
 
-async def _build_budget_forecast(soul: KimiSoul, prompt: str):
+def _set_token_budget(soul: KimiSoul, value: int) -> str:
+    loop_control = soul.runtime.config.loop_control
+    if value == 0:
+        loop_control.task_token_budget = None
+        message = "Task token budget cleared (unlimited)."
+    else:
+        loop_control.task_token_budget = int(value)
+        message = f"Task token budget set to {int(value):,} tokens."
+    _reset_budget_guard(soul)
+    return message
+
+
+def apply_budget_args(soul: KimiSoul, raw_args: str) -> tuple[str | None, str | None]:
+    """Apply a ``/budget`` limit mutation.
+
+    Returns ``(message, error)``. Both are ``None`` when there is no mutation
+    to apply (empty args or ``forecast``) and the caller should render a report.
+    """
+    from kimi_cli.soul.budget_guard import parse_token_budget
+
+    raw_args = (raw_args or "").strip()
+    parts = raw_args.split()
+    if not parts:
+        return None, None
+    head = parts[0].lower()
+    if head == "forecast":
+        return None, None
+    if head in ("off", "none", "unlimited", "clear"):
+        return _set_token_budget(soul, 0), None
+    if head in ("token", "tokens"):
+        value = parse_token_budget(" ".join(parts[1:]))
+    else:
+        value = parse_token_budget(raw_args)
+    if value is None or value < 0:
+        return None, BUDGET_USAGE
+    return _set_token_budget(soul, value), None
+
+
+def build_budget_forecast(soul: KimiSoul, prompt: str):
+    """Build a token-budget forecast for *prompt* (synchronous)."""
     from kimi_cli.soul.budget_forecast import collect_repo_stats, forecast_task_budget
 
     work_dir = soul.runtime.session.work_dir
-    repo_stats = await asyncio.to_thread(collect_repo_stats, str(work_dir))
-    overrides = None
-    try:
-        from kimi_cli.soul.pricing import pricing_overrides_from_config
+    repo_stats = collect_repo_stats(str(work_dir))
+    return forecast_task_budget(prompt, repo_stats, None, work_dir=str(work_dir))
 
-        overrides = pricing_overrides_from_config(soul.runtime.config, work_dir)
-    except Exception:
-        overrides = None
-    model = soul.model_name or None
-    return await asyncio.to_thread(
-        forecast_task_budget,
-        prompt,
-        repo_stats,
-        None,
-        work_dir=str(work_dir),
-        model=model,
-        pricing_overrides=overrides,
-    )
+
+async def _build_budget_forecast(soul: KimiSoul, prompt: str):
+    return await asyncio.to_thread(build_budget_forecast, soul, prompt)
+
+
+def is_budget_forecast(raw_args: str) -> bool:
+    parts = (raw_args or "").strip().split()
+    return bool(parts) and parts[0].lower() == "forecast"
+
+
+def budget_forecast_prompt(soul: KimiSoul, raw_args: str) -> str:
+    parts = (raw_args or "").strip().split()
+    return " ".join(parts[1:]).strip() or soul._current_turn_user_text or ""
 
 
 async def cmd_budget(soul: KimiSoul, args: str):
-    """Show task token/cost usage, limits and forecast; set limits with /budget <tokens>, /budget cost <usd>, /budget off
-    """
+    """Show task token usage, limits and forecast; set limits with /budget <tokens> or /budget off."""
     from kimi_cli.soul.budget_guard import format_budget_report
 
     loop_control = soul.runtime.config.loop_control
     ledger = getattr(soul.runtime, "token_ledger", None)
     raw_args = (args or "").strip()
-    parts = raw_args.split()
 
-    if parts:
-        head = parts[0].lower()
-        if head in ("off", "none", "unlimited", "clear"):
-            loop_control.task_token_budget = None
-            loop_control.task_cost_budget_usd = None
-            _reset_budget_guard(soul)
-            wire_send(TextPart(text="Task budgets cleared (unlimited)."))
-            return
-        if head in ("cost", "usd") or raw_args.startswith("$"):
-            value = _parse_budget_number(
-                " ".join(parts[1:]) if head in ("cost", "usd") else raw_args
-            )
-            if value is None or value < 0:
-                wire_send(TextPart(text="Usage: /budget cost <usd>   (e.g. /budget cost 1.50)"))
-                return
-            if value == 0:
-                loop_control.task_cost_budget_usd = None
-                message = "Task cost budget cleared (unlimited)."
-            else:
-                loop_control.task_cost_budget_usd = float(value)
-                message = f"Task cost budget set to ${float(value):.4f}."
-            _reset_budget_guard(soul)
-            wire_send(TextPart(text=message))
-            return
-        if head in ("token", "tokens"):
-            value = _parse_budget_number(" ".join(parts[1:]))
-            if value is None or value < 0:
-                wire_send(TextPart(text="Usage: /budget <tokens>   (e.g. /budget 250000 or /budget 2m)"))
-                return
-            if value == 0:
-                loop_control.task_token_budget = None
-                message = "Task token budget cleared (unlimited)."
-            else:
-                loop_control.task_token_budget = int(value)
-                message = f"Task token budget set to {int(value):,} tokens."
-            _reset_budget_guard(soul)
-            wire_send(TextPart(text=message))
-            return
-        if head == "forecast":
-            prompt = " ".join(parts[1:]).strip() or soul._current_turn_user_text or ""
-            forecast = await _build_budget_forecast(soul, prompt)
-            totals = ledger.totals() if ledger is not None else None
-            wire_send(TextPart(text=format_budget_report(totals, loop_control, forecast=forecast)))
-            return
-        # Bare value: "$1.5" / "1.5" -> cost, integer / k/m suffix -> tokens.
-        lowered = raw_args.lower()
-        is_cost = raw_args.startswith("$") or "usd" in lowered or (
-            "." in raw_args and not lowered.endswith(("k", "m", "b"))
+    if is_budget_forecast(raw_args):
+        forecast = await _build_budget_forecast(
+            soul, budget_forecast_prompt(soul, raw_args)
         )
-        value = _parse_budget_number(raw_args)
-        if value is None or value < 0:
-            wire_send(
-                TextPart(
-                    text=(
-                        "Usage: /budget [<tokens> | cost <usd> | forecast [prompt] | off]"
-                    )
-                )
-            )
-            return
-        if is_cost:
-            if value == 0:
-                loop_control.task_cost_budget_usd = None
-                message = "Task cost budget cleared (unlimited)."
-            else:
-                loop_control.task_cost_budget_usd = float(value)
-                message = f"Task cost budget set to ${float(value):.4f}."
-        else:
-            if value == 0:
-                loop_control.task_token_budget = None
-                message = "Task token budget cleared (unlimited)."
-            else:
-                loop_control.task_token_budget = int(value)
-                message = f"Task token budget set to {int(value):,} tokens."
-        _reset_budget_guard(soul)
+        totals = ledger.totals() if ledger is not None else None
+        wire_send(
+            TextPart(text=format_budget_report(totals, loop_control, forecast=forecast))
+        )
+        return
+
+    message, error = apply_budget_args(soul, raw_args)
+    if error:
+        wire_send(TextPart(text=error))
+        return
+    if message:
         wire_send(TextPart(text=message))
         return
 
@@ -713,7 +667,7 @@ async def cmd_rollback(soul: KimiSoul, args: str):
 
 
 async def cmd_summary(soul: KimiSoul, args: str):
-    """Show the structured completion report: criteria, changes, checks, risks, cost (/summary [--json])"""
+    """Show the structured completion report: criteria, changes, checks, risks (/summary [--json])"""
     from kimi_cli.soul.context_inspector import (
         get_soul_completion_report,
         render_completion_report,

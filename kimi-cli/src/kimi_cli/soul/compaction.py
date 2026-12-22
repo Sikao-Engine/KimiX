@@ -463,7 +463,7 @@ class ManualCompactionError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class SummarizationInput:
-    """KV-cache-aligned input for the compaction LLM call (Phase 2).
+    """KV-cache-aligned input for the compaction LLM call.
 
     Replays the conversation's real system prompt, tools and the contiguous
     ``to_compact`` region verbatim, appending only the compaction instruction as
@@ -855,13 +855,13 @@ class SimpleCompaction:
     ) -> CompactionResult:
         """Compact *messages* into a summary + preserved tail.
 
-        Phase 2: when ``aligned_system_prompt`` is provided (and ``prepare``
+        When ``aligned_system_prompt`` is provided (and ``prepare``
         built a :class:`SummarizationInput`), the compaction LLM call replays the
         real system prompt / tools / history prefix via ``kosong.generate`` so
         the provider KV cache stays aligned. Otherwise the legacy flattened path
         (``kosong.step`` + ``EmptyToolset``) is used unchanged.
 
-    Phase 3: every LLM-backed compaction is a transaction — a ``compaction_id``
+    Every LLM-backed compaction is a transaction — a ``compaction_id``
     is generated up front, a pre-call :class:`SurfaceFingerprint` snapshot is
     taken, and after the call the surface is re-checked (stability). When a
     ``ledger`` is provided the transaction is persisted; ledger I/O failures
@@ -907,7 +907,7 @@ class SimpleCompaction:
         else:
             logger.debug("Compacting context...")
 
-        # Phase 3: persist the transaction start before the LLM call. The real
+        # Persist the transaction start before the LLM call. The real
         # summary_tokens / shrank are unknown here and finalized by record_end.
         ledger_started = False
         if ledger is not None:
@@ -1160,7 +1160,7 @@ class SimpleCompaction:
                     output=result.usage.output,
                 )
 
-            # Phase 3 stability check (§5.2 item 3): the caller must not have
+            # Stability check: the caller must not have
             # mutated the conversation while the summary was being generated.
             # history_len and last_message_text are the authoritative signals;
             # token_count is compared too but never raises on its own (it is
@@ -1187,7 +1187,7 @@ class SimpleCompaction:
             summary_parts: list[ContentPart] = _visible_summary_parts(
                 result.message.content, summary_cap, model=model_name
             )
-            # Phase 5: evidence-linked summary validation.  Deterministic,
+            # Evidence-linked summary validation.  Deterministic,
             # zero extra LLM calls, failure-isolated; if the summary omitted
             # changed files / latest check status / acceptance criteria from the
             # structured working state, a compact `## Working State Anchor`
@@ -1407,13 +1407,13 @@ class SimpleCompaction:
                 history, preserve_start_index
             )
 
-        # When the only candidate is the very first message, Phase 6 primacy
+        # When the only candidate is the very first message, primacy
         # preservation leaves nothing to compact (also tolerates corrupt/
         # orphan-first histories without summarizing a lone tool result).
         if preserve_start_index <= 1:
             return self.PrepareResult(compact_message=None, to_preserve=list(messages))
 
-        # Phase 6: Sliding-Window + First-Turn Preservation.  Work purely with
+        # Sliding-Window + First-Turn Preservation.  Work purely with
         # indices; structural equality on mutable Pydantic messages can collide
         # on duplicate-content messages and silently corrupt the split.
         to_compact = list(history[:preserve_start_index])
@@ -1454,7 +1454,7 @@ class SimpleCompaction:
         )
         compact_message.content.append(TextPart(text=prompt_text))
 
-        # Phase 2: KV-cache-aligned input. The instruction message reuses the
+        # KV-cache-aligned input. The instruction message reuses the
         # exact ``prompt_text`` appended to ``compact_message`` so both transports
         # produce identical instruction text.
         summarization_input: SummarizationInput | None = None

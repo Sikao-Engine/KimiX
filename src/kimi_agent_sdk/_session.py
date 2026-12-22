@@ -867,7 +867,7 @@ class Session:
         session = Session(cli)
         session._anonymous = anonymous if anonymous else session_id is None
         session._register_shutdown_cleanup()
-        # Phase 5 B5: validate persisted filesystem checkpoint manifests so a
+        # Validate persisted filesystem checkpoint manifests so a
         # resumed session only reports usable checkpoints (failure-isolated).
         try:
             from kimi_cli.soul.fs_checkpoint import validate_checkpoint_store

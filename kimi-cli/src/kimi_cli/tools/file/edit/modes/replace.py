@@ -508,7 +508,7 @@ class ReplaceModeExecutor:
                     )
                 with contextlib.suppress(Exception):
                     invalidate_fs_scan_after_write(str(p))
-                # Phase 4 §2.3: reusable edit artifact + patch-id commit + scope guard.
+                # Reusable edit artifact + patch-id commit + scope guard.
                 try:
                     commit_warnings = tool.record_commit(
                         p,

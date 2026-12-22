@@ -1,4 +1,4 @@
-"""Async stdio JSON-RPC 2.0 LSP client with Content-Length framing (Phase 3 §2.4).
+"""Async stdio JSON-RPC 2.0 LSP client with Content-Length framing.
 
 Design goals:
 
@@ -49,7 +49,7 @@ import orjson
 
 from kimi_cli.utils.logging import logger
 
-#: Default per-request timeout (seconds) per Phase 3 §2.4.
+#: Default per-request timeout (seconds).
 DEFAULT_REQUEST_TIMEOUT = 5.0
 
 #: Default idle shutdown timeout (seconds) for an unused language server.

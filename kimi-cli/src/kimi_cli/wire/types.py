@@ -316,39 +316,31 @@ class StatusUpdate(BaseModel):
     mcp_status: MCPStatusSnapshot | None = None
     """The current MCP startup snapshot. None means no change."""
 
-    # ── Task budget / cost telemetry (optional, backward compatible) ──
+    # ── Task budget telemetry (optional, backward compatible) ──
     usage_recorded: bool | None = None
     """True when the producing soul already appended this step's usage to the
     per-api-key ledger; consumers must not record the same step twice."""
-    total_cost_usd: float | None = None
-    """Cumulative estimated USD cost of the task ledger so far."""
     budget_tokens_used: int | None = None
     """Cumulative tokens used against the task token budget."""
     budget_tokens_limit: int | None = None
     """Configured task token budget, or None when unlimited."""
-    budget_cost_used_usd: float | None = None
-    """Cumulative USD used against the task cost budget."""
-    budget_cost_limit_usd: float | None = None
-    """Configured task cost budget in USD, or None when unlimited."""
 
 
 class BudgetExhausted(BaseModel):
-    """Indicates the task token/cost budget was exhausted and the turn stopped.
+    """Indicates the task token budget was exhausted and the turn stopped.
 
     Emitted after a structured ``budget_checkpoint.json`` + conversation
     checkpoint were written so the turn can be resumed with a higher budget.
     """
 
     kind: str = "tokens"
-    """Binding budget kind: ``tokens`` or ``cost``."""
+    """Binding budget kind (always ``tokens``)."""
     used: float = 0.0
-    """Budget usage that triggered the stop (tokens or USD)."""
+    """Token usage that triggered the stop."""
     limit: float = 0.0
-    """Configured budget limit (tokens or USD)."""
+    """Configured token budget limit."""
     tokens_used: int = 0
     """Total tokens used this turn."""
-    cost_used_usd: float = 0.0
-    """Total USD used this turn."""
     checkpoint_path: str | None = None
     """Path to the persisted budget checkpoint, when written."""
     message: str = ""

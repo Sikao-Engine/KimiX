@@ -1,4 +1,4 @@
-"""Benchmark reporting, aggregation, and §2.9 evaluation analytics.
+"""Benchmark reporting, aggregation, and evaluation analytics.
 
 Public API pinned by ``tests/test_bench_runner.py``::
 
@@ -7,7 +7,7 @@ Public API pinned by ``tests/test_bench_runner.py``::
     count_feature_triggers(runs_dir), aggregate(records, *, runs_dir=None, seed=0),
     compare_groups(groups, *, seed=0), build_config_matrix(records)
 
-Plus Phase 6 §2.9 analytics::
+Plus analytics::
 
     build_budget_curve(records, budgets), stratify_records(records, by="difficulty")
 """
@@ -115,7 +115,6 @@ class RunRecord:
     output_tokens: int = 0
     elapsed_s: float = 0.0
     error_category: str | None = None
-    cost_usd: float = 0.0
     total_tokens: int | None = None
     config_snapshot: dict[str, Any] | None = None
     metadata: dict[str, Any] | None = None
@@ -134,7 +133,6 @@ class AggregateReport:
     avg_input_tokens: float
     avg_output_tokens: float
     avg_total_tokens: float
-    total_cost_usd: float
     verified_success_per_mtok: float
     cost_adjusted_solve_rate: float
     feature_triggers: dict[str, int] = field(default_factory=dict)
@@ -154,7 +152,6 @@ class AggregateReport:
             "avg_output_tokens": self.avg_output_tokens,
             "avg_total_tokens": self.avg_total_tokens,
             "avg_elapsed_s": self.avg_elapsed_s,
-            "total_cost_usd": self.total_cost_usd,
             "verified_success_per_mtok": self.verified_success_per_mtok,
             "cost_adjusted_solve_rate": self.cost_adjusted_solve_rate,
             "feature_triggers": dict(self.feature_triggers),
@@ -221,7 +218,6 @@ def load_run_records(runs_dir: Path | str) -> list[RunRecord]:
                     if data.get("error_category") is not None
                     else None
                 ),
-                cost_usd=_as_float(data.get("cost_usd")),
                 total_tokens=total_tokens,
                 config_snapshot=dict(snapshot) if isinstance(snapshot, dict) else None,
                 metadata=dict(metadata) if isinstance(metadata, dict) else None,
@@ -336,7 +332,6 @@ def _group_summary(records: Sequence[RunRecord], *, seed: int = 0) -> dict[str, 
         "avg_tokens": avg_total,
         "avg_elapsed_s": _mean([float(r.elapsed_s) for r in records]),
         "total_tokens": total_tokens,
-        "total_cost_usd": round(sum(float(r.cost_usd) for r in records), 10),
         "verified_success_per_mtok": (
             n_solved / (total_tokens / 1_000_000.0) if total_tokens > 0 else 0.0
         ),
@@ -406,7 +401,6 @@ def aggregate(
         avg_input_tokens=_mean([float(r.input_tokens) for r in record_list]),
         avg_output_tokens=_mean([float(r.output_tokens) for r in record_list]),
         avg_total_tokens=avg_total,
-        total_cost_usd=round(sum(float(r.cost_usd) for r in record_list), 10),
         verified_success_per_mtok=(
             n_solved / (total_tokens / 1_000_000.0) if total_tokens > 0 else 0.0
         ),
@@ -481,7 +475,7 @@ def build_config_matrix(records: Sequence[RunRecord]) -> dict[str, dict[str, Any
 
 
 # ---------------------------------------------------------------------------
-# §2.9 analytics: success-at-budget curves + stratification
+# Success-at-budget curves + stratification
 # ---------------------------------------------------------------------------
 
 
@@ -548,7 +542,6 @@ def stratify_records(
             "avg_total_tokens": avg_tokens,
             "avg_steps": _mean([float(r.steps) for r in stratum_records]),
             "total_tokens": total_tokens,
-            "total_cost_usd": round(sum(float(r.cost_usd) for r in stratum_records), 10),
             "verified_success_per_token": (
                 n_solved / total_tokens if total_tokens > 0 else 0.0
             ),

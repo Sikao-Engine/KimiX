@@ -72,8 +72,8 @@ class Session:
     # use.  Typed ``Any`` to avoid an import cycle with the file tools package.
     file_snapshot_store: Any | None = field(default=None, repr=False, compare=False)
 
-    # Internal: cross-turn read dedup cache (Phase 3 §2.7) and retrieval
-    # metrics tracker (Phase 3 §2.8).  Both are lazily attached by their
+    # Internal: cross-turn read dedup cache and retrieval
+    # metrics tracker.  Both are lazily attached by their
     # modules; typed ``Any`` to avoid import cycles.
     read_cache: Any | None = field(default=None, repr=False, compare=False)
     retrieval_metrics: Any | None = field(default=None, repr=False, compare=False)
@@ -111,7 +111,7 @@ class Session:
 
     @property
     def artifact_store(self) -> Any:
-        """Durable content-addressed artifact store for this session (Phase 5)."""
+        """Durable content-addressed artifact store for this session."""
         try:
             existing = (
                 self.custom_data.get("_artifact_store")
@@ -128,7 +128,7 @@ class Session:
 
     @property
     def working_state_store(self) -> Any:
-        """Structured working-state store for this session (Phase 5)."""
+        """Structured working-state store for this session."""
         try:
             existing = (
                 self.custom_data.get("_working_state_store")

@@ -1,4 +1,4 @@
-"""Idle / PostCompact / SessionEnd cross-session memory extractor (MiniMax Code §3.5).
+"""Idle / PostCompact / SessionEnd cross-session memory extractor.
 
 Distills durable cross-session notes (user preferences, standing conventions,
 architectural decisions, verified solutions) from conversation history or
@@ -63,7 +63,7 @@ class MemoryExtractor:
         self._session_id = session_id
         self._max_items_per_run = max_items_per_run
         self._bg_tasks: set[asyncio.Task[Any]] = set()
-        # Phase 5 B2: reusable skill/recipe candidates extracted from verified
+        # Reusable skill/recipe candidates extracted from verified
         # multi-step solutions (never written to .agents/skills without an
         # explicit user /skill-save).
         self.solution_candidates: list[dict[str, Any]] = []
@@ -140,7 +140,7 @@ class MemoryExtractor:
                 pairs.append((msg.role, text))
         return self.extract_from_texts(pairs, scope=scope)
 
-    # ── Phase 5 B2: evidence-linked structured extraction ─────────────────────
+    # ── Evidence-linked structured extraction ─────────────────────
 
     @staticmethod
     def _ws_get(obj: Any, name: str, default: Any = None) -> Any:

@@ -1,4 +1,4 @@
-"""Context-overflow detection and per-step recovery budget (Phase 4 §6.1).
+"""Context-overflow detection and per-step recovery budget.
 
 Port of DSH's ``agent/request-error`` + ``{kind:'retry'}`` recovery loop: when a
 provider confirms the context window was exceeded (a 4xx ``APIStatusError`` whose

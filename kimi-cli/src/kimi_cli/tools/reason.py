@@ -2,7 +2,7 @@
 
 Records why each tool was called by capturing the actual
 ``params.justification`` / ``params.reason`` text together with the tool name
-(Phase 5: previously only the tool name was recorded).  When a
+.  When a
 :class:`~kimi_cli.soul.working_state.WorkingStateStore` is active (or passed
 explicitly), the reason is also written to the changed file's working-state
 entry.

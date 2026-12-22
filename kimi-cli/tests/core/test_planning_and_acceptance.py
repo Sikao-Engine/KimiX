@@ -573,7 +573,6 @@ class TestVerificationGateCriteria:
         assert any(v["passed"] for v in data["verification_commands"])
         assert any("pkg/calc.py" in f["path"] for f in data["changed_files"])
         assert data["total_tokens"] == 120
-        assert data["total_cost_usd"] == pytest.approx(ledger.totals().total_cost_usd)
         assert "Completion report" in report.render()
 
     async def test_criterion_linked_to_unfinished_todo_is_not_auto_verified(
@@ -673,7 +672,7 @@ class TestVerificationGateCriteria:
             turn_id="t9",
             analysis=analysis,
             edit_artifacts=artifacts,
-            token_totals={"total_tokens": 42, "total_cost_usd": 0.5},
+            token_totals={"total_tokens": 42},
         )
         data = report.to_dict()
         file_entry = next(f for f in data["changed_files"] if f["path"] == "pkg/calc.py")
@@ -681,7 +680,6 @@ class TestVerificationGateCriteria:
         assert file_entry["deletions"] == 1
         assert file_entry["patches"] == 1
         assert data["total_tokens"] == 42
-        assert data["total_cost_usd"] == 0.5
         assert data["unverified_risks"]
 
 
@@ -709,7 +707,7 @@ class TestCompletionReportOutcome:
         report = build_completion_report(
             turn_id="turn-outcome",
             criteria_store=None,
-            token_totals={"total_tokens": 7, "total_cost_usd": 0.01},
+            token_totals={"total_tokens": 7},
         )
         gate._last_completion_report = report
         soul._record_task_outcome(

@@ -1,4 +1,4 @@
-"""Dependency-closure retrieval (Phase 3 §2.5).
+"""Dependency-closure retrieval.
 
 Directed graph stored in ``repo_map.sqlite`` (imports, calls, test mappings
 and lightweight references).  ``expand_dependency_closure`` expands seeds

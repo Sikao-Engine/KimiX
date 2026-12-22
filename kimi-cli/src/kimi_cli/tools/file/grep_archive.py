@@ -1,4 +1,4 @@
-"""Archive member search support for richer grep (plans/23-grep-rich.md §4.6).
+"""Archive member search support for richer grep.
 
 Port of oh-my-pi's ``resolveArchiveSearchPaths`` + ``pi-utils/ar``: a path
 like ``bundle.zip:src/foo.ts`` is parsed into (archive, member) candidates;

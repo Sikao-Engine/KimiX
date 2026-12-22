@@ -1,4 +1,4 @@
-"""Adaptive reasoning budgets (Phase 6 Part B §2.7).
+"""Adaptive reasoning budgets.
 
 Computes a per-step ``thinking_effort`` from task phase, risk and uncertainty
 and clamps it to the provider/model's ``supported_efforts``:

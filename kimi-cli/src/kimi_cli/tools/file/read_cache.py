@@ -1,4 +1,4 @@
-"""Cross-turn read & result deduplication cache (Phase 3 §2.7).
+"""Cross-turn read & result deduplication cache.
 
 Keyed by ``(canonical_path, offset, limit, outline, symbol, mtime_ns, size,
 content_xxh64)`` and tracked against the active context window.  The cache is

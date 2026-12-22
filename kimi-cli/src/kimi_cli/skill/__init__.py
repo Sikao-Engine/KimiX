@@ -388,7 +388,7 @@ def format_skills_for_prompt(
 ) -> str:
     """Render *skills* grouped by scope for injection into the system prompt.
 
-    Enforces MiniMax Code §3.4 prompt-budget discipline:
+    Enforces prompt-budget discipline:
     - Each skill's description is capped at *max_description_chars* (default 120).
     - Total catalog tokens are bounded by *max_budget_tokens* or
       ``min(2% * max_context_size, 1_200)``.

@@ -1,4 +1,4 @@
-"""Retrieval quality telemetry (Phase 3 §2.8).
+"""Retrieval quality telemetry.
 
 Per-session JSONL tracker at ``<session.dir>/retrieval_metrics.jsonl``.
 Records every ``read`` / ``grep`` / ``glob`` / ``code_intel`` call with:
@@ -9,7 +9,7 @@ Records every ``read`` / ``grep`` / ``glob`` / ``code_intel`` call with:
 * ``files_subsequently_edited`` (computed at turn end)
 
 Every operation is failure-isolated — telemetry must never break a tool call
-or turn.  Phase 6 evaluation consumes these records via
+or turn.  Evaluation consumes these records via
 :func:`read_retrieval_metrics` / :func:`summarize_retrieval_metrics`.
 """
 
@@ -292,7 +292,7 @@ def read_retrieval_metrics(session: Any) -> list[dict[str, Any]]:
 
 
 def summarize_retrieval_metrics(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregate totals consumed by Phase 6 evaluation reports."""
+    """Aggregate totals consumed by evaluation reports."""
     summary: dict[str, Any] = {
         "calls": {},
         "bytes_returned": 0,
@@ -327,5 +327,5 @@ def summarize_retrieval_metrics(records: Iterable[dict[str, Any]]) -> dict[str, 
 
 
 def consume_retrieval_metrics(session: Any) -> list[dict[str, Any]]:
-    """Public Phase 6 hook: return all recorded metrics for *session*."""
+    """Public hook: return all recorded metrics for *session*."""
     return read_retrieval_metrics(session)

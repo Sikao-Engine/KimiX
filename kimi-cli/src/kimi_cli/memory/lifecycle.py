@@ -1,4 +1,4 @@
-"""Session-end memory extraction & reusable-solution candidates (Phase 5 D9).
+"""Session-end memory extraction & reusable-solution candidates.
 
 ``finalize_session_memories(soul)`` is the single shared helper invoked by
 every session-end surface:

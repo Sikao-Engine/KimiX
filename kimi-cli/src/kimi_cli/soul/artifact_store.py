@@ -1,4 +1,4 @@
-"""Durable content-addressed artifact store (Phase 5 D10).
+"""Durable content-addressed artifact store.
 
 Long-lived tool outputs, shell originals, edit diffs, subagent reports and
 other artifacts are persisted under ``<session.dir>/artifacts/`` so they
@@ -79,8 +79,8 @@ ArtifactKind = Literal[
     "command_output",
 ]
 
-# Phase-4 placeholder hooks used the shorter names; normalize to the canonical
-# Phase-5 kinds listed in the plan.
+# Placeholder hooks used the shorter names; normalize to the canonical
+# artifact kinds.
 _KIND_ALIASES: dict[str, str] = {
     "edit_artifact": "edit_diff",
     "cmd_output": "command_output",
@@ -887,7 +887,7 @@ def get_artifact_store(
     """Return a cached :class:`ArtifactStore` for *session* (failure-isolated).
 
     The store is also attached to ``session.custom_data["_artifact_store"]``
-    when available so Part B / tools can access it without rebuilding.
+    when available so tools can access it without rebuilding.
     """
     if session is None:
         return None
@@ -1014,7 +1014,7 @@ def store_artifact(
     ttl_days: int | float | None = None,
     parent_artifact_id: str | None = None,
 ) -> str | None:
-    """Guarded Phase-4 placeholder hook: persist *data*/*text* for *session*.
+    """Guarded placeholder hook: persist *data*/*text* for *session*.
 
     Returns the artifact id, or ``None`` when no store/session is available or
     the write failed (never raises).

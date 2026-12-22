@@ -1,4 +1,4 @@
-"""Evidence-gated adaptive retry and timely escalation (Phase 4 Part B).
+"""Evidence-gated adaptive retry and timely escalation.
 
 Tracks ``(failure_class, failure_signature, strategy_fingerprint)`` per turn:
 
@@ -50,7 +50,7 @@ def compute_repo_state_hash(
 ) -> str:
     """Cheap deterministic hash of the current repo state for flaky detection.
 
-    Prefers Phase 4 edit artifacts (``path`` + ``after_hash``); otherwise falls
+    Prefers edit artifacts (``path`` + ``after_hash``); otherwise falls
     back to ``(path, mtime_ns, size)`` stats of the changed files. Returns an
     empty string when no state can be derived.
     """
@@ -636,7 +636,7 @@ class RetryPolicy:
             )
         if blocker_type == "loop_or_budget":
             return (
-                "Raise the task token/cost budget or step limit, or split the task into "
+                "Raise the task token budget or step limit, or split the task into "
                 "a smaller scope before retrying."
             )
         if blocker_type == "stuck_repetition":

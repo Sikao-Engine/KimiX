@@ -526,7 +526,7 @@ def _write_subagent_output(session: Any, session_id: str, content: str) -> str:
 def _persist_subagent_report_artifact(
     session: Any, session_id: str, output_text: str, output_file: str
 ) -> str | None:
-    """Guarded Phase 5 D10: persist the sub-agent report in the ArtifactStore.
+    """Guarded: persist the sub-agent report in the ArtifactStore.
 
     The primary output file/message stays byte-identical; this only adds a
     durable content-addressed copy (``kind="subagent_report"``) when the

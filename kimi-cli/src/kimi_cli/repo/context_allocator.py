@@ -1,4 +1,4 @@
-"""Relevance-based context allocation (Phase 3 §2.5).
+"""Relevance-based context allocation.
 
 Given candidate snippets/outlines/files with ``(relevance_score, token_cost,
 already_in_context)`` and a token budget, greedily selects the highest

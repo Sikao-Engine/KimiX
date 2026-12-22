@@ -1,6 +1,6 @@
-"""Impact-based test selection (Phase 4 §2.5 item 1).
+"""Impact-based test selection.
 
-Uses the Phase 3 ``repo_map.sqlite`` dependency graph (``imports``, ``calls``,
+Uses the ``repo_map.sqlite`` dependency graph (``imports``, ``calls``,
 ``references`` and ``tests_for`` edges) plus the changed files / symbols of
 the current turn to compute the *minimal* targeted test set:
 

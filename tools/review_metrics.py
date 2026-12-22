@@ -1,4 +1,4 @@
-"""Per-file simplicity metrics for the built-in tools review (plan §3 G1).
+"""Per-file simplicity metrics for the built-in tools review.
 
 For every target ``.py`` file this prints::
 
@@ -222,7 +222,7 @@ def _print_table(reports: list[dict], top: int) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Per-file simplicity metrics (plan §3 G1).")
+    parser = argparse.ArgumentParser(description="Per-file simplicity metrics.")
     parser.add_argument("targets", nargs="+", help="Python files or directories")
     parser.add_argument("--json", action="store_true", help="emit JSON instead of a table")
     parser.add_argument("--max-fn-loc", type=int, default=None, help="hard max function LOC")

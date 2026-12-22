@@ -1,4 +1,4 @@
-"""One-shot generator for reviews/tools/00-inventory.md (Phase 0 freeze).
+"""One-shot generator for reviews/tools/00-inventory.md.
 
 Kept as a Phase-0 artifact generator; it reads the reviewed trees to record the
 exact LOC / registration / test-file facts of the frozen inventory.
@@ -270,7 +270,7 @@ def main() -> None:
     lines.append("* Plan §4.3 also names tests that do not exist in either tree "
                  "(e.g. `kimi-cli/tests/tools/test_snapshot_store.py` exists but "
                  "`kimi-cli/tests/unit/tools/...` does not).")
-    lines.append("\n## Declared-scope additions (deviation from plan §4.1 file list)")
+    lines.append("\n## Declared-scope additions")
     lines.append("* `tools/gate_dup_allowlist.txt` — G-DUP needs a durable waiver file to "
                  "stay re-runnable with the bare command; created in P0.")
     lines.append("* `tools/gen_inventory.py` — reproducible generator for this inventory.")

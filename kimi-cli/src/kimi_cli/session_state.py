@@ -30,7 +30,7 @@ class TodoItemState(BaseModel):
     notes: str | None = None
     # Sub todos (children). Default empty so old state files stay valid.
     children: list[TodoItemState] = Field(default_factory=list)
-    # Phase 4 Part B: evidence-linked plan fields (all optional, so old state
+    # Evidence-linked plan fields (all optional, so old state
     # files keep validating unchanged).
     criteria_id: str | None = None
     evidence: str | None = None
@@ -205,13 +205,13 @@ class SessionState(BaseModel):
     # Todo list state
     todos: list[TodoItemState] = Field(default_factory=list)  # pyright: ignore[reportUnknownVariableType]
     archived_todos: list[TodoItemState] = Field(default_factory=list)  # pyright: ignore[reportUnknownVariableType]
-    # Audit trail of superseded plan items (Phase 4 Part B).
+    # Audit trail of superseded plan items.
     superseded_todos: list[SupersededTodoRecord] = Field(default_factory=list)  # pyright: ignore[reportUnknownVariableType]
     # todo_stack: legacy stack breadcrumb from the removed todo_push/todo_pop
     # tools. Kept for backward compatibility with old state files; the todo
     # tools no longer read or write it (always root scope).
     todo_stack: list[str] = Field(default_factory=list)
-    # Resume checkpoint for an interrupted ``/plan`` run (Phase 4 Part B).
+    # Resume checkpoint for an interrupted ``/plan`` run.
     plan_resume: PlanResumeState | None = None
 
 

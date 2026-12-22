@@ -67,7 +67,7 @@ PROMPT_QUALITY_SCRIPT = PROJECT_ROOT / "tools" / "check_prompt_quality.py"
 
 
 def run_prompt_quality_check() -> tuple[int, str]:
-    """Run the prompt-quality lint (plan.md Part 4 §4.3 P4) as a subprocess.
+    """Run the prompt-quality lint as a subprocess.
 
     Returns (returncode, report); a non-zero returncode means the tool
     descriptions violate one of the Q1–Q5 rules.
@@ -147,7 +147,7 @@ def main() -> int:
                 lines.append(stderr)
         lines.append("")
 
-    # Prompt-quality lint (plan.md Part 4 §4.3, P4): run after the syntax
+    # Prompt-quality lint: run after the syntax
     # loop as a subprocess and append its report; fail the build when the
     # tool descriptions violate any Q1-Q5 rule.
     prompt_quality_rc, prompt_quality_report = run_prompt_quality_check()

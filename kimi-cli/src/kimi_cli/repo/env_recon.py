@@ -1,4 +1,4 @@
-"""Environment reconnaissance cache (Phase 4 §2.1).
+"""Environment reconnaissance cache.
 
 Discovers and caches structured project environment facts in
 ``<work_dir>/.kimix_cache/env_recon.json``:

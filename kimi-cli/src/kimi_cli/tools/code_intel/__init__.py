@@ -1,4 +1,4 @@
-"""Deferred consolidated code-intelligence tool (Phase 3 §2.4 item 4).
+"""Deferred consolidated code-intelligence tool.
 
 One second-class (``first_class = False``) tool exposes the entire repository
 intelligence surface without adding six or eight schemas to the initial

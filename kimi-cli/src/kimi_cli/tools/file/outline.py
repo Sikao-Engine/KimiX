@@ -1,4 +1,4 @@
-"""Progressive disclosure helpers for the ``read`` tool (Phase 3 §2.3).
+"""Progressive disclosure helpers for the ``read`` tool.
 
 * :func:`extract_outline` builds a compact structural outline (classes,
   methods, functions, signatures, ``L12-L48`` line ranges and an imports

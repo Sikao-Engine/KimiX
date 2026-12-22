@@ -54,7 +54,7 @@ echo "Using local kimi-cli wheel: ${KIMI_CLI_WHEEL_PATH}"
 mkdir -p "${JOBS_DIR}"
 SUMMARY_TSV="${BASE_DIR}/accuracy_smoke_rewards_$(date +%Y%m%d_%H%M%S).tsv"
 {
-  echo -e "task\treward_mean\tn_errors\tinput_tokens\toutput_tokens\tcache_read_tokens\ttotal_tokens\tcost_usd\tverified_success_per_mtok\tjob_dir\tresult_json"
+  echo -e "task\treward_mean\tn_errors\tinput_tokens\toutput_tokens\tcache_read_tokens\ttotal_tokens\tverified_success_per_mtok\tjob_dir\tresult_json"
 } > "${SUMMARY_TSV}"
 echo "Writing reward summary to ${SUMMARY_TSV}"
 
@@ -111,7 +111,6 @@ def _collect_token_totals(root):
     output_tokens = 0
     cache_read_tokens = 0
     total_tokens = 0
-    cost_usd = 0.0
     found = False
     for ledger_path in sorted(root.rglob("token_ledger.jsonl")):
         found = True
@@ -142,9 +141,6 @@ def _collect_token_totals(root):
             output_tokens += out
             cache_read_tokens += _int_or_zero(entry.get("input_cache_read"))
             total_tokens += inp + out
-            cost_raw = entry.get("cost_usd", 0.0)
-            if isinstance(cost_raw, (int, float)) and not isinstance(cost_raw, bool):
-                cost_usd += float(cost_raw)
     if not found:
         return None
     return {
@@ -152,7 +148,6 @@ def _collect_token_totals(root):
         "output_tokens": output_tokens,
         "cache_read_tokens": cache_read_tokens,
         "total_tokens": total_tokens,
-        "cost_usd": round(cost_usd, 6),
     }
 
 
@@ -162,13 +157,11 @@ if token_totals is not None:
     output_tokens = str(token_totals["output_tokens"])
     cache_read_tokens = str(token_totals["cache_read_tokens"])
     total_tokens = str(token_totals["total_tokens"])
-    cost_usd = f"{token_totals['cost_usd']:.6f}"
 else:
     input_tokens = ""
     output_tokens = ""
     cache_read_tokens = ""
     total_tokens = ""
-    cost_usd = ""
 
 reward_num = (
     reward_mean
@@ -185,11 +178,11 @@ with open(out_tsv, "a", encoding="utf-8") as f:
         f"{task}\t{reward_mean if reward_mean is not None else ''}\t"
         f"{n_errors if n_errors is not None else ''}\t"
         f"{input_tokens}\t{output_tokens}\t{cache_read_tokens}\t{total_tokens}\t"
-        f"{cost_usd}\t{verified_success_per_mtok}\t{job_dir}\t{result_path}\n"
+        f"{verified_success_per_mtok}\t{job_dir}\t{result_path}\n"
     )
 print(
     f"Collected reward: task={task}, mean={reward_mean}, errors={n_errors}, "
-    f"total_tokens={total_tokens or 'n/a'}, cost_usd={cost_usd or 'n/a'}, "
+    f"total_tokens={total_tokens or 'n/a'}, "
     f"verified_success_per_mtok={verified_success_per_mtok or 'n/a'}"
 )
 PY

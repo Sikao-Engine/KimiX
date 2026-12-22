@@ -27,16 +27,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import os
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable
 
 import httpx
 import orjson
 import xxhash
+from kimi_cli.utils.file_lock import cross_process_lock
 
 from kimix.utils.api_keys import (
     api_keys,
@@ -237,70 +237,6 @@ _DEDUP_MAX_ENTRIES = 4096
 _RECORDED_STEP_IDS: dict[str, float] = {}
 
 
-@contextlib.contextmanager
-def _cross_process_lock(
-    lock_path: Path, timeout: float = _LOCK_TIMEOUT_S
-) -> Iterator[bool]:
-    """Best-effort cross-process exclusive lock (msvcrt on Windows / flock POSIX).
-
-    Yields True when acquired, False on timeout / OSError.  Callers still
-    proceed on contention so accounting stays failure-isolated rather than
-    breaking a turn.
-    """
-    fd: int | None = None
-    locked = False
-    try:
-        try:
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-            if os.name == "nt":
-                try:
-                    if os.fstat(fd).st_size == 0:
-                        os.write(fd, b"\0")
-                except OSError:
-                    pass
-        except OSError:
-            if fd is not None:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-            yield False
-            return
-        deadline = time.monotonic() + max(0.0, timeout)
-        while True:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                locked = True
-                break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(_LOCK_POLL_S)
-        yield locked
-    finally:
-        if fd is not None:
-            if locked:
-                with contextlib.suppress(OSError):
-                    if os.name == "nt":
-                        import msvcrt
-
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
-
-
 def _dedup_lookup(key: str) -> bool:
     """True when *key* was already recorded (bounded, process-local)."""
     now = time.monotonic()
@@ -378,7 +314,9 @@ def record_token_usage(
                     return record
                 return None
             lock_path = path.with_name(".api_usage.lock")
-            with _cross_process_lock(lock_path):
+            with cross_process_lock(
+                    lock_path, timeout=_LOCK_TIMEOUT_S, poll_interval=_LOCK_POLL_S
+                ):
                 data = _load_ledger(path)
                 record = UsageRecord.from_dict(data.get(ledger_key)) or UsageRecord(index=index)
                 record.index = index

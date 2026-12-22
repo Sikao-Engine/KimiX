@@ -1,4 +1,4 @@
-"""Asynchronous background compaction manager (MiniMax Code §3.5).
+"""Asynchronous background compaction manager.
 
 Launches a non-blocking background compaction task once context usage crosses
 the soft threshold, then exposes the completed summary for atomic swap-in at the
@@ -117,7 +117,7 @@ class AsyncCompactionManager:
         self._enabled = enabled
         self._soft_trigger_ratio = soft_trigger_ratio
         self._hard_summary_token_cap = hard_summary_token_cap
-        # Optional shared task token/cost ledger: async compaction LLM usage is
+        # Optional shared task token ledger: async compaction LLM usage is
         # recorded as call_kind="async_compaction" so background summarization
         # spend is part of the task totals.
         self._token_ledger = token_ledger

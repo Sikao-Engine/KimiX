@@ -258,7 +258,7 @@ def generate_chatcmpl_id(seed: Any) -> str:
     return f"chatcmpl-mid-{digest}"
 
 
-# ── request normalization (§8.1) ────────────────────────────────────────────
+# ── request normalization ────────────────────────────────────────────
 
 
 def _make_unique_id(base: str, used: set[str]) -> str:
@@ -591,7 +591,7 @@ def history_has_reasoning_field(messages: Any) -> bool:
     return False
 
 
-# ── thinking hints (§8.3) ──────────────────────────────────────────────────
+# ── thinking hints ──────────────────────────────────────────────────
 
 
 def _norm_level(value: Any) -> str | None:
@@ -695,7 +695,7 @@ def apply_thinking_hints(
     return warnings
 
 
-# ── request translation pipeline (§4.2, §8.1–§8.4) ──────────────────────────
+# ── request translation pipeline ──────────────────────────
 
 
 def translate_request(
@@ -837,7 +837,7 @@ def translate_request(
     return out, warnings
 
 
-# ── response translation (§8.2) ─────────────────────────────────────────────
+# ── response translation ─────────────────────────────────────────────
 
 @dataclass
 class StreamState:

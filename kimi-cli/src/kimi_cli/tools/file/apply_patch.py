@@ -1,4 +1,4 @@
-"""Multi-file all-or-nothing unified-diff patch tool (Phase 4 §2.3 item 3).
+"""Multi-file all-or-nothing unified-diff patch tool.
 
 Registered as ``apply_patch`` with ``first_class = False`` (second class):
 its schema stays out of the initial tool list, it is discoverable through

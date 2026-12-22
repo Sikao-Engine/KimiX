@@ -47,7 +47,7 @@ def _subagent_type_map() -> dict:
     }
 
 #: Default policy cap (``scope.max_subagents`` in ``.kimix/config.json``).
-#: Phase 5 replaced the old unconstrained 128 default with 16; a repository
+#: The old unconstrained 128 default was replaced with 16; a repository
 #: may raise it up to ``_HARD_MAX_SUB_AGENTS``.
 _MAX_SUB_AGENTS = 16
 _HARD_MAX_SUB_AGENTS = 128
@@ -553,7 +553,7 @@ async def _run_swarm(
     async def _run_one(task: SwarmTask) -> SwarmSubagentResult:
         await rate_limiter.acquire()
         async with semaphore:
-            # Phase 1 BudgetGuard: refuse to launch a new worker once the task
+            # BudgetGuard: refuse to launch a new worker once the task
             # budget is exhausted (mid-batch workers included).
             budget_reason = _budget_block_reason(parent_session)
             if budget_reason:
@@ -738,11 +738,11 @@ def _soul_from_session(session: Any) -> Any:
 
 
 def _budget_block_reason(session: Any) -> str | None:
-    """Return a block message when the Phase 1 BudgetGuard is exhausted.
+    """Return a block message when the BudgetGuard is exhausted.
 
     Checks the owning soul's ``budget_dispatch_block_reason`` hook first and
     falls back to the raw ``_budget_guard.check()`` decision so swarm workers
-    cannot blow past ``task_token_budget`` / ``task_cost_budget_usd``.
+    cannot blow past ``task_token_budget``.
     """
     try:
         soul = _soul_from_session(session)

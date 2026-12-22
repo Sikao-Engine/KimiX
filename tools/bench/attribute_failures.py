@@ -1,4 +1,4 @@
-"""Heuristic failure attribution for benchmark runs (Phase 6 §2.9).
+"""Heuristic failure attribution for benchmark runs.
 
 ``classify_failure_heuristic`` accepts either a ``result.json`` mapping, a
 sequence of wire event dicts, or raw text, and returns the pinned 3-tuple

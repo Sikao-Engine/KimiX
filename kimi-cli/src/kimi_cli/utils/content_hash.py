@@ -1,4 +1,4 @@
-"""Content hashing + expected-version matching helpers (Phase 4 §2.3).
+"""Content hashing + expected-version matching helpers.
 
 Shared by ``write`` / ``edit`` / ``apply_patch`` for the optional
 ``expected_hash`` (xxh64, as exposed by ``read`` / ``snapshot_store``) and

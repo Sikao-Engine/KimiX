@@ -1,4 +1,4 @@
-"""Minimal-diff / scope guard + reusable edit artifacts (Phase 4 §2.3).
+"""Minimal-diff / scope guard + reusable edit artifacts.
 
 Provides:
 
@@ -13,7 +13,7 @@ Provides:
   remembered per session so retried write/edit/apply_patch calls return an
   idempotent ``ToolOk`` instead of re-applying.
 * **Reusable :class:`EditArtifact` recorder** — every committed edit records a
-  compact unified diff + before/after xxh64 hashes.  Persisted to Phase 5's
+  compact unified diff + before/after xxh64 hashes.  Persisted to the
   durable :class:`ArtifactStore` when that module is available (guarded
   import), with a session-side JSONL fallback at
   ``<session dir>/.kimix_cache/edit_artifacts.jsonl`` so diffs can be
@@ -37,6 +37,7 @@ import pendulum
 from kosong.tooling import ToolOk
 
 from kimi_cli.repo.metrics import get_retrieval_metrics
+from kimi_cli.repo.policy import read_repo_config_raw
 from kimi_cli.utils.content_hash import xxh64_hex
 from kimi_cli.utils.diff import format_unified_diff
 
@@ -147,7 +148,7 @@ def record_waste_event(
     *,
     extra: dict[str, Any] | None = None,
 ) -> None:
-    """Record a waste telemetry event via Phase 3's per-session metrics."""
+    """Record a waste telemetry event via the per-session retrieval metrics."""
     try:
         tracker = get_retrieval_metrics(session)
         if tracker is None:
@@ -182,19 +183,6 @@ def record_whole_file_rewrite(
 # ── editable allowlist scope guard ───────────────────────────────────────────
 
 
-def _read_project_config(work_dir: str | Path | None) -> dict[str, Any]:
-    if work_dir is None:
-        return {}
-    path = Path(str(work_dir)) / ".kimix" / "config.json"
-    try:
-        if not path.is_file():
-            return {}
-        data = orjson.loads(path.read_bytes())
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
 def _extract_allowlist(config: dict[str, Any]) -> list[str]:
     if not isinstance(config, dict):
         return []
@@ -224,7 +212,7 @@ def get_editable_allowlist(
                     return patterns
     except Exception:
         pass
-    return _extract_allowlist(_read_project_config(work_dir))
+    return _extract_allowlist(read_repo_config_raw(work_dir))
 
 
 def _normalize_rel(path: str) -> str:
@@ -470,7 +458,7 @@ def _artifact_jsonl_path(session: Any | None) -> Path | None:
 
 
 def _persist_artifact_phase5(session: Any | None, artifact: EditArtifact) -> None:
-    """Guarded Phase 5 durable ArtifactStore hook (no-op when absent)."""
+    """Guarded durable ArtifactStore hook (no-op when absent)."""
     try:
         module = __import__(
             "kimi_cli.soul.artifact_store", fromlist=["store_artifact"]

@@ -149,7 +149,7 @@ class Runtime:
     provider slot from an interactive request.
     """
     token_ledger: Any = None
-    """Shared per-task token/cost ledger (see ``soul.token_ledger``).
+    """Shared per-task token ledger (see ``soul.token_ledger``).
 
     Created from ``<session.dir>/token_ledger.jsonl`` for a root session and
     shared (same object) with every subagent runtime copy and kimix-spawned
@@ -242,7 +242,7 @@ class Runtime:
             setattr(session, "constraint_ledger", constraint_ledger)
         except Exception:  # noqa: BLE001 — non-critical attribute attachment
             pass
-        # Phase 5: durable artifact store + structured working state (failure-isolated).
+        # Durable artifact store + structured working state (failure-isolated).
         artifact_store: Any = None
         try:
             from kimi_cli.soul.artifact_store import configure_artifact_store
@@ -275,7 +275,7 @@ class Runtime:
                 err=exc,
             )
             working_state_store = None
-        # Phase 5 D9: cross-session memory store, opened once per session so
+        # Cross-session memory store, opened once per session so
         # turn-start auto-retrieval and SessionEnd extraction share one handle.
         memory_store: Any = None
         try:
@@ -332,7 +332,6 @@ class Runtime:
             session.context_file.parent / "notifications",
             config.notifications,
         )
-        from kimi_cli.soul.pricing import pricing_overrides_from_config
         from kimi_cli.soul.token_ledger import TaskTokenLedger
 
         shared_ledger = getattr(config, "_shared_token_ledger", None)
@@ -342,11 +341,9 @@ class Runtime:
             ledger_call_kind = getattr(config, "_token_ledger_call_kind", None)
         else:
             try:
-                overrides = pricing_overrides_from_config(config, session.work_dir)
                 token_ledger = TaskTokenLedger.restore(
                     session.dir / "token_ledger.jsonl",
                     root_session_id=session.id,
-                    pricing_overrides=overrides,
                 )
             except Exception as exc:  # noqa: BLE001 — ledger must never break init
                 logger.warning(
@@ -414,7 +411,7 @@ class Runtime:
     ) -> Runtime:
         """Clone runtime for a subagent.
 
-        Phase 5 §2.3 branch isolation:
+        Branch isolation:
         * ``constraint_ledger`` is a read-through copy-on-write
           :class:`ScopedConstraintLedger` — the child inherits the parent's
           active constraints read-only and persists any local constraints in

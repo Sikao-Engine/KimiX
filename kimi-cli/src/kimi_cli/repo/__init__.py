@@ -1,4 +1,4 @@
-"""Repository retrieval core (Phase 3).
+"""Repository retrieval core.
 
 Modules:
 - :mod:`kimi_cli.repo.repo_map` — incremental semantic repository map
@@ -59,7 +59,7 @@ __all__ = [
     "finalize_retrieval_turn",
     "summarize_retrieval_metrics",
     "consume_retrieval_metrics",
-    # Phase 4 environment reconnaissance + impact-based test selection.
+    # Environment reconnaissance + impact-based test selection.
     "EnvRecon",
     "ImpactResult",
     "discover_env_recon",

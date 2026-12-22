@@ -1,10 +1,10 @@
-"""Structured persistent working state (Phase 5 §2.3).
+"""Structured persistent working state.
 
 ``WorkingStateStore`` keeps a deterministic, LLM-free snapshot of the active
 task at ``<session.dir>/working_state.json``:
 
 * ``goal`` — normalized active task objective
-* ``acceptance_criteria`` — synced from Phase 4's ``AcceptanceCriteriaStore``
+* ``acceptance_criteria`` — synced from ``AcceptanceCriteriaStore``
 * ``facts_confirmed`` — ``(statement, evidence_ref)`` pairs backed by evidence
 * ``hypotheses`` — unverified working hypotheses (kept strictly separate)
 * ``decisions_and_rejections`` — ConstraintLedger entries + explicit decisions

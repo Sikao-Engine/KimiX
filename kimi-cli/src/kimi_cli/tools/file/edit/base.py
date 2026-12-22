@@ -136,7 +136,7 @@ class BaseEditTool:
 
                 record_pre_edit_for_session(self._session, str(path))
             await path.write_text(content, errors="replace")
-        # Phase 3: post-write retrieval hooks (read cache, incremental repo-map
+        # Post-write retrieval hooks (read cache, incremental repo-map
         # refresh of ONLY this file, edit telemetry). Failure-isolated.
         try:
             await invalidate_retrieval_caches_after_write(
@@ -309,7 +309,7 @@ class BaseEditTool:
         return None
 
     # ------------------------------------------------------------------
-    # Phase 4 §2.3 editing safeguards
+    # Editing safeguards
     # ------------------------------------------------------------------
 
     def idempotent_replay(self, params: Any) -> ToolReturnValue | None:

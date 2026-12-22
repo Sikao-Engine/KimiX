@@ -4,7 +4,7 @@ These helpers are intentionally standalone: they never touch a Runtime, the
 filesystem, or any third-party library, so they can be unit-tested in
 isolation and reused by any tool that emits line-based output.
 
-Three problems they solve (see ``plan.md`` for the full token-saving design):
+Three problems they solve:
 
 1. **Folding** — head+tail fold of long line lists instead of blind tail
    dropping, so both the beginning and the end of a result set stay visible

@@ -3,7 +3,7 @@
 ``forecast_task_budget`` classifies a task prompt (with optional repo stats and
 historical completed-task ledgers under ``<work_dir>/.kimix_cache``) into one
 of four tiers — ``trivial``, ``standard``, ``complex``,
-``multi_file_refactor`` — and returns P50/P90 token & cost estimates plus
+``multi_file_refactor`` — and returns P50/P90 token estimates plus
 recommended soft/hard budgets.
 
 Historical samples come from ``_task_outcome`` records written by
@@ -26,7 +26,6 @@ from typing import Any, Literal
 import orjson
 import regex as re
 
-from kimi_cli.soul.pricing import ModelPricing, estimate_cost_usd
 
 __all__ = [
     "BudgetForecast",
@@ -46,9 +45,6 @@ _HEURISTIC_TOKENS: dict[str, tuple[int, int]] = {
     "complex": (120_000, 400_000),
     "multi_file_refactor": (250_000, 800_000),
 }
-
-#: Blended USD / 1M tokens used when no model pricing is available.
-_FALLBACK_USD_PER_MTOK = 3.0
 
 _TRIVIAL_MARKERS = (
     "typo",
@@ -116,16 +112,14 @@ class RepoStats:
 
 @dataclass(frozen=True, slots=True)
 class BudgetForecast:
-    """Estimated task token/cost budget."""
+    """Estimated task token budget."""
 
     tier: str
     estimated_tokens_p50: int
     estimated_tokens_p90: int
-    estimated_cost_usd_p50: float
     recommended_soft_budget: int
     recommended_hard_budget: int
     basis: Literal["historical", "heuristic"] = "heuristic"
-    estimated_cost_usd_p90: float = 0.0
     sample_count: int = 0
     repo_stats: RepoStats | None = None
 
@@ -134,8 +128,6 @@ class BudgetForecast:
             "tier": self.tier,
             "estimated_tokens_p50": self.estimated_tokens_p50,
             "estimated_tokens_p90": self.estimated_tokens_p90,
-            "estimated_cost_usd_p50": self.estimated_cost_usd_p50,
-            "estimated_cost_usd_p90": self.estimated_cost_usd_p90,
             "recommended_soft_budget": self.recommended_soft_budget,
             "recommended_hard_budget": self.recommended_hard_budget,
             "basis": self.basis,
@@ -314,10 +306,8 @@ def discover_history_ledgers(
     return found[:limit]
 
 
-def _historical_samples(
-    history_ledgers: Iterable[str | Path], tier: str
-) -> list[tuple[int, float]]:
-    samples: list[tuple[int, float]] = []
+def _historical_samples(history_ledgers: Iterable[str | Path], tier: str) -> list[int]:
+    samples: list[int] = []
     for ledger_path in history_ledgers:
         try:
             path = Path(ledger_path)
@@ -341,16 +331,12 @@ def _historical_samples(
             totals = data.get("totals")
             if not isinstance(totals, dict):
                 continue
-            tokens = totals.get("total_tokens")
-            cost = totals.get("total_cost_usd", 0.0)
             try:
-                tokens_int = int(tokens or 0)
-                cost_float = float(cost or 0.0)
+                tokens_int = int(totals.get("total_tokens") or 0)
             except (TypeError, ValueError):
                 continue
-            if tokens_int <= 0:
-                continue
-            samples.append((tokens_int, max(cost_float, 0.0)))
+            if tokens_int > 0:
+                samples.append(tokens_int)
     return samples
 
 
@@ -379,28 +365,6 @@ def _round_up(value: float, step: int = 1_000) -> int:
     return int(math.ceil(value / step) * step)
 
 
-def _heuristic_cost(
-    tokens: int,
-    *,
-    model: str | None,
-    pricing_overrides: dict[str, ModelPricing] | None,
-) -> tuple[float, bool]:
-    if not model:
-        return round(tokens / 1_000_000 * _FALLBACK_USD_PER_MTOK, 6), False
-    # Assume a blended 70% input / 30% output token mix.
-    input_tokens = int(tokens * 0.7)
-    output_tokens = max(0, int(tokens) - input_tokens)
-    cost, known = estimate_cost_usd(
-        model,
-        input_other=input_tokens,
-        output=output_tokens,
-        overrides=pricing_overrides,
-    )
-    if not known:
-        cost = tokens / 1_000_000 * _FALLBACK_USD_PER_MTOK
-    return round(cost, 6), known
-
-
 # ---------------------------------------------------------------------------
 # Forecast
 # ---------------------------------------------------------------------------
@@ -412,22 +376,17 @@ def forecast_task_budget(
     history_ledgers: Sequence[str | Path] | None = None,
     *,
     work_dir: str | Path | Any | None = None,
-    model: str | None = None,
-    pricing_overrides: dict[str, ModelPricing] | None = None,
 ) -> BudgetForecast:
-    """Forecast the token/cost budget for *prompt*.
+    """Forecast the token budget for *prompt*.
 
     Args:
         prompt: The user task prompt.
-        repo_stats: Optional repository size stats (collected when *work_dir*
-            is given and *repo_stats* is omitted? No — callers pass it
-            explicitly; omitted stats simply skip the repo-size adjustment).
+        repo_stats: Optional repository size stats; omitted stats simply skip
+            the repo-size adjustment.
         history_ledgers: Explicit list of ``token_ledger.jsonl`` paths. When
             omitted and *work_dir* is given, ledgers are discovered under
             ``<work_dir>/.kimix_cache``.
         work_dir: Working directory used for historical ledger discovery.
-        model: Optional model name for cost estimation.
-        pricing_overrides: Optional pricing overrides for cost estimation.
     """
     tier = classify_task_complexity(prompt, repo_stats)
     if history_ledgers is None and work_dir is not None:
@@ -439,22 +398,9 @@ def forecast_task_budget(
     )
 
     if len(samples) >= 3:
-        token_values = sorted(s[0] for s in samples)
-        cost_values = sorted(s[1] for s in samples)
+        token_values = sorted(samples)
         p50_tokens = int(round(_median(token_values)))
         p90_tokens = int(round(_percentile(token_values, 0.9)))
-        p50_cost = round(_median(cost_values), 6)
-        p90_cost = round(_percentile(cost_values, 0.9), 6)
-        # If historical cost is all zero (unknown pricing), fall back to the
-        # model-based estimate for the historical token counts.
-        known_costs = any(c > 0 for c in cost_values)
-        if not known_costs:
-            p50_cost, _ = _heuristic_cost(
-                p50_tokens, model=model, pricing_overrides=pricing_overrides
-            )
-            p90_cost, _ = _heuristic_cost(
-                p90_tokens, model=model, pricing_overrides=pricing_overrides
-            )
         basis: Literal["historical", "heuristic"] = "historical"
         sample_count = len(samples)
     else:
@@ -471,12 +417,6 @@ def forecast_task_budget(
                 factor *= 1.2
         p50_tokens = int(round(base_p50 * factor))
         p90_tokens = int(round(base_p90 * factor))
-        p50_cost, _ = _heuristic_cost(
-            p50_tokens, model=model, pricing_overrides=pricing_overrides
-        )
-        p90_cost, _ = _heuristic_cost(
-            p90_tokens, model=model, pricing_overrides=pricing_overrides
-        )
         basis = "heuristic"
         sample_count = len(samples)
 
@@ -488,8 +428,6 @@ def forecast_task_budget(
         tier=tier,
         estimated_tokens_p50=p50_tokens,
         estimated_tokens_p90=p90_tokens,
-        estimated_cost_usd_p50=float(p50_cost),
-        estimated_cost_usd_p90=float(p90_cost),
         recommended_soft_budget=soft_budget,
         recommended_hard_budget=hard_budget,
         basis=basis,

@@ -767,7 +767,7 @@ atexit.register(cleanup_temp_folder)
 
 
 
-# ── Durable artifact routing (Phase 5 D10) ────────────────────────────────
+# ── Durable artifact routing ────────────────────────────────
 # When a tool executes inside a session (bound by KimiToolset), persisted
 # outputs and shell originals go to the durable content-addressed
 # ArtifactStore instead of the ephemeral ``.kimix_cache/tmp_<pid>`` folder.

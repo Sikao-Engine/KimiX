@@ -1,6 +1,6 @@
 """Backward-compatible re-exports for ``kimi_cli.utils.git_context``.
 
-The implementation moved to :mod:`kimi_cli.utils.git_context` (Phase 3 §2.6)
+The implementation moved to :mod:`kimi_cli.utils.git_context`
 so the main agent and explore subagents share one bounded collector.  This
 module keeps the historical import surface (and patch points) working:
 ``kimi_cli.subagents.git_context._run_git`` is honored when tests patch it.

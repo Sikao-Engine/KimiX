@@ -1,4 +1,4 @@
-"""G-DUP — divergent duplicate tool detector (plan §3 G7).
+"""G-DUP — divergent duplicate tool detector.
 
 Scans the reviewed source roots for tool classes (``CallableTool`` /
 ``CallableTool2`` subclasses) and groups them by their model-facing ``name``.

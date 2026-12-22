@@ -1,4 +1,4 @@
-"""Config-gated deterministic post-edit formatter (Phase 4 §2.3 item 4).
+"""Config-gated deterministic post-edit formatter.
 
 Opt-in by configuration (disabled by default to prevent surprising diffs):
 
@@ -30,7 +30,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import orjson
 
 from kimi_cli.repo.env_recon import (
     _parse_format_commands,
@@ -39,6 +38,7 @@ from kimi_cli.repo.env_recon import (
     load_cached_env_recon,
     resolve_project_executable,
 )
+from kimi_cli.repo.policy import read_repo_config_raw
 from kimi_cli.tools.file.parse_check import source_parses
 from kimi_cli.utils.io import atomic_write_text_async
 from kimi_cli.tools.file.utils import is_local_kaos
@@ -60,22 +60,9 @@ class FormatOutcome:
     error: str | None = None
 
 
-def _read_project_config(work_dir: str | Path | None) -> dict[str, Any]:
-    if work_dir is None:
-        return {}
-    path = Path(str(work_dir)) / ".kimix" / "config.json"
-    try:
-        if not path.is_file():
-            return {}
-        data = orjson.loads(path.read_bytes())
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
 def resolve_format_config(session: Any | None, work_dir: str | Path | None) -> dict[str, Any]:
     """Merge project ``.kimix/config.json`` with session ``config_json``."""
-    merged = dict(_read_project_config(work_dir))
+    merged = dict(read_repo_config_raw(work_dir))
     session_cfg: Any = None
     try:
         if session is not None:

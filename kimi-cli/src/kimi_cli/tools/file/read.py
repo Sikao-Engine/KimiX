@@ -1279,8 +1279,7 @@ class ReadFile(CallableTool2[Params]):
                 assert n_lines >= 1
                 assert line_offset != 0
 
-                if line_offset < 0:
-                    result, window_lines, window_start = await self._read_tail(
+                result, window_lines, window_start = await self._read_window(
                         p,
                         display_path,
                         line_offset,
@@ -1288,17 +1287,7 @@ class ReadFile(CallableTool2[Params]):
                         show_line_numbers=show_line_numbers,
                         char_offset=char_offset,
                         max_char=max_char,
-                    )
-                else:
-                    result, window_lines, window_start = await self._read_forward(
-                        p,
-                        display_path,
-                        line_offset,
-                        n_lines,
-                        show_line_numbers=show_line_numbers,
-                        char_offset=char_offset,
-                        max_char=max_char,
-                    )
+                )
 
                 result = await self._apply_conflict_footer(
                     result,
@@ -2161,8 +2150,7 @@ class ReadFile(CallableTool2[Params]):
     ) -> ToolReturnValue:
         """Read an otherwise-unknown file as plain text."""
         try:
-            if line_offset < 0:
-                result, window_lines, window_start = await self._read_tail(
+            result, window_lines, window_start = await self._read_window(
                     p,
                     display_path,
                     line_offset,
@@ -2170,17 +2158,7 @@ class ReadFile(CallableTool2[Params]):
                     show_line_numbers=show_line_numbers,
                     char_offset=char_offset,
                     max_char=max_char,
-                )
-            else:
-                result, window_lines, window_start = await self._read_forward(
-                    p,
-                    display_path,
-                    line_offset,
-                    n_lines,
-                    show_line_numbers=show_line_numbers,
-                    char_offset=char_offset,
-                    max_char=max_char,
-                )
+            )
             result = await self._apply_conflict_footer(
                 result,
                 display_path,
@@ -2197,7 +2175,7 @@ class ReadFile(CallableTool2[Params]):
                 brief="Failed to read file",
             )
 
-    async def _read_forward(
+    async def _read_window(
         self,
         p: KaosPath,
         display_path: str,
@@ -2208,29 +2186,7 @@ class ReadFile(CallableTool2[Params]):
         char_offset: int = 0,
         max_char: int | None = None,
     ) -> tuple[ToolOk, list[str], int]:
-        """Read file from a positive line_offset."""
-        return await self._render_lines(
-            p.read_lines(errors="replace"),
-            display_path,
-            line_offset,
-            n_lines,
-            show_line_numbers=show_line_numbers,
-            char_offset=char_offset,
-            max_char=max_char,
-        )
-
-    async def _read_tail(
-        self,
-        p: KaosPath,
-        display_path: str,
-        line_offset: int,
-        n_lines: int,
-        *,  # keyword-only
-        show_line_numbers: bool = True,
-        char_offset: int = 0,
-        max_char: int | None = None,
-    ) -> tuple[ToolOk, list[str], int]:
-        """Read file from a negative line_offset (tail mode)."""
+        """Read a line window (negative ``line_offset`` reads from the tail)."""
         return await self._render_lines(
             p.read_lines(errors="replace"),
             display_path,

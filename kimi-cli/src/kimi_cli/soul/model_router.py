@@ -1,9 +1,9 @@
 """Trace-driven model routing and evidence-based capability escalation.
 
-Phase 6 Part B (§2.7): all orchestration policies are config-gated, observable
+All orchestration policies are config-gated, observable
 in ``token_ledger.jsonl`` and deterministic enough to test standalone.
 
-* :func:`select_model_role` consumes the Phase 4
+* :func:`select_model_role` consumes the
   :func:`~kimi_cli.soul.task_plan.classify_task_profile` profile and maps
   complexity tiers onto configured provider roles:
 

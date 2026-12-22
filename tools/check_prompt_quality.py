@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Prompt-quality lint (plan.md Part 4 §4.3, P4).
+"""Prompt-quality lint.
 
 Checks the wire-visible builtin tool descriptions against the Q1-Q5 rules
 from the tool-prompt refactor plan.  A non-zero exit code means at least one
 description violates a rule; ``tools/syntax_check_all.py`` fails the build on
 that condition.
 
-Rules (see plan.md "make it concise and short but keep all important
-information"):
+Rules:
 
 - Q1 — No hoisted-convention duplication: generic conventions (head+tail
   fold, ``rtk``, output dedup, ``cwd``/``workdir`` aliases, timeout ranges)

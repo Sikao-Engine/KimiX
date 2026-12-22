@@ -1,4 +1,4 @@
-"""Task-level filesystem checkpointing & atomic rollback (Phase 5 B5).
+"""Task-level filesystem checkpointing & atomic rollback.
 
 A lightweight copy-on-write snapshotter stored under
 ``<session.dir>/checkpoints/``:

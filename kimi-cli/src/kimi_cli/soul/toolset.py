@@ -356,26 +356,16 @@ def _display_dump_path(path: Path, work_dir: object | None = None) -> str:
     return str(relative).replace("\\", "/")
 
 
-# ── Layer 1 belt-and-suspenders micro-compression (plan.md §8.2) ──────
+# ── Layer 1 belt-and-suspenders micro-compression ──────
 
 # TextParts below this size are not worth the compression pipeline.
 _MICRO_COMPRESS_MIN_TEXT = 2_000
 
-# ReadFile-style line-number prefix (mirrors micro_compress Stage 5).
-_MC_LINENO_RE = re.compile(r"^\s*\d+\t")
-
-
 def _looks_like_readfile_text(text: str) -> bool:
     """True when *text* is ReadFile-style (every substantial line is ``N\t…``)."""
-    substantial = 0
-    numbered = 0
-    for ln in text.split("\n"):
-        if not ln.strip():
-            continue
-        substantial += 1
-        if _MC_LINENO_RE.match(ln):
-            numbered += 1
-    return substantial > 0 and numbered == substantial
+    from kimi_cli.tools.file.micro_compress import looks_like_readfile_output
+
+    return looks_like_readfile_output(text)
 
 
 def _prefilter_tool_result_text(text: str, tool_name: str) -> str:
@@ -414,7 +404,7 @@ def _sanitize_tool_output_text(text: str) -> str:
 
 def _micro_compress_parts(parts: list[ContentPart]) -> list[ContentPart]:
     """Belt-and-suspenders micro-compression for tools that do not integrate
-    Layer 0 directly (MCP tools, third-party tools; plan.md §8.2).
+    Layer 0 directly.
 
     Rewrites ``TextPart``(s) whose text exceeds :data:`_MICRO_COMPRESS_MIN_TEXT`
     characters.  ``<system>`` metadata parts and non-text parts are preserved
@@ -1700,7 +1690,7 @@ class KimiToolset:
     ) -> str | None:
         """Save a full oversized tool output under the session directory.
 
-        Phase 5 D10: in addition to the human-readable ``<session dir>/tool_output``
+        In addition to the human-readable ``<session dir>/tool_output``
         dump (kept for backward compatibility), the full output is stored as a
         durable content-addressed artifact in ``<session dir>/artifacts/`` when
         a session is available, and the returned pointer quotes the stable
@@ -2824,7 +2814,7 @@ class KimiToolset:
                             else:
                                 sanitized_parts.append(part)
                         ret.output = sanitized_parts
-                    # Layer 1 belt-and-suspenders micro-compression (plan §8.2):
+                    # Layer 1 belt-and-suspenders micro-compression:
                     # cover tools that never integrated Layer 0 (MCP tools).
                     if isinstance(ret.output, str):
                         if len(ret.output) >= _MICRO_COMPRESS_MIN_TEXT:
@@ -2981,7 +2971,7 @@ class KimiToolset:
 
             async def _call_bound():
                 """Bind the active tool session so persisted outputs route to
-                the durable ArtifactStore (Phase 5 D10)."""
+                the durable ArtifactStore."""
                 session = (
                     getattr(self._runtime, "session", None)
                     if self._runtime is not None

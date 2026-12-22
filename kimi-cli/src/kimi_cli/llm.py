@@ -286,7 +286,7 @@ def with_thinking_effort(
 ) -> ChatProvider:
     """Return a per-step provider clone with ``thinking_effort`` set, guarded.
 
-    Used by adaptive reasoning (Phase 6) on the per-step clone only: the shared
+    Used by adaptive reasoning on the per-step clone only: the shared
     runtime provider is never mutated.  Preserves the multi-account rotation
     guard (re-wraps the cloned inner provider) and rebinds the loop-detection
     wrapper to the clone, mirroring :func:`clone_provider_with_generation_kwargs`.

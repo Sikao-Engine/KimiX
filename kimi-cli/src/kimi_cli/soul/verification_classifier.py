@@ -1,4 +1,4 @@
-"""Result-aware objective verification classifier (P2 / D2).
+"""Result-aware objective verification classifier.
 
 Inspects BOTH sides of each tool call in a turn:
 

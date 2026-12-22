@@ -1,4 +1,4 @@
-"""Selector grammar for richer grep paths (plans/23-grep-rich.md §4.2).
+"""Selector grammar for richer grep paths.
 
 Pure, I/O-free functions implementing the line-range selector grammar shared
 by the grep tool:

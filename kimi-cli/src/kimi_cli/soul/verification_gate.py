@@ -1,4 +1,4 @@
-"""Soul-layer verification gate (P2, B-3).
+"""Soul-layer verification gate.
 
 When the agent tries to end a turn (``stop_reason == "no_tool_calls"``),
 the gate checks whether the turn is *actually* finished:
@@ -70,10 +70,10 @@ class VerificationGate:
         self._max_nudges = max(0, max_nudges)
         self._nudges = 0
         self._gate_turn_id = ""
-        # Objective verification evidence for the current turn (Phase 4 /
-        # TaskTokenLedger.record_task_outcome).
+        # Objective verification evidence for the current turn, attached via
+        # TaskTokenLedger.record_task_outcome.
         self._last_evidence: dict[str, Any] | None = None
-        # Phase 4 Part B: structured completion report + failure analysis.
+        # Structured completion report + failure analysis.
         self._last_completion_report: CompletionReport | None = None
         self._last_failure_analysis: FailureAnalysis | None = None
 
@@ -286,7 +286,7 @@ class VerificationGate:
         return text
 
     # ------------------------------------------------------------------
-    # Phase 4 Part B: acceptance criteria + failure classification
+    # Acceptance criteria + failure classification
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -578,33 +578,14 @@ class VerificationGate:
 
     @staticmethod
     def _token_totals(soul: KimiSoul) -> dict[str, Any] | None:
-        ledger = getattr(soul, "_token_ledger", None)
-        if ledger is None:
+        from kimi_cli.soul.token_ledger import ledger_totals_dict
+
+        data = ledger_totals_dict(getattr(soul, "_token_ledger", None))
+        if data is None:
             return None
-        try:
-            if not hasattr(ledger, "totals"):
-                return None
-            totals = ledger.totals()
-            if isinstance(totals, dict):
-                data = dict(totals)
-            else:
-                to_dict = getattr(totals, "to_dict", None)
-                if not callable(to_dict):
-                    return None
-                data = to_dict()
-                if not isinstance(data, dict):
-                    return None
-            tokens = data.get("total_tokens")
-            cost = data.get("total_cost_usd")
-            if (
-                isinstance(tokens, (int, float))
-                and not isinstance(tokens, bool)
-                and isinstance(cost, (int, float))
-                and not isinstance(cost, bool)
-            ):
-                return data
-        except Exception:
-            pass
+        tokens = data.get("total_tokens")
+        if isinstance(tokens, (int, float)) and not isinstance(tokens, bool):
+            return data
         return None
 
     def _build_completion_report(
@@ -723,7 +704,7 @@ class VerificationGate:
         )
         self._record_evidence(soul, analysis)
 
-        # Condition 3 (Phase 4 Part B): acceptance criteria must be verified
+        # Condition 3: acceptance criteria must be verified
         # with recorded passing evidence or explicitly waived/blocked with a
         # justification. Docs-only/trivial turns without active criteria are
         # never nudged by this condition.

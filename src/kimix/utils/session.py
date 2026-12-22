@@ -141,7 +141,7 @@ async def _create_session_async(
     with startup_profile.span("_create_config"):
         cfg, provider_dict = _create_config(provider_dict)
 
-    # Share the parent task token/cost ledger (and its agent tag) with this
+    # Share the parent task token ledger (and its agent tag) with this
     # child session so subagent / swarm / summarizer / auto-repair calls roll
     # up into the root task ledger.  Private attrs are runtime-only and never
     # serialized into config files.

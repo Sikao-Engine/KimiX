@@ -1,4 +1,4 @@
-"""Benchmark profile loading and config override application (Phase 6 §2.1).
+"""Benchmark profile loading and config override application.
 
 A profile is a small YAML/JSON document selecting model, runs per task,
 LoopControl feature overrides, and budgets::
@@ -42,7 +42,6 @@ ALLOWED_PROFILE_KEYS = frozenset(
         "features",
         "loop_control_overrides",
         "token_budget",
-        "cost_budget_usd",
         "description",
         "provider",
     }

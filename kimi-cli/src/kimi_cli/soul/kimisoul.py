@@ -526,7 +526,7 @@ def classify_api_error(e: Exception) -> tuple[str, int | None]:
             return "5xx_server", status_code
         if 400 <= status < 500:
             # Delegate marker matching to context_overflow so the marker list
-            # lives in exactly one place (Phase 4 §6.1).
+            # lives in exactly one place.
             if is_context_overflow_error(e):
                 return "context_overflow", status_code
             return "4xx_client", status_code
@@ -593,8 +593,8 @@ class TurnOutcome:
     stop_reason: TurnStopReason
     final_message: Message | None
     step_count: int
-    # Phase 4 Part B: structured completion report (criteria -> changed files
-    # -> verification outcomes -> risks -> tokens/cost), when available.
+    # Structured completion report (criteria -> changed files
+    # -> verification outcomes -> risks -> tokens), when available.
     completion_report: dict[str, Any] | None = None
 
 
@@ -732,7 +732,7 @@ def _find_resumable_turn_user_message(
 
 def _compaction_export_missing(prompt: str, work_dir: Any) -> bool:
     """Return True when *prompt* references a compaction export file that no
-    longer exists (cache-05 §3.3).
+    longer exists.
 
     Compaction prompts embed the pre-compaction export path (relative to the
     work dir). Anonymous sessions delete those files on close, so a resumed
@@ -823,7 +823,7 @@ class KimiSoul:
         self._approval = agent.runtime.approval
         self._loop_control = agent.runtime.config.loop_control
 
-        # Task token/cost ledger: restored from <session.dir>/token_ledger.jsonl
+        # Task token ledger: restored from <session.dir>/token_ledger.jsonl
         # for root sessions and shared with subagents / kimix child sessions.
         ledger = getattr(agent.runtime, "token_ledger", None)
         if not isinstance(ledger, TaskTokenLedger):
@@ -873,7 +873,7 @@ class KimiSoul:
                 lambda: self._context.token_count_with_pending
             )
 
-        # cache-04 §3.2 / cache-05 §3.3: on resume, adopt the exact system
+        # On resume, adopt the exact system
         # prompt persisted with the context so the first request after resume
         # reuses the previous process's prompt string (provider prefix-cache
         # continuity). Skip adoption when the persisted prompt references a
@@ -885,7 +885,7 @@ class KimiSoul:
         ):
             agent.system_prompt_cached = restored_prompt
 
-        # Phase 3/4: durable compaction transaction ledger. Failure-isolated —
+        # Durable compaction transaction ledger. Failure-isolated —
         # a broken session dir or ledger path must never break soul init.
         # ``CompactionLedger.for_session`` already degrades to a no-op ledger on
         # disabled config or I/O errors; this extra guard treats any other
@@ -953,7 +953,7 @@ class KimiSoul:
             max_nudges=self._loop_control.verification_gate_max_nudges,
         )
         self._last_verification_evidence: dict[str, Any] | None = None
-        # Phase 4 Part B: acceptance criteria store (failure-isolated), adaptive
+        # Acceptance criteria store (failure-isolated), adaptive
         # retry policy and the completion report for the current turn.
         self._acceptance_criteria_store: AcceptanceCriteriaStore | None = None
         try:
@@ -962,7 +962,7 @@ class KimiSoul:
             )
         except Exception:
             self._acceptance_criteria_store = None
-        # Phase 5 Part A: structured working state + durable artifact store
+        # Structured working state + durable artifact store
         # (failure-isolated; subagent runtimes carry their own scoped store).
         self._working_state_store: WorkingStateStore | None = None
         try:
@@ -1022,7 +1022,7 @@ class KimiSoul:
                 self._loop_control.capability_escalation_max_per_turn
             ),
         )
-        # Phase 6 Part B: trace-driven orchestration state (per turn).
+        # Trace-driven orchestration state (per turn).
         self._task_profile: Any | None = None
         self._route_decision: Any | None = None
         self._routing_context_cache: Any | None = None
@@ -1051,7 +1051,7 @@ class KimiSoul:
         # We keep an explicit list of exported pre-compact markdown files so
         # anonymous sessions can remove each file individually instead of
         # wiping a whole directory (which could affect unrelated files).
-        # Phase 2: Context pruner for smart history removal
+        # Context pruner for smart history removal
         self._pruner = ContextPruner(
             enabled=self._loop_control.context_pruning_enabled,
             trigger_ratio=self._loop_control.prune_trigger_ratio,
@@ -1102,7 +1102,7 @@ class KimiSoul:
             self._llm_gate = LLMRequestGate()
             self._runtime.llm_request_gate = self._llm_gate
 
-        # Asynchronous background compaction manager (MiniMax Code §3.5).
+        # Asynchronous background compaction manager.
         # Started at turn end only (never in the step prologue) so the bulk
         # summarization can never race the request that renders the turn.
         self._async_compaction = AsyncCompactionManager(
@@ -1117,7 +1117,7 @@ class KimiSoul:
             turn_id_getter=lambda: getattr(self, "_current_turn_id", None) or None,
         )
 
-        # KV-cache prefix freeze window (MiniMax Code §3.4)
+        # KV-cache prefix freeze window
         self._prefix_freeze = PrefixFreezeWindow(
             enabled=self._loop_control.prefix_freeze_enabled,
         )
@@ -1128,18 +1128,18 @@ class KimiSoul:
         # Lazy cross-session memory extractor (initialized on first PostCompact/SessionEnd)
         self._memory_extractor: Any = None
         self._memory_store_owned: bool = False
-        # Phase 5 B4: automatic memory retrieval bookkeeping (per-turn guard,
+        # Automatic memory retrieval bookkeeping (per-turn guard,
         # last injected reminder stats for /context).
         self._memory_retrieval_turn_id: str = ""
         self._last_memory_injection: dict[str, Any] | None = None
-        # Phase 5 B6: cumulative pruning/compaction stats for /context.
+        # Cumulative pruning/compaction stats for /context.
         self._prune_stats: dict[str, int] = {
             "dropped": 0,
             "elided": 0,
             "freed_tokens": 0,
             "compactions": 0,
         }
-        # Phase 5 B5: task-level filesystem checkpoints (failure-isolated).
+        # Task-level filesystem checkpoints (failure-isolated).
         self._fs_checkpoints: Any = None
         self._fs_checkpoint_id: str | None = None
         try:
@@ -1215,7 +1215,7 @@ class KimiSoul:
             self._anonymous,
         )
 
-    # ── Task token/cost ledger helpers ────────────────────────────────────
+    # ── Task token ledger helpers ─────────────────────────────────────────
 
     def _ledger_call_kind(self, step_attempt: int = 1) -> str:
         if getattr(self._runtime, "role", "root") == "subagent":
@@ -1325,7 +1325,7 @@ class KimiSoul:
             return False
 
     # ------------------------------------------------------------------
-    # Phase 6 Part B: trace-driven orchestration (routing / escalation /
+    # Trace-driven orchestration (routing / escalation /
     # adaptive reasoning / specialist review)
     # ------------------------------------------------------------------
 
@@ -1658,7 +1658,7 @@ class KimiSoul:
             return None
 
     # ------------------------------------------------------------------
-    # Phase 4 Part B: adaptive failure classification / evidence-gated retry
+    # Adaptive failure classification / evidence-gated retry
     # ------------------------------------------------------------------
 
     def _repo_state_hash(self, changed_files: list[str]) -> str:
@@ -1955,8 +1955,8 @@ class KimiSoul:
         if self._budget_guard.hard_stop_enabled and status.ratio >= 1.0:
             return (
                 f"{BUDGET_EXHAUSTED_MARKER} Task budget exhausted "
-                f"({status.tokens_used:,} tokens, ${status.cost_used_usd:.4f}); "
-                "refusing to spawn more subagents. Raise the budget with /budget first."
+                f"({status.tokens_used:,} tokens); refusing to spawn more "
+                "subagents. Raise the budget with /budget first."
             )
         return None
 
@@ -1985,16 +1985,12 @@ class KimiSoul:
                 self, status=decision.status
             )
             status = decision.status
-            kind = "tokens" if status.binding == "tokens" else "cost"
-            used = status.tokens_used if kind == "tokens" else status.cost_used_usd
-            limit = status.token_budget if kind == "tokens" else status.cost_budget_usd
             wire_send(
                 BudgetExhausted(
-                    kind=kind,
-                    used=float(used or 0),
-                    limit=float(limit or 0),
+                    kind="tokens",
+                    used=float(status.tokens_used or 0),
+                    limit=float(status.token_budget or 0),
                     tokens_used=status.tokens_used,
-                    cost_used_usd=status.cost_used_usd,
                     checkpoint_path=str(checkpoint_path) if checkpoint_path else None,
                     message=str(error),
                 )
@@ -2536,7 +2532,7 @@ class KimiSoul:
         )
         return rendered or None
 
-    # ── Phase 5 Part A: structured working state (deterministic, zero-LLM) ──
+    # ── Structured working state (deterministic, zero-LLM) ──
 
     def _sync_working_state_sources(self) -> None:
         """Deterministically refresh working-state mirrors from live sources."""
@@ -2875,7 +2871,7 @@ class KimiSoul:
             logger.warning("SessionEnd memory extraction failed: {err}", err=exc)
             return 0
 
-    # ── Phase 5 B4: automatic memory / archive retrieval (D9) ────────────
+    # ── Automatic memory / archive retrieval ────────────
 
     def _auto_memory_retrieval_enabled(self) -> bool:
         return bool(getattr(self._loop_control, "auto_memory_retrieval_enabled", True))
@@ -3092,7 +3088,7 @@ class KimiSoul:
         except Exception as exc:  # noqa: BLE001 — never break compaction
             logger.debug("Post-compaction memory injection failed: {err}", err=exc)
 
-    # ── Phase 5 B5: filesystem checkpoints & D-Mail revert ───────────────
+    # ── Filesystem checkpoints & D-Mail revert ───────────────
 
     @property
     def fs_checkpoint_store(self) -> Any:
@@ -3894,7 +3890,7 @@ class KimiSoul:
         # Turn-boundary swap-in of completed background async compaction
         if self._async_compaction.has_ready:
             await self._apply_ready_async_compaction()
-        # Phase 5 B5: task-level filesystem checkpoint at turn start (copy-on-
+        # Task-level filesystem checkpoint at turn start (copy-on-
         # write manifest only; zero file copies on read-only turns).
         with suppress(Exception):
             self._create_turn_fs_checkpoint()
@@ -3902,7 +3898,7 @@ class KimiSoul:
         # prepended once to the fresh session's first user message, never
         # mutated into the frozen system prompt (preserves PrefixFreezeWindow).
         user_message = await self._maybe_prepend_startup_context(user_message)
-        # Phase 5 B4: attach relevant project memories as a trailing
+        # Attach relevant project memories as a trailing
         # <system-reminder> on the user turn (never mutating the frozen prompt).
         user_message = await self._maybe_attach_auto_memories(user_message)
         await self._append_or_reuse_turn_user_message(user_message)
@@ -4437,7 +4433,7 @@ class KimiSoul:
                 if has_steers:
                     continue  # steers injected, force another LLM step
 
-                # ── 2g. Verification Gate (P2, B-3) ────────────────────────────
+                # ── 2g. Verification Gate ────────────────────────────
                 # Before ending the turn on no_tool_calls, check whether the
                 # turn is actually finished (todos done, verifications run).
                 if (
@@ -4646,7 +4642,7 @@ class KimiSoul:
                     self._maybe_start_async_compaction()
                 return outcome
 
-            # Phase 4 Part B: inject targeted recovery directives / blocker
+            # Inject targeted recovery directives / blocker
             # reports at a clean step boundary (assistant tool-call + tool
             # result messages are already paired in the context).
             if step_outcome is None:
@@ -4683,7 +4679,7 @@ class KimiSoul:
         Args:
             _overflow_state: Per-step overflow retry budget shared across the
                 re-entrant ``_step`` calls made by the context-overflow recovery
-                loop (Phase 4 §6.2). ``None`` (the ``_agent_loop`` call site)
+                loop. ``None`` (the ``_agent_loop`` call site)
                 creates a fresh budget for this top-level step; the overflow
                 branch re-enters with the same instance so the budget is
                 consumed across re-entries instead of being reset.
@@ -4706,9 +4702,9 @@ class KimiSoul:
             self._runtime.llm.chat_provider
         )
 
-        # Phase 4: overflow retry budget for this top-level step. A fresh state
-        # is created per top-level invocation (matching the plan's "reset on
-        # each step begin"); re-entrant overflow calls share the same state via
+        # Overflow retry budget for this top-level step. A fresh state
+        # is created per top-level invocation (reset on each step begin);
+        # re-entrant overflow calls share the same state via
         # ``_overflow_state`` so the budget is bounded across re-entries.
         overflow_state = _overflow_state or OverflowRecoveryState(
             self._loop_control.context_overflow_retries
@@ -5081,7 +5077,7 @@ class KimiSoul:
         t0 = time.monotonic()
         try:
             result = await _kosong_step_with_retry()
-            # Phase 4: the step made progress — reset the overflow retry budget.
+            # The step made progress — reset the overflow retry budget.
             # A fresh state is created per top-level ``_step`` anyway, so this is
             # belt-and-suspenders mirroring DSH resetting on agent/status idle
             # and assistant/message.
@@ -5116,7 +5112,7 @@ class KimiSoul:
             transient = isinstance(e, (APIStatusError, APIConnectionError, APITimeoutError))
             if not transient and not is_rate_limit_error(e) and not is_context_overflow_error(e):
                 raise
-            # Phase 4: context-overflow recovery loop (DSH port). A
+            # Context-overflow recovery loop (DSH port). A
             # provider-confirmed context-window-exceeded error force-compacts the
             # context and retries the step instead of immediately interrupting
             # the session. ``overflow_state`` (shared across the re-entrant
@@ -5271,11 +5267,8 @@ class KimiSoul:
                 ledger_totals = self._token_ledger.totals()
                 budget_status = self._budget_guard.compute_status(ledger_totals)
                 budget_fields = {
-                    "total_cost_usd": ledger_totals.total_cost_usd,
                     "budget_tokens_used": budget_status.tokens_used,
                     "budget_tokens_limit": self._loop_control.task_token_budget,
-                    "budget_cost_used_usd": budget_status.cost_used_usd,
-                    "budget_cost_limit_usd": self._loop_control.task_cost_budget_usd,
                 }
             except Exception:
                 budget_fields = {}
@@ -5349,12 +5342,12 @@ class KimiSoul:
                 logger.warning("Context growth did not finish promptly after cancel")
             raise
 
-        # ── 2e.7.6 Adaptive failure observation (Phase 4 Part B) ──────────────
+        # ── 2e.7.6 Adaptive failure observation ──────────────
         # Classify failing execution/verification results and feed the per-turn
         # retry policy; the actual recovery message is injected at the clean
         # step boundary in ``_agent_loop`` (never splitting a tool pair).
         self._observe_step_failures(results, result.message)
-        # Phase 5: deterministic structured working-state updates (changed
+        # Deterministic structured working-state updates (changed
         # files, verification checks, blockers) from this step's tool results.
         self._observe_working_state(results, result.message)
 
@@ -5518,7 +5511,7 @@ class KimiSoul:
             # mechanism, not a retry: re-arm the automatic path.
             self._reset_compaction_progress()
 
-        # Phase 4: the wire/ledger trigger. ``trigger_override`` (used by the
+        # The wire/ledger trigger. ``trigger_override`` (used by the
         # overflow recovery branch) wins; otherwise derive from ``manual``.
         trigger: Literal["auto", "manual", "overflow"] = (
             trigger_override if trigger_override is not None else ("manual" if manual else "auto")
@@ -5528,7 +5521,7 @@ class KimiSoul:
         if async_compaction is not None:
             async_compaction.reset_watermark()
 
-        # Merge the caller's options (Phase 4 overflow passes
+        # Merge the caller's options (overflow passes
         # ``preserve_depth_override``) with the session defaults.
         base_options = options if options is not None else CompactionOptions()
         max_ctx_for_cap = self._runtime.llm.max_context_size if self._runtime.llm else 128_000
@@ -5555,7 +5548,7 @@ class KimiSoul:
             if self._runtime.llm is None:
                 raise LLMNotSet()
             await self._ensure_recorder_restored()
-            # Phase 2: KV-cache-aligned summarization input — replay the real
+            # KV-cache-aligned summarization input — replay the real
             # system prompt + tools so the provider's cacheable prefix stays
             # aligned. Only for KimiToolset souls; other toolsets (e.g.
             # ``EmptyToolset``/``SimpleToolset``) fall back to the legacy
@@ -5666,7 +5659,7 @@ class KimiSoul:
         )
 
         # (Pre-compaction durable-state flush removed: recall is archive-only.)
-        # Phase 3 transaction envelope: the Begin/End wire pair carries the
+        # Transaction envelope: the Begin/End wire pair carries the
         # compaction_id (a provisional uuid generated before the LLM call;
         # ``CompactionEnd`` prefers the authoritative id returned by the
         # compaction, falling back to the provisional one for no-op compactions),
@@ -5683,7 +5676,7 @@ class KimiSoul:
         )
 
         async def _compact_with_stability_retry() -> CompactionResult:
-            """Phase 3 stability check: if the conversation surface changed while
+            """Stability check: if the conversation surface changed while
             the summary was generated, re-prepare and try once more before
             failing. A second ``SurfaceChangedError`` is a classified manual
             error (``changed``) for ``/compact``; auto compactions re-raise so
@@ -5802,7 +5795,7 @@ class KimiSoul:
                     clear_read_cache(self._runtime.session)
                 with suppress(Exception):
                     self._record_prune_stats(compactions=1)
-                # Phase 5 B4: once immediately after compaction, re-surface
+                # Once immediately after compaction, re-surface
                 # relevant project memories + archived turns as a <system-reminder>
                 # (as a real [memory]-marked user message so it survives
                 # strip_system_reminders; never mutates the frozen prompt).
@@ -5850,7 +5843,7 @@ class KimiSoul:
                 )
                 raise wrapped from exc
             # End-of-transaction on failure: the ledger already records the error
-            # inside ``SimpleCompaction.compact`` (Phase 3 §5.2); do not
+            # inside ``SimpleCompaction.compact``; do not
             # double-record here — just make sure the wire sees a paired
             # ``CompactionEnd`` carrying the failure.
             wire_send(

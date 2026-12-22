@@ -42,9 +42,12 @@ from kimi_cli.tools.file.bash.output_enhance import (
     redact_sensitive_output,
 )
 from kimi_cli.tools.file.bash.safety import (
-    check_hardline_blocked,
     foreground_background_guidance,
     validate_workdir,
+)
+from kimi_cli.tools.file.bash.shell_guards import (
+    compile_wait_pattern,
+    hardline_blocked,
 )
 from kimi_cli.tools.prompt_common import (
     max_lines_field,
@@ -217,22 +220,8 @@ class Run(CallableTool2[RunParams]):
             self._redact_secrets = True
 
     def _hardline_blocked(self, command: str) -> ToolError | None:
-        r"""Return a ToolError when *command* hits the unconditional hardline floor.
-
-        Applies deobfuscation variants (quotes/backslash-escapes/case tricks)
-        before matching, so ``r\m -rf /``, ``rm "" -rf /`` and ``Rm -Rf /``
-        are all blocked.  Skipped entirely when the ``shell.hardline`` config
-        gate is explicitly ``False``.
-        """
-        if not self._hardline_enabled or not command:
-            return None
-        blocked, desc = check_hardline_blocked(command)
-        if not blocked:
-            return None
-        return ToolError(
-            output="",
-            message=f"Blocked (hardline): {desc}.",
-            brief="Blocked (hardline)",
+        return hardline_blocked(
+            command, enabled=self._hardline_enabled, sanitize_description=False
         )
 
     async def __call__(self, params: RunParams) -> ToolReturnValue:
@@ -476,7 +465,7 @@ class Run(CallableTool2[RunParams]):
                 # export/summarize pipeline never sees credentials.
                 if self._redact_secrets and output:
                     output = redact_sensitive_output(output)
-                # Phase 4 §2.4/§2.5: keep the redacted-but-unfiltered stream for
+                # Keep the redacted-but-unfiltered stream for
                 # structured diagnostic extraction + repeated-command deltas.
                 raw_output = output
 
@@ -658,17 +647,10 @@ class Run(CallableTool2[RunParams]):
             )
             return await bash.__call__(bash_params)
 
-    def _compile_pattern(self, wait_for_pattern: str | None) -> re.Pattern[str] | ToolError:
-        if wait_for_pattern is None:
-            return None
-        try:
-            return re.compile(wait_for_pattern)
-        except re.error as e:
-            return ToolError(
-                output="",
-                message=f"Invalid wait_for_pattern: {e}",
-                brief="Invalid pattern",
-            )
+    def _compile_pattern(
+        self, wait_for_pattern: str | None
+    ) -> re.Pattern[str] | ToolError | None:
+        return compile_wait_pattern(wait_for_pattern)
 
     async def _continue_session(self, params: RunParams) -> ToolReturnValue:
         """Send input to an existing Run session and optionally wait for output."""

@@ -1,4 +1,4 @@
-"""APSW SQLite cross-session persistent memory store (MiniMax Code §3.5).
+"""APSW SQLite cross-session persistent memory store.
 
 Stores durable cross-session notes (user preferences, architectural decisions,
 project conventions, verified solutions) in ``~/.kimi/memory.db`` (or an
@@ -56,7 +56,7 @@ CREATE INDEX IF NOT EXISTS idx_memories_hash ON memories(scope, project_key, con
 CREATE INDEX IF NOT EXISTS idx_memories_updated ON memories(updated_at DESC);
 """
 
-# Idempotent additive migrations (D9).  Applied on every ``__init__`` so an
+# Idempotent additive migrations.  Applied on every ``__init__`` so an
 # existing ``~/.kimi/memory.db`` created by an older binary is upgraded in
 # place and remains 100% readable.
 _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -273,7 +273,7 @@ class MemoryStore:
 
     @staticmethod
     def _migrate_schema(cur: apsw.Cursor) -> None:
-        """Idempotently add Phase-5 D9 columns to a legacy ``memories`` table."""
+        """Idempotently add memory-lifecycle columns to a legacy ``memories`` table."""
         try:
             existing = {
                 str(row[1])
@@ -389,7 +389,7 @@ class MemoryStore:
     ) -> MemoryItem:
         """Persist a memory note, deduplicating exact normalized duplicates.
 
-        Phase 5 D9 additions (all optional/keyword-only, backward compatible):
+        Optional additions (keyword-only, backward compatible):
         ``derived_from`` (file paths / artifacts / turn refs), ``confidence``,
         ``ttl_seconds``, ``last_verified`` and ``dep_fingerprints``.  When
         ``dep_fingerprints`` is omitted but ``work_dir`` is provided, the
@@ -702,7 +702,7 @@ class MemoryStore:
             finally:
                 cur.close()
 
-    # ── Phase 5 D9: staleness / verification lifecycle ───────────────────
+    # ── Staleness / verification lifecycle ───────────────────
 
     def get(self, memory_id: str, *, include_expired: bool = True) -> MemoryItem | None:
         """Return one memory by id (optionally excluding expired rows)."""

@@ -1,6 +1,6 @@
-"""Foreground/background LLM request coordination (MiniMax Code §3.5 safety).
+"""Foreground/background LLM request coordination.
 
-The asynchronous compaction manager (§3.5) runs a *background* summarization
+The asynchronous compaction manager runs a *background* summarization
 LLM call while the session keeps going.  That is only safe when the background
 call can never delay an interactive request: providers frequently allow a
 single in-flight request per key (or per proxy connection), and a background

@@ -605,7 +605,7 @@ class Glob(CallableTool2[Params]):
             ignored_count = 0
 
             respect_gitignore = params.respect_gitignore
-            # Unified generated-code & ignore policy (Phase 3 §2.1).
+            # Unified generated-code & ignore policy.
             from kimi_cli.utils.retrieval_ignore import ignore_reason
 
             config_json: dict = {}

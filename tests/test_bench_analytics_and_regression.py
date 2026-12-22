@@ -61,7 +61,6 @@ def _rec(
     input_tokens: int = 0,
     output_tokens: int = 0,
     total_tokens: int | None = None,
-    cost_usd: float = 0.0,
     error_category: str | None = None,
     metadata: dict[str, Any] | None = None,
     config_snapshot: dict[str, Any] | None = None,
@@ -75,7 +74,6 @@ def _rec(
         output_tokens=output_tokens,
         elapsed_s=0.0,
         error_category=error_category,
-        cost_usd=cost_usd,
         total_tokens=total_tokens,
         config_snapshot=config_snapshot,
         metadata=metadata,
@@ -480,9 +478,9 @@ def test_waste_oversized_outputs_and_unproductive_subagents() -> None:
 def test_summarize_ledger_abandoned_retry_spend_ratio() -> None:
     entries = [
         # main call
-        {"kind": "llm_call", "call_kind": "main", "input_other": 100, "output": 50, "cost_usd": 0.01},
+        {"kind": "llm_call", "call_kind": "main", "input_other": 100, "output": 50},
         # retry (attempt 2 -> retry)
-        {"kind": "llm_call", "call_kind": "retry", "attempt": 2, "input_other": 100, "output": 50, "cost_usd": 0.01},
+        {"kind": "llm_call", "call_kind": "retry", "attempt": 2, "input_other": 100, "output": 50},
         # failed abandoned call
         {"kind": "llm_call", "call_kind": "main", "input_other": 50, "output": 0, "success": False},
         # compaction call
@@ -503,7 +501,6 @@ def test_summarize_ledger_abandoned_retry_spend_ratio() -> None:
     assert summary["abandoned_retry_spend_ratio"] == pytest.approx(200 / 430)
     assert summary["compaction_tokens"] == 30
     assert summary["subagent_tokens"] == 50
-    assert summary["cost_usd"] == pytest.approx(0.02)
 
 
 def test_analyze_run_end_to_end_and_analyze_runs(tmp_path: Path) -> None:
@@ -547,7 +544,7 @@ def test_analyze_run_end_to_end_and_analyze_runs(tmp_path: Path) -> None:
         "\n".join(
             orjson.dumps(entry).decode("utf-8")
             for entry in [
-                {"kind": "llm_call", "call_kind": "main", "input_other": 100, "output": 50, "cost_usd": 0.01},
+                {"kind": "llm_call", "call_kind": "main", "input_other": 100, "output": 50},
                 {"kind": "llm_call", "call_kind": "retry", "attempt": 2, "input_other": 100, "output": 50},
                 {"kind": "llm_call", "call_kind": "main", "input_other": 50, "output": 0, "success": False},
             ]
@@ -738,7 +735,6 @@ def test_regression_gate_build_summary_from_runs_dir(tmp_path: Path) -> None:
             "total_tokens": input_tokens + output_tokens,
             "elapsed_s": 0.1,
             "error_category": None if solved else "unsolved",
-            "cost_usd": 0.01,
             "config_snapshot": {"model": "m1"},
             "metadata": {"difficulty": "easy"},
         }
@@ -853,7 +849,7 @@ def test_tests_ai_manifests_load_and_tools_resolve() -> None:
     assert loaded_worker.tools == worker_spec.tools
 
 
-def test_run_smoke_sh_declares_token_cost_columns() -> None:
+def test_run_smoke_sh_declares_token_columns() -> None:
     text = RUN_SMOKE.read_text(encoding="utf-8")
     header_line = next(
         line for line in text.splitlines() if "task\\treward_mean\\tn_errors" in line
@@ -867,7 +863,6 @@ def test_run_smoke_sh_declares_token_cost_columns() -> None:
         "output_tokens",
         "cache_read_tokens",
         "total_tokens",
-        "cost_usd",
         "verified_success_per_mtok",
         "job_dir",
         "result_json",
@@ -911,7 +906,6 @@ def test_run_smoke_sh_python_collector_parses_result_and_ledger(tmp_path: Path) 
             "input_other": 100,
             "output": 50,
             "input_cache_read": 0,
-            "cost_usd": 0.01,
         },
         {
             "kind": "llm_call",
@@ -919,7 +913,6 @@ def test_run_smoke_sh_python_collector_parses_result_and_ledger(tmp_path: Path) 
             "input_other": 300,
             "output": 50,
             "input_cache_read": 100,
-            "cost_usd": 0.02,
         },
         {"kind": "_task_outcome", "verified_success": True},
     ]
@@ -938,8 +931,8 @@ def test_run_smoke_sh_python_collector_parses_result_and_ledger(tmp_path: Path) 
     )
     assert proc.returncode == 0, proc.stderr
     row = tsv.read_text(encoding="utf-8").strip().split("\t")
-    assert len(row) == 11
-    task, reward, n_errors, inp, out, cache_read, total, cost, eff, job, result_json = row
+    assert len(row) == 10
+    task, reward, n_errors, inp, out, cache_read, total, eff, job, result_json = row
     assert task == "task-x"
     assert reward == "0.5"
     assert n_errors == "0"
@@ -947,12 +940,11 @@ def test_run_smoke_sh_python_collector_parses_result_and_ledger(tmp_path: Path) 
     assert out == "100"
     assert cache_read == "100"
     assert total == "600"
-    assert float(cost) == pytest.approx(0.03)
     assert float(eff) == pytest.approx(0.5 * 1_000_000 / 600)
     assert job == str(job_dir)
     assert result_json == str(job_dir / "result.json")
 
-    # Without a ledger the token/cost columns stay blank instead of failing.
+    # Without a ledger the token columns stay blank instead of failing.
     job_dir_no_ledger = tmp_path / "job-no-ledger"
     job_dir_no_ledger.mkdir()
     (job_dir_no_ledger / "result.json").write_text(
@@ -968,10 +960,10 @@ def test_run_smoke_sh_python_collector_parses_result_and_ledger(tmp_path: Path) 
     )
     assert proc.returncode == 0, proc.stderr
     row2 = tsv2.read_text(encoding="utf-8").strip().split("\t")
-    assert len(row2) == 11
+    assert len(row2) == 10
     assert row2[0] == "task-y"
     assert row2[2] == "1"
-    assert row2[3:9] == ["", "", "", "", "", ""]
+    assert row2[3:8] == ["", "", "", "", ""]
 
 
 # ---------------------------------------------------------------------------
@@ -986,15 +978,40 @@ def test_aggregate_includes_feature_triggers(tmp_path: Path) -> None:
         "verification failed\ncontext compaction applied\n", encoding="utf-8"
     )
     records = [
-        _rec("t1", 0, solved=True, total_tokens=100, cost_usd=0.5),
-        _rec("t1", 1, solved=False, total_tokens=300, cost_usd=0.5),
+        _rec("t1", 0, solved=True, total_tokens=100),
+        _rec("t1", 1, solved=False, total_tokens=300),
     ]
     report = aggregate(records, runs_dir=tmp_path, seed=0)
     assert report.n_runs == 2
     assert report.solve_rate == pytest.approx(0.5)
-    assert report.total_cost_usd == pytest.approx(1.0)
     assert report.verified_success_per_mtok == pytest.approx(1 / (400 / 1_000_000))
     assert report.feature_triggers["verification_nudge"] >= 1
     assert report.feature_triggers["compaction"] >= 1
     as_dict = report.to_dict()
     assert as_dict["solve_rate"] == report.solve_rate
+
+
+def test_read_token_ledger_file_summary(tmp_path: Path) -> None:
+    from tools.bench.ledger import read_token_ledger
+
+    path = tmp_path / "token_ledger.jsonl"
+    entries = [
+        {"kind": "llm_call", "call_kind": "main", "input_other": 100, "output": 50},
+        {
+            "kind": "llm_call",
+            "call_kind": "retry",
+            "attempt": 2,
+            "input_other": 200,
+            "output": 0,
+        },
+        {"kind": "_task_outcome", "verified_success": True},
+    ]
+    path.write_text(
+        "\n".join(orjson.dumps(entry).decode("utf-8") for entry in entries) + "\n",
+        encoding="utf-8",
+    )
+    summary = read_token_ledger(path)
+    assert summary["entries"] == 2
+    assert summary["total_tokens"] == 350
+    assert summary["retry_tokens"] == 200
+    assert read_token_ledger(tmp_path / "missing.jsonl")["entries"] == 0

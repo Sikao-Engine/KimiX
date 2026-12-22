@@ -1,4 +1,4 @@
-"""Shared git repository context helpers (Phase 3 §2.6).
+"""Shared git repository context helpers.
 
 Generalized from ``kimi_cli.subagents.git_context`` so both the main agent
 (startup orientation) and explore subagents share one bounded implementation.

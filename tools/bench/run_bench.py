@@ -1,4 +1,4 @@
-"""Isolated benchmark runner for agent tasks (Phase 6 §2.1/§2.9).
+"""Isolated benchmark runner for agent tasks.
 
 Each ``(task, run_idx)`` pair gets its own directory::
 
@@ -29,6 +29,11 @@ from typing import Any
 
 import orjson
 
+try:
+    from tools.bench.ledger import read_token_ledger
+except ImportError:  # pragma: no cover - direct script execution
+    from ledger import read_token_ledger
+
 __all__ = [
     "AgentRunStats",
     "BenchTask",
@@ -57,7 +62,7 @@ class BenchTask:
     verify_command: str
     timeout_s: int = 300
     setup_commands: list[str] = field(default_factory=list)
-    # Stratification metadata (§2.9 task-stratified benchmarks)
+    # Stratification metadata
     category: str = "general"
     difficulty: str = "medium"
     language: str = "python"
@@ -87,7 +92,6 @@ class AgentRunStats:
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
     reasoning_tokens: int = 0
-    cost_usd: float = 0.0
     subagent_tokens: int = 0
     retry_tokens: int = 0
     compaction_tokens: int = 0
@@ -109,7 +113,6 @@ class RunResult:
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
     reasoning_tokens: int = 0
-    cost_usd: float = 0.0
     subagent_tokens: int = 0
     retry_tokens: int = 0
     compaction_tokens: int = 0
@@ -128,7 +131,6 @@ class RunResult:
             "cache_read_tokens": self.cache_read_tokens,
             "cache_creation_tokens": self.cache_creation_tokens,
             "reasoning_tokens": self.reasoning_tokens,
-            "cost_usd": self.cost_usd,
             "subagent_tokens": self.subagent_tokens,
             "retry_tokens": self.retry_tokens,
             "compaction_tokens": self.compaction_tokens,
@@ -187,16 +189,8 @@ def _tail(text: str, limit: int = _TAIL_CHARS) -> str:
     return text[-limit:]
 
 
-def _int_or(raw: Any, default: int = 0) -> int:
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return default
-    return int(raw)
 
 
-def _float_or(raw: Any, default: float = 0.0) -> float:
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return default
-    return float(raw)
 
 
 # ---------------------------------------------------------------------------
@@ -260,85 +254,12 @@ def load_tasks(path: Path | str) -> list[BenchTask]:
 
 
 # ---------------------------------------------------------------------------
-# Token ledger ingestion (Phase 1 total-attempt accounting)
+# Token ledger ingestion
 # ---------------------------------------------------------------------------
 
 
-def read_token_ledger(path: Path | str) -> dict[str, Any]:
-    """Summarize a ``token_ledger.jsonl`` file into total-attempt counters.
-
-    Consumes every ``llm_call`` entry regardless of ``call_kind`` so retries,
-    compaction, subagents, reviewers, and abandoned attempts all count toward
-    the totals. Returns ``{"entries": 0, ...}`` when the file is missing.
-    """
-    path = Path(path)
-    summary: dict[str, Any] = {
-        "entries": 0,
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cache_read_tokens": 0,
-        "cache_creation_tokens": 0,
-        "reasoning_tokens": 0,
-        "total_tokens": 0,
-        "cost_usd": 0.0,
-        "subagent_tokens": 0,
-        "retry_tokens": 0,
-        "compaction_tokens": 0,
-        "failed_tokens": 0,
-    }
-    if not path.is_file():
-        return summary
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        return summary
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            data = orjson.loads(line)
-        except orjson.JSONDecodeError:
-            continue
-        if not isinstance(data, dict):
-            continue
-        kind = data.get("kind")
-        if kind not in (None, "llm_call"):
-            continue
-        input_other = _int_or(data.get("input_other"))
-        cache_read = _int_or(data.get("input_cache_read"))
-        cache_creation = _int_or(data.get("input_cache_creation"))
-        output = _int_or(data.get("output"))
-        reasoning = _int_or(data.get("reasoning"))
-        input_tokens = input_other + cache_read + cache_creation
-        total = input_tokens + output
-        call_kind = str(data.get("call_kind") or "main")
-        attempt = data.get("attempt")
-        success = data.get("success", True)
-        summary["entries"] += 1
-        summary["input_tokens"] += input_tokens
-        summary["output_tokens"] += output
-        summary["cache_read_tokens"] += cache_read
-        summary["cache_creation_tokens"] += cache_creation
-        summary["reasoning_tokens"] += reasoning
-        summary["total_tokens"] += total
-        summary["cost_usd"] += _float_or(data.get("cost_usd"))
-        if call_kind == "subagent" or data.get("agent_id") is not None:
-            summary["subagent_tokens"] += total
-        if call_kind == "retry" or (
-            isinstance(attempt, (int, float)) and not isinstance(attempt, bool) and attempt > 1
-        ):
-            summary["retry_tokens"] += total
-        if call_kind in {"compaction", "async_compaction", "summarizer"}:
-            summary["compaction_tokens"] += total
-        if success is False:
-            summary["failed_tokens"] += total
-    summary["cost_usd"] = round(summary["cost_usd"], 10)
-    return summary
-
-
 def _apply_stats(result: RunResult, stats: AgentRunStats | None, ledger: dict[str, Any]) -> None:
-    """Fill token/cost fields from runner stats, preferring total-attempt ledger."""
+    """Fill token fields from runner stats, preferring total-attempt ledger."""
     if stats is not None:
         result.steps = int(stats.steps or 0)
         result.input_tokens = int(stats.input_tokens or 0)
@@ -346,7 +267,6 @@ def _apply_stats(result: RunResult, stats: AgentRunStats | None, ledger: dict[st
         result.cache_read_tokens = int(stats.cache_read_tokens or 0)
         result.cache_creation_tokens = int(stats.cache_creation_tokens or 0)
         result.reasoning_tokens = int(stats.reasoning_tokens or 0)
-        result.cost_usd = float(stats.cost_usd or 0.0)
         result.subagent_tokens = int(stats.subagent_tokens or 0)
         result.retry_tokens = int(stats.retry_tokens or 0)
         result.compaction_tokens = int(stats.compaction_tokens or 0)
@@ -358,7 +278,6 @@ def _apply_stats(result: RunResult, stats: AgentRunStats | None, ledger: dict[st
         result.cache_read_tokens = int(ledger["cache_read_tokens"])
         result.cache_creation_tokens = int(ledger["cache_creation_tokens"])
         result.reasoning_tokens = int(ledger["reasoning_tokens"])
-        result.cost_usd = float(ledger["cost_usd"])
         result.subagent_tokens = int(ledger["subagent_tokens"])
         result.retry_tokens = int(ledger["retry_tokens"])
         result.compaction_tokens = int(ledger["compaction_tokens"])

@@ -1,4 +1,4 @@
-"""Risk-triggered specialist reviewers (Phase 6 Part B §2.7).
+"""Risk-triggered specialist reviewers.
 
 Inspects changed files and unified diffs and triggers targeted, read-only
 (``agent_readonly.json``) specialist checklists ONLY when relevant risk

@@ -1,4 +1,4 @@
-"""Session file recorder for grep (plans/23-grep-rich.md §4.4).
+"""Session file recorder for grep.
 
 Port of oh-my-pi's ``createFileRecorder`` (deduplicating, insertion-ordered
 list of relative paths) plus a kimi-specific session persistence layer: the

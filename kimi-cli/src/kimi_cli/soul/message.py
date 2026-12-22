@@ -154,7 +154,7 @@ def coalesce_tool_metadata(history: list[Message]) -> int:
     subsequent messages.  The first message's system block is annotated
     with ``[×N]`` so the model knows *N* results shared this note.
 
-    This is Class C3 from plan.md §6 (Stage 6).  It is safe because the
+    It is safe because the
     information is purely cosmetic metadata, not user-visible tool output.
 
     Args:

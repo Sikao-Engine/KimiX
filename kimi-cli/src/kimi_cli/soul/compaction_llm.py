@@ -1,4 +1,4 @@
-"""Dedicated LLM resolution for background compaction (MiniMax Code §3.5).
+"""Dedicated LLM resolution for background compaction.
 
 Background compaction is a *bulk* LLM call (a full-history summarization). Even
 with :class:`~kimi_cli.soul.request_gate.LLMRequestGate` guaranteeing the

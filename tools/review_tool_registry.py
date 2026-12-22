@@ -1,4 +1,4 @@
-"""G-ORPHAN — tool-class registry / orphan detector (plan §3 G7).
+"""G-ORPHAN — tool-class registry / orphan detector.
 
 Discovers every tool class (a class deriving from ``CallableTool`` /
 ``CallableTool2``) under the given source roots, then checks that each one is

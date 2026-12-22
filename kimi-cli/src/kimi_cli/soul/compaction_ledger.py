@@ -1,6 +1,6 @@
 """Durable, append-only JSONL ledger of compaction transactions.
 
-Phase 3 (§5.1 of the compaction hardening plan): each compaction that makes an
+Each compaction that makes an
 LLM call records a transaction (``compaction_id``, shadowed range/tokens,
 summary/preserved token estimates, shrink outcome). The ledger lives next to
 the session export at ``<session_dir>/.kimix_cache/compaction_ledger.jsonl`` so

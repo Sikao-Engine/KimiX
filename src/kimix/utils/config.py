@@ -853,7 +853,6 @@ def init(
     planner: str | Path | None = None,
     researcher: str | Path | None = None,
     token_budget: int | None = None,
-    cost_budget_usd: float | None = None,
 ) -> None:
     """Initialize kimix global state. Must be called before ``prompt()`` in non-CLI scripts.
 
@@ -893,7 +892,7 @@ def init(
     base.set_default_thinking(think)
     base.set_default_yolo(yolo)
     base.set_default_manually_cot(manually_cot)
-    base.set_default_budget_limits(token_budget, cost_budget_usd)
+    base.set_default_budget_limits(token_budget)
 
     # 3. Clean mode
     constants.CLEAN_MODE = clean
@@ -962,7 +961,7 @@ def init(
 # ── Generic config construction from a provider dict ───────────────────────
 
 
-# ── Middle-end frontend tolerances (§9.1–§9.3) ──────────────────────────────
+# ── Middle-end frontend tolerances ──────────────────────────────
 
 _LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
 _LOOPBACK_PORT_WARNED: set[tuple[str]] = set()
@@ -1004,7 +1003,7 @@ def _is_loopback_url(url: str | None) -> bool:
 def _compose_base_url(provider_dict: dict[str, Any]) -> str | None:
     """Synthesize ``LLMProvider.base_url`` from ``url``/``base_url`` + ``port``.
 
-    Implements the §3.2 table: an explicit ``port`` fills a missing URL port,
+    Implements the port/allocation rules: an explicit ``port`` fills a missing URL port,
     a matching URL port is accepted unchanged, and a conflicting URL port
     raises ``ValueError`` (caller prints a clean error and exits).
     """
@@ -1401,17 +1400,6 @@ def _create_config(provider_dict: dict[str, Any] | None = None) -> tuple[Config,
             cfg.loop_control.task_token_budget = token_budget
         except Exception:
             pass
-    cost_budget = getattr(base, "_default_cost_budget_usd", None)
-    if (
-        isinstance(cost_budget, (int, float))
-        and not isinstance(cost_budget, bool)
-        and cost_budget > 0
-    ):
-        try:
-            cfg.loop_control.task_cost_budget_usd = float(cost_budget)
-        except Exception:
-            pass
-
     # Hand the raw provider dict to the provider model so multi-account
     # rotation can reach the ``api_key`` array and ``_cached_index``: the
     # flattened ``LLMProvider`` schema only ever carries one resolved key.

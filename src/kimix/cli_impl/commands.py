@@ -834,36 +834,16 @@ def _cmd_api(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
     return None, False
 
 
-def _parse_budget_value(text: str) -> float | None:
-    raw = text.strip().lower().replace(',', '').replace('_', '').replace(' ', '')
-    if not raw:
-        return None
-    if raw.startswith('$'):
-        raw = raw[1:]
-    if raw.endswith('usd'):
-        raw = raw[:-3]
-    multiplier = 1.0
-    if raw.endswith('k'):
-        multiplier = 1_000.0
-        raw = raw[:-1]
-    elif raw.endswith('m'):
-        multiplier = 1_000_000.0
-        raw = raw[:-1]
-    elif raw.endswith('b'):
-        multiplier = 1_000_000_000.0
-        raw = raw[:-1]
-    try:
-        return float(raw) * multiplier
-    except ValueError:
-        return None
-
-
 def _cmd_budget(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
-    """Show task token/cost usage and limits: /budget, /budget:<tokens>, /budget:cost <usd>, /budget:forecast
+    """Show task token usage and limits: /budget, /budget:<tokens>, /budget:forecast
     """
-    from kimi_cli.soul.budget_forecast import collect_repo_stats, forecast_task_budget
     from kimi_cli.soul.budget_guard import format_budget_report
-    from kimi_cli.soul.pricing import pricing_overrides_from_config
+    from kimi_cli.soul.slash import (
+        apply_budget_args,
+        budget_forecast_prompt,
+        build_budget_forecast,
+        is_budget_forecast,
+    )
 
     session = get_default_session()
     if session is None:
@@ -877,96 +857,23 @@ def _cmd_budget(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]
     loop_control = runtime.config.loop_control
     ledger = getattr(runtime, 'token_ledger', None)
     raw_args = ':'.join(task_split[1:]).strip() if len(task_split) >= 2 else ''
-    parts = raw_args.split()
 
-    def _reset_guard() -> None:
-        guard = getattr(soul, '_budget_guard', None)
-        if guard is not None:
-            try:
-                guard.reset_turn(getattr(soul, '_current_turn_id', None) or None)
-            except Exception:
-                pass
+    if is_budget_forecast(raw_args):
+        prompt = budget_forecast_prompt(soul, raw_args)
+        try:
+            forecast = build_budget_forecast(soul, prompt)
+            totals = ledger.totals() if ledger is not None else None
+            print(format_budget_report(totals, loop_control, forecast=forecast))
+        except Exception as exc:
+            print_error(f'Forecast failed: {exc}')
+        return None, False
 
-    if parts:
-        head = parts[0].lower()
-        if head in ('off', 'none', 'unlimited', 'clear'):
-            loop_control.task_token_budget = None
-            loop_control.task_cost_budget_usd = None
-            _reset_guard()
-            print('Task budgets cleared (unlimited).')
-            return None, False
-        if head in ('cost', 'usd') or raw_args.startswith('$'):
-            value = _parse_budget_value(
-                ' '.join(parts[1:]) if head in ('cost', 'usd') else raw_args
-            )
-            if value is None or value < 0:
-                print_error('Command must be /budget:cost <usd>')
-                return None, False
-            if value == 0:
-                loop_control.task_cost_budget_usd = None
-                print('Task cost budget cleared (unlimited).')
-            else:
-                loop_control.task_cost_budget_usd = float(value)
-                print(f'Task cost budget set to ${float(value):.4f}.')
-            _reset_guard()
-            return None, False
-        if head in ('token', 'tokens'):
-            value = _parse_budget_value(' '.join(parts[1:]))
-            if value is None or value < 0:
-                print_error('Command must be /budget:<tokens>')
-                return None, False
-            if value == 0:
-                loop_control.task_token_budget = None
-                print('Task token budget cleared (unlimited).')
-            else:
-                loop_control.task_token_budget = int(value)
-                print(f'Task token budget set to {int(value):,} tokens.')
-            _reset_guard()
-            return None, False
-        if head == 'forecast':
-            work_dir = getattr(getattr(session, '_cli', None), 'session', None)
-            work_dir = getattr(work_dir, 'work_dir', None) or Path.cwd()
-            prompt = ' '.join(parts[1:]).strip() or getattr(soul, '_current_turn_user_text', '') or ''
-            try:
-                repo_stats = collect_repo_stats(str(work_dir))
-                model_name = getattr(getattr(runtime, 'llm', None), 'model_name', None)
-                overrides = pricing_overrides_from_config(runtime.config, work_dir)
-                forecast = forecast_task_budget(
-                    prompt,
-                    repo_stats,
-                    None,
-                    work_dir=str(work_dir),
-                    model=model_name if isinstance(model_name, str) else None,
-                    pricing_overrides=overrides,
-                )
-                totals = ledger.totals() if ledger is not None else None
-                print(format_budget_report(totals, loop_control, forecast=forecast))
-            except Exception as exc:
-                print_error(f'Forecast failed: {exc}')
-            return None, False
-        lowered = raw_args.lower()
-        is_cost = raw_args.startswith('$') or 'usd' in lowered or (
-            '.' in raw_args and not lowered.endswith(('k', 'm', 'b'))
-        )
-        value = _parse_budget_value(raw_args)
-        if value is None or value < 0:
-            print_error('Command must be /budget, /budget:<tokens>, /budget:cost <usd>, or /budget:forecast')
-            return None, False
-        if is_cost:
-            if value == 0:
-                loop_control.task_cost_budget_usd = None
-                print('Task cost budget cleared (unlimited).')
-            else:
-                loop_control.task_cost_budget_usd = float(value)
-                print(f'Task cost budget set to ${float(value):.4f}.')
-        else:
-            if value == 0:
-                loop_control.task_token_budget = None
-                print('Task token budget cleared (unlimited).')
-            else:
-                loop_control.task_token_budget = int(value)
-                print(f'Task token budget set to {int(value):,} tokens.')
-        _reset_guard()
+    message, error = apply_budget_args(soul, raw_args)
+    if error:
+        print_error(error)
+        return None, False
+    if message:
+        print(message)
         return None, False
 
     totals = ledger.totals() if ledger is not None else None
@@ -979,19 +886,7 @@ def _cmd_budget(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]
     prompt = getattr(soul, '_current_turn_user_text', '') or ''
     if prompt:
         try:
-            work_dir = getattr(getattr(session, '_cli', None), 'session', None)
-            work_dir = getattr(work_dir, 'work_dir', None) or Path.cwd()
-            repo_stats = collect_repo_stats(str(work_dir))
-            model_name = getattr(getattr(runtime, 'llm', None), 'model_name', None)
-            overrides = pricing_overrides_from_config(runtime.config, work_dir)
-            forecast = forecast_task_budget(
-                prompt,
-                repo_stats,
-                None,
-                work_dir=str(work_dir),
-                model=model_name if isinstance(model_name, str) else None,
-                pricing_overrides=overrides,
-            )
+            forecast = build_budget_forecast(soul, prompt)
         except Exception:
             forecast = None
     print(

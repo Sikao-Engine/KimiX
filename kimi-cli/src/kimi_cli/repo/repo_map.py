@@ -1,4 +1,4 @@
-"""Compact semantic repository map (Phase 3 §2.2).
+"""Compact semantic repository map.
 
 Builds a token-budgeted structural map of the workspace and persists it in
 ``<work_dir>/.kimix_cache/repo_map.sqlite`` (APSW) with incremental refresh

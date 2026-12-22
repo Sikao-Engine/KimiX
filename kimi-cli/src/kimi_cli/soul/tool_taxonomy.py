@@ -1,8 +1,8 @@
-"""Shared tool classification constants (P1/P2).
+"""Shared tool classification constants.
 
 Single source of truth for "which tools edit files" and "which tools can
 run verification", so the target-churn provider (P1) and the verification
-gate (P2) never drift apart.
+gate never drift apart.
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ RETIRED_TODO_TOOL_NAMES: frozenset[str] = frozenset(
     f"todo_{verb}" for verb in ("write", "update")
 )
 
-# Tools that can act as verification signals for the P2 gate capability check
+# Tools that can act as verification signals for the gate capability check
 # (`_can_verify`): execution tools (shells + python) can run the project's own
 # tests/checks; todo tools exist for condition 1 (unfinished todos) only and
 # are deliberately NOT counted as code-edit verification by the classifier.

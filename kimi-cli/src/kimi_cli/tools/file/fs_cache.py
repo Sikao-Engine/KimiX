@@ -15,8 +15,7 @@ to the caches that actually exist:
 
 The auto-generated marker cache needs no explicit bust (self-consistent via
 its ``(mtime_ns, size)`` key); ``VFS._resolve_rel`` and the grep
-pattern/classification lru_caches are pure input→output caches (documented
-no-ops in the plan).
+pattern/classification lru_caches are pure input→output caches (documented no-ops).
 """
 
 from __future__ import annotations
@@ -83,7 +82,7 @@ async def invalidate_retrieval_caches_after_write(
     session: Any,
     path: str,
 ) -> None:
-    """Post-write retrieval hooks (Phase 3): read cache, repo map, metrics.
+    """Post-write retrieval hooks: read cache, repo map, metrics.
 
     * drops cached read-dedup entries for *path*,
     * incrementally re-indexes ONLY *path* in the workspace repo map

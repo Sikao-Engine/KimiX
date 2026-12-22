@@ -1,6 +1,6 @@
 """Structured diagnostic extraction for common compilers and test runners.
 
-Phase 4 §2.4 item 1.  Parses raw stdout/stderr from pytest, Python tracebacks,
+Parses raw stdout/stderr from pytest, Python tracebacks,
 ruff, mypy, pyright, tsc, eslint, rustc/cargo, go test/build, and
 gcc/clang/msvc into normalized :class:`StructuredDiagnostic` records
 (``path``, ``line``, ``col``, ``severity``, ``code``, ``message``,

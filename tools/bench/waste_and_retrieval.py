@@ -1,13 +1,13 @@
-"""Retrieval quality metrics and waste detectors (Phase 6 §2.9).
+"""Retrieval quality metrics and waste detectors.
 
 Consumes the per-run artifacts emitted by the agent runtime:
 
 * ``wire.jsonl`` — tool calls / results (both legacy envelope
   ``{"timestamp": ..., "message": {...}}`` and direct ``{"type", "payload"}``
   shapes are accepted).
-* ``retrieval_metrics.jsonl`` — Phase 3 per-session retrieval telemetry
+* ``retrieval_metrics.jsonl`` — per-session retrieval telemetry
   (``retrieval_call`` / ``turn_summary`` records).
-* ``token_ledger.jsonl`` — Phase 1 total-attempt spend ledger.
+* ``token_ledger.jsonl`` — total-attempt spend ledger.
 
 Retrieval quality:
     precision = |files_retrieved ∩ files_edited| / |files_retrieved|
@@ -27,13 +27,18 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import orjson
 import regex as re
+
+try:
+    from tools.bench.ledger import summarize_ledger_entries
+except ImportError:  # pragma: no cover - direct script execution
+    from ledger import summarize_ledger_entries
 
 __all__ = [
     "ABANDONED_RETRY_RATIO_THRESHOLD",
@@ -661,72 +666,6 @@ def compute_retrieval_quality(
 # ---------------------------------------------------------------------------
 # Ledger waste (abandoned retry spend)
 # ---------------------------------------------------------------------------
-
-
-def summarize_ledger_entries(entries: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-    """Summarize ``token_ledger.jsonl`` entries incl. abandoned retry spend."""
-    totals: dict[str, Any] = {
-        "entries": 0,
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cache_read_tokens": 0,
-        "cache_creation_tokens": 0,
-        "reasoning_tokens": 0,
-        "total_tokens": 0,
-        "cost_usd": 0.0,
-        "retry_tokens": 0,
-        "failed_tokens": 0,
-        "abandoned_retry_tokens": 0,
-        "subagent_tokens": 0,
-        "compaction_tokens": 0,
-        "abandoned_retry_spend_ratio": 0.0,
-    }
-
-    def _num(raw: Any) -> float:
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-            return 0.0
-        return float(raw)
-
-    for entry in entries:
-        if not isinstance(entry, Mapping):
-            continue
-        kind = entry.get("kind")
-        if kind not in (None, "llm_call"):
-            continue
-        input_other = int(_num(entry.get("input_other")))
-        cache_read = int(_num(entry.get("input_cache_read")))
-        cache_creation = int(_num(entry.get("input_cache_creation")))
-        output = int(_num(entry.get("output")))
-        reasoning = int(_num(entry.get("reasoning")))
-        input_tokens = input_other + cache_read + cache_creation
-        total = input_tokens + output
-        call_kind = str(entry.get("call_kind") or "main")
-        attempt = _num(entry.get("attempt"))
-        failed = entry.get("success") is False
-        is_retry = call_kind == "retry" or attempt > 1
-        totals["entries"] += 1
-        totals["input_tokens"] += input_tokens
-        totals["output_tokens"] += output
-        totals["cache_read_tokens"] += cache_read
-        totals["cache_creation_tokens"] += cache_creation
-        totals["reasoning_tokens"] += reasoning
-        totals["total_tokens"] += total
-        totals["cost_usd"] += _num(entry.get("cost_usd"))
-        if call_kind == "subagent" or entry.get("agent_id") is not None:
-            totals["subagent_tokens"] += total
-        if call_kind in {"compaction", "async_compaction", "summarizer"}:
-            totals["compaction_tokens"] += total
-        if is_retry:
-            totals["retry_tokens"] += total
-        if failed:
-            totals["failed_tokens"] += total
-        if is_retry or failed:
-            totals["abandoned_retry_tokens"] += total
-    totals["cost_usd"] = round(totals["cost_usd"], 10)
-    if totals["total_tokens"] > 0:
-        ratio = totals["abandoned_retry_tokens"] / totals["total_tokens"]
-        totals["abandoned_retry_spend_ratio"] = min(max(ratio, 0.0), 1.0)
-    return totals
 
 
 # ---------------------------------------------------------------------------
