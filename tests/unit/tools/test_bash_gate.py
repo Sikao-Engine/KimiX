@@ -372,10 +372,35 @@ async def test_probe04_long_output_promotion_threshold_boundary() -> None:
     assert display_above != above
     assert display_above.startswith("[Output too large,")
     assert ".txt]" in display_above
+    header, _, preview = display_above.partition("\n")
+    assert header.startswith("[Output too large,")
+    assert ".txt]" in header
+    assert preview
+    above_lines = above.splitlines()
+    assert above_lines[0] in preview
+    assert above_lines[-1] in preview
+    assert "chars /" in preview and "lines omitted" in preview
     assert path_above is not None and path_above.endswith(".txt")
     assert truncated_above is False  # K04-F4 characterization
 
 
+async def test_probe04a_export_preview_contains_head_tail_and_marker() -> None:
+    """_maybe_export_output_async returns the header plus a bounded
+    head+tail preview with an omitted-count marker, and the export path
+    remains parseable."""
+    from kimi_cli.tools.common import _extract_export_path, _maybe_export_output_async
+
+    payload = "HEAD-MARKER-" + _unique_block(40_000) + "-TAIL-MARKER"
+    result = await _maybe_export_output_async(payload)
+    header, _, preview = result.partition("\n")
+    assert header.startswith("[Output too large, exported to file: ")
+    assert header.endswith("]")
+    path = _extract_export_path(result)
+    assert path is not None and path.endswith(".txt")
+    assert preview.startswith("HEAD-MARKER-")
+    assert preview.endswith("-TAIL-MARKER")
+    assert "chars /" in preview and "lines omitted" in preview
+    assert len(result) <= OUTPUT_LIMIT + 400
 async def test_probe04b_over_65536_output_is_summarized_and_truncated() -> None:
     """A second, higher threshold: >65536 chars is summarized (mock) and the
     block is required to report `output_truncated: true`."""

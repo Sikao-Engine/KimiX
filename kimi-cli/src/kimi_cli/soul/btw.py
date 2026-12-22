@@ -10,6 +10,8 @@ The question and response are NOT written to the main context history.
 
 from __future__ import annotations
 
+import asyncio
+import time
 import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -81,30 +83,40 @@ class _DenyAllToolset:
 
 
 def _build_btw_context(soul: KimiSoul, question: str) -> tuple[str, list[Message], _DenyAllToolset]:
-    """Build (system_prompt, history, toolset) aligned with the main agent.
-
-    Uses the same system_prompt, normalize_history(), and tool definitions
-    as ``KimiSoul._step`` so the LLM provider can reuse the prompt cache.
-    """
-    # Strip stale system-reminder user messages before normalizing, exactly
-    # like the main loop in ``KimiSoul._step`` (2e.2a), so the side-question
-    # request shares the same normalized prefix as the next main-loop step.
+    """Build the system prompt, history, and toolset matching the main agent's
+    frozen prefix so the provider can reuse the prompt cache."""
     live_builder = getattr(soul, "_build_live_system_prompt", None)
-    system_prompt = (
+    live_prompt = (
         live_builder()
         if callable(live_builder)
         else soul._agent.get_system_prompt()  # pyright: ignore[reportPrivateUsage]
     )
+    toolset_obj = soul._agent.toolset  # pyright: ignore[reportPrivateUsage]
+    sorted_tools = getattr(toolset_obj, "sorted_tools", None)
+    live_tools = (
+        list(sorted_tools) if sorted_tools is not None else list(toolset_obj.tools)
+    )
+
+    prefix_freeze = getattr(soul, "_prefix_freeze", None)
+    if prefix_freeze is not None and prefix_freeze.enabled:
+        system_prompt, frozen_tools = prefix_freeze.get_frozen(
+            live_prompt, live_tools
+        )
+        tools = list(frozen_tools)
+    else:
+        system_prompt, tools = live_prompt, live_tools
     stripped = list(soul.context.history)
     strip_system_reminders(stripped)
     effective_history = normalize_history(stripped)
+    notice = prefix_freeze.render_window_notices() if prefix_freeze is not None else None
+    if notice:
+        effective_history = [
+            *effective_history,
+            Message(role="user", content=[TextPart(text=notice)]),
+        ]
 
     wrapped = f"{system_reminder(SIDE_QUESTION_SYSTEM_REMINDER).text}\n\n{question}"
     side_message = Message(role="user", content=wrapped)
-
-    toolset_obj = soul._agent.toolset  # pyright: ignore[reportPrivateUsage]
-    sorted_tools = getattr(toolset_obj, "sorted_tools", None)
-    tools = list(sorted_tools) if sorted_tools is not None else list(toolset_obj.tools)
     toolset = _DenyAllToolset(tools)
 
     return system_prompt, [*effective_history, side_message], toolset
@@ -174,14 +186,45 @@ async def execute_side_question(
 
         # Multi-turn loop: give the LLM a second chance if it calls tools
         for turn in range(_BTW_MAX_TURNS):
-            async with soul._request_gate.foreground():  # pyright: ignore[reportPrivateUsage]
-                result = await kosong.step(
-                    filtered_provider,
-                    system_prompt,
-                    toolset,
-                    history,
-                    on_message_part=_on_part,
+            step_t0 = time.monotonic()
+            try:
+                async with soul._request_gate.foreground():  # pyright: ignore[reportPrivateUsage]
+                    result = await kosong.step(
+                        filtered_provider,
+                        system_prompt,
+                        toolset,
+                        history,
+                        on_message_part=_on_part,
+                    )
+            except BaseException as exc:
+                soul._record_usage(
+                    None,
+                    call_kind="btw",
+                    elapsed_s=time.monotonic() - step_t0,
+                    step_no=getattr(soul, "_current_step_no", None),
+                    attempt=turn + 1,
+                    status=(
+                        "cancelled"
+                        if isinstance(exc, asyncio.CancelledError)
+                        else "failed"
+                    ),
+                    error_type=type(exc).__name__,
+                    success=False,
                 )
+                raise
+            usage = getattr(result, "usage", None)
+            if usage is not None:
+                message_id = getattr(result, "id", None)
+                soul._record_usage(
+                    usage,
+                    call_kind="btw",
+                    elapsed_s=time.monotonic() - step_t0,
+                    step_no=getattr(soul, "_current_step_no", None),
+                    attempt=turn + 1,
+                    status="ok",
+                    message_id=message_id,
+                )
+                soul._record_api_key_usage(usage, message_id=message_id)
 
             # Check for text response — but only accept it if the LLM
             # didn't also call tools (mixed text+tool = incomplete preamble).

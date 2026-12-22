@@ -49,6 +49,21 @@ LOCK_FILENAME = ".token_ledger.lock"
 _LOCK_TIMEOUT_S = 2.0
 _LOCK_POLL_S = 0.002
 
+# Derived weighted-token metric: fresh input (including cache creation) weighs
+# 1.0, cache reads 0.2, and output 4.0. Persisted records are unchanged.
+CACHE_READ_WEIGHT = 0.2
+OUTPUT_WEIGHT = 4.0
+
+
+def weighted_tokens_for_entry(entry: LedgerEntry) -> float:
+    """Return the weighted token cost of one ledger entry."""
+    return float(
+        entry.input_other
+        + entry.input_cache_creation
+        + CACHE_READ_WEIGHT * entry.input_cache_read
+        + OUTPUT_WEIGHT * entry.output
+    )
+
 
 # ---------------------------------------------------------------------------
 # Records
@@ -174,7 +189,7 @@ class LedgerEntry:
 
 @dataclass(slots=True)
 class LedgerTotals:
-    """Aggregated counters over a set of ledger entries."""
+    """Aggregated counters over ledger entries; weighted fields are derived."""
 
     input_other: int = 0
     input_cache_read: int = 0
@@ -182,6 +197,8 @@ class LedgerTotals:
     output: int = 0
     reasoning: int = 0
     total_tokens: int = 0
+    weighted_tokens: float = 0.0
+    weighted_tokens_by_kind: dict[str, float] = field(default_factory=dict)
     calls: int = 0
     calls_by_kind: dict[str, int] = field(default_factory=dict)
     retries: int = 0
@@ -200,6 +217,8 @@ class LedgerTotals:
             "output": self.output,
             "reasoning": self.reasoning,
             "total_tokens": self.total_tokens,
+            "weighted_tokens": self.weighted_tokens,
+            "weighted_tokens_by_kind": dict(self.weighted_tokens_by_kind),
             "calls": self.calls,
             "calls_by_kind": dict(self.calls_by_kind),
             "retries": self.retries,
@@ -217,6 +236,11 @@ def _totals_from_entries(entries: Iterable[LedgerEntry]) -> LedgerTotals:
         totals.output += entry.output
         totals.reasoning += entry.reasoning
         totals.total_tokens += entry.total_tokens
+        entry_weighted = weighted_tokens_for_entry(entry)
+        totals.weighted_tokens += entry_weighted
+        totals.weighted_tokens_by_kind[entry.call_kind] = (
+            totals.weighted_tokens_by_kind.get(entry.call_kind, 0.0) + entry_weighted
+        )
         totals.calls += 1
         totals.calls_by_kind[entry.call_kind] = totals.calls_by_kind.get(entry.call_kind, 0) + 1
         if entry.call_kind == "retry" or (entry.attempt is not None and entry.attempt > 1):

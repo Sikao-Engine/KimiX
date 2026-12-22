@@ -51,10 +51,20 @@ class TestMCPTruncation:
         result = _make_result([mcp.types.TextContent(type="text", text=big_text)])
         out = convert_mcp_tool_result(result)
         assert isinstance(out, ToolOk)
-        # Should have truncated text + truncation notice
+        # Should have head+tail preview + truncation notice
         assert len(out.output) == 2
-        assert len(_text(out.output[0])) == MCP_MAX_OUTPUT_CHARS
-        assert "truncated" in _text(out.output[1]).lower()
+        preview = _text(out.output[0])
+        assert len(preview) <= MCP_MAX_OUTPUT_CHARS
+        assert preview.startswith("xxxx")
+        assert preview.endswith("xxxx")
+        assert "chars /" in preview and "lines omitted" in preview
+        assert str(len(big_text)) in preview
+        notice = _text(out.output[1])
+        assert "truncated" in notice.lower()
+        assert f"original {len(big_text)} chars / 1 lines" in notice
+        assert "exceeded the 100,000-character limit" in notice
+        assert "showing head and tail" in notice
+        assert len(preview) + len(notice) <= MCP_MAX_OUTPUT_CHARS + 500
 
     def test_multi_part_truncation(self):
         half = MCP_MAX_OUTPUT_CHARS // 2
@@ -70,6 +80,10 @@ class TestMCPTruncation:
             if isinstance(p, TextPart) and "truncated" not in p.text.lower()
         )
         assert total_text <= MCP_MAX_OUTPUT_CHARS
+        notice = _text(out.output[-1])
+        assert "truncated" in notice.lower()
+        assert "showing head and tail" in notice
+        assert "/ 2 lines" in notice
 
     def test_budget_exhausted_skips_remaining_text(self):
         """When budget is fully consumed, subsequent text parts are skipped."""
@@ -219,7 +233,10 @@ class TestMCPOversizedOutputDump:
         assert isinstance(out, ToolOk)
         notice = _text(out.output[-1])
         assert "truncated" in notice.lower()
-        assert "full output was saved to" in notice
+        assert "full output saved to" in notice.lower()
+        assert f"original {len(big_text)} chars / 1 lines" in notice
+        assert "showing head and tail" in notice
+        assert len(_text(out.output[0])) <= MCP_MAX_OUTPUT_CHARS
         dumps = list((session_dir / _OUTPUT_DUMP_SUBDIR).glob("*.txt"))
         assert len(dumps) == 1
         # the dump keeps everything the inline budget dropped
@@ -235,10 +252,17 @@ class TestMCPOversizedOutputDump:
 
         out = convert_mcp_tool_result(result, runtime=_make_runtime(session_dir))
 
-        assert not any("should be dropped" in _text(p) for p in out.output[:-1])
+        preview = _text(out.output[0])
+        assert len(preview) <= MCP_MAX_OUTPUT_CHARS
+        assert "chars /" in preview and "lines omitted" in preview
+        notice = _text(out.output[-1])
+        assert "truncated" in notice.lower()
+        assert "/ 2 lines" in notice
         dumps = list((session_dir / _OUTPUT_DUMP_SUBDIR).glob("*.txt"))
         assert len(dumps) == 1
-        assert "should be dropped from the inline output" in dumps[0].read_text(encoding="utf-8")
+        dump_text = dumps[0].read_text(encoding="utf-8")
+        assert "should be dropped from the inline output" in dump_text
+        assert len(dump_text) > MCP_MAX_OUTPUT_CHARS
 
     def test_no_dump_when_within_budget(self, tmp_path):
         session_dir = tmp_path / "session-mcp-small"
@@ -251,11 +275,19 @@ class TestMCPOversizedOutputDump:
         assert not (session_dir / _OUTPUT_DUMP_SUBDIR).exists()
 
     def test_without_runtime_the_notice_is_unchanged(self):
-        """No runtime means no place to dump: keep the old pagination notice."""
+        """No runtime means no place to dump: note keeps counts + pagination hint."""
         big_text = "z" * (MCP_MAX_OUTPUT_CHARS + 5000)
         result = _make_result([mcp.types.TextContent(type="text", text=big_text)])
 
         out = convert_mcp_tool_result(result)
 
         assert isinstance(out, ToolOk)
-        assert "pagination" in _text(out.output[-1]).lower()
+        notice = _text(out.output[-1])
+        assert "truncated" in notice.lower()
+        assert "pagination" in notice.lower()
+        assert f"original {len(big_text)} chars / 1 lines" in notice
+        assert "full output saved to" not in notice.lower()
+        preview = _text(out.output[0])
+        assert preview.startswith("zzzz")
+        assert preview.endswith("zzzz")
+        assert "chars /" in preview and "lines omitted" in preview

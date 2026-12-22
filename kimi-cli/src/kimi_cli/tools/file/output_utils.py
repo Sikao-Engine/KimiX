@@ -19,6 +19,7 @@ Three problems they solve:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import regex as re
@@ -89,6 +90,176 @@ def fold_lines(
     marker = f"… ({omitted} lines omitted) …"
     folded = lines[:head_count] + [marker] + lines[len(lines) - tail_count:]
     return folded, omitted
+
+
+@dataclass(frozen=True, slots=True)
+class FoldPreview:
+    """Head+tail preview and original size counters from :func:`fold_text_preview`."""
+
+    text: str
+    original_chars: int
+    original_lines: int
+    head_chars: int
+    tail_chars: int
+    truncated: bool
+
+
+_DEFAULT_TEXT_PREVIEW_MARKER = (
+    "\n… ({omitted_chars} chars / {omitted_lines} lines omitted; "
+    "showing first {kept_head} + last {kept_tail} of {original_chars} chars, "
+    "{original_lines} lines) …\n"
+)
+
+
+def _text_line_count(text: str) -> int:
+    if not text:
+        return 0
+    return text.count("\n") + 1
+
+
+def _render_preview_marker(
+    template: str | None,
+    *,
+    omitted_chars: int,
+    omitted_lines: int,
+    kept_head: int,
+    kept_tail: int,
+    original_chars: int,
+    original_lines: int,
+) -> str:
+    fields = {
+        "omitted_chars": omitted_chars,
+        "omitted_lines": omitted_lines,
+        "kept_head": kept_head,
+        "kept_tail": kept_tail,
+        "original_chars": original_chars,
+        "original_lines": original_lines,
+    }
+    if template is not None:
+        try:
+            return template.format(**fields)
+        except Exception:  # noqa: BLE001 - malformed custom template falls back
+            pass
+    return _DEFAULT_TEXT_PREVIEW_MARKER.format(**fields)
+
+
+def _align_head_cut(text: str, cut: int) -> int:
+    """Pull a head cut back to the nearest newline when that keeps >= half."""
+    if cut <= 0:
+        return 0
+    newline = text.rfind("\n", 0, cut)
+    if newline >= max(1, cut // 2):
+        return newline
+    return cut
+
+
+def _align_tail_chars(text: str, tail_chars: int) -> int:
+    """Shrink a tail slice so it starts at a line boundary when close."""
+    if tail_chars <= 0:
+        return 0
+    start = len(text) - tail_chars
+    newline = text.find("\n", start)
+    if newline != -1 and newline + 1 <= start + tail_chars // 2:
+        return len(text) - (newline + 1)
+    return tail_chars
+
+
+def fold_text_preview(
+    text: str,
+    max_chars: int,
+    *,
+    head_ratio: float = 0.5,
+    marker_template: str | None = None,
+) -> FoldPreview:
+    """Return a head+tail preview bounded to *max_chars* with an omitted-count marker.
+
+    Text that already fits (or a non-positive budget) is returned unchanged with
+    ``truncated=False``. Cuts prefer nearby newline boundaries; tiny budgets fall
+    back to a short marker or a plain head cut.
+    """
+    original_chars = len(text)
+    original_lines = _text_line_count(text)
+    if max_chars <= 0 or original_chars <= max_chars:
+        return FoldPreview(
+            text=text,
+            original_chars=original_chars,
+            original_lines=original_lines,
+            head_chars=original_chars,
+            tail_chars=0,
+            truncated=False,
+        )
+
+    ratio = min(0.9, max(0.1, head_ratio))
+    available = max_chars
+    head_chars = 0
+    tail_chars = 0
+    result = text[:max_chars]
+
+    for _ in range(8):
+        head_budget = max(0, int(available * ratio))
+        tail_budget = max(0, available - head_budget)
+        head_chars = _align_head_cut(text, head_budget)
+        tail_chars = _align_tail_chars(text, tail_budget)
+        if head_chars + tail_chars >= original_chars:
+            tail_chars = max(0, original_chars - head_chars - 1)
+        omitted_chars = original_chars - head_chars - tail_chars
+        omitted_text = text[head_chars : original_chars - tail_chars if tail_chars else original_chars]
+        omitted_lines = _text_line_count(omitted_text)
+        marker = _render_preview_marker(
+            marker_template,
+            omitted_chars=omitted_chars,
+            omitted_lines=omitted_lines,
+            kept_head=head_chars,
+            kept_tail=tail_chars,
+            original_chars=original_chars,
+            original_lines=original_lines,
+        )
+        head_text = text[:head_chars]
+        tail_text = text[original_chars - tail_chars :] if tail_chars else ""
+        result = head_text + marker + tail_text
+        if len(result) <= max_chars:
+            break
+        excess = len(result) - max_chars
+        next_available = max(0, available - excess - 1)
+        if next_available == available:
+            next_available = max(0, available - 16)
+        available = next_available
+        if available <= 0:
+            break
+
+    if len(result) <= max_chars:
+        return FoldPreview(
+            text=result,
+            original_chars=original_chars,
+            original_lines=original_lines,
+            head_chars=head_chars,
+            tail_chars=tail_chars,
+            truncated=True,
+        )
+
+    # Tiny-budget fallback: try a short marker, then a plain head cut.
+    omitted_chars = original_chars - head_chars - tail_chars
+    short_marker = f"… ({omitted_chars} chars omitted) …"
+    if len(short_marker) + 4 <= max_chars:
+        head_chars = min(original_chars - 1, max_chars - len(short_marker) - 1)
+        result = text[:head_chars] + "\n" + short_marker
+        return FoldPreview(
+            text=result,
+            original_chars=original_chars,
+            original_lines=original_lines,
+            head_chars=head_chars,
+            tail_chars=0,
+            truncated=True,
+        )
+    head_chars = max_chars
+    return FoldPreview(
+        text=text[:max_chars],
+        original_chars=original_chars,
+        original_lines=original_lines,
+        head_chars=head_chars,
+        tail_chars=0,
+        truncated=True,
+    )
 
 
 def dedup_lines(

@@ -163,6 +163,25 @@ def test_output_message_never_contains_the_result_text():
     assert "(no text output)" not in message
 
 
+def test_output_message_inlines_short_report_and_previews_long_report():
+    saved = ".kimix_cache/temp_child-1.md"
+    short = sa._output_message("child-1", saved, "short report")
+    assert short.startswith("short report")
+    assert "Session ID: child-1" in short
+    assert f"Output saved to: {saved}" in short
+    assert "---" in short
+
+    long_report = "REPORT_HEAD-" + ("abcdefghij" * 2000) + "-REPORT_TAIL"
+    message = sa._output_message("child-1", saved, long_report)
+    assert "REPORT_HEAD-" in message
+    assert "-REPORT_TAIL" in message
+    assert "chars /" in message and "lines omitted" in message
+    assert saved in message
+    assert "Session ID: child-1" in message
+    assert len(message) < 4500
+    assert f"report preview: {len(long_report)} chars" in message
+
+
 # --------------------------------------------------------------------------- #
 # Agent._execute
 # --------------------------------------------------------------------------- #
@@ -184,8 +203,9 @@ async def test_execute_writes_result_and_returns_the_path(tmp_path, monkeypatch)
     assert not result.is_error
     saved = result.extras["output_file"]
     assert saved == ".kimix_cache/temp_child-1.md"
-    assert result.output == f"Output saved to {saved}\nSession ID: child-1"
-    assert "final answer" not in result.output
+    assert result.output.startswith("final answer")
+    assert "Session ID: child-1" in result.output
+    assert f"Output saved to: {saved}" in result.output
     assert (tmp_path / Path(saved)).read_text(encoding="utf-8") == "final answer"
 
 
@@ -202,7 +222,9 @@ async def test_execute_writes_partial_result_and_reports_the_error(tmp_path, mon
     assert result.is_error
     assert result.message.startswith("boom")
     saved = result.extras["output_file"]
-    assert result.output.startswith(f"Output saved to {saved}")
+    assert result.output.startswith("(no text output)")
+    assert "Session ID: child-1" in result.output
+    assert f"Output saved to: {saved}" in result.output
     assert (tmp_path / Path(saved)).read_text(encoding="utf-8") == "(no text output)"
     assert closed == [child]
 
@@ -226,8 +248,9 @@ async def test_execute_never_returns_the_text_when_the_primary_save_fails(
 
     saved = result.extras["output_file"]
     assert saved.startswith(".kimix_cache/tmp_"), "temp-folder fallback"
-    assert result.output == f"Output saved to {saved}\nSession ID: child-1"
-    assert "final answer" not in result.output
+    assert result.output.startswith("final answer")
+    assert "Session ID: child-1" in result.output
+    assert f"Output saved to: {saved}" in result.output
     assert (tmp_path / Path(saved)).read_text(encoding="utf-8") == "final answer"
 
 
@@ -251,8 +274,9 @@ async def test_execute_reports_a_failed_save_without_echoing_the_text(tmp_path, 
         )
     )
 
-    assert result.output == "Output could not be saved to a file\nSession ID: child-1"
-    assert "final answer" not in result.output
+    assert result.output.startswith("final answer")
+    assert "Session ID: child-1" in result.output
+    assert "Output saved to" not in result.output
     assert "output_file" not in result.extras
 
 

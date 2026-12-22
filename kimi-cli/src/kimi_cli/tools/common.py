@@ -1070,6 +1070,14 @@ def _command_saved_message(command: str, ext: str, tool_name: str) -> str:
     )
 
 
+def _fold_export_preview(output: str, header: str) -> str:
+    """Return a head+tail preview bounded alongside *header* to OUTPUT_LIMIT."""
+    from kimi_cli.tools.file.output_utils import fold_text_preview
+
+    preview_budget = max(256, OUTPUT_LIMIT - len(header) - 1)
+    return fold_text_preview(output, preview_budget).text
+
+
 def _maybe_export_output(output: str, key: Path | None = None) -> str:
     """Check if output is too large and export to temp file if needed.
 
@@ -1078,7 +1086,8 @@ def _maybe_export_output(output: str, key: Path | None = None) -> str:
         key: Optional Path to normalize and use in the output message.
 
     Returns:
-        The output string, or a message indicating it was exported to a temp file.
+        The output string, or a header (export pointer) followed by a bounded
+        head+tail preview of the original output.
     """
     if not output:
         return ''
@@ -1090,7 +1099,9 @@ def _maybe_export_output(output: str, key: Path | None = None) -> str:
         temp_path, new_id = _export_to_temp_file(key, output)
         base = f"Output too large, {'exported' if new_id else 'added'} to file `{temp_path}`"
         marker = _artifact_marker_for_path(temp_path)
-        return f"{base} {marker}" if marker else base
+        header = f"{base} {marker}" if marker else base
+        preview = _fold_export_preview(output, header)
+        return f"{header}\n{preview}"
     return output
 
 
@@ -1102,7 +1113,8 @@ async def _maybe_export_output_async(output: str, key: Path | None = None) -> st
         key: Optional Path to normalize and use in the output message.
 
     Returns:
-        The output string, or a message indicating it was exported to a temp file.
+        The output string, or a header (export pointer) followed by a bounded
+        head+tail preview of the original output.
     """
     if not output:
         return ''
@@ -1114,7 +1126,9 @@ async def _maybe_export_output_async(output: str, key: Path | None = None) -> st
         temp_path, new_id = await _export_to_temp_file_async(key, output)
         base = f"[Output too large, {'exported' if new_id else 'added'} to file: {temp_path}]"
         marker = _artifact_marker_for_path(temp_path)
-        return f"{base} {marker}" if marker else base
+        header = f"{base} {marker}" if marker else base
+        preview = _fold_export_preview(output, header)
+        return f"{header}\n{preview}"
     return output
 
 

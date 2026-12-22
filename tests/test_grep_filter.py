@@ -21,11 +21,19 @@ async def test_output_under_limit_not_exported() -> None:
 
 
 async def test_output_over_limit_is_exported() -> None:
-    """Output > OUTPUT_LIMIT should be exported to file."""
-    output = "a" * (OUTPUT_LIMIT + 1)
+    """Output > OUTPUT_LIMIT is exported and replaced by header + bounded preview."""
+    output = "HEAD-" + "a" * (OUTPUT_LIMIT + 1) + "-TAIL"
     result = await _maybe_export_output_async(output)
-    assert "exported to file" in result.lower()
-    assert str(OUTPUT_LIMIT + 1) not in result  # The content itself should not be in the message
+    header, _, preview = result.partition("\n")
+    assert "exported to file" in header.lower()
+    assert header.endswith("]")
+    # The content is represented by a bounded head+tail preview with marker,
+    # not the full oversized payload.
+    assert preview.startswith("HEAD-")
+    assert preview.endswith("-TAIL")
+    assert "chars /" in preview and "lines omitted" in preview
+    assert len(result) <= OUTPUT_LIMIT + 500
+    assert result.count("a") < len(output)
 
 
 # ---------------------------------------------------------------------------

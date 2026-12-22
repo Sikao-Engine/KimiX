@@ -39,6 +39,21 @@ def is_system_reminder_message(message: Message) -> bool:
     )
 
 
+COMPACTION_SUMMARY_MARKER = "Previous context has been compacted"
+"""Marker text present in the user-role summary message emitted by compaction."""
+
+
+def is_compaction_summary_message(message: Message) -> bool:
+    """True for the user-role summary message emitted by compaction."""
+    if message.role != "user":
+        return False
+    return any(
+        isinstance(part, TextPart)
+        and COMPACTION_SUMMARY_MARKER in part.text
+        for part in message.content
+    )
+
+
 def strip_system_reminders(history: list[Message]) -> int:
     """Remove all standalone system-reminder user messages from *history* in-place.
 

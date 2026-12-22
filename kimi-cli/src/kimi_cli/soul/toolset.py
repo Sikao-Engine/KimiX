@@ -53,6 +53,7 @@ from kimi_cli.native_loader import get_compat as _native_get_compat
 from kimi_cli.tools import RETIRED_TODO_TOOL_NAMES
 from kimi_cli.safety_check import sanitize_for_tokenizer
 from kimi_cli.tools import SkipThisTool, resolve_tool_class
+from kimi_cli.tools.file.output_utils import FoldPreview, fold_text_preview
 from kimi_cli.tools.utils import repair_json_schema_arguments, repair_tool_arguments
 from kimi_cli.wire.types import (
     AudioURLPart,
@@ -148,6 +149,43 @@ _READ_ONLY_ALLOWED_WRITES: frozenset[str] = frozenset(
 _AUTO_CORRECT_CUTOFF = 0.75
 
 
+@dataclass(slots=True)
+class OversizedOutputDump:
+    """Where an oversized tool output was persisted (either field may be empty)."""
+
+    display_path: str | None
+    artifact_marker: str = ""
+
+
+def _fold_text_preview_bytes(text: str, max_bytes: int) -> FoldPreview:
+    """Fold *text* to a char budget whose UTF-8 encoding fits *max_bytes*.
+
+    ``fold_text_preview`` works in characters while the toolset budget is in
+    UTF-8 bytes.  Start from a char budget equal to the byte budget (ASCII
+    fast path) and scale down when multi-byte characters expand past it.
+    """
+    budget = max(1, max_bytes)
+    preview = fold_text_preview(text, budget)
+    for _ in range(4):
+        size = len(preview.text.encode("utf-8"))
+        if size <= max_bytes:
+            return preview
+        budget = max(32, int(budget * max_bytes / max(1, size)) - 8)
+        preview = fold_text_preview(text, budget)
+    encoded = preview.text.encode("utf-8")
+    if len(encoded) > max_bytes:
+        cut = encoded[:max_bytes].decode("utf-8", errors="ignore")
+        return FoldPreview(
+            text=cut,
+            original_chars=preview.original_chars,
+            original_lines=preview.original_lines,
+            head_chars=len(cut),
+            tail_chars=0,
+            truncated=True,
+        )
+    return preview
+
+
 def _part_byte_size(part: ContentPart) -> int:
     """Return text byte size for output budget checks; media has its own budget."""
     if isinstance(part, TextPart):
@@ -235,8 +273,7 @@ def _store_output_artifact(
         meta = store.get_meta(artifact_id)
         if meta is None:
             return ""
-        durable = str(store.payload_path(artifact_id)).replace("\\", "/")
-        return f"{format_artifact_reference(meta)} durable_path={durable}"
+        return format_artifact_reference(meta)
     except Exception:  # noqa: BLE001 — artifact storage must never break a tool call
         return ""
 
@@ -1685,35 +1722,28 @@ class KimiToolset:
 
         return self._estimate_tool_output_byte_budget(max_context, current_tokens)
 
-    async def _dump_oversized_output(
+    async def _dump_oversized_output_info(
         self, output: str | ContentPart | list[ContentPart], tool_name: str
-    ) -> str | None:
-        """Save a full oversized tool output under the session directory.
-
-        In addition to the human-readable ``<session dir>/tool_output``
-        dump (kept for backward compatibility), the full output is stored as a
-        durable content-addressed artifact in ``<session dir>/artifacts/`` when
-        a session is available, and the returned pointer quotes the stable
-        ``art_...`` id.  Returns the display path (cwd-relative when possible)
-        or ``None`` when no session dump directory is available or the write
-        failed — callers then fall back to truncating the output inline.
-        """
+    ) -> OversizedOutputDump:
+        """Persist the full output to the session dump and artifact independently."""
+        display_path: str | None = None
         dump_dir = _output_dump_dir(self._runtime)
-        if dump_dir is None:
-            return None
-        try:
-            path = await asyncio.to_thread(_write_output_dump, dump_dir, output, tool_name)
-        except Exception:  # dumping must never break the tool call
-            logger.warning(
-                "Failed to dump oversized output of tool {tool_name}", tool_name=tool_name
-            )
-            return None
-        if path is None:
-            return None
-        work_dir = getattr(
-            getattr(self._runtime, "session", None), "work_dir", None
-        )
-        display = _display_dump_path(path, work_dir)
+        if dump_dir is not None:
+            try:
+                path = await asyncio.to_thread(
+                    _write_output_dump, dump_dir, output, tool_name
+                )
+            except Exception:  # dumping must never break the tool call
+                logger.warning(
+                    "Failed to dump oversized output of tool {tool_name}",
+                    tool_name=tool_name,
+                )
+                path = None
+            if path is not None:
+                work_dir = getattr(
+                    getattr(self._runtime, "session", None), "work_dir", None
+                )
+                display_path = _display_dump_path(path, work_dir)
         artifact_marker = ""
         session = getattr(self._runtime, "session", None)
         if session is not None:
@@ -1723,9 +1753,10 @@ class KimiToolset:
                 )
             except Exception:  # artifact storage is best-effort
                 artifact_marker = ""
-        if artifact_marker:
-            return f"{display} {artifact_marker}"
-        return display
+        return OversizedOutputDump(
+            display_path=display_path,
+            artifact_marker=artifact_marker,
+        )
 
     def add_mutation_callback(self, callback: Callable[[str, str, str], None]) -> None:
         """Register a listener invoked as ``callback(kind, tool_name, detail)`` on mutations."""
@@ -2836,59 +2867,79 @@ class KimiToolset:
                     elif isinstance(ret.output, list):
                         ret.output = _micro_compress_parts(ret.output)
                     max_bytes = self._get_max_output_bytes()
-                    output_bytes: bytes | None = None
-                    parts: list[ContentPart] | None = None
                     if isinstance(ret.output, str):
-                        output_bytes = ret.output.encode("utf-8")
-                        output_size = len(output_bytes)
+                        output_size = len(ret.output.encode("utf-8"))
                     else:
-                        # Handle list[ContentPart] or single ContentPart
                         parts = ret.output if isinstance(ret.output, list) else [ret.output]
                         output_size = sum(_part_byte_size(p) for p in parts)
                     if output_size > max_bytes:
-                        # Prefer saving the FULL output to a temp file in the session
-                        # directory over silently returning a truncated blob: the model
-                        # gets a pointer message and can `read`/`grep` the dump. Inline
-                        # truncation stays as the fallback for when there is no session
-                        # directory (or the write failed).
-                        dumped_path = await self._dump_oversized_output(ret.output, tool_name)
-                        if dumped_path is not None:
-                            saved = (
-                                "the full output was saved to"
-                                if output_size <= _OUTPUT_DUMP_MAX_BYTES
-                                else f"only the first {_OUTPUT_DUMP_MAX_BYTES} bytes were saved to"
+                        # Keep ToolOk/ToolError status and return a bounded
+                        # head+tail preview (at least ~1 KiB) plus persistence pointers.
+                        preview_budget = max(max_bytes, 1024)
+                        dump_info = await self._dump_oversized_output_info(
+                            ret.output, tool_name
+                        )
+                        display_path = dump_info.display_path
+                        artifact_marker = dump_info.artifact_marker
+                        if isinstance(ret.output, str):
+                            preview = _fold_text_preview_bytes(
+                                ret.output, preview_budget
                             )
-                            ret = ToolError(
-                                message=(
-                                    f"Tool output exceeded the maximum allowed size "
-                                    f"({output_size} bytes; limit {max_bytes} bytes), so it was "
-                                    f"not returned inline: {saved} `{dumped_path}`, a temp file "
-                                    f"under the session directory (`.kimix_cache/`). "
-                                    f"Inspect it with the `read` tool (use `offset`/`limit` to "
-                                    f"page through it) or search it with `grep`."
-                                ),
-                                brief="Output too large",
+                            preview_output: str | list[ContentPart] = preview.text
+                        else:
+                            media_parts = [
+                                p
+                                for p in parts
+                                if isinstance(
+                                    p, (ImageURLPart, AudioURLPart, VideoURLPart)
+                                )
+                            ]
+                            text_parts = [
+                                p for p in parts if isinstance(p, (TextPart, ThinkPart))
+                            ]
+                            text_for_preview = _output_to_dump_text(text_parts)
+                            preview = _fold_text_preview_bytes(
+                                text_for_preview, preview_budget
                             )
-                        elif output_bytes is not None:
-                            ret = ToolError(
-                                message=(
-                                    f"Tool output exceeded the maximum allowed size "
-                                    f"({output_size} bytes; limit {max_bytes} bytes). "
-                                    f"The result has been truncated."
-                                ),
-                                brief="Output too large",
-                                output=output_bytes[:max_bytes].decode("utf-8", errors="ignore"),
+                            preview_output = [
+                                *media_parts,
+                                TextPart(text=preview.text),
+                            ]
+                        base_message = ret.message.strip() if ret.message else ""
+                        saved_parts: list[str] = []
+                        if display_path:
+                            if output_size <= _OUTPUT_DUMP_MAX_BYTES:
+                                saved_parts.append(
+                                    f"Full output saved to `{display_path}`"
+                                )
+                            else:
+                                saved_parts.append(
+                                    f"Only the first {_OUTPUT_DUMP_MAX_BYTES} bytes "
+                                    f"were saved to `{display_path}`"
+                                )
+                        if artifact_marker:
+                            saved_parts.append(artifact_marker)
+                        if saved_parts:
+                            notice = (
+                                f"Tool output exceeded {output_size} bytes "
+                                f"(limit {max_bytes}); returned a head+tail preview. "
+                                f"{' '.join(saved_parts)}; use `read` (offset/limit) "
+                                f"or `grep` to inspect it."
                             )
                         else:
-                            ret = ToolError(
-                                message=(
-                                    f"Tool output exceeded the maximum allowed size "
-                                    f"({output_size} bytes; limit {max_bytes} bytes). "
-                                    f"The result has been truncated."
-                                ),
-                                brief="Output too large",
-                                output=_truncate_content_parts(parts or [], max_bytes),
+                            notice = (
+                                f"Tool output exceeded {output_size} bytes "
+                                f"(limit {max_bytes}); returned a head+tail preview inline."
                             )
+                        new_message = (
+                            f"{base_message}\n{notice}" if base_message else notice
+                        )
+                        ret = ret.model_copy(
+                            update={
+                                "output": preview_output,
+                                "message": new_message,
+                            }
+                        )
                 except Exception as e:
                     # Argument-coercion failures are reported as a *value*
                     # (ToolValidateError) so the model can re-format its call.
@@ -3678,13 +3729,7 @@ def convert_mcp_tool_result(
     Unsupported content types are caught and replaced with a ``TextPart``
     placeholder instead of crashing the turn.
     """
-    content: list[ContentPart] = []
-    # Kept only when a dump may be needed: the content before budget enforcement.
-    full_content: list[ContentPart] = []
-    collect_full = runtime is not None
-    char_budget = MCP_MAX_OUTPUT_CHARS
-    truncated = False
-
+    converted_parts: list[ContentPart] = []
     for part in result.content:
         try:
             converted = convert_mcp_content(part)
@@ -3694,12 +3739,35 @@ def convert_mcp_tool_result(
                 error=exc,
             )
             converted = TextPart(text=f"[Unsupported content: {exc}]")
+        converted_parts.append(converted)
 
-        if collect_full:
-            full_content.append(converted)
+    # Kept only when a dump may be needed: the content before budget enforcement.
+    full_content: list[ContentPart] = converted_parts if runtime is not None else []
+    text_parts_all = [p for p in converted_parts if isinstance(p, TextPart)]
+    combined_text = "\n".join(p.text for p in text_parts_all)
+    total_text_chars = len(combined_text)
+    total_lines = combined_text.count("\n") + 1 if combined_text else 0
+    text_over_budget = total_text_chars > MCP_MAX_OUTPUT_CHARS
 
+    content: list[ContentPart] = []
+    char_budget = MCP_MAX_OUTPUT_CHARS
+    truncated = False
+    preview_text = ""
+    if text_over_budget:
+        preview = fold_text_preview(combined_text, MCP_MAX_OUTPUT_CHARS)
+        preview_text = preview.text
+        char_budget = max(0, MCP_MAX_OUTPUT_CHARS - len(preview_text))
+        truncated = True
+    preview_emitted = False
+
+    for converted in converted_parts:
         # --- budget enforcement (text) ---
         if isinstance(converted, TextPart):
+            if text_over_budget:
+                if not preview_emitted:
+                    content.append(TextPart(text=preview_text))
+                    preview_emitted = True
+                continue
             if char_budget <= 0:
                 truncated = True
                 continue
@@ -3723,27 +3791,42 @@ def convert_mcp_tool_result(
         # Unknown ContentPart subclass — pass through without budget impact
         content.append(converted)
 
+    if text_over_budget and not preview_emitted:
+        content.insert(0, TextPart(text=preview_text))
+
     if truncated:
-        note = (
-            f"\n\n[Output truncated: exceeded {MCP_MAX_OUTPUT_CHARS} character limit. "
-            "Use pagination or more specific queries to get remaining content.]"
-        )
+        saved_sentence = ""
         dump_dir = _output_dump_dir(runtime)
+        session = getattr(runtime, "session", None)
+        artifact_marker = (
+            _store_output_artifact(session, full_content, tool_name)
+            if session is not None
+            else ""
+        )
         if dump_dir is not None:
             dumped = _write_output_dump(dump_dir, full_content, tool_name)
             if dumped is not None:
-                artifact_marker = ""
-                session = getattr(runtime, "session", None)
-                if session is not None:
-                    artifact_marker = _store_output_artifact(
-                        session, full_content, tool_name
-                    )
-                marker_suffix = f" {artifact_marker}" if artifact_marker else ""
-                note = (
-                    f"\n\n[Output truncated: exceeded {MCP_MAX_OUTPUT_CHARS} character limit. "
-                    f"The full output was saved to `{_display_dump_path(dumped)}` — read or grep "
-                    f"that file to get the remaining content.]{marker_suffix}"
+                saved_sentence = (
+                    f" Full output saved to `{_display_dump_path(dumped)}` — read or "
+                    "grep that file to get the remaining content."
                 )
+        if not saved_sentence:
+            saved_sentence = (
+                " Use pagination or more specific queries to get remaining content."
+            )
+        marker_suffix = f" {artifact_marker}" if artifact_marker else ""
+        if text_over_budget:
+            note = (
+                f"\n\n[Output truncated: original {total_text_chars} chars / "
+                f"{total_lines} lines exceeded the {MCP_MAX_OUTPUT_CHARS:,}-character "
+                f"limit; showing head and tail.{saved_sentence}]{marker_suffix}"
+            )
+        else:
+            # Media-only truncation did not produce a text head/tail preview.
+            note = (
+                f"\n\n[Output truncated: exceeded {MCP_MAX_OUTPUT_CHARS} character "
+                f"limit.{saved_sentence}]{marker_suffix}"
+            )
         content.append(TextPart(text=note))
 
     if result.is_error:

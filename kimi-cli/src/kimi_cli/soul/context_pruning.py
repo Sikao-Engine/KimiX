@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import orjson
+import regex as re
 import xxhash
 
 from kosong.message import Message
@@ -19,7 +20,7 @@ from kimi_cli.tools.file.micro_compress import (
     compress as _mc_compress,
     looks_like_readfile_output,
 )
-from kimi_cli.utils.tokens import count_message_tokens
+from kimi_cli.utils.tokens import count_message_tokens, count_tokens
 from kimi_cli.wire.types import ContentPart, TextPart
 
 
@@ -51,6 +52,199 @@ def _join_text_parts(parts: Sequence[Any]) -> str:
     if len(texts) == 2:
         return texts[0] + texts[1]
     return "".join(texts)
+
+
+# ---------------------------------------------------------------------------
+# Tier B elision stub preview (D-02)
+# ---------------------------------------------------------------------------
+
+_ELISION_PREVIEW_MAX_CHARS = 640
+_ELISION_ERROR_LINE_MAX_CHARS = 240
+_ELISION_MAX_ERROR_LINES = 6
+_MIN_ELISION_ORIGINAL_CHARS = 300
+"""Below this, the mandatory stub header/footer cannot be smaller than the original."""
+_ELISION_ERROR_MARKERS = (
+    "error",
+    "exception",
+    "failed",
+    "failure",
+    "traceback",
+    "assert",
+    "fatal",
+    "panic",
+    "segmentation fault",
+)
+_EXIT_CODE_RE = re.compile(r"exit code [1-9]", re.IGNORECASE)
+
+
+def _clip_elision_line(line: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(line) <= limit:
+        return line
+    if limit == 1:
+        return "…"
+    return line[: limit - 1] + "…"
+
+
+def _is_error_like_line(line: str) -> bool:
+    lower = line.lower()
+    if any(marker in lower for marker in _ELISION_ERROR_MARKERS):
+        return True
+    return bool(_EXIT_CODE_RE.search(line))
+
+
+def _slice_head_tail_preview(text: str, budget: int) -> tuple[str, str]:
+    """Split *budget* chars roughly 50/50 into head and tail slices.
+
+    Cuts are nudged to nearby newline boundaries when one exists close to the
+    split point so a preview rarely starts or ends mid-line.
+    """
+    if budget <= 0 or not text:
+        return "", ""
+    head_budget = budget // 2
+    tail_budget = budget - head_budget
+    head = text[:head_budget] if head_budget > 0 else ""
+    if head_budget > 1:
+        newline = head.rfind("\n")
+        if newline >= max(1, head_budget // 2):
+            head = head[:newline]
+    tail = text[-tail_budget:] if tail_budget > 0 else ""
+    if tail_budget > 1:
+        newline = tail.find("\n")
+        if 0 <= newline <= tail_budget // 2:
+            tail = tail[newline + 1 :]
+    return head, tail
+
+
+def _build_elision_preview(
+    original_text: str,
+    max_chars: int = _ELISION_PREVIEW_MAX_CHARS,
+) -> str:
+    """Build a bounded preview biased toward error lines, then head/tail text."""
+    if max_chars <= 0:
+        return ""
+    safe = original_text.replace("</system>", "</system >")
+    if len(safe) <= max_chars:
+        return safe
+    if max_chars < 32:
+        return _clip_elision_line(safe, max_chars)
+
+    lines = safe.splitlines()
+    error_lines: list[str] = []
+    seen: set[str] = set()
+
+    def _add_error_line(raw: str) -> None:
+        clipped = _clip_elision_line(raw.strip(), _ELISION_ERROR_LINE_MAX_CHARS)
+        if not clipped or clipped in seen:
+            return
+        seen.add(clipped)
+        error_lines.append(clipped)
+
+    # Error bias: a tool result carrying a ``<system>ERROR:`` metadata marker
+    # keeps its first two lines verbatim before generic extraction.
+    if safe.startswith("<system>ERROR:"):
+        for raw in lines[:2]:
+            _add_error_line(raw)
+
+    if len(error_lines) < _ELISION_MAX_ERROR_LINES:
+        for raw in lines:
+            if len(error_lines) >= _ELISION_MAX_ERROR_LINES:
+                break
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            if _is_error_like_line(stripped):
+                _add_error_line(stripped)
+
+    # Cap the error section to roughly half the budget so head/tail evidence
+    # plus the omitted-count marker still fit.
+    error_budget = max(16, max_chars // 2)
+    selected_errors: list[str] = []
+    used = 0
+    for line in error_lines:
+        needed = len(line) + (1 if selected_errors else 0)
+        if used + needed > error_budget:
+            if not selected_errors:
+                clipped = _clip_elision_line(line, error_budget)
+                if clipped:
+                    selected_errors.append(clipped)
+                    used = len(clipped)
+            break
+        selected_errors.append(line)
+        used += needed
+    errors_text = "\n".join(selected_errors)
+
+    remaining = max_chars - len(errors_text) - (1 if errors_text else 0)
+    if remaining <= 0:
+        return errors_text[:max_chars]
+
+    head_tail_budget = max(0, remaining - 96)
+    preview = errors_text
+    for _ in range(8):
+        head, tail = _slice_head_tail_preview(safe, head_tail_budget)
+        omitted_start = len(head)
+        omitted_end = len(safe) - len(tail) if tail else len(safe)
+        omitted = safe[omitted_start:omitted_end] if omitted_end > omitted_start else ""
+        omitted_chars = len(omitted)
+        omitted_lines = omitted.count("\n") + 1 if omitted else 0
+        marker = (
+            f"… ({omitted_chars} chars / {omitted_lines} lines omitted) …"
+            if omitted_chars
+            else ""
+        )
+        segments = [s for s in (errors_text, head, marker, tail) if s]
+        candidate = "\n".join(segments)
+        if len(candidate) <= max_chars:
+            return candidate
+        excess = len(candidate) - max_chars
+        next_budget = max(0, head_tail_budget - excess - 2)
+        if next_budget == head_tail_budget:
+            head_tail_budget = max(0, head_tail_budget - 32)
+        else:
+            head_tail_budget = next_budget
+        preview = candidate
+    return _clip_elision_line(preview, max_chars)
+
+
+def _build_elision_stub(kind: str, ref: str, savings: int, original_text: str) -> str:
+    """Build the bounded Tier B elision stub with a preview and recall hint."""
+    header = (
+        f"[context-elided: {kind} — content elided (ref={ref}). "
+        f"~{savings} tokens freed."
+    )
+    footer = (
+        "Original is archived in conversation history; "
+        f"use `recall(prune_ref='{ref}')` to restore it."
+    )
+
+    def _compose(preview: str) -> str:
+        if preview:
+            return f"<system>{header}\n{preview}\n{footer}</system>"
+        return f"<system>{header} {footer}</system>"
+
+    token_limit = min(160, max(32, savings // 2))
+    max_preview_chars = _ELISION_PREVIEW_MAX_CHARS
+    stub = _compose(_build_elision_preview(original_text, max_preview_chars))
+    for _ in range(16):
+        fits_tokens = count_tokens(stub) <= token_limit
+        fits_original = len(stub) < len(original_text)
+        if fits_tokens and fits_original:
+            return stub
+        if max_preview_chars <= 0:
+            break
+        if not fits_tokens and fits_original:
+            measured = max(1, count_tokens(stub))
+            shrink = max(32, int(max_preview_chars * (measured - token_limit) / measured))
+            max_preview_chars = max(0, max_preview_chars - shrink)
+        else:
+            overflow = max(1, len(stub) - len(original_text) + 1)
+            max_preview_chars = max(0, max_preview_chars - max(32, overflow + 16))
+        if max_preview_chars <= 0:
+            break
+        stub = _compose(_build_elision_preview(original_text, max_preview_chars))
+    return _compose("")
+
 
 @dataclass
 class ElidedRecord:
@@ -1044,6 +1238,8 @@ class ContextPruner:
                 # Avoid duplicates (already in Tier A)
                 if any(c[0] == idx for c in candidates):
                     continue
+                if len(_join_text_parts(history[idx].content)) < _MIN_ELISION_ORIGINAL_CHARS:
+                    continue
                 candidates.append((idx, savings, "B", kind))
 
         if not candidates:
@@ -1115,7 +1311,6 @@ class ContextPruner:
                     result_messages.append(msg)
                     continue
                 # Tier B: elide — replace content with stub
-                changes.add(i)
                 text = _join_text_parts(msg.content)
 
                 kind = "elided"
@@ -1137,12 +1332,14 @@ class ContextPruner:
                     self._ref_counter = max(self._ref_counter, int(ref[6:]) + 1)
                 savings_for_msg = selected_savings.get(i, savings)
 
-                stub_text = (
-                    f"<system>[context-elided: {kind} — content elided (ref={ref}). "
-                    f"~{savings_for_msg} tokens freed. "
-                    f"Original is archived in conversation history; "
-                    f"use `recall(prune_ref='{ref}')` to restore it.]</system>"
+                stub_text = _build_elision_stub(
+                    kind, ref, savings_for_msg, text
                 )
+                if len(stub_text) >= len(text):
+                    total_freed = max(0, total_freed - savings_for_msg)
+                    result_messages.append(msg)
+                    continue
+                changes.add(i)
 
                 elided_records.append(
                     ElidedRecord(

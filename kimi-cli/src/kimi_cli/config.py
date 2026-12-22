@@ -467,17 +467,18 @@ an empty/whitespace-only final response triggers the continuation turn."""
     space by removing historical information the LLM no longer needs,
     without harshly breaking the KV cache. Default is true."""
 
-    prune_trigger_ratio: float = Field(default=0.0, ge=0.0, le=0.95)
+    prune_trigger_ratio: float = Field(default=0.70, ge=0.0, le=0.95)
     """Context usage ratio threshold for triggering a prune pass.
-    Default is 0.0 — always prune regardless of context usage, so
-    ephemeral content is cleaned up eagerly from the very first step.
+    Default is 0.70 (70%) — a session below this usage is left untouched so
+    tool evidence stays visible and the prompt cache stays stable.
     Must be lower than ``compaction_trigger_ratio``."""
 
-    prune_target_ratio: float = Field(default=0.0, ge=0.0, le=0.9)
+    prune_target_ratio: float = Field(default=0.55, ge=0.0, le=0.9)
     """Target context usage ratio after a prune pass.
-    Default is 0.0 — prune as aggressively as allowed by other limits
-    (``prune_max_fraction_per_pass``, ``prune_min_free_tokens``, etc.).
-    Must not exceed ``prune_trigger_ratio``. Default is 0.0 (0%)."""
+    Default is 0.55 (55%) — a pass frees only ``trigger - target`` of the
+    window (bounded by ``prune_max_fraction_per_pass`` and gated by
+    ``prune_min_free_tokens``), never half of all tokens.
+    Must not exceed ``prune_trigger_ratio``."""
 
     prune_stable_prefix_messages: int = Field(default=4, ge=1)
     """Number of initial messages to always keep as a stable cached prefix.

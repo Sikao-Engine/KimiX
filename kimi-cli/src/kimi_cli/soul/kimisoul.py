@@ -1123,7 +1123,8 @@ class KimiSoul:
         )
         if isinstance(self._agent.toolset, KimiToolset):
             self._agent.toolset.add_mutation_callback(self._prefix_freeze.record_tool_mutation)
-        self._runtime.on_skills_changed = self._prefix_freeze.record_skill_change
+        self._skill_catalog_dirty = False
+        self._runtime.on_skills_changed = self._on_skills_changed
 
         # Lazy cross-session memory extractor (initialized on first PostCompact/SessionEnd)
         self._memory_extractor: Any = None
@@ -2297,9 +2298,7 @@ class KimiSoul:
             prefix_freeze = getattr(self, "_prefix_freeze", None)
             if prefix_freeze is not None:
                 prefix_freeze.reset(reason=f"force_shrink:{reason}")
-            from kimi_cli.tools.file.read_cache import clear_read_cache
-
-            clear_read_cache(self._runtime.session)
+            self._clear_context_caches()
         with suppress(Exception):
             async_compaction = getattr(self, "_async_compaction", None)
             if async_compaction is not None:
@@ -2495,15 +2494,21 @@ class KimiSoul:
         """The append-only BM25 history index for this soul."""
         return self._history_index
 
+    def _clear_context_caches(self) -> None:
+        """Clear per-context read/skill caches at compaction or reset boundaries."""
+        with suppress(Exception):
+            from kimi_cli.tools.file.read_cache import clear_read_cache
+            from kimi_cli.tools.skill_load_cache import clear_skill_load_cache
+
+            clear_read_cache(self._runtime.session)
+            clear_skill_load_cache(self._runtime.session)
+
     def on_context_cleared(self) -> None:
         """Reset prefix-freeze, async compaction, and restored refs after ``/clear``."""
         self._prefix_freeze.reset(reason="clear")
         self._async_compaction.reset_watermark()
         self._recently_restored_refs.clear()
-        with suppress(Exception):
-            from kimi_cli.tools.file.read_cache import clear_read_cache
-
-            clear_read_cache(self._runtime.session)
+        self._clear_context_caches()
         self._current_turn_user_message = None
         self._current_turn_start_history_index = 0
         self._last_request_overhead_tokens = None
@@ -2797,7 +2802,26 @@ class KimiSoul:
             window_ratio=self._loop_control.tool_search_deferral_max_schema_ratio,
         )
 
+    def _on_skills_changed(self, detail: str) -> None:
+        """Mark the live skill catalog dirty and record a prefix notice."""
+        self._skill_catalog_dirty = True
+        self._prefix_freeze.record_skill_change(detail)
+
+    def _refresh_skill_catalog_if_dirty(self) -> None:
+        """Re-render ``KIMI_SKILLS`` and invalidate the prompt cache once."""
+        if not getattr(self, "_skill_catalog_dirty", False):
+            return
+        self._skill_catalog_dirty = False
+        try:
+            from kimi_cli.soul.agent import refresh_runtime_skill_catalog
+
+            refresh_runtime_skill_catalog(self._runtime)
+            self._agent.system_prompt_cached = None
+        except Exception:  # noqa: BLE001 — refresh must never break a step
+            logger.debug("Failed to refresh skill catalog for live prompt", exc_info=True)
+
     def _build_live_system_prompt(self) -> str:
+        self._refresh_skill_catalog_if_dirty()
         prompt = self._agent.get_system_prompt()
         if isinstance(self._agent.toolset, KimiToolset) and self._agent.toolset.deferred_tools:
             if "<deferred-tools-catalog>" not in prompt:
@@ -3340,10 +3364,7 @@ class KimiSoul:
 
         # Deliberate cache-window reset boundary after compaction swap
         self._prefix_freeze.reset(reason="async_compaction")
-        with suppress(Exception):
-            from kimi_cli.tools.file.read_cache import clear_read_cache
-
-            clear_read_cache(self._runtime.session)
+        self._clear_context_caches()
         self._schedule_memory_extraction(pre_compact_snapshot)
 
         logger.info(
@@ -4783,10 +4804,7 @@ class KimiSoul:
                         elided=len(prune_result.elided),
                         freed_tokens=int(prune_result.freed_tokens or 0),
                     )
-                with suppress(Exception):
-                    from kimi_cli.tools.file.read_cache import clear_read_cache
-
-                    clear_read_cache(self._runtime.session)
+                self._clear_context_caches()
                 cache_loss = count_message_tokens(
                     history_for_llm[prune_result.earliest_removed_index :],
                     model=model_name,
@@ -4813,7 +4831,7 @@ class KimiSoul:
 
         # Inject any pending mid-window prefix-change notices at the tail so the
         # KV-cached prefix stays byte-stable while the model sees tool/skill updates.
-        pending_prefix_notice = self._prefix_freeze.format_pending_notices()
+        pending_prefix_notice = self._prefix_freeze.render_window_notices()
         prefix_notice_tokens = 0
         if pending_prefix_notice:
             effective_history = [
@@ -5756,6 +5774,7 @@ class KimiSoul:
                 # persistent cache slot ONLY here, after the export attempt, so the
                 # normal prompt slot is never silently overwritten by a compacting
                 # render.
+                self._refresh_skill_catalog_if_dirty()
                 system_prompt_text = self._agent.get_system_prompt(
                     is_compacting=True, compact_export_path=compact_export_path
                 )
@@ -5789,10 +5808,7 @@ class KimiSoul:
                 prefix_freeze = getattr(self, "_prefix_freeze", None)
                 if prefix_freeze is not None:
                     prefix_freeze.reset(reason="compaction")
-                with suppress(Exception):
-                    from kimi_cli.tools.file.read_cache import clear_read_cache
-
-                    clear_read_cache(self._runtime.session)
+                self._clear_context_caches()
                 with suppress(Exception):
                     self._record_prune_stats(compactions=1)
                 # Once immediately after compaction, re-surface

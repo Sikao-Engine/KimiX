@@ -17,6 +17,7 @@ from kimi_cli.session import Session
 from kimi_cli.soul.agent import Runtime
 from kimi_cli.tools import SkipThisTool
 from kimi_cli.tools.common import _create_script_file, _display_temp_path
+from kimi_cli.tools.file.output_utils import fold_text_preview
 from kimi_cli.utils.io import atomic_write_text
 from kimi_cli.tools.prompt_common import accepts_alias_text
 
@@ -481,6 +482,13 @@ def _prompt_saved_message(prompt: str, ext: str = ".md") -> str:
 _OUTPUT_FILE_PREFIX = "temp_"
 _OUTPUT_FILE_SUFFIX = ".md"
 _OUTPUT_ID_MAX = 96
+
+# Short reports are returned inline; longer ones get a head+tail preview plus
+# the saved path and artifact id.
+_REPORT_INLINE_MAX_CHARS = 8_000
+_REPORT_PREVIEW_MAX_CHARS = 4_000
+_MAX_CONCURRENT_SUBAGENT_RUNS = 8
+_MAX_CONCURRENT_SUBAGENT_RUNS = 8
 # Characters kept verbatim in the file name; anything else (path separators,
 # spaces, ``:``, unicode) is flattened to ``_`` so a caller-supplied session id
 # can never escape ``.kimix_cache`` or break the write.
@@ -563,16 +571,40 @@ def _display_output_path(path: Path) -> str:
         return str(path).replace("\\", "/")
 
 
-def _output_message(session_id: str, saved: str) -> str:
-    """Tool output for the parent: the saved file path, never the result text.
-
-    The sub-agent's own words only ever reach the parent through the file, so a
-    long report never floods the parent's context (and the parent cannot
-    mistake the raw text for the tool's return value).
-    """
+def _output_message(
+    session_id: str,
+    saved: str,
+    report_text: str = "",
+    *,
+    artifact_id: str | None = None,
+) -> str:
+    """Return the report inline (bounded preview when long) plus file/session pointers."""
+    if not report_text:
+        if saved:
+            return f"Output saved to {saved}\nSession ID: {session_id}"
+        return f"Output could not be saved to a file\nSession ID: {session_id}"
+    if len(report_text) <= _REPORT_INLINE_MAX_CHARS:
+        lines = [report_text, "", "---", f"Session ID: {session_id}"]
+        if saved:
+            lines.append(f"Output saved to: {saved}")
+        return "\n".join(lines)
+    preview = fold_text_preview(report_text, _REPORT_PREVIEW_MAX_CHARS)
+    lines = [
+        (
+            f"[report preview: {preview.original_chars} chars / "
+            f"{preview.original_lines} lines; showing first {preview.head_chars} + "
+            f"last {preview.tail_chars} chars]"
+        ),
+        preview.text,
+        "",
+        f"Session ID: {session_id}",
+    ]
     if saved:
-        return f"Output saved to {saved}\nSession ID: {session_id}"
-    return f"Output could not be saved to a file\nSession ID: {session_id}"
+        lines.append(f"Output saved to: {saved}")
+    if artifact_id:
+        lines.append(f"Full report also archived as artifact: {artifact_id}")
+    lines.append("Read the saved file only if you need details beyond this preview.")
+    return "\n".join(lines)
 
 
 class SubAgentParams(BaseModel):
@@ -900,17 +932,18 @@ def _parent_show_thinking_stream(session: Any, config: Config | None) -> bool | 
 class Agent(CallableTool2):
     name: str = "subagent"
     description: str = (
-                       "Delegate a self-contained task to a subagent (own context; blocks "
-                       "until done). `name` is required (session name/id): unique among "
-                       "working subagents in this session, released when done. One call "
-                       "runs exactly one subagent, returning only "
-                       "`.kimix_cache/temp_<session_id>.md` (named by `name`); read it "
-                       "for the result. The subagent cannot see this conversation, so "
-                       "pass a complete prompt. For multiple tasks, make separate tool "
-                       "calls; one run per name. `close_session: false` keeps the session "
-                       "resumable via subagent(name=...); otherwise it closes, and closing "
-                       "the parent deletes its subagents' scratch dirs."
-                       )
+        "Delegate a self-contained task to a subagent (own context; blocks until "
+        "done). `name` is required (session name/id): unique among working "
+        "subagents in this session, released when done. One call runs exactly one "
+        "subagent. Short reports are returned inline; long reports return a "
+        "bounded head+tail preview plus the saved report path "
+        "(`.kimix_cache/temp_<session_id>.md`) and artifact id — only `read` the "
+        "saved file when you need details beyond the preview. The subagent cannot "
+        "see this conversation, so pass a complete prompt. For multiple tasks, "
+        "make separate tool calls; one run per name. `close_session: false` keeps "
+        "the session resumable via subagent(name=...); otherwise it closes, and "
+        "closing the parent deletes its subagents' scratch dirs."
+    )
     params: type[SubAgentParams] = SubAgentParams
 
     def __init__(
@@ -935,7 +968,7 @@ class Agent(CallableTool2):
         # only created when a sub-agent session is actually prepared and shared
         # (serialized) by sibling sub-agents of the same parent.
         self._ask_bridge: Any | None = None
-        self._semaphore = asyncio.Semaphore(8)
+        self._semaphore = asyncio.Semaphore(_MAX_CONCURRENT_SUBAGENT_RUNS)
         # Pristine definition (the class description) plus, once the config says
         # the child runs on a weaker provider, a cached copy carrying the
         # warning. See :meth:`base`.
@@ -989,15 +1022,16 @@ class Agent(CallableTool2):
                 if isinstance(reason, str) and reason:
                     return ToolError(output="", message=reason, brief="budget exhausted")
         try:
+            # Hold the slot for prepare + execute so concurrency actually caps runs.
             async with self._semaphore:
                 prepared = await self._prepare_run(params)
+                return await self._execute(prepared)
         except Exception as exc:
             return ToolError(
                 output="",
                 message=str(exc),
                 brief="Failed to create sub-agent session",
             )
-        return await self._execute(prepared)
 
     async def _prepare_run(self, params: SubAgentParams) -> _PreparedRun:
         """Resolve the target session, claim it, and build the effective prompt.
@@ -1186,14 +1220,15 @@ class Agent(CallableTool2):
             if not output_text:
                 output_text = "(no text output)"
 
-            # The result goes to a file and the parent is handed only the path
-            # (see "Sub-agent output files"), so a long report never floods the
-            # parent's context.
+            # Short reports are returned inline; long ones get a bounded preview
+            # plus the saved report path and artifact id.
             output_file = _write_subagent_output(self._session, session_id, output_text)
-            _persist_subagent_report_artifact(
+            artifact_id = _persist_subagent_report_artifact(
                 self._session, session_id, output_text, output_file
             )
-            output = _output_message(session_id, output_file)
+            output = _output_message(
+                session_id, output_file, output_text, artifact_id=artifact_id
+            )
 
             if err_msg:
                 # The prompt is intentionally not echoed in the brief: it is

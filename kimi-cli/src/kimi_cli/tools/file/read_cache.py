@@ -177,6 +177,11 @@ def get_read_cache(session: Any | None) -> ReadCache | None:
         existing = getattr(session, "read_cache", None)
         if isinstance(existing, ReadCache):
             return existing
+        # Slotted session objects reject attribute assignment; reuse the
+        # existing fallback cache instead of replacing it on every call.
+        fallback = _FALLBACK_CACHES.get(id(session))
+        if fallback is not None:
+            return fallback
         cache = ReadCache()
         try:
             setattr(session, "read_cache", cache)

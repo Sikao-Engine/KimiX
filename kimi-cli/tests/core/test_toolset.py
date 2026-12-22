@@ -1139,12 +1139,14 @@ def test_estimate_tool_output_token_budget_matches_byte_budget():
 
 
 async def test_oversized_string_output_is_truncated():
-    """A string tool output above the dynamic limit is truncated and returned as an error."""
+    """A string tool output above the dynamic limit returns a bounded
+    head+tail preview while keeping the successful ToolOk status."""
     ts = KimiToolset()  # fallback 128 KiB budget
     ts.add(_EchoTool())
-
     # Use a non-repeating pattern so sanitize_for_tokenizer does not collapse it.
-    large_output = "".join(chr(65 + i % 26) for i in range(200_000))
+    large_output = (
+        "HEAD-MARKER-" + "".join(chr(65 + i % 26) for i in range(200_000)) + "-TAIL-MARKER"
+    )
     tool_call = ToolCall(
         id="tc-large",
         function=ToolCall.FunctionBody(
@@ -1155,14 +1157,21 @@ async def test_oversized_string_output_is_truncated():
     result = ts.handle(tool_call)
     assert isinstance(result, asyncio.Task)
     tr = await result
-    assert isinstance(tr.return_value, ToolError)
+    assert isinstance(tr.return_value, ToolOk)
+    assert tr.return_value.is_error is False
     output = tr.return_value.output
     assert isinstance(output, str)
-    assert len(output.encode("utf-8")) == ts._get_max_output_bytes()
-    assert "exceeded the maximum allowed size" in tr.return_value.message
-    assert "truncated" in tr.return_value.message.lower()
-    # The truncated output is a prefix of the original content.
-    assert large_output.startswith(output)
+    assert len(output.encode("utf-8")) <= ts._get_max_output_bytes()
+    assert output.startswith("HEAD-MARKER-")
+    assert output.endswith("-TAIL-MARKER")
+    assert "chars /" in output and "lines omitted" in output
+    assert str(len(large_output)) in output
+    assert f"Tool output exceeded {len(large_output.encode('utf-8'))} bytes" in (
+        tr.return_value.message
+    )
+    assert "head+tail preview" in tr.return_value.message
+
+
 
 
 async def test_small_string_output_is_returned_normally():
@@ -1241,11 +1250,13 @@ class _PartEchoTool(CallableTool2[DummyParams]):
 
 
 async def test_oversized_content_part_output_is_truncated():
-    """A ContentPart tool output above the dynamic limit is truncated and returned as an error."""
+    """A ContentPart tool output above the dynamic limit returns a bounded
+    head+tail preview TextPart and stays a ToolOk."""
     ts = KimiToolset()  # fallback 128 KiB budget
     ts.add(_PartEchoTool())
-
-    large_output = "".join(chr(65 + i % 26) for i in range(200_000))
+    large_output = (
+        "HEAD-MARKER-" + "".join(chr(65 + i % 26) for i in range(200_000)) + "-TAIL-MARKER"
+    )
     tool_call = ToolCall(
         id="tc-large-parts",
         function=ToolCall.FunctionBody(
@@ -1256,14 +1267,18 @@ async def test_oversized_content_part_output_is_truncated():
     result = ts.handle(tool_call)
     assert isinstance(result, asyncio.Task)
     tr = await result
-    assert isinstance(tr.return_value, ToolError)
+    assert isinstance(tr.return_value, ToolOk)
     output = tr.return_value.output
     assert isinstance(output, list)
     assert len(output) == 1
     assert isinstance(output[0], TextPart)
-    assert len(output[0].text.encode("utf-8")) == ts._get_max_output_bytes()
-    assert "exceeded the maximum allowed size" in tr.return_value.message
-    assert large_output.startswith(output[0].text)
+    assert len(output[0].text.encode("utf-8")) <= ts._get_max_output_bytes()
+    assert output[0].text.startswith("HEAD-MARKER-")
+    assert output[0].text.endswith("-TAIL-MARKER")
+    assert "chars /" in output[0].text and "lines omitted" in output[0].text
+    assert "head+tail preview" in tr.return_value.message
+
+
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1309,65 +1324,129 @@ async def _call_echo(ts: KimiToolset, tool_name: str, value: str, call_id: str) 
 
 
 async def test_oversized_string_output_is_dumped_to_session_dir(tmp_path):
-    """With a session, oversized output is saved to a file, not returned truncated."""
+    """With a session, full output is dumped AND an inline preview is returned."""
     session_dir = tmp_path / "session-str"
     ts = KimiToolset(runtime=_mock_runtime(4096, session=_MockSession(session_dir)))
     ts.add(_EchoTool())
     max_bytes = ts._get_max_output_bytes()
-
-    large_output = _non_compressible(200_000)
+    large_output = "HEAD-MARK-" + _non_compressible(200_000) + "-TAIL-MARK"
     tr = await _call_echo(ts, "EchoTool", large_output, "tc-dump-str")
-
-    assert isinstance(tr.return_value, ToolError)
-    # nothing is returned inline any more, only the pointer message
-    assert tr.return_value.output == ""
-    assert tr.return_value.brief == "Output too large"
+    assert isinstance(tr.return_value, ToolOk)
+    output = tr.return_value.output
+    assert isinstance(output, str)
+    assert output.startswith("HEAD-MARK-")
+    assert output.endswith("-TAIL-MARK")
+    assert "chars /" in output and "lines omitted" in output
+    assert len(output.encode("utf-8")) <= max(max_bytes, 1024)
     message = tr.return_value.message
-    assert "exceeded the maximum allowed size" in message
-    assert "the full output was saved to" in message
-    assert "The result has been truncated" not in message
-
+    assert "Tool output exceeded" in message
+    assert "head+tail preview" in message
+    assert "Full output saved to" in message
     dumps = list((session_dir / _OUTPUT_DUMP_SUBDIR).glob("*.txt"))
     assert len(dumps) == 1
     assert dumps[0].name in message
-    # the dump is not cut at the inline budget: it keeps more than the budget
+    # the dump is not cut at the inline budget: it keeps the full output
     dumped = dumps[0].read_text(encoding="utf-8")
+    assert dumped == large_output
     assert len(dumped.encode("utf-8")) > max_bytes
-    assert len(dumped.encode("utf-8")) <= len(large_output.encode("utf-8"))
 
 
 async def test_oversized_content_part_output_is_dumped_to_session_dir(tmp_path):
-    """ContentPart outputs are flattened into the dump file, with no inline output."""
+    """ContentPart outputs get a preview TextPart inline and a full dump."""
     session_dir = tmp_path / "session-parts"
     ts = KimiToolset(runtime=_mock_runtime(4096, session=_MockSession(session_dir)))
     ts.add(_PartEchoTool())
     max_bytes = ts._get_max_output_bytes()
-
-    large_output = _non_compressible(200_000)
+    large_output = "HEAD-MARK-" + _non_compressible(200_000) + "-TAIL-MARK"
     tr = await _call_echo(ts, "PartEchoTool", large_output, "tc-dump-parts")
-
-    assert isinstance(tr.return_value, ToolError)
-    assert tr.return_value.output == ""
-    assert "was saved to" in tr.return_value.message
-
+    assert isinstance(tr.return_value, ToolOk)
+    output = tr.return_value.output
+    assert isinstance(output, list)
+    assert any(isinstance(p, TextPart) for p in output)
+    preview_text = next(p.text for p in output if isinstance(p, TextPart))
+    assert preview_text.startswith("HEAD-MARK-")
+    assert preview_text.endswith("-TAIL-MARK")
+    assert len(preview_text.encode("utf-8")) <= max(max_bytes, 1024)
+    assert "Full output saved to" in tr.return_value.message
     dumps = list((session_dir / _OUTPUT_DUMP_SUBDIR).glob("*.txt"))
     assert len(dumps) == 1
     assert len(dumps[0].read_text(encoding="utf-8").encode("utf-8")) > max_bytes
 
 
 async def test_oversized_output_falls_back_to_truncation_without_session():
-    """A runtime without a usable session dir keeps the old truncating behavior."""
+    """A runtime without a usable session dir still returns a bounded
+    head+tail preview (with an explicit omitted-count marker)."""
     ts = KimiToolset(runtime=_mock_runtime(4096))  # session has no `dir`
     ts.add(_EchoTool())
-
-    large_output = _non_compressible(200_000)
+    large_output = "HEAD-MARK-" + _non_compressible(200_000) + "-TAIL-MARK"
     tr = await _call_echo(ts, "EchoTool", large_output, "tc-no-session")
-
-    assert isinstance(tr.return_value, ToolError)
-    assert "The result has been truncated." in tr.return_value.message
+    assert isinstance(tr.return_value, ToolOk)
     inline = tr.return_value.output
     assert isinstance(inline, str)
-    assert len(inline.encode("utf-8")) == ts._get_max_output_bytes()
+    assert inline.startswith("HEAD-MARK-")
+    assert inline.endswith("-TAIL-MARK")
+    assert "chars /" in inline and "lines omitted" in inline
+    assert str(len(large_output)) in inline
+    assert len(inline.encode("utf-8")) <= max(ts._get_max_output_bytes(), 1024)
+    assert "head+tail preview" in tr.return_value.message
+
+
+async def test_error_oversized_output_keeps_error_and_preview():
+    """A large error result stays a ToolError and still shows its preview."""
+    class _ErrorEchoTool(CallableTool2[DummyParams]):
+        name: str = "ErrorEchoTool"
+        description: str = "Returns an error with a large output"
+        params: type[DummyParams] = DummyParams
+
+        async def __call__(self, params: DummyParams) -> ToolReturnValue:
+            return ToolError(
+                message="boom: the command failed",
+                brief="Command failed",
+                output="ERR-HEAD-" + _non_compressible(200_000) + "-ERR-TAIL",
+            )
+
+    ts = KimiToolset()
+    ts.add(_ErrorEchoTool())
+    tr = await _call_echo(ts, "ErrorEchoTool", "ignored", "tc-error-large")
+    ret = tr.return_value
+    assert isinstance(ret, ToolError)
+    assert ret.is_error is True
+    assert "boom: the command failed" in ret.message
+    assert "head+tail preview" in ret.message
+    assert isinstance(ret.output, str)
+    assert ret.output.startswith("ERR-HEAD-")
+    assert ret.output.endswith("-ERR-TAIL")
+    assert "chars /" in ret.output and "lines omitted" in ret.output
+
+
+async def test_oversized_multibyte_output_respects_byte_budget():
+    """Multi-byte text (3 UTF-8 bytes/char) never exceeds the byte budget."""
+    from kimi_cli.soul.toolset import _fold_text_preview_bytes
+
+    direct = _fold_text_preview_bytes("中" * 10_000, 1024)
+    assert len(direct.text.encode("utf-8")) <= 1024
+    assert direct.text.startswith("中")
+    assert direct.text.endswith("中")
+    assert "chars /" in direct.text and "lines omitted" in direct.text
+
+    class _ZhEchoTool(CallableTool2[DummyParams]):
+        name: str = "ZhEchoTool"
+        description: str = "Returns multi-byte text"
+        params: type[DummyParams] = DummyParams
+
+        async def __call__(self, params: DummyParams) -> ToolReturnValue:
+            return ToolOk(output="".join(f"中{i}文\n" for i in range(4000)))
+
+    ts = KimiToolset(runtime=_mock_runtime(4096))
+    ts.add(_ZhEchoTool())
+    tr = await _call_echo(ts, "ZhEchoTool", "ignored", "tc-zh")
+    assert isinstance(tr.return_value, ToolOk)
+    out = tr.return_value.output
+    assert isinstance(out, str)
+    max_bytes = max(ts._get_max_output_bytes(), 1024)
+    assert len(out.encode("utf-8")) <= max_bytes
+    assert out.startswith("中0文")
+    assert "chars /" in out and "lines omitted" in out
 
 
 def test_output_to_dump_text_flattens_parts():
@@ -1429,32 +1508,31 @@ def test_write_output_dump_cuts_huge_content(tmp_path, monkeypatch):
 
 
 async def test_dump_failure_falls_back_to_truncation(tmp_path, monkeypatch):
-    """When the dump write fails, the inline truncation path is still used."""
+    """When the dump write fails, the inline preview path is still used."""
     import kimi_cli.soul.toolset as toolset_module
-
     monkeypatch.setattr(toolset_module, "_write_output_dump", lambda *args, **kwargs: None)
     ts = KimiToolset(runtime=_mock_runtime(4096, session=_MockSession(tmp_path / "session-fail")))
     ts.add(_EchoTool())
-
-    tr = await _call_echo(ts, "EchoTool", _non_compressible(200_000), "tc-dump-fail")
-    assert isinstance(tr.return_value, ToolError)
-    assert "The result has been truncated." in tr.return_value.message
+    large_output = "HEAD-MARK-" + _non_compressible(200_000) + "-TAIL-MARK"
+    tr = await _call_echo(ts, "EchoTool", large_output, "tc-dump-fail")
+    assert isinstance(tr.return_value, ToolOk)
+    assert "head+tail preview" in tr.return_value.message
     inline = tr.return_value.output
     assert isinstance(inline, str)
-    assert len(inline.encode("utf-8")) == ts._get_max_output_bytes()
+    assert inline.startswith("HEAD-MARK-")
+    assert inline.endswith("-TAIL-MARK")
+    assert len(inline.encode("utf-8")) <= max(ts._get_max_output_bytes(), 1024)
 
 
 async def test_dump_message_mentions_cut_when_output_exceeds_ceiling(tmp_path, monkeypatch):
     """The pointer message says only a prefix was saved when the ceiling is hit."""
     import kimi_cli.soul.toolset as toolset_module
-
     monkeypatch.setattr(toolset_module, "_OUTPUT_DUMP_MAX_BYTES", 1000)
     ts = KimiToolset(runtime=_mock_runtime(4096, session=_MockSession(tmp_path / "session-cut")))
     ts.add(_EchoTool())
-
     tr = await _call_echo(ts, "EchoTool", _non_compressible(200_000), "tc-dump-cut")
-    assert isinstance(tr.return_value, ToolError)
-    assert "only the first 1000 bytes were saved to" in tr.return_value.message
+    assert isinstance(tr.return_value, ToolOk)
+    assert "Only the first 1000 bytes were saved to" in tr.return_value.message
 
 
 # ══════════════════════════════════════════════════════════════════════════════

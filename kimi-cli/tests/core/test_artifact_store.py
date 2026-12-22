@@ -404,10 +404,11 @@ async def test_toolset_oversized_output_is_stored_as_artifact(tmp_path: Path) ->
     result = ts.handle(tool_call)
     assert isinstance(result, asyncio.Task)
     tr = await result
-    assert isinstance(tr.return_value, ToolError)
-    assert tr.return_value.brief == "Output too large"
+    assert isinstance(tr.return_value, ToolOk)
+    assert tr.return_value.is_error is False
     message = tr.return_value.message
-    assert "exceeded the maximum allowed size" in message
+    assert "Tool output exceeded" in message
+    assert "head+tail preview" in message
     match = _ARTIFACT_RE.search(message)
     assert match is not None
     artifact_id = match.group(0)
@@ -423,3 +424,11 @@ async def test_toolset_oversized_output_is_stored_as_artifact(tmp_path: Path) ->
     dumps = list((Path(session.dir) / "tool_output").glob("*.txt"))
     assert len(dumps) == 1
     assert dumps[0].name in message
+    # The artifact marker sits outside the path backticks (no durable_path
+    # crammed into the same backtick span).
+    assert f"`{dumps[0]}`" not in message or "durable_path=" not in message
+    assert f"{match.group(0)} durable_path=" not in message
+    # The tool result is a successful preview, not an error.
+    assert isinstance(tr.return_value.output, str)
+    assert "chars /" in tr.return_value.output
+    assert "lines omitted" in tr.return_value.output

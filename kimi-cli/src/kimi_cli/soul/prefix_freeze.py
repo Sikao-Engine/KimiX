@@ -84,9 +84,9 @@ class PrefixFreezeWindow:
       and tool schemas.
     - Subsequent calls within the same window return the exact frozen snapshot
       even if tools are added/hidden/unhidden or skills change dynamically.
-    - Mid-window mutations are recorded via :meth:`record_tool_mutation`,
-      :meth:`record_skill_change`, or detected automatically on divergence, and
-      can be drained for trailing injection via :meth:`format_pending_notices`.
+- Mid-window mutations are recorded via :meth:`record_tool_mutation`,
+  :meth:`record_skill_change`, or detected automatically on divergence, and
+  rendered as trailing notices via :meth:`render_window_notices`.
     - :meth:`reset` starts a fresh window (typically after compaction swap or
       context clear) so accumulated changes take effect in the next frozen prefix.
     """
@@ -251,12 +251,11 @@ class PrefixFreezeWindow:
             self._pending_notices.clear()
             return notices
 
-    def format_pending_notices(self) -> str | None:
-        """Drain pending notices and format them as a compact trailing notice block."""
-        notices = self.drain_notices()
-        if not notices:
-            return None
-        lines = ["[Prefix-Window Update Notices]"]
+    @staticmethod
+    def _format_notices(notices: Sequence[PrefixChangeNotice]) -> str:
+        lines = [
+            "[Prefix-Window Update Notices — active until the next cache-window reset]"
+        ]
         for notice in notices:
             if notice.category == "tool_added":
                 lines.append(
@@ -274,6 +273,20 @@ class PrefixFreezeWindow:
             else:
                 lines.append(f"- {notice.detail}")
         return "\n".join(lines)
+
+    def format_pending_notices(self) -> str | None:
+        """Drain pending notices and format them as a compact trailing notice block."""
+        notices = self.drain_notices()
+        if not notices:
+            return None
+        return self._format_notices(notices)
+
+    def render_window_notices(self) -> str | None:
+        """Render queued notices without draining them until the window resets."""
+        with self._lock:
+            if not self._pending_notices:
+                return None
+            return self._format_notices(list(self._pending_notices))
 
     def reset(self, *, reason: str = "compaction") -> None:
         """Clear the frozen snapshot so the next LLM step establishes a new prefix window."""

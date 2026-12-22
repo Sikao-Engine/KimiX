@@ -160,8 +160,10 @@ def test_load_config_no_thinking_effort_keeps_default_thinking_false():
 
 
 def test_load_config_prune_ratios_valid():
-    """Default prune ratios satisfy: prune_target <= prune_trigger < compaction_trigger."""
+    """Default prune ratios are the documented 0.70/0.55 and satisfy ordering."""
     config = load_config_from_string("{}")
+    assert config.loop_control.prune_trigger_ratio == 0.70
+    assert config.loop_control.prune_target_ratio == 0.55
     assert config.loop_control.prune_target_ratio <= config.loop_control.prune_trigger_ratio < config.loop_control.compaction_trigger_ratio
 
 
@@ -174,7 +176,7 @@ def test_load_config_prune_ratios_invalid_target_gte_trigger():
 
 
 def test_load_config_prune_ratios_equal_allowed():
-    """Allow prune_target_ratio == prune_trigger_ratio (both zero by default)."""
+    """Allow prune_target_ratio == prune_trigger_ratio (explicit disable)."""
     config = load_config_from_string(
         '{"loop_control": {"prune_target_ratio": 0.0, "prune_trigger_ratio": 0.0}}'
     )

@@ -5,8 +5,10 @@ from __future__ import annotations
 
 from kimi_cli.tools.file.output_utils import (
     DEFAULT_MAX_LINES,
+    FoldPreview,
     dedup_lines,
     fold_lines,
+    fold_text_preview,
     parse_rtk_rg_output,
     truncate_line,
 )
@@ -361,3 +363,73 @@ def test_parse_rtk_empty_input():
     cleaned, meta = parse_rtk_rg_output([])
     assert cleaned == []
     assert meta["total_matches"] is None
+
+
+# ---------------------------------------------------------------------------
+# fold_text_preview
+# ---------------------------------------------------------------------------
+
+
+def test_fold_text_preview_short_text_unchanged():
+    pv = fold_text_preview("hello\nworld", 100)
+    assert isinstance(pv, FoldPreview)
+    assert pv.text == "hello\nworld"
+    assert pv.truncated is False
+    assert pv.original_chars == 11
+    assert pv.original_lines == 2
+
+
+def test_fold_text_preview_zero_budget_unchanged():
+    pv = fold_text_preview("hello", 0)
+    assert pv.text == "hello"
+    assert pv.truncated is False
+
+
+def test_fold_text_preview_respects_exact_budget_and_marker():
+    text = "HEAD-" + ("abcdefghij" * 1000) + "-TAIL"
+    pv = fold_text_preview(text, 400)
+    assert pv.truncated is True
+    assert len(pv.text) <= 400
+    assert pv.text.startswith("HEAD-")
+    assert pv.text.endswith("-TAIL")
+    assert "chars /" in pv.text and "lines omitted" in pv.text
+    assert str(len(text)) in pv.text
+    assert pv.original_chars == len(text)
+    assert pv.original_lines == text.count("\n") + 1
+    assert pv.head_chars > 0 and pv.tail_chars > 0
+
+
+def test_fold_text_preview_newline_aligned_when_possible():
+    text = "\n".join(f"line-{i:04d}" for i in range(2000))
+    pv = fold_text_preview(text, 400)
+    assert pv.truncated is True
+    assert len(pv.text) <= 400
+    head_part, _, _tail = pv.text.partition("\n… (")
+    # The retained head stops at a line boundary rather than mid-line.
+    last_line = head_part.splitlines()[-1]
+    assert last_line.startswith("line-")
+
+
+def test_fold_text_preview_tiny_budget_does_not_raise():
+    text = "x" * 5000
+    for budget in (1, 2, 5, 20, 60, 120):
+        pv = fold_text_preview(text, budget)
+        assert len(pv.text) <= budget
+        assert pv.truncated is True
+
+
+def test_fold_text_preview_multibyte_counts_characters():
+    text = "中" * 1000
+    pv = fold_text_preview(text, 300)
+    assert pv.truncated is True
+    assert len(pv.text) <= 300
+    assert pv.text.startswith("中")
+    assert pv.text.endswith("中")
+
+
+def test_fold_text_preview_empty_input():
+    pv = fold_text_preview("", 100)
+    assert pv.text == ""
+    assert pv.original_chars == 0
+    assert pv.original_lines == 0
+    assert pv.truncated is False

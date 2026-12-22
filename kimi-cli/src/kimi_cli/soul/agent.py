@@ -3,7 +3,7 @@ from __future__ import annotations
 import inspect
 import uuid
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -75,6 +75,42 @@ class BuiltinSystemPromptArgs:
             object.__setattr__(
                 self, "KIMI_SHELL", resolve_platform_shell_name(self.KIMI_OS)
             )
+
+
+def render_skill_catalog_for_runtime(runtime: Runtime) -> str:
+    """Render ``runtime.skills`` using the configured startup catalog budget."""
+    lc = runtime.config.loop_control
+    max_ctx = runtime.llm.max_context_size if runtime.llm is not None else None
+    max_budget = lc.skill_catalog_max_tokens
+    if max_ctx:
+        max_budget = min(int(max_ctx * lc.skill_catalog_max_ratio), max_budget)
+    usage_scores = None
+    if runtime.skill_usage_store is not None:
+        try:
+            usage_scores = runtime.skill_usage_store.scores()
+        except Exception:  # noqa: BLE001 — usage ranking is best-effort
+            pass
+    skills = list(runtime.skills.values())
+    try:
+        return format_skills_for_prompt(
+            skills,
+            max_context_size=max_ctx,
+            max_budget_tokens=max(128, max_budget),
+            max_description_chars=lc.skill_description_max_chars,
+            usage_scores=usage_scores,
+        )
+    except TypeError:
+        # Compatibility for tests monkeypatching the 1-arg formatter.
+        return format_skills_for_prompt(skills)
+
+
+def refresh_runtime_skill_catalog(runtime: Runtime) -> None:
+    """Recompute ``builtin_args.KIMI_SKILLS`` from ``runtime.skills`` (failure-isolated)."""
+    try:
+        text = render_skill_catalog_for_runtime(runtime)
+        runtime.builtin_args = replace(runtime.builtin_args, KIMI_SKILLS=text or "")
+    except Exception:  # noqa: BLE001 — catalog refresh must never break a turn
+        logger.debug("Failed to refresh skill catalog", exc_info=True)
 
 
 @dataclass(slots=True, kw_only=True)
@@ -216,24 +252,9 @@ class Runtime:
 
         skill_usage_store = SkillUsageStore.default()
         lc = config.loop_control
-        max_ctx_for_skills = llm.max_context_size if llm is not None else None
-        skill_budget = (
-            min(int(max_ctx_for_skills * lc.skill_catalog_max_ratio), lc.skill_catalog_max_tokens)
-            if max_ctx_for_skills
-            else lc.skill_catalog_max_tokens
-        )
-        try:
-            skills_formatted = format_skills_for_prompt(
-                skills,
-                max_context_size=max_ctx_for_skills,
-                max_budget_tokens=max(128, skill_budget),
-                max_description_chars=lc.skill_description_max_chars,
-                usage_scores=skill_usage_store.scores(),
-            )
-        except TypeError:
-            # Backward-compatible fallback for tests monkeypatching
-            # ``format_skills_for_prompt`` with a 1-argument stub.
-            skills_formatted = format_skills_for_prompt(skills)
+        # The skill catalog is rendered via ``refresh_runtime_skill_catalog`` once
+        # the Runtime exists (below), so startup and mid-session refreshes share
+        # one budget/ranking code path.
         constraint_ledger = ConstraintLedger.for_session(
             session.dir,
             enabled=lc.constraint_ledger_enabled,
@@ -357,14 +378,14 @@ class Runtime:
             ledger_call_kind = None
         if isinstance(getattr(session, "custom_data", None), dict):
             session.custom_data["_token_ledger"] = token_ledger
-        return Runtime(
+        runtime = Runtime(
             config=config,
             oauth=oauth,
             llm=llm,
             session=session,
             builtin_args=BuiltinSystemPromptArgs(
                 KIMI_WORK_DIR=session.work_dir,
-                KIMI_SKILLS=skills_formatted or '',
+                KIMI_SKILLS="",
                 KIMI_OS=environment.os_kind,
                 KIMI_SHELL=resolve_platform_shell_name(
                     environment.os_kind, configured_agent_shell_name()
@@ -401,6 +422,8 @@ class Runtime:
             token_ledger_agent_id=ledger_agent_id,
             token_ledger_call_kind=ledger_call_kind,
         )
+        refresh_runtime_skill_catalog(runtime)
+        return runtime
 
     def copy_for_subagent(
         self,
