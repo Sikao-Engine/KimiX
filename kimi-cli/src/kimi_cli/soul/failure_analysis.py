@@ -36,6 +36,7 @@ __all__ = [
     "FailureClass",
     "LocalizedFailure",
     "analyze_failure",
+    "is_hard_environment_signal",
     "normalize_changed_files",
     "parse_traceback_frames",
     "parse_unified_diff_hunks",
@@ -530,6 +531,25 @@ def _match_pre_existing(
     return matches
 
 
+# Environment signals that mean "something is missing from this environment
+# and no agent retry can fix it" — those escalate immediately. The remaining
+# signals (``timeout`` / ``network_or_port`` / ``permission_denied``) are
+# routinely produced by the project's own code or tests (a server bound to the
+# wrong port, an assertion on an error message, a fixture that returns an
+# error string), so they stay evidence-gated like any other failure and must
+# not abort an ordinary debugging session.
+_HARD_ENV_SIGNAL_PREFIXES: tuple[str, ...] = (
+    "command_not_found",
+    "missing_module:",
+    "missing_package_or_venv",
+)
+
+
+def is_hard_environment_signal(signal: Any) -> bool:
+    """True when *signal* is an unresolvable environment blocker."""
+    return str(signal or "").startswith(_HARD_ENV_SIGNAL_PREFIXES)
+
+
 def _environment_signal(
     text: str,
     *,
@@ -801,7 +821,11 @@ def analyze_failure(
         if not summary:
             summary = _first_error_line(raw_text)[:200] or failure_class
 
-        is_blocker = failure_class in ("environment", "loop_or_budget")
+        is_blocker = failure_class == "loop_or_budget" or (
+            failure_class == "environment"
+            and bool(environment_signals)
+            and all(is_hard_environment_signal(sig) for sig in environment_signals)
+        )
         return FailureAnalysis(
             failure_class=failure_class,
             signature=signature,

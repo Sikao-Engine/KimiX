@@ -1786,6 +1786,7 @@ class KimiSoul:
                     )
                     if not failed and "Traceback (most recent call last)" in combined:
                         failed = True
+                    is_verify_cmd = False
                     if command:
                         if tool_name in ("python", "Python"):
                             is_verify_cmd = is_python_verification_code(
@@ -1805,6 +1806,15 @@ class KimiSoul:
                                 }
                             )
                     if not failed:
+                        continue
+                    if is_execution and not is_verify_cmd:
+                        # Arbitrary shell commands exit non-zero as ordinary
+                        # control flow (`grep` with no match, `git diff
+                        # --quiet`, `test -f`, ...). Feeding those to the retry
+                        # policy counted unrelated commands as "failed
+                        # strategies" and escalated in normal sessions, so only
+                        # real verification failures (plus structured
+                        # diagnostics tools) are recorded as evidence.
                         continue
                     failure = analyze_failure(
                         combined,
@@ -1889,8 +1899,13 @@ class KimiSoul:
             await self._context.append_message(
                 Message(role="user", content=[TextPart(text=text)])
             )
-            with suppress(Exception):
-                wire_send(TextPart(text=f"\n[Adaptive retry: {decision_action}]\n"))
+            # This message is internal guidance for the model, not user-facing
+            # output: never emit it — nor an internal token such as
+            # "escalate_blocker" — on the wire. Keep a debug trace instead.
+            logger.debug(
+                "Injected internal failure-recovery message: {action}",
+                action=decision_action,
+            )
             return True
         except Exception as exc:  # noqa: BLE001 — never break the agent loop
             logger.debug("Failed to inject retry recovery message: {err}", err=exc)
