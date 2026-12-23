@@ -11,10 +11,13 @@ Usage:
 
 from __future__ import annotations
 
+import http.client
 import os
 import shutil
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -76,17 +79,140 @@ INSTALL_DIR = _get_share_dir() / "bin"
 # ---------------------------------------------------------------------------
 
 
-def _download_file(url: str, dest: Path) -> None:
-    """Download *url* to *dest*, with a progress indicator."""
+_DOWNLOAD_CHUNK_SIZE = 64 * 1024
+_DOWNLOAD_TIMEOUT = 60.0
+_DOWNLOAD_MAX_ATTEMPTS = 10
+_DOWNLOAD_MAX_BACKOFF = 15.0
 
-    def _report(block_num: int, block_size: int, total_size: int) -> None:
-        if total_size > 0:
-            pct = min(100, int(block_num * block_size * 100 / total_size))
-            sys.stdout.write(f"\r  {pct}%")
-            sys.stdout.flush()
 
-    urllib.request.urlretrieve(url, str(dest), _report)
-    print()  # newline after progress
+def _content_range_start(value: str | None) -> int | None:
+    """Extract the start offset from a ``Content-Range`` header (``bytes 10-99/100``)."""
+    if not value or not value.startswith("bytes ") or "-" not in value:
+        return None
+    try:
+        return int(value[len("bytes ") :].split("-", 1)[0])
+    except ValueError:
+        return None
+
+
+def _content_range_total(value: str | None) -> int | None:
+    """Extract the full size from a ``Content-Range`` header (``bytes 10-99/100`` or ``*/100``)."""
+    if not value or not value.startswith("bytes ") or "/" not in value:
+        return None
+    raw = value.rsplit("/", 1)[1].strip()
+    if not raw.isdigit():
+        return None
+    return int(raw)
+
+
+def _download_once(url: str, dest: Path, timeout: float) -> None:
+    """Download *url* to *dest*, resuming any bytes already present in *dest*.
+
+    Keeps partial data on failure. If the server answers a ``Range`` request
+    with ``200 OK`` (ranges unsupported), restarts cleanly from byte 0.
+    """
+    offset = dest.stat().st_size if dest.exists() else 0
+    headers = {"User-Agent": "kimi-agent-install/1.0"}
+    if offset > 0:
+        headers["Range"] = f"bytes={offset}-"
+
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        status = getattr(resp, "status", None) or resp.getcode()
+        range_start = _content_range_start(resp.headers.get("Content-Range"))
+
+        if offset > 0 and status == 206 and range_start in (None, offset):
+            mode = "ab"
+            downloaded = offset
+            total = _content_range_total(resp.headers.get("Content-Range"))
+            if total is None:
+                length = int(resp.headers.get("Content-Length") or 0)
+                total = offset + length if length > 0 else None
+        else:
+            # Fresh download, or server ignored Range / mismatched Content-Range:
+            # truncate partial file so we never mix bytes from two transfers.
+            mode = "wb"
+            downloaded = 0
+            length = int(resp.headers.get("Content-Length") or 0)
+            total = length if length > 0 else None
+
+        showed_progress = False
+        with open(dest, mode) as fh:
+            while True:
+                chunk = resp.read(_DOWNLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                downloaded += len(chunk)
+                if total:
+                    pct = min(100, int(downloaded * 100 / total))
+                    sys.stdout.write(f"\r  {pct}%")
+                    sys.stdout.flush()
+                    showed_progress = True
+        if showed_progress:
+            print()  # newline after progress
+
+        if total is not None and downloaded != total:
+            raise urllib.error.ContentTooShortError(
+                f"retrieval incomplete: got only {downloaded} out of {total} bytes",
+                None,
+            )
+
+
+def _download_file(
+    url: str,
+    dest: Path,
+    max_attempts: int = _DOWNLOAD_MAX_ATTEMPTS,
+    timeout: float = _DOWNLOAD_TIMEOUT,
+) -> None:
+    """Download *url* to *dest* with HTTP Range resume, retry and backoff.
+
+    Interrupted transfers keep the bytes already written to *dest* and resume
+    from that offset on the next attempt. Authoritative 4xx responses (other
+    than retryable 429 and stale-range 416) fail immediately.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    last_error: BaseException | None = None
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            _download_once(url, dest, timeout)
+            return
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416:
+                # Local partial size no longer satisfies the server (or local
+                # file is already complete). Check size; otherwise restart.
+                total = _content_range_total(exc.headers.get("Content-Range"))
+                local_size = dest.stat().st_size if dest.exists() else 0
+                if total is not None and local_size == total:
+                    print()
+                    return
+                if dest.exists():
+                    dest.unlink()
+            elif exc.code != 429 and exc.code < 500:
+                raise
+            last_error = exc
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+        ) as exc:
+            last_error = exc
+
+        if attempt < max_attempts:
+            size = dest.stat().st_size if dest.exists() else 0
+            print()
+            print(
+                f"  Download interrupted ({last_error}); "
+                f"resuming from {size} bytes "
+                f"(attempt {attempt + 1}/{max_attempts}) ...",
+                file=sys.stderr,
+            )
+            time.sleep(min(2 ** (attempt - 1), _DOWNLOAD_MAX_BACKOFF))
+
+    assert last_error is not None
+    raise last_error
 
 
 def _ensure_in_user_path(dirpath: str) -> None:
@@ -192,7 +318,7 @@ def install_rtk(
 
             print(f"Extracting rtk to {target_dir} ...")
             _extract_rtk_archive(archive_path, destination, target, bin_name)
-    except (urllib.error.URLError, TimeoutError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
         print(f"Failed to download rtk: {exc}", file=sys.stderr)
         return None
     except RuntimeError as exc:
