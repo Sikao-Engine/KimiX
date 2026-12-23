@@ -4209,8 +4209,10 @@ _command_map.update(_REFLECTION_COMMANDS)
 # Short aliases for frequently typed commands. Registered in ``_command_map`` so
 # dispatch, /txt parsing and Tab completion all recognize them.
 _command_aliases: dict[str, str] = {
-    't': 'txt',
-    'super': 'supervisor',
+ 't': 'txt',
+ 'super': 'supervisor',
+ 'cpt': 'compact',
+ 'clr': 'clear',
 }
 _command_map.update(
     {alias: _command_map[canonical] for alias, canonical in _command_aliases.items()}

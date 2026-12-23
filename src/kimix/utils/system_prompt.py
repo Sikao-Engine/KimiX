@@ -105,6 +105,10 @@ _WORKER_TODO_CLAUSES: dict[str, str] = {
     ),
 }
 
+# Anti-repetition rule appended to every role's item list (kept outside
+# ``_TEMPLATES`` so the template character budget does not grow).
+_NO_REPEAT_CLAUSE = "Don't repeat yourself."
+
 
 def _load(name: str) -> str:
     """Return an embedded prompt template by name."""
@@ -290,6 +294,8 @@ def get_system_prompt(
                 use_skills = True
                 role_doc = "Swarm orchestrator"
                 items.extend(_load_items('sp_swarm_leader_items'))
+
+        items.append(_NO_REPEAT_CLAUSE)
 
         def _existing_agent_md() -> list[tuple[str, Path]]:
             """Return the present instruction files, skipping duplicate targets."""

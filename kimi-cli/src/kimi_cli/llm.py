@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast, get_args
 
 import orjson
+import regex as re
 from kosong.chat_provider import ChatProvider, ChatProviderError, StreamedMessagePart
 from kosong.message import TextPart, ThinkPart
 from pydantic import SecretStr
@@ -243,6 +244,23 @@ def with_raised_output_budget(
         return chat_provider
 
 
+def _unpack_loop_detection_state(
+    state: object,
+) -> tuple[int, int, int, int, int | None] | None:
+    if not isinstance(state, tuple) or len(state) not in (5, 6, 7):
+        return None
+    _, _, char_threshold, word_threshold, word_window = state[:5]
+    phrase_threshold = state[5] if len(state) >= 6 else _DEFAULT_PHRASE_THRESHOLD
+    sentence_window = state[6] if len(state) >= 7 else None
+    return (
+        char_threshold,
+        word_threshold,
+        word_window,
+        phrase_threshold,
+        sentence_window,
+    )
+
+
 def clone_provider_with_generation_kwargs(
     chat_provider: ChatProvider, **kwargs: object
 ) -> ChatProvider:
@@ -258,9 +276,10 @@ def clone_provider_with_generation_kwargs(
     """
     cloned = chat_provider.with_generation_kwargs(**kwargs)  # type: ignore[attr-defined]
     state = getattr(chat_provider, "_loop_detection_state", None)
-    if isinstance(state, tuple) and len(state) in (5, 6):
-        original_func, original_bound, char_threshold, word_threshold, word_window = state[:5]
-        phrase_threshold = state[5] if len(state) == 6 else _DEFAULT_PHRASE_THRESHOLD
+    unpacked = _unpack_loop_detection_state(state)
+    if unpacked is not None:
+        original_func, original_bound = state[:2]
+        char_threshold, word_threshold, word_window, phrase_threshold, sentence_window = unpacked
         if original_func is not None:
             bound = types.MethodType(original_func, cloned)
         else:
@@ -277,6 +296,7 @@ def clone_provider_with_generation_kwargs(
             word_threshold=word_threshold,
             word_window=word_window,
             phrase_threshold=phrase_threshold,
+            sentence_window=sentence_window,
         )
     return cloned
 
@@ -311,12 +331,11 @@ def with_thinking_effort(
         if cloned_inner is None or cloned_inner is inner:
             return chat_provider
         state = getattr(inner, "_loop_detection_state", None)
-        if isinstance(state, tuple) and len(state) in (5, 6):
-            original_func, original_bound, char_threshold, word_threshold, word_window = (
-                state[:5]
-            )
-            phrase_threshold = (
-                state[5] if len(state) == 6 else _DEFAULT_PHRASE_THRESHOLD
+        unpacked = _unpack_loop_detection_state(state)
+        if unpacked is not None:
+            original_func, original_bound = state[:2]
+            char_threshold, word_threshold, word_window, phrase_threshold, sentence_window = (
+                unpacked
             )
             if original_func is not None:
                 bound = types.MethodType(original_func, cloned_inner)
@@ -334,6 +353,7 @@ def with_thinking_effort(
                 word_threshold=word_threshold,
                 word_window=word_window,
                 phrase_threshold=phrase_threshold,
+                sentence_window=sentence_window,
             )
         if guard is not None:
             try:
@@ -347,8 +367,17 @@ def with_thinking_effort(
 
 _DEFAULT_PHRASE_THRESHOLD = 1000
 _DEFAULT_MAX_PHRASE_CHARS = 512
-_MAX_TRACKED_SENTENCES = 4096
-_SENTENCE_END_CHARS = frozenset("\n.!?。！？；;")
+_SENTENCE_END_RUN_RE = re.compile(r"[.!?。！？；;\n]+")
+# Minimum alphanumeric characters for a fragment to count as a "sentence".
+# Bare punctuation and tiny fragments (".", "。", "OK.") are excluded from
+# sentence counters: e.g. each "..." used to emit two extra standalone "."
+# sentences, so ~500 ellipses falsely tripped the 1000x sentence rule. Genuine
+# consecutive loops of short fragments are still caught by the block detector.
+_MIN_SENTENCE_ALNUM_CHARS = 8
+# Scattered (non-consecutive) repeats are counted only inside a bounded sliding
+# window of recent sentences, never cumulatively over the whole stream.
+_MIN_SENTENCE_WINDOW = 50
+_SENTENCE_WINDOW_MULTIPLIER = 2
 _BLOCK_ANCHOR_CHARS = 12
 
 
@@ -388,13 +417,15 @@ class TextLoopDetector:
 
     1. A single non-whitespace character repeated ``char_threshold`` times.
     2. A single token repeated ``word_threshold`` times inside a sliding window.
-    3. The same normalized sentence/line repeated ``phrase_threshold`` times
-       (consecutively, or scattered across the same reasoning/text block).
+    3. The same normalized sentence/line (with at least
+       ``_MIN_SENTENCE_ALNUM_CHARS`` alphanumeric characters) repeated
+       ``phrase_threshold`` times consecutively, or scattered within a bounded
+       sliding window of recent sentences.
     4. Any consecutive repeating character block (a word, a phrase, a
-       multi-sentence cycle, or delimiter-less CJK text) of length
-       ``2..max_phrase_chars`` repeated ``phrase_threshold`` times.
+       multi-sentence cycle, punctuation runs, or delimiter-less CJK text) of
+       length ``1..max_phrase_chars`` repeated ``phrase_threshold`` times.
 
-    All state is bounded: a sliding word window, a bounded sentence counter,
+    All state is bounded: a sliding word window, a sliding sentence window,
     and a ``2 * max_phrase_chars`` tail buffer. Memory never grows with the
     total length of the response.
     """
@@ -406,23 +437,35 @@ class TextLoopDetector:
         word_window: int = 10,
         phrase_threshold: int = _DEFAULT_PHRASE_THRESHOLD,
         max_phrase_chars: int = _DEFAULT_MAX_PHRASE_CHARS,
+        sentence_window: int | None = None,
     ) -> None:
-        self.char_threshold = char_threshold
-        self.word_threshold = word_threshold
-        self.word_window = word_window
-        self.phrase_threshold = phrase_threshold
-        self.max_phrase_chars = max_phrase_chars
+        self.char_threshold = max(1, char_threshold)
+        self.word_threshold = max(1, word_threshold)
+        self.word_window = max(1, word_window)
+        self.phrase_threshold = max(1, phrase_threshold)
+        self.max_phrase_chars = max(1, max_phrase_chars)
+        self.sentence_window = max(
+            1,
+            sentence_window
+            if sentence_window is not None
+            else max(
+                _MIN_SENTENCE_WINDOW,
+                self.phrase_threshold * _SENTENCE_WINDOW_MULTIPLIER,
+            ),
+        )
         self.last_reason: str = ""
         self._char_run_char: str = ""
         self._char_run_length: int = 0
         self._pending: str = ""
-        self._window: deque[str] = deque(maxlen=word_window)
+        self._window: deque[str] = deque(maxlen=self.word_window)
         self._counts: Counter[str] = Counter()
         self._last_word: str = ""
         self._word_streak: int = 0
         self._sentence_buf: str = ""
+        self._sentence_overflow: bool = False
         self._last_sentence: str = ""
         self._sentence_streak: int = 0
+        self._sentence_window: deque[str] = deque(maxlen=self.sentence_window)
         self._sentence_counts: Counter[str] = Counter()
         self._block_buf: str = ""
         self._unit: str = ""
@@ -443,12 +486,15 @@ class TextLoopDetector:
         max_phrase_chars = int(
             os.getenv("KIMIX_LOOP_MAX_PHRASE_CHARS", str(_DEFAULT_MAX_PHRASE_CHARS))
         )
+        sentence_window_raw = os.getenv("KIMIX_LOOP_SENTENCE_WINDOW", "").strip()
+        sentence_window = int(sentence_window_raw) if sentence_window_raw else None
         return cls(
             char_threshold=char_threshold,
             word_threshold=word_threshold,
             word_window=word_window,
             phrase_threshold=phrase_threshold,
             max_phrase_chars=max_phrase_chars,
+            sentence_window=sentence_window,
         )
 
     def feed(self, text: str) -> bool:
@@ -533,17 +579,44 @@ class TextLoopDetector:
         return False
 
     def _feed_sentences(self, text: str) -> bool:
-        for char in text:
-            self._sentence_buf += char
+        pos = 0
+        for match in _SENTENCE_END_RUN_RE.finditer(text):
+            piece = text[pos:match.end()]
+            pos = match.end()
+            if self._sentence_overflow:
+                # Drop the whole run-on segment at its real boundary so its
+                # trailing fragment is never recorded as a sentence of its own.
+                self._sentence_buf = ""
+                self._sentence_overflow = False
+                continue
+            self._sentence_buf += piece
             if len(self._sentence_buf) > self.max_phrase_chars:
-                # Run-on segment without punctuation: leave it to the block
-                # detector rather than buffering unbounded text.
+                # This segment already reached its terminator and is too long;
+                # drop it whole and start fresh *after* its terminator.
                 self._sentence_buf = ""
                 continue
-            if char in _SENTENCE_END_CHARS:
-                sentence = " ".join(self._sentence_buf.split())
+            sentence = " ".join(self._sentence_buf.split())
+            self._sentence_buf = ""
+            if self._is_countable_sentence(sentence) and self._record_sentence(sentence):
+                return True
+        if not self._sentence_overflow:
+            tail = text[pos:]
+            if len(self._sentence_buf) + len(tail) > self.max_phrase_chars:
                 self._sentence_buf = ""
-                if sentence and self._record_sentence(sentence):
+                self._sentence_overflow = True
+            else:
+                self._sentence_buf += tail
+        return False
+
+    @staticmethod
+    def _is_countable_sentence(sentence: str) -> bool:
+        if not sentence:
+            return False
+        alnum = 0
+        for ch in sentence:
+            if ch.isalnum():
+                alnum += 1
+                if alnum >= _MIN_SENTENCE_ALNUM_CHARS:
                     return True
         return False
 
@@ -559,14 +632,24 @@ class TextLoopDetector:
                 f"{sentence[:120]!r}"
             )
             return True
-        if sentence in self._sentence_counts or len(self._sentence_counts) < _MAX_TRACKED_SENTENCES:
-            count = self._sentence_counts[sentence] + 1
-            self._sentence_counts[sentence] = count
-            if count >= self.phrase_threshold:
-                self.last_reason = (
-                    f"sentence repeated {count} times in stream: {sentence[:120]!r}"
-                )
-                return True
+        # Scattered repeats are only a loop signal within a bounded recent
+        # window of sentences; counting cumulatively across an entire long
+        # reasoning stream falsely flagged common short sentences.
+        if len(self._sentence_window) == self.sentence_window:
+            oldest = self._sentence_window.popleft()
+            remaining = self._sentence_counts[oldest] - 1
+            if remaining <= 0:
+                del self._sentence_counts[oldest]
+            else:
+                self._sentence_counts[oldest] = remaining
+        self._sentence_window.append(sentence)
+        self._sentence_counts[sentence] += 1
+        count = self._sentence_counts[sentence]
+        if count >= self.phrase_threshold:
+            self.last_reason = (
+                f"sentence repeated {count} times in stream: {sentence[:120]!r}"
+            )
+            return True
         return False
 
     def _feed_blocks(self, text: str) -> bool:
@@ -582,6 +665,9 @@ class TextLoopDetector:
         try:
             if self._unit and self._extend_unit(normalized):
                 return True
+            # If ``_extend_unit`` mismatched it cleared ``self._unit``; check for
+            # a new repeating block in the same buffer right away instead of
+            # waiting for the next chunk.
             if not self._unit and len(self._block_buf) >= 2:
                 return self._detect_unit()
             return False
@@ -727,6 +813,7 @@ def _install_loop_detection_wrapper(
     word_threshold: int,
     word_window: int,
     phrase_threshold: int = _DEFAULT_PHRASE_THRESHOLD,
+    sentence_window: int | None = None,
 ) -> None:
     def _make_detector() -> TextLoopDetector:
         return TextLoopDetector(
@@ -734,6 +821,7 @@ def _install_loop_detection_wrapper(
             word_threshold=word_threshold,
             word_window=word_window,
             phrase_threshold=phrase_threshold,
+            sentence_window=sentence_window,
         )
 
     async def generate_wrapper(
@@ -784,6 +872,7 @@ def _wrap_generate_with_loop_detection(chat_provider: ChatProvider) -> None:
         detector.word_threshold,
         detector.word_window,
         detector.phrase_threshold,
+        detector.sentence_window,
     )
     _install_loop_detection_wrapper(
         chat_provider,
@@ -792,6 +881,7 @@ def _wrap_generate_with_loop_detection(chat_provider: ChatProvider) -> None:
         word_threshold=detector.word_threshold,
         word_window=detector.word_window,
         phrase_threshold=detector.phrase_threshold,
+        sentence_window=detector.sentence_window,
     )
 
 

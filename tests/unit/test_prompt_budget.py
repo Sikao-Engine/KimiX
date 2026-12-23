@@ -51,7 +51,7 @@ class TestSystemPromptBudget:
             sp.SystemPromptType.BrowserUse: 900,
             sp.SystemPromptType.Supervisor: 750,
             sp.SystemPromptType.Student: 2_100,
-            sp.SystemPromptType.SwarmLeader: 550,
+            sp.SystemPromptType.SwarmLeader: 580,
         }
         for role, budget in budgets.items():
             prompt = _prompt(role, tmp_path)

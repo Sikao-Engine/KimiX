@@ -13,6 +13,8 @@ from kimix.utils import supervisor
     [
         ('t', 'txt'),
         ('super', 'supervisor'),
+        ('cpt', 'compact'),
+        ('clr', 'clear'),
     ],
 )
 def test_short_aliases_are_registered(alias: str, canonical: str) -> None:

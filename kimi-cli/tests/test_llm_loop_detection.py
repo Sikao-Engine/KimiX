@@ -303,3 +303,130 @@ async def test_clone_provider_preserves_phrase_threshold(monkeypatch: pytest.Mon
             count += 1
     # The 7th duplicate part trips the detector before being yielded.
     assert count == 6
+
+
+
+# ---------------------------------------------------------------------------
+# False-positive regressions (sentence fragments, ellipses, unbounded counts)
+# ---------------------------------------------------------------------------
+
+
+def test_ellipses_and_punctuation_do_not_trip_sentence_counter() -> None:
+    """Regression: 500 ellipses used to produce 1000 standalone '.' sentences.
+
+    Previously this tripped ``sentence repeated 1000 times in stream: '.'``
+    and killed healthy reasoning streams.
+    """
+    detector = TextLoopDetector()
+    for _ in range(600):
+        assert not detector.feed("Hmm... let me think about this carefully.\n")
+    assert detector._sentence_counts.get(".") is None
+
+    other = TextLoopDetector()
+    for i in range(600):
+        assert not other.feed(f"Point {i} is clear?! Yes... wait... no?! ... {i}\n")
+
+
+def test_short_interjections_scattered_over_long_stream_do_not_trip() -> None:
+    """Short non-consecutive fragments ('OK.') spread over a huge output are
+    not an infinite repetition loop."""
+    detector = TextLoopDetector()
+    for i in range(1500):
+        assert not detector.feed(
+            f"entry{i} note{i} value{i} checked carefully. OK. "
+        )
+
+
+def test_consecutive_punctuation_loop_is_still_detected() -> None:
+    """Removing punctuation-only sentences from the counter must not let a
+    genuine consecutive punctuation loop run forever."""
+    assert TextLoopDetector().feed(". " * 1000)
+    assert TextLoopDetector().feed("..." * 1000)
+    assert TextLoopDetector().feed("。" * 1000)
+
+
+def test_scattered_sentence_counter_uses_bounded_sliding_window() -> None:
+    detector = TextLoopDetector(
+        phrase_threshold=5, sentence_window=20, word_threshold=100_000
+    )
+    # Four occurrences interleaved with other sentences (never consecutive).
+    for i in range(4):
+        assert not detector.feed(f"Setup context number {i} is here. ")
+        assert not detector.feed("I should check the file again. ")
+    # 25 distinct countable sentences push all earlier ones out of the 20-slot window.
+    for j in range(25):
+        assert not detector.feed(f"Unrelated observation number {j} follows here. ")
+    assert detector._sentence_counts.get("I should check the file again.") is None
+    assert len(detector._sentence_counts) <= 20
+    assert len(detector._sentence_window) <= 20
+
+    # Another four occurrences are also within threshold: window count stays <= 4.
+    for i in range(4):
+        assert not detector.feed(f"Fresh context item number {i} is ready. ")
+        assert not detector.feed("I should check the file again. ")
+    assert detector._sentence_counts["I should check the file again."] == 4
+
+
+def test_runon_overflow_does_not_record_tail_fragment_sentence() -> None:
+    detector = TextLoopDetector(phrase_threshold=4, word_threshold=100_000)
+    for i in range(8):
+        long_prefix = "".join(f"tok{i}_{j} " for j in range(150))  # > 512 chars
+        assert not detector.feed(long_prefix + f" trailing fragment {i}.\n")
+    assert not detector._sentence_counts
+
+    # The overflow flag is cleared at the segment boundary: a normal sentence
+    # arriving afterwards is still counted normally.
+    assert not detector.feed("This ordinary sentence has enough words to count.\n")
+    assert detector._sentence_counts == {
+        "This ordinary sentence has enough words to count.": 1
+    }
+
+
+def test_from_env_reads_sentence_window_and_zero_window_is_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KIMIX_LOOP_SENTENCE_WINDOW", "77")
+    detector = TextLoopDetector.from_env()
+    assert detector is not None
+    assert detector.sentence_window == 77
+
+    # A zero/negative window must clamp instead of raising IndexError on popleft.
+    tiny = TextLoopDetector(word_window=0, sentence_window=0)
+    for i in range(10):
+        assert not tiny.feed(f"alpha{i} beta{i}. ")
+
+
+@pytest.mark.asyncio
+async def test_custom_sentence_window_survives_clone_and_thinking_effort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kimi_cli.llm import clone_provider_with_generation_kwargs, with_thinking_effort
+
+    monkeypatch.setenv("KIMIX_LOOP_SENTENCE_WINDOW", "33")
+
+    class _ClonableProvider(MockChatProvider):
+        def with_generation_kwargs(self, **kwargs):
+            import copy
+
+            cloned = copy.copy(self)
+            cloned._generation_kwargs = dict(
+                getattr(self, "_generation_kwargs", {}), **kwargs
+            )
+            return cloned
+
+        def with_thinking(self, effort: str):
+            import copy
+
+            return copy.copy(self)
+
+    provider = _ClonableProvider([ThinkPart(think="hello there.\n")])
+    _wrap_generate_with_loop_detection(provider)
+    assert provider._loop_detection_state[6] == 33  # type: ignore[attr-defined]
+
+    cloned = clone_provider_with_generation_kwargs(provider, max_tokens=64)
+    stream = await cloned.generate("system", [], [])
+    assert stream._detector_factory().sentence_window == 33  # type: ignore[attr-defined]
+
+    effort_cloned = with_thinking_effort(provider, "high")
+    stream2 = await effort_cloned.generate("system", [], [])
+    assert stream2._detector_factory().sentence_window == 33  # type: ignore[attr-defined]

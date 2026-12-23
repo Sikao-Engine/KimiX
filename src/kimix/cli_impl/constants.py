@@ -48,7 +48,7 @@ Available commands:
   {colorful_text('/file:<path>', fg=Color.YELLOW)} - Load a file and execute its content line by line
   <path> - Same as /file:<path>
   {colorful_text('/todo:<path>', fg=Color.YELLOW)} - Scan code file for TODO comments and prompt agent to implement them
-  {colorful_text('/clear', fg=Color.YELLOW)} - Clear the conversation context
+  {colorful_text('/clear (or /clr)', fg=Color.YELLOW)} - Clear the conversation context
   {colorful_text('/exit', fg=Color.YELLOW)} - Exit the program
   {colorful_text('/help', fg=Color.YELLOW)} - Show this help message
   {colorful_text('/context', fg=Color.YELLOW)} - Print context usage
@@ -56,7 +56,7 @@ Available commands:
   {colorful_text('/txt (or /t)', fg=Color.YELLOW)} - Input multiple line text (end with /end or /e, cancel with /cancel or /cl)
   {colorful_text('/init', fg=Color.YELLOW)} - Initialize default LLM config
   {colorful_text('/config:<path.json>', fg=Color.YELLOW)} - Reload config from a JSON file (like --config), re-create default session
-  {colorful_text('/compact', fg=Color.YELLOW)} - Compact conversation context
+  {colorful_text('/compact (or /cpt)', fg=Color.YELLOW)} - Compact conversation context
   {colorful_text('/subagent:<on|off>', fg=Color.YELLOW)} - Enable or disable subagent tools in this session
   {colorful_text('/continue', fg=Color.YELLOW)} - Let the agent continue its unfinished work in the current session
   {colorful_text('/export:<path>', fg=Color.YELLOW)}  - Export session messages to file

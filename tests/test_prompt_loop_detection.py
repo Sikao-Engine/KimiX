@@ -358,3 +358,103 @@ async def test_session_manager_loop_fails_over_to_backup_provider(
     text_parts = [p["text"] for p in result["parts"] if p.get("type") == "text"]
     assert any("Recovered via backup-srv" in t for t in text_parts)
     assert manager._get_entry(info.id).status.type == "idle"
+
+
+
+# ---------------------------------------------------------------------------
+# High-level prompt detector channel / step-boundary isolation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_prompt_detector_separates_text_and_reasoning_channels(
+    monkeypatch: Any,
+) -> None:
+    """Identical sentences split between reasoning and text never combine."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
+    monkeypatch.setenv("KIMIX_LOOP_PHRASE_THRESHOLD", "4")
+    printed = _suppress_output(monkeypatch)
+    monkeypatch.setattr(prompt_mod, "print_agent_json", AsyncMock())
+
+    from kosong.message import ThinkPart
+
+    parts = (
+        [ThinkPart(think="Same line.\n")] * 3
+        + [TextPart(text="Same line.\n")] * 3
+    ) * 5
+    session = FakeSession(parts=parts)
+
+    result = await prompt_mod._run_single_prompt(
+        session, "hi", output_function=None, cancel_callable=None,
+        merge_wire_messages=False, info_print=False,
+    )
+
+    assert result is True
+    assert not any("Loop detected" in text for text in printed)
+
+
+@pytest.mark.asyncio
+async def test_prompt_detector_resets_at_step_and_tool_boundaries(
+    monkeypatch: Any,
+) -> None:
+    """Repeats separated by StepBegin / StepInterrupted / ReasoningBegin or tool
+    events (e.g. after an in-soul loop recovery) start from fresh state."""
+    from unittest.mock import AsyncMock
+
+    from kosong.message import ThinkPart
+
+    from kimi_cli.wire.types import ReasoningBegin, StepBegin, StepInterrupted
+
+    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
+    monkeypatch.setenv("KIMIX_LOOP_PHRASE_THRESHOLD", "4")
+    printed = _suppress_output(monkeypatch)
+    monkeypatch.setattr(prompt_mod, "print_agent_json", AsyncMock())
+
+    parts: list[Any] = []
+    for step in range(1, 7):
+        parts.append(StepBegin(n=step))
+        parts.append(ReasoningBegin())
+        parts.extend([ThinkPart(think="Same line.\n")] * 3)
+        parts.append(StepInterrupted())
+        parts.extend([TextPart(text="Same line.\n")] * 3)
+
+    session = FakeSession(parts=parts)
+    result = await prompt_mod._run_single_prompt(
+        session, "hi", output_function=None, cancel_callable=None,
+        merge_wire_messages=False, info_print=False,
+    )
+
+    assert result is True
+    assert not any("Loop detected" in text for text in printed)
+
+
+@pytest.mark.asyncio
+async def test_prompt_detector_ignores_ellipses_false_positive(
+    monkeypatch: Any,
+) -> None:
+    """End-to-end regression for the reported 'sentence repeated 1000 times in
+    stream: .\u0027' false positive on normal reasoning with ellipses."""
+    from unittest.mock import AsyncMock
+
+    from kosong.message import ThinkPart
+
+    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
+    printed = _suppress_output(monkeypatch)
+    monkeypatch.setattr(prompt_mod, "print_agent_json", AsyncMock())
+
+    parts = [
+        ThinkPart(think="Hmm... let me think about this carefully.\n")
+        for _ in range(600)
+    ]
+    session = FakeSession(parts=parts)
+
+    result = await prompt_mod._run_single_prompt(
+        session, "hi", output_function=None, cancel_callable=None,
+        merge_wire_messages=False, info_print=False,
+    )
+
+    assert result is True
+    assert not session.cancelled
+    assert not any("Loop detected" in text for text in printed)

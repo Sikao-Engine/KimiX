@@ -905,7 +905,14 @@ async def _run_prompt_attempts(
     )
 
     async def _run_prompt_iter():
-        detector = TextLoopDetector.from_env()
+        # Separate detectors per channel (reasoning vs text), reset at every
+        # non-content wire boundary (step begin, reasoning begin, tool calls,
+        # interruptions, etc.). One shared detector across the whole prompt
+        # concatenated reasoning with text and chained words/sentences/blocks
+        # across tool calls and steps — and kept partial repeats from loops
+        # already aborted and nudge-recovered in-soul, causing false positives.
+        active_detector: TextLoopDetector | None = None
+        active_channel = ""
         indicator = _ThinkingIndicator(
             session,
             output_function,
@@ -921,17 +928,24 @@ async def _run_prompt_attempts(
                 # api key's ledger before any other handling, so ``/usage``
                 # accounts for failed/partial turns too.
                 _record_step_usage(session, message)
-                if detector is not None:
-                    loop_text = None
-                    loop_channel = ""
-                    if isinstance(message, TextPart):
-                        loop_text = message.text
-                        loop_channel = "text"
-                    elif isinstance(message, ThinkPart) and not message.encrypted:
-                        loop_text = message.think
-                        loop_channel = "reasoning"
-                    if loop_text is not None and detector.feed(loop_text):
-                        reason = detector.last_reason or "excessive repetition"
+                loop_text: str | None = None
+                loop_channel = ""
+                if isinstance(message, TextPart):
+                    loop_text = message.text
+                    loop_channel = "text"
+                elif isinstance(message, ThinkPart) and not message.encrypted:
+                    loop_text = message.think
+                    loop_channel = "reasoning"
+                if loop_text is None or loop_channel != active_channel:
+                    # Channel switch or non-content boundary: never carry
+                    # partial runs/buffers from one segment into another.
+                    active_detector = None
+                    active_channel = loop_channel if loop_text is not None else ""
+                if loop_text is not None:
+                    if active_detector is None:
+                        active_detector = TextLoopDetector.from_env()
+                    if active_detector is not None and active_detector.feed(loop_text):
+                        reason = active_detector.last_reason or "excessive repetition"
                         raise LoopDetectedError(
                             f"LLM provider loop detected in {loop_channel} stream: {reason}"
                         )
