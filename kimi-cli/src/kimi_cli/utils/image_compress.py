@@ -78,6 +78,12 @@ READ_IMAGE_BYTE_BUDGET = 256 * 1024
 # resolution; a value that is not a positive integer is ignored.
 READ_IMAGE_BYTE_BUDGET_ENV = "KIMI_IMAGE_READ_BYTE_BUDGET"
 
+# Context-window baseline (tokens) at which the built-in image budgets apply
+# unscaled. Larger model context windows relax the per-image byte and pixel
+# ceilings so higher fidelity survives; smaller windows tighten them so a few
+# images cannot crowd out the rest of the context.
+IMAGE_CONTEXT_BASELINE_TOKENS = 100_000
+
 # Pixel-count ceiling above which we skip compression entirely. A tiny-byte,
 # huge-dimension image (e.g. a solid 30000x30000 PNG) would otherwise be
 # fully decoded into a multi-gigabyte bitmap before any resize — a
@@ -136,14 +142,52 @@ def _positive_int_from_env(name: str) -> int | None:
     return parsed if parsed > 0 else None
 
 
-def resolve_max_image_edge_px() -> int:
-    """Longest-edge ceiling (px): env var > built-in MAX_IMAGE_EDGE_PX."""
-    return _positive_int_from_env(MAX_IMAGE_EDGE_ENV) or MAX_IMAGE_EDGE_PX
+def context_scale_factor(
+    max_context_size: int | None,
+    *,
+    min_factor: float,
+    max_factor: float,
+) -> float:
+    """Linear context-window scaling factor clamped to ``[min_factor, max_factor]``.
+
+    Returns ``1.0`` (unscaled built-in budget) when the model's context size is
+    unknown or non-positive.
+    """
+    if (
+        not isinstance(max_context_size, int)
+        or isinstance(max_context_size, bool)
+        or max_context_size <= 0
+    ):
+        return 1.0
+    factor = max_context_size / IMAGE_CONTEXT_BASELINE_TOKENS
+    return min(max(factor, min_factor), max_factor)
 
 
-def resolve_read_image_byte_budget() -> int:
-    """Read-image byte budget: env var > built-in READ_IMAGE_BYTE_BUDGET."""
-    return _positive_int_from_env(READ_IMAGE_BYTE_BUDGET_ENV) or READ_IMAGE_BYTE_BUDGET
+def resolve_max_image_edge_px(max_context_size: int | None = None) -> int:
+    """Longest-edge ceiling (px): env var > context-scaled MAX_IMAGE_EDGE_PX.
+
+    Scales linearly with ``max_context_size`` relative to
+    ``IMAGE_CONTEXT_BASELINE_TOKENS`` within ``[0.5, 2.0]`` (1000px–4000px).
+    """
+    env_value = _positive_int_from_env(MAX_IMAGE_EDGE_ENV)
+    if env_value is not None:
+        return env_value
+    factor = context_scale_factor(max_context_size, min_factor=0.5, max_factor=2.0)
+    return max(1, int(MAX_IMAGE_EDGE_PX * factor))
+
+
+def resolve_read_image_byte_budget(max_context_size: int | None = None) -> int:
+    """Read-image byte budget: env var > context-scaled READ_IMAGE_BYTE_BUDGET.
+
+    Scales linearly with ``max_context_size`` relative to
+    ``IMAGE_CONTEXT_BASELINE_TOKENS`` within ``[0.25, 8.0]``, and never exceeds
+    ``IMAGE_BYTE_BUDGET`` (the provider's per-image ceiling).
+    """
+    env_value = _positive_int_from_env(READ_IMAGE_BYTE_BUDGET_ENV)
+    if env_value is not None:
+        return env_value
+    factor = context_scale_factor(max_context_size, min_factor=0.25, max_factor=8.0)
+    return min(IMAGE_BYTE_BUDGET, max(1, int(READ_IMAGE_BYTE_BUDGET * factor)))
 
 
 def format_byte_size(n: int) -> str:

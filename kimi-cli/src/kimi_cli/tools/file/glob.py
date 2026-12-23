@@ -685,12 +685,11 @@ class Glob(CallableTool2[Params]):
             matches.sort()
             total = len(matches)
 
-            # Build output lines (relative paths, optional verbose metadata).
+            # Build full line list (relative paths, optional verbose metadata).
             # Per-line cap keeps a single huge verbose line from hogging the
-            # byte budget.
-            output_lines: list[str] = []
-            n_bytes = 0
-            truncated_by_bytes = False
+            # byte budget. The full list is persisted to a temp file if the
+            # inline output is later folded or byte-capped.
+            all_lines: list[str] = []
             for p in matches:
                 relative_path = str(p.relative_to(dir_path))
                 if params.verbose:
@@ -708,6 +707,12 @@ class Glob(CallableTool2[Params]):
                         line = relative_path
                 else:
                     line = relative_path
+                all_lines.append(line)
+
+            output_lines = []
+            n_bytes = 0
+            truncated_by_bytes = False
+            for line in all_lines:
                 line_bytes = len(line.encode("utf-8"))
                 separator_bytes = 1 if output_lines else 0
                 output_lines.append(line)
@@ -736,6 +741,14 @@ class Glob(CallableTool2[Params]):
                 )
 
             output = "\n".join(output_lines)
+
+            from kimi_cli.tools.common import _export_truncated_list_results
+
+            saved_note = await _export_truncated_list_results(
+                all_lines,
+                was_truncated=bool(truncated_by_bytes or omitted_by_fold or truncated),
+                kind="glob_results",
+            )
 
             # Build message
             shown_count = len(output_lines) - (1 if omitted_by_fold else 0)
@@ -766,6 +779,9 @@ class Glob(CallableTool2[Params]):
 
             if truncated_by_bytes:
                 message += f" Output truncated to {MAX_BYTES} bytes."
+
+            if saved_note:
+                message += f" {saved_note}"
 
             display_dir = str(dir_path)
             return ToolOk(

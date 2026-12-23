@@ -159,6 +159,43 @@ class TestEnvResolvers:
         monkeypatch.setenv("KIMI_IMAGE_READ_BYTE_BUDGET", "1024")
         assert resolve_read_image_byte_budget() == 1024
 
+    def test_context_scaling_scales_budgets_monotonically(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.delenv("KIMI_IMAGE_MAX_EDGE_PX", raising=False)
+        monkeypatch.delenv("KIMI_IMAGE_READ_BYTE_BUDGET", raising=False)
+
+        small_edge = resolve_max_image_edge_px(32_000)
+        base_edge = resolve_max_image_edge_px(100_000)
+        large_edge = resolve_max_image_edge_px(256_000)
+        assert small_edge < base_edge < large_edge
+        assert base_edge == MAX_IMAGE_EDGE_PX
+
+        small_budget = resolve_read_image_byte_budget(32_000)
+        base_budget = resolve_read_image_byte_budget(100_000)
+        large_budget = resolve_read_image_byte_budget(256_000)
+        assert small_budget < base_budget < large_budget
+        assert base_budget == READ_IMAGE_BYTE_BUDGET
+
+        # Extreme contexts stay within safe caps and the provider per-image ceiling.
+        huge_budget = resolve_read_image_byte_budget(10_000_000)
+        assert huge_budget > large_budget
+        assert huge_budget <= IMAGE_BYTE_BUDGET
+        assert resolve_max_image_edge_px(10_000_000) >= large_edge
+
+        # Unknown / invalid context sizes fall back to unscaled defaults.
+        for bad in (None, 0, -10, True):  # type: ignore[list-item]
+            assert resolve_max_image_edge_px(bad) == MAX_IMAGE_EDGE_PX  # type: ignore[arg-type]
+            assert resolve_read_image_byte_budget(bad) == READ_IMAGE_BYTE_BUDGET  # type: ignore[arg-type]
+
+    def test_env_override_beats_context_scaling(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("KIMI_IMAGE_MAX_EDGE_PX", "1234")
+        monkeypatch.setenv("KIMI_IMAGE_READ_BYTE_BUDGET", "4321")
+        assert resolve_max_image_edge_px(1_000_000) == 1234
+        assert resolve_read_image_byte_budget(1_000_000) == 4321
+        assert resolve_max_image_edge_px(16_000) == 1234
+        assert resolve_read_image_byte_budget(16_000) == 4321
+
 
 class TestCompressImageForModel:
     def test_fast_path_passthrough(self):

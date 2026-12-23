@@ -53,6 +53,7 @@ from kimi_cli.utils.image_compress import (
     MAX_IMAGE_DECODE_BYTES,
     CropRegion,
     compress_image_for_model,
+    context_scale_factor,
     crop_image_for_model,
     format_byte_size,
     mipmap_downsample,
@@ -88,6 +89,17 @@ if TYPE_CHECKING:
     pass
 
 MAX_MEDIA_MEGABYTES = 100
+
+
+def resolve_max_media_megabytes(max_context_size: int | None = None) -> int:
+    """Max source media file size (MB), scaled with the model context window.
+
+    Scales linearly relative to ``IMAGE_CONTEXT_BASELINE_TOKENS`` within
+    ``[0.5, 4.0]`` (50MB–400MB); defaults to ``MAX_MEDIA_MEGABYTES`` (100MB)
+    when the context size is unknown or matches the 100k baseline.
+    """
+    factor = context_scale_factor(max_context_size, min_factor=0.5, max_factor=4.0)
+    return max(1, int(MAX_MEDIA_MEGABYTES * factor))
 
 
 def _platform_shell_name(runtime: Runtime) -> str:
@@ -246,10 +258,16 @@ class ReadMediaFile(CallableTool2[Params]):
         if "image_in" not in capabilities and "video_in" not in capabilities:
             raise SkipThisTool()
 
+        max_ctx = runtime.llm.max_context_size if runtime.llm is not None else None
+        self._max_context_size = (
+            max_ctx if isinstance(max_ctx, int) and not isinstance(max_ctx, bool) and max_ctx > 0
+            else None
+        )
+        self._max_media_megabytes = resolve_max_media_megabytes(self._max_context_size)
         description = load_desc(
             Path(__file__).parent / "read_media.md",
             {
-                "MAX_MEDIA_MEGABYTES": MAX_MEDIA_MEGABYTES,
+                "MAX_MEDIA_MEGABYTES": self._max_media_megabytes,
                 "capabilities": capabilities,
                 "SHELL_TOOL": _platform_shell_name(runtime),
             },
@@ -361,8 +379,8 @@ class ReadMediaFile(CallableTool2[Params]):
             if params.max_dimension is not None:
                 max_edge = params.max_dimension
             else:
-                max_edge = resolve_max_image_edge_px()
-            read_byte_budget = resolve_read_image_byte_budget()
+                max_edge = resolve_max_image_edge_px(self._max_context_size)
+            read_byte_budget = resolve_read_image_byte_budget(self._max_context_size)
 
             if region is not None:
                 # Explicit crop: read a rectangle of the original back,
@@ -660,11 +678,12 @@ class ReadMediaFile(CallableTool2[Params]):
                     message=f"`{params.file_path}` is empty.",
                     brief="Empty file",
                 )
-            if size > (MAX_MEDIA_MEGABYTES << 20):
+            max_media_bytes = self._max_media_megabytes << 20
+            if size > max_media_bytes:
                 return ToolError(
                     message=(
                         f"`{params.file_path}` is {size} bytes, which exceeds the max "
-                        f"{MAX_MEDIA_MEGABYTES}MB bytes for media files."
+                        f"{self._max_media_megabytes}MB bytes for media files."
                     ),
                     brief="File too large",
                 )

@@ -51,12 +51,23 @@ class TestToolOutputBudget:
             ts.estimate_tool_output_token_budget(WINDOW, used)
             for used in (0, 50_000, 100_000, 124_000)
         ]
-        assert budgets == [32_768, 32_768, 32_768, 26_000]
+        # 0.5 * 200K window = 100K tokens total budget; remaining-reserve
+        # dominates once usage reaches 100K.
+        assert budgets == [100_000, 100_000, 50_000, 26_000]
 
-    def test_absolute_ceiling(self):
+    def test_no_fixed_ceiling_scales_with_window(self):
         ts = _toolset()
-        # 128 KiB / 4 bytes-per-token, independent of the window size.
-        assert ts.estimate_tool_output_token_budget(2_000_000, 0) == 32_768
+        # Half the context window, never pinned to the old 128 KiB hard cap.
+        assert ts.estimate_tool_output_token_budget(2_000_000, 0) == 1_000_000
+
+    def test_parallel_inflight_calls_share_the_budget(self):
+        ts = _toolset()
+        solo = ts._estimate_tool_output_byte_budget(WINDOW, 0)
+        ts._inflight_tool_calls = 4
+        shared = ts._estimate_tool_output_byte_budget(WINDOW, 0)
+        assert shared == solo // 4
+        # Combined output of 4 concurrent calls still fits after the reserve.
+        assert 4 * shared <= (WINDOW - ts._context_reserve_tokens(WINDOW)) * 4
 
     def test_result_plus_output_always_fits_below_the_threshold(self):
         """The invariant the reserve exists for."""

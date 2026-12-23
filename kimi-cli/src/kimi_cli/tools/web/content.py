@@ -166,12 +166,22 @@ def truncate_with_footer(content: str, url: str, char_limit: int) -> tuple[str, 
     return model_text, True
 
 
-def get_extract_char_limit(config: Config | None = None) -> int:
-    """Resolve the per-page char budget from config, clamped to a sane range.
+def get_extract_char_limit(
+    config: Config | None = None,
+    *,
+    max_context_size: int | None = None,
+) -> int:
+    """Resolve the per-page char budget from config or model context size.
+
+    An explicit ``config.web.extract_char_limit`` wins and is clamped to
+    ``[2000, 500_000]``. Otherwise the default budget scales with
+    ``max_context_size`` (unscaled ``DEFAULT_EXTRACT_CHAR_LIMIT`` when unknown).
 
     When ``config`` is None the user config is loaded best-effort (matching the
     provider resolution helpers); on any failure the default budget is used.
     """
+    from kimi_cli.tools.file.output_utils import scaled_output_limit
+
     if config is None:
         try:
             from kimi_cli.config import load_config
@@ -186,4 +196,9 @@ def get_extract_char_limit(config: Config | None = None) -> int:
             return max(2000, min(int(config.web.extract_char_limit), 500_000))
         except (TypeError, ValueError):
             pass
-    return DEFAULT_EXTRACT_CHAR_LIMIT
+    return scaled_output_limit(
+        DEFAULT_EXTRACT_CHAR_LIMIT,
+        max_context_size,
+        min_factor=0.5,
+        max_factor=16.0,
+    )

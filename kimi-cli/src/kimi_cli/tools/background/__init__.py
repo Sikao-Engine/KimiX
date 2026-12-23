@@ -11,6 +11,7 @@ from kimi_cli.tools.common import (
     _append_elapsed,
     _elapsed_tag,
     _maybe_export_output_async,
+    resolve_shell_output_limit,
     _maybe_export_rtk_original_async,
     _original_saved_message,
 )
@@ -337,7 +338,7 @@ class TaskOutput(CallableTool2):
         rtk_original_path: str | None = None
         if output:
             rtk_original_path, _ = await _maybe_export_rtk_original_async(output)
-        processed = await _maybe_export_output_async(output)
+        processed = await _maybe_export_output_async(output, source=self._session)
         message = _original_saved_message(rtk_original_path)
         return processed, message, rtk_original_path, None, False
 
@@ -512,7 +513,7 @@ class TaskOutput(CallableTool2):
                     brief=f"Task '{params.job_id}' failed"
                 )
         else:
-            processed = await _maybe_export_output_async(output)
+            processed = await _maybe_export_output_async(output, source=self._session)
             message = ""
             original_path = None
             spent_seconds = None

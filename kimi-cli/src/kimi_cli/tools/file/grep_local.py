@@ -1134,7 +1134,6 @@ class Grep(CallableTool2[Params]):
         # NOTE: ``runtime.additional_dirs`` is only consulted by the
         # outside-workspace policy helper below.
         self._additional_dirs = runtime.additional_dirs
-        self._runtime = runtime
         self._session = getattr(runtime, "session", None)
         self._vfs = vfs
 
@@ -1847,6 +1846,10 @@ class Grep(CallableTool2[Params]):
                 dedup_msg = f"Removed {dedup_saved} repeated line(s) via dedup."
                 message = f"{message} {dedup_msg}" if message else dedup_msg
 
+        # Keep the complete filtered result set (before pagination/fold/byte
+        # caps) so huge results can be saved to a temp file for read/grep.
+        lines_before_pagination = lines
+
         # Step 6: offset + head_limit pagination
         if params.offset > 0:
             lines = lines[params.offset:]
@@ -1934,6 +1937,16 @@ class Grep(CallableTool2[Params]):
         if truncated_by_bytes:
             byte_msg = f"Output truncated to {MAX_BYTES} bytes."
             message = f"{message} {byte_msg}" if message else byte_msg
+
+        from kimi_cli.tools.common import _export_truncated_list_results
+
+        saved_note = await _export_truncated_list_results(
+            lines_before_pagination,
+            was_truncated=bool(omitted_by_fold or truncated_by_bytes),
+            kind="grep_results",
+        )
+        if saved_note:
+            message = f"{message} {saved_note}" if message else saved_note
 
         builder.write(output)
         return builder.ok(message=message, brief=_format_cmd(params, rtk_path=rtk_path))
@@ -2249,6 +2262,9 @@ class Grep(CallableTool2[Params]):
                 lines = _normalize_slashes_content(lines, output_mode)
                 lines = _remap_display(lines, display_map)
 
+            # Keep the complete filtered result set for temp-file export.
+            lines_before_pagination = lines
+
             # Offset + head_limit pagination (the ``files_truncated_early``
             # refinement only ever fires for ``files_with_matches``).
             if params.offset > 0:
@@ -2323,6 +2339,16 @@ class Grep(CallableTool2[Params]):
             if truncated_by_bytes:
                 byte_msg = f"Output truncated to {MAX_BYTES} bytes."
                 message = f"{message} {byte_msg}" if message else byte_msg
+
+            from kimi_cli.tools.common import _export_truncated_list_results
+
+            saved_note = await _export_truncated_list_results(
+                lines_before_pagination,
+                was_truncated=bool(omitted_by_fold or truncated_by_bytes),
+                kind="grep_results",
+            )
+            if saved_note:
+                message = f"{message} {saved_note}" if message else saved_note
 
             builder.write(output)
             return builder.ok(message=message, brief=_format_cmd(params))

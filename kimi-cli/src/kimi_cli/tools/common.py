@@ -1070,16 +1070,52 @@ def _command_saved_message(command: str, ext: str, tool_name: str) -> str:
     )
 
 
-def _fold_export_preview(output: str, header: str) -> str:
-    """Return a head+tail preview bounded alongside *header* to OUTPUT_LIMIT."""
+def resolve_shell_output_limit(
+    base: int = OUTPUT_LIMIT,
+    source: Any = None,
+    *,
+    max_context_size: int | None = None,
+    min_factor: float = 0.5,
+    max_factor: float = 16.0,
+) -> int:
+    """Context-adaptive output threshold for shell/python/background tools.
+
+    Uses ``max_context_size`` when given, otherwise resolves it from *source*
+    (a Runtime or Session). Unknown context sizes keep the baseline *base*.
+    """
+    from kimi_cli.tools.file.output_utils import (
+        resolve_max_context_size,
+        scaled_output_limit,
+    )
+
+    ctx = max_context_size if max_context_size is not None else resolve_max_context_size(source)
+    return scaled_output_limit(
+        base, ctx, min_factor=min_factor, max_factor=max_factor
+    )
+
+
+def _fold_export_preview(
+    output: str, header: str, limit: int = OUTPUT_LIMIT
+) -> str:
+    """Return a head+tail preview bounded alongside *header* to *limit*."""
     from kimi_cli.tools.file.output_utils import fold_text_preview
 
-    preview_budget = max(256, OUTPUT_LIMIT - len(header) - 1)
+    preview_budget = max(256, limit - len(header) - 1)
     return fold_text_preview(output, preview_budget).text
 
 
-def _maybe_export_output(output: str, key: Path | None = None) -> str:
+def _maybe_export_output(
+    output: str,
+    key: Path | None = None,
+    *,
+    max_context_size: int | None = None,
+    source: Any = None,
+) -> str:
     """Check if output is too large and export to temp file if needed.
+
+    The export threshold and inline preview scale with the model context size
+    (``max_context_size`` or resolved from ``source``); the full output is
+    preserved in the exported file either way.
 
     Args:
         output: The output string to check.
@@ -1091,7 +1127,10 @@ def _maybe_export_output(output: str, key: Path | None = None) -> str:
     """
     if not output:
         return ''
-    if len(output) > OUTPUT_LIMIT:
+    limit = resolve_shell_output_limit(
+        OUTPUT_LIMIT, source, max_context_size=max_context_size
+    )
+    if len(output) > limit:
         if key is not None:
             if type(key) is not Path:
                 key = Path(key)
@@ -1100,13 +1139,21 @@ def _maybe_export_output(output: str, key: Path | None = None) -> str:
         base = f"Output too large, {'exported' if new_id else 'added'} to file `{temp_path}`"
         marker = _artifact_marker_for_path(temp_path)
         header = f"{base} {marker}" if marker else base
-        preview = _fold_export_preview(output, header)
+        preview = _fold_export_preview(output, header, limit)
         return f"{header}\n{preview}"
     return output
 
 
-async def _maybe_export_output_async(output: str, key: Path | None = None) -> str:
+async def _maybe_export_output_async(
+    output: str,
+    key: Path | None = None,
+    *,
+    max_context_size: int | None = None,
+    source: Any = None,
+) -> str:
     """Async version: Check if output is too large and export to temp file if needed.
+
+    The export threshold and inline preview scale with the model context size.
 
     Args:
         output: The output string to check.
@@ -1118,7 +1165,10 @@ async def _maybe_export_output_async(output: str, key: Path | None = None) -> st
     """
     if not output:
         return ''
-    if len(output) > OUTPUT_LIMIT:
+    limit = resolve_shell_output_limit(
+        OUTPUT_LIMIT, source, max_context_size=max_context_size
+    )
+    if len(output) > limit:
         if key is not None:
             if type(key) is not Path:
                 key = Path(key)
@@ -1127,9 +1177,46 @@ async def _maybe_export_output_async(output: str, key: Path | None = None) -> st
         base = f"[Output too large, {'exported' if new_id else 'added'} to file: {temp_path}]"
         marker = _artifact_marker_for_path(temp_path)
         header = f"{base} {marker}" if marker else base
-        preview = _fold_export_preview(output, header)
+        preview = _fold_export_preview(output, header, limit)
         return f"{header}\n{preview}"
     return output
+
+
+async def _export_truncated_list_results(
+    full_lines: list[str],
+    *,
+    was_truncated: bool,
+    kind: str = "tool_output",
+) -> str:
+    """Save full list results to a temp file when inline output dropped items.
+
+    Grep/Glob keep their fixed inline fold/byte limits, but never silently lose
+    oversized result sets: when inline output is folded or byte-capped, persist
+    the complete result lines to a temp (or durable artifact) file first and
+    return a model-facing pointer telling the model to page through it with
+    ``read`` or search it with ``grep``.
+
+    Returns the extra message fragment (``""`` when nothing was dropped or
+    persistence failed — never breaks the tool call). Inline ``output`` is
+    left untouched so existing fold/byte budgets stay exact.
+    """
+    if not was_truncated or not full_lines:
+        return ""
+    try:
+        content = "\n".join(full_lines) + "\n"
+        path, _ = await _export_to_temp_file_async(
+            key=None, content=content, ext=".txt", kind=kind
+        )
+    except Exception:
+        return ""
+    if not path:
+        return ""
+    total_lines = len(full_lines)
+    return (
+        f"Full results saved to `{path}` ({total_lines} lines). "
+        f"Use `read` on that file (offset/limit) or `grep` on that path "
+        f"to inspect all results."
+    )
 
 
 _SUMMARIZER_ERROR_LINES_MAX = 25
@@ -1179,16 +1266,16 @@ def _fold_summarizer_failure(
     output: str,
     artifact_path: str | None = None,
     *,
-    limit: int = OUTPUT_LIMIT,
+    limit: int | None = None,
 ) -> str:
     """Deterministic head+tail+error-lines fold bounded to *limit* characters.
 
     Used when long-output summarization fails (e.g. provider offline): never
     echo a 70KB+ payload verbatim into the context. Head, tail, distinct
     error-looking lines, a short warning and the artifact path (when known)
-    are kept within the OUTPUT_LIMIT budget.
+    are kept within the budget (``limit`` or ``OUTPUT_LIMIT``).
     """
-    limit = max(512, limit)
+    limit = max(512, limit if limit is not None else OUTPUT_LIMIT)
     warning = (
         f"[Summarization failed: {type(exc).__name__}: {exc}] "
         f"Raw output ({len(output)} chars) folded to fit the context budget."
@@ -1237,7 +1324,13 @@ def _fold_summarizer_failure(
     return result
 
 
-async def _summarize_long_output_async(session: Session, command: str, output: str) -> str:
+async def _summarize_long_output_async(
+    session: Session,
+    command: str,
+    output: str,
+    *,
+    max_context_size: int | None = None,
+) -> str:
     """Process a long command output through an anonymous sub-agent.
 
     The sub-agent is launched with ``agent_summarizer.json`` (read + grep only;
@@ -1343,7 +1436,12 @@ async def _summarize_long_output_async(session: Session, command: str, output: s
                 artifact_path, _ = await _export_to_temp_file_async(
                     key=None, content=output, ext=".txt", kind="shell_original"
                 )
-        return _fold_summarizer_failure(exc, output, artifact_path)
+        fallback_limit = resolve_shell_output_limit(
+            OUTPUT_LIMIT, session, max_context_size=max_context_size
+        )
+        return _fold_summarizer_failure(
+            exc, output, artifact_path, limit=fallback_limit
+        )
     finally:
         if sub_session is not None:
             with contextlib.suppress(Exception):

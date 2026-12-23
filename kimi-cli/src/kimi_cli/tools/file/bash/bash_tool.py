@@ -39,8 +39,10 @@ from kimi_cli.tools.common import (
     _subprocess_elapsed,
     _summarize_long_output_async,
     _token_filter_output,
+    resolve_shell_output_limit,
 )
 from kimi_cli.tools.file.bash.bash_fix import bash_compatibility_prelude
+from kimi_cli.tools.file.output_utils import resolve_max_context_size
 from kimi_cli.tools.file.bash.output_enhance import (
     interpret_exit_code,
     is_expected_exit,
@@ -1068,7 +1070,9 @@ class Bash(CallableTool2[BashParams]):
             from kimi_cli.tools.background.utils import remove_task_id
             remove_task_id(self._session, task_id)
             output = await process_task.stream.pop_output() if process_task.stream else ""
-            output = await _maybe_export_output_async(output)
+            output = await _maybe_export_output_async(
+                output, source=self._runtime or self._session
+            )
             return ToolError(
                 output=output,
                 message="Cancelled",
@@ -1082,7 +1086,9 @@ class Bash(CallableTool2[BashParams]):
                 # Long-running command (server/watcher/trailing `&`): keep the
                 # process running and hand the task id to the model so it can
                 # wait for it with ``job_output`` (or stop it).
-                output = await _maybe_export_output_async(output)
+                output = await _maybe_export_output_async(
+                    output, source=self._runtime or self._session
+                )
                 return ToolError(
                     output=output,
                     message=f"Running in background. task_id: `{task_id}`. {guidance}",
@@ -1483,14 +1489,24 @@ class Bash(CallableTool2[BashParams]):
         if original_path is None:
             original_path = rtk_original_path
         output_truncated = filter_truncated or rtk_truncated
-        if len(output) > 65536:
+        summarize_threshold = resolve_shell_output_limit(
+            65536, self._runtime or self._session, max_factor=8.0
+        )
+        if len(output) > summarize_threshold:
             # Preserve the full stream before replacing it with a summary: the
             # token filter may have left the output unchanged, so no original
             # has been saved yet and the summary would otherwise destroy it.
             original_path = await _save_original_output_async(output, original_path)
-            output = await _summarize_long_output_async(self._session, params.cmd, output)
+            output = await _summarize_long_output_async(
+                self._session,
+                params.cmd,
+                output,
+                max_context_size=resolve_max_context_size(self._runtime),
+            )
             output_truncated = True
-        output = await _maybe_export_output_async(output)
+        output = await _maybe_export_output_async(
+            output, source=self._runtime or self._session
+        )
         output_path = _extract_export_path(output)
         return output, output_path, output_truncated, original_path
 

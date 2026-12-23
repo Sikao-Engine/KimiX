@@ -15,6 +15,10 @@ from kimi_cli.session import Session
 from kimi_cli.soul.agent import Runtime
 from kimi_cli.tools.file.session_bridge import before_tool, merge_message
 from kimi_cli.tools.file.utils import MEDIA_SNIFF_BYTES, detect_file_type
+from kimi_cli.tools.file.output_utils import (
+    resolve_max_context_size,
+    scaled_output_limit,
+)
 from kimi_cli.tools.utils import load_desc, truncate_line
 from kimi_cli.tools.concurrency import file_lock_keys
 from kimi_cli.utils.logging import logger
@@ -194,11 +198,12 @@ class Params(BaseModel):
             + f" Max {MAX_LINES}."
         ),
     )
-    max_char: int | list[int] = Field(
-        default=16000,
+    max_char: int | list[int] | None = Field(
+        default=None,
         description=(
             "Max content characters to return (from `char_offset`; excludes "
-            "line-number prefixes)."
+            "line-number prefixes). Defaults to a context-scaled budget "
+            "(~16000 chars on a 100k context window)."
         ),
     )
     char_offset: int | list[int] = Field(
@@ -316,6 +321,8 @@ class Params(BaseModel):
 
         for name in ("offset", "limit", "max_char", "char_offset"):
             value = getattr(self, name)
+            if value is None and name == "max_char":
+                continue
             if isinstance(value, list):
                 if len(value) != n:
                     raise ValueError(
@@ -537,12 +544,19 @@ class ReadFile(CallableTool2[Params]):
     ) -> None:
         self.session_id = session.id
         self._session = session
+        self._max_context_size = resolve_max_context_size(runtime)
+        self._max_bytes = scaled_output_limit(
+            _DEFAULT_READ_MAX_BYTES, self._max_context_size
+        )
+        self._default_max_char = scaled_output_limit(
+            16000, self._max_context_size
+        )
         description = load_desc(
             Path(__file__).parent / "read.md",
             {
                 "MAX_LINES": MAX_LINES,
                 "MAX_LINE_LENGTH": MAX_LINE_LENGTH,
-                "MAX_BYTES": MAX_BYTES,
+                "MAX_BYTES": self._max_bytes,
                 "MAX_FILES": MAX_FILES,
             },
         )
@@ -717,7 +731,10 @@ class ReadFile(CallableTool2[Params]):
         n_raw = len(raw_paths)
         line_offsets = _broadcast_option(params.offset, n_raw)
         n_lines_values = _broadcast_option(params.limit, n_raw)
-        max_char_values = _broadcast_option(params.max_char, n_raw)
+        max_char_option = (
+            self._default_max_char if params.max_char is None else params.max_char
+        )
+        max_char_values = _broadcast_option(max_char_option, n_raw)
         char_offset_values = _broadcast_option(params.char_offset, n_raw)
 
         # Plan 24: conflict:// URIs and :conflicts selectors use a dedicated
@@ -1641,10 +1658,14 @@ class ReadFile(CallableTool2[Params]):
             capabilities = (
                 self._runtime.llm.capabilities if self._runtime.llm else set[str]()
             )
+            max_context_size = (
+                self._runtime.llm.max_context_size if self._runtime.llm else None
+            )
             result = render_pdf_page(
                 str(p),
                 params.pdf_page,
                 capabilities=capabilities,
+                max_context_size=max_context_size,
             )
             return result
 
@@ -1959,7 +1980,7 @@ class ReadFile(CallableTool2[Params]):
                 max_lines_reached = target_lines >= MAX_LINES
                 eof_reached = False
                 break
-            if n_bytes >= MAX_BYTES:
+            if n_bytes >= self._max_bytes:
                 max_bytes_reached = True
                 eof_reached = False
                 break
@@ -2017,7 +2038,7 @@ class ReadFile(CallableTool2[Params]):
         max_lines_reached = len(tail_buf) > MAX_LINES and len(candidates) == MAX_LINES
 
         # Apply max_bytes — reverse-scan to keep the newest lines that fit.
-        max_bytes = MAX_BYTES
+        max_bytes = self._max_bytes
         if candidates:
             total_candidate_bytes = sum(entry[3] for entry in candidates)
             if total_candidate_bytes > max_bytes:
@@ -2107,7 +2128,7 @@ class ReadFile(CallableTool2[Params]):
         if max_lines_reached:
             message += f" Max {MAX_LINES} lines reached."
         elif max_bytes_reached:
-            message += f" Max {MAX_BYTES} bytes reached."
+            message += f" Max {self._max_bytes} bytes reached."
         elif end_of_file:
             message += " End of file reached."
         if truncated_line_numbers:

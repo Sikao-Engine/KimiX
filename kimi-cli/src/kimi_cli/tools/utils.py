@@ -305,9 +305,15 @@ class ToolResultBuilder:
 
     def __init__(
         self,
-        max_chars: int = DEFAULT_MAX_CHARS,
+        max_chars: int | None = None,
         max_line_length: int | None = DEFAULT_MAX_LINE_LENGTH,
+        *,
+        max_context_size: int | None = None,
     ):
+        if max_chars is None:
+            from kimi_cli.tools.file.output_utils import scaled_output_limit
+
+            max_chars = scaled_output_limit(DEFAULT_MAX_CHARS, max_context_size)
         self.max_chars = max_chars
         self.max_line_length = max_line_length
         self._marker = "[...truncated]"

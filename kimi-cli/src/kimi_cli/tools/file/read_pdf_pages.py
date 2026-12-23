@@ -134,6 +134,7 @@ def render_pdf_page(
     page: int,
     *,
     capabilities: set[str],
+    max_context_size: int | None = None,
 ) -> ToolReturnValue:
     """Render *page* of *path* as an image part ready for the model.
 
@@ -150,8 +151,8 @@ def render_pdf_page(
         )
 
     media_path = str(path)
-    max_edge = resolve_max_image_edge_px()
-    byte_budget = resolve_read_image_byte_budget()
+    max_edge = resolve_max_image_edge_px(max_context_size)
+    byte_budget = resolve_read_image_byte_budget(max_context_size)
 
     last_error: ToolError | None = None
     for dpi in _DPI_SEQUENCE:

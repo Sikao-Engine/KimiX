@@ -95,7 +95,7 @@ _current_session_id: ContextVar[str] = ContextVar("_current_session_id", default
 print_tool_func = print
 
 
-_DEFAULT_TOOL_OUTPUT_MAX_BYTES = 128 << 10  # 128 KiB fallback
+_DEFAULT_TOOL_OUTPUT_MAX_BYTES = 128 << 10  # 128 KiB fallback when context size is unknown
 _TOOL_OUTPUT_BYTES_PER_TOKEN = 4  # conservative UTF-8 bytes/token estimate
 _TOOL_OUTPUT_CONTEXT_FRACTION = 0.5  # budget derived from total context size
 
@@ -1538,6 +1538,7 @@ class KimiToolset:
     ) -> None:
         self._runtime = runtime
         self._context_token_provider = context_token_provider
+        self._inflight_tool_calls = 0
 
         self._tool_dict: dict[str, ToolType] = {}
         self._tool_sources: dict[str, ToolSource] = {}
@@ -1667,17 +1668,27 @@ class KimiToolset:
         """Estimate the per-tool output budget in bytes.
 
         The budget is the more restrictive of:
-        - a fraction of the model's total context size,
+        - a fraction of the model's total context size, and
         - what still fits after the compaction reserve (output budget, safety
-          margin and free-space floors), and
-        - an absolute byte ceiling.
+          margin and free-space floors).
+
+        Both terms scale with ``max_context_size`` — there is no fixed byte
+        ceiling once the window size is known. When multiple tool calls run
+        concurrently, each call gets an equal share so their combined output
+        still fits inside the budget.
 
         Bounding the result by ``remaining - reserve`` is what keeps a single
         tool result from invalidating the compaction guard: the reserve never
         depends on the current usage, so it cannot shrink as the context fills.
         """
-        total_budget_bytes = int(
-            max_context_size * _TOOL_OUTPUT_BYTES_PER_TOKEN * _TOOL_OUTPUT_CONTEXT_FRACTION
+        inflight = max(1, self._inflight_tool_calls)
+        total_budget_bytes = (
+            int(
+                max_context_size
+                * _TOOL_OUTPUT_BYTES_PER_TOKEN
+                * _TOOL_OUTPUT_CONTEXT_FRACTION
+            )
+            // inflight
         )
         remaining_tokens = max(
             0,
@@ -1685,10 +1696,10 @@ class KimiToolset:
             - current_tokens
             - self._context_reserve_tokens(max_context_size),
         )
-        remaining_budget_bytes = remaining_tokens * _TOOL_OUTPUT_BYTES_PER_TOKEN
+        remaining_budget_bytes = (remaining_tokens * _TOOL_OUTPUT_BYTES_PER_TOKEN) // inflight
         return max(
             0,
-            min(total_budget_bytes, remaining_budget_bytes, _DEFAULT_TOOL_OUTPUT_MAX_BYTES),
+            min(total_budget_bytes, remaining_budget_bytes),
         )
 
     def estimate_tool_output_token_budget(
@@ -1709,7 +1720,8 @@ class KimiToolset:
     def _get_max_output_bytes(self) -> int:
         """Return the per-tool output byte budget.
 
-        Falls back to `_DEFAULT_TOOL_OUTPUT_MAX_BYTES` when no runtime/LLM is available.
+        Falls back to `_DEFAULT_TOOL_OUTPUT_MAX_BYTES` (128 KiB) when no
+        positive context window size is available from the runtime/LLM.
         """
         llm = getattr(self._runtime, "llm", None)
         max_context = getattr(llm, "max_context_size", None)
@@ -3036,9 +3048,11 @@ class KimiToolset:
                         token = set_active_session(session)
                     except Exception:  # noqa: BLE001
                         token = None
+                self._inflight_tool_calls += 1
                 try:
                     return await _call()
                 finally:
+                    self._inflight_tool_calls = max(0, self._inflight_tool_calls - 1)
                     if token is not None:
                         try:
                             from kimi_cli.soul.artifact_store import (

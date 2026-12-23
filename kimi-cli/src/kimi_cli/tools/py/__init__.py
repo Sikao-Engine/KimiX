@@ -25,6 +25,7 @@ from kimi_cli.tools.common import (
     _extract_export_path,
     _interactive_scope_text,
     _maybe_export_output_async,
+    resolve_shell_output_limit,
     _maybe_export_rtk_original_async,
     _original_saved_message,
     _save_original_output_async,
@@ -482,7 +483,7 @@ class python(CallableTool2[Params]):  # noqa: N801
                 await process_task.stop()
                 remove_task_id(self._session, task_id)
                 partial = await process_task.stream.pop_output() if process_task.stream else ""
-                partial = await _maybe_export_output_async(partial)
+                partial = await _maybe_export_output_async(partial, source=self._runtime or self._session)
                 return ToolError(
                     output=partial,
                     message=(
@@ -731,7 +732,7 @@ class python(CallableTool2[Params]):  # noqa: N801
             from kimi_cli.tools.background.utils import remove_task_id
             remove_task_id(self._session, task_id)
             output = await process_task.stream.get_output() if process_task.stream else ""
-            output = await _maybe_export_output_async(output)
+            output = await _maybe_export_output_async(output, source=self._runtime or self._session)
             return ToolError(
                 output=output,
                 message="Cancelled.",
@@ -740,7 +741,7 @@ class python(CallableTool2[Params]):  # noqa: N801
 
         if await process_task.thread_is_alive():
             output = await process_task.stream.pop_output() if process_task.stream else ""
-            output = await _maybe_export_output_async(output)
+            output = await _maybe_export_output_async(output, source=self._runtime or self._session)
             return ToolError(
                 output=output,
                 message=f"{source_label} saved to `{display_script_path}`. Running in background. task_id: `{task_id}`. Use `job_output`.",
@@ -928,7 +929,7 @@ class python(CallableTool2[Params]):  # noqa: N801
         if original_path is None:
             original_path = rtk_original_path
         output_truncated = filter_truncated or rtk_truncated
-        if len(output) > 65536:
+        if len(output) > resolve_shell_output_limit(65536, self._runtime or self._session, max_factor=8.0):
             if self._python_config().get("summarize_long_output", True):
                 # Use the source (file path or inline code) as context for summarization
                 source_context = params.code
@@ -942,7 +943,7 @@ class python(CallableTool2[Params]):  # noqa: N801
                 # Summarization disabled by config: still export, but don't
                 # burn an LLM call on the (already token-filtered) output.
                 output_truncated = True
-        output = await _maybe_export_output_async(output)
+        output = await _maybe_export_output_async(output, source=self._runtime or self._session)
         output_path = _extract_export_path(output)
         return output, output_path, output_truncated, original_path
 

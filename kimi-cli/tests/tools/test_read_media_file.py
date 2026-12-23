@@ -328,6 +328,66 @@ async def test_extremely_large_image_still_errors(
     assert "exceeds the max 100MB" in result.message
 
 
+def test_media_limits_scale_with_model_context_size(runtime: Runtime):
+    """Larger context windows raise file/byte/pixel ceilings; smaller ones lower them."""
+    from kimi_cli.tools.file.read_media import resolve_max_media_megabytes
+
+    assert resolve_max_media_megabytes(None) == 100
+    assert resolve_max_media_megabytes(100_000) == 100
+
+    assert runtime.llm is not None
+    runtime.llm.max_context_size = 32_000
+    small_tool = ReadMediaFile(runtime)
+
+    runtime.llm.max_context_size = 1_000_000
+    large_tool = ReadMediaFile(runtime)
+
+    assert small_tool._max_media_megabytes < large_tool._max_media_megabytes
+    assert large_tool._max_media_megabytes > 100
+    assert "Max size: 400MB." in large_tool.base.description
+    assert small_tool._max_media_megabytes < 100
+    assert f"Max size: {small_tool._max_media_megabytes}MB." in small_tool.base.description
+
+
+async def test_media_file_size_gate_uses_context_scaled_limit(
+    read_media_file_tool: ReadMediaFile,
+    temp_work_dir: KaosPath,
+):
+    """A file below the baseline 100MB cap is rejected when a small context lowers the cap."""
+    image_file = temp_work_dir / "moderate.png"
+    one_mb = b"x" * (1024 * 1024)
+    await image_file.write_bytes(b"\x89PNG\r\n\x1a\n" + one_mb * 2)  # ~2 MB
+
+    read_media_file_tool._max_media_megabytes = 1
+    result = await read_media_file_tool(Params(path=str(image_file)))
+    assert result.is_error
+    assert "exceeds the max 1MB" in result.message
+
+
+async def test_large_context_preserves_more_image_detail(
+    runtime: Runtime,
+    temp_work_dir: KaosPath,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Default read on a large-context model downsamples a noisy image less aggressively."""
+    monkeypatch.delenv("KIMI_IMAGE_READ_BYTE_BUDGET", raising=False)
+    monkeypatch.delenv("KIMI_IMAGE_MAX_EDGE_PX", raising=False)
+    image_file = temp_work_dir / "noisy.png"
+    await image_file.write_bytes(_make_noisy_png((2000, 2000)))
+
+    assert runtime.llm is not None
+    runtime.llm.max_context_size = 32_000
+    small_result = await ReadMediaFile(runtime)(Params(path=str(image_file)))
+
+    runtime.llm.max_context_size = 1_000_000
+    large_result = await ReadMediaFile(runtime)(Params(path=str(image_file)))
+
+    assert not small_result.is_error and not large_result.is_error
+    small_dims = _part_dimensions(small_result.output[2])
+    large_dims = _part_dimensions(large_result.output[2])
+    assert max(large_dims) > max(small_dims)
+
+
 async def test_read_image_decode_cap_precheck_region(
     read_media_file_tool: ReadMediaFile,
     temp_work_dir: KaosPath,

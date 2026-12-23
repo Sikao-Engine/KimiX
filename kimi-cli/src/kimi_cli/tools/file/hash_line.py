@@ -16,7 +16,15 @@ from kimi_cli.native_loader import (
 )
 from kimi_cli.session import Session
 from kimi_cli.soul.agent import Runtime
-from kimi_cli.tools.utils import ToolResultBuilder, truncate_line
+from kimi_cli.tools.file.output_utils import (
+    resolve_max_context_size,
+    scaled_output_limit,
+)
+from kimi_cli.tools.utils import (
+    DEFAULT_MAX_CHARS,
+    ToolResultBuilder,
+    truncate_line,
+)
 from kimi_cli.utils.diff import build_diff_blocks
 from kimi_cli.utils.logging import logger
 from kimi_cli.utils.path import (
@@ -691,6 +699,11 @@ class HashRead(CallableTool2[HashReadParams]):
         self._work_dir = runtime.builtin_args.KIMI_WORK_DIR
         self._additional_dirs = runtime.additional_dirs
         self._vfs = vfs
+        self._max_context_size = resolve_max_context_size(runtime)
+        self._max_bytes = scaled_output_limit(MAX_BYTES, self._max_context_size)
+        self._max_chars = scaled_output_limit(
+            DEFAULT_MAX_CHARS, self._max_context_size
+        )
 
     async def _validate_path(
         self, path: KaosPath, raw_path: str
@@ -794,7 +807,7 @@ class HashRead(CallableTool2[HashReadParams]):
         count = params.limit
         end = min(start + count, total_lines)
 
-        builder = ToolResultBuilder()
+        builder = ToolResultBuilder(max_chars=self._max_chars)
         builder.write("<file>\n")
 
         if start >= total_lines:
@@ -822,7 +835,7 @@ class HashRead(CallableTool2[HashReadParams]):
             display_line = truncate_line(line, MAX_LINE_LENGTH)
             line_output = f"{line_num}#{hash_str}:{display_line}\n"
             b_len = len(line_output.encode("utf-8"))
-            if n_bytes + b_len > MAX_BYTES and i > start:
+            if n_bytes + b_len > self._max_bytes and i > start:
                 max_bytes_reached = True
                 actual_end = i
                 break
@@ -831,7 +844,7 @@ class HashRead(CallableTool2[HashReadParams]):
 
         if max_bytes_reached:
             builder.write(
-                f"\n(Output truncated at {MAX_BYTES // 1024}KB limit. Use 'offset' to read beyond line {actual_end})\n"
+                f"\n(Output truncated at {self._max_bytes // 1024}KB limit. Use 'offset' to read beyond line {actual_end})\n"
             )
         elif end < total_lines:
             builder.write(
@@ -890,6 +903,9 @@ class HashEdit(CallableTool2[HashEditParams]):
         self._work_dir = runtime.builtin_args.KIMI_WORK_DIR
         self._additional_dirs = runtime.additional_dirs
         self._vfs = vfs
+        self._max_chars = scaled_output_limit(
+            DEFAULT_MAX_CHARS, resolve_max_context_size(runtime)
+        )
 
     async def _validate_path(
         self, path: KaosPath, raw_path: str
@@ -1104,7 +1120,7 @@ class HashEdit(CallableTool2[HashEditParams]):
             with contextlib.suppress(Exception):
                 invalidate_fs_scan_after_write(str(p))
 
-            builder = ToolResultBuilder()
+            builder = ToolResultBuilder(max_chars=self._max_chars)
             builder.display(*diff_blocks)
             builder.write(
                 f"Edit applied successfully{first_line_msg}.\n\n"

@@ -7,6 +7,7 @@ from kimi_cli.config import Config
 from kimi_cli.constant import USER_AGENT
 from kimi_cli.soul.agent import Runtime
 from kimi_cli.soul.toolset import get_current_tool_call_or_none
+from kimi_cli.tools.file.output_utils import resolve_max_context_size
 from kimi_cli.tools.utils import ToolResultBuilder
 from kimi_cli.utils.logging import logger
 from kosong.tooling import CallableTool2, ToolReturnValue
@@ -116,15 +117,24 @@ class fetch_url(CallableTool2[Params]):  # noqa: N801
                 return ret
             logger.warning("Failed to fetch URL via service: {error}", error=ret.message)
             # fallback to local fetch if service fetch fails
-        return await self.fetch_with_http_get(params)
+        return await self.fetch_with_http_get(
+            params,
+            max_context_size=resolve_max_context_size(self._runtime),
+        )
 
     @staticmethod
-    async def fetch_with_http_get(params: Params) -> ToolReturnValue:
+    async def fetch_with_http_get(
+        params: Params,
+        *,
+        max_context_size: int | None = None,
+    ) -> ToolReturnValue:
         import aiohttp
 
         from kimi_cli.utils.aiohttp import new_client_session
 
-        builder = ToolResultBuilder(max_line_length=None)
+        builder = ToolResultBuilder(
+            max_line_length=None, max_context_size=max_context_size
+        )
         block_msg, normalized_url = await _check_url_safety(params.url)
         if block_msg:
             return builder.error(block_msg, brief="Blocked: unsafe URL")
@@ -238,8 +248,10 @@ class fetch_url(CallableTool2[Params]):  # noqa: N801
 
     async def _fetch_with_service(self, params: Params) -> ToolReturnValue:
         assert self._service_config is not None
-
-        builder = ToolResultBuilder(max_line_length=None)
+        builder = ToolResultBuilder(
+            max_line_length=None,
+            max_context_size=resolve_max_context_size(self._runtime),
+        )
         block_msg, normalized_url = await _check_url_safety(params.url)
         if block_msg:
             return builder.error(block_msg, brief="Blocked: unsafe URL")

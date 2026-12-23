@@ -1098,10 +1098,13 @@ def test_max_output_bytes_near_full_context():
     assert ts._get_max_output_bytes() == 0
 
 
-def test_max_output_bytes_absolute_ceiling():
-    """Very large contexts are capped by the default 128 KiB ceiling."""
-    ts = KimiToolset(runtime=_MockRuntime(1_048_576))
-    assert ts._get_max_output_bytes() == 128 << 10
+def test_max_output_bytes_scales_with_large_context():
+    """Very large contexts scale the budget with window size (no fixed 128 KiB cap)."""
+    ts_small = KimiToolset(runtime=_MockRuntime(131_072))
+    ts_large = KimiToolset(runtime=_MockRuntime(1_048_576))
+    assert ts_large._get_max_output_bytes() == 2_097_152
+    assert ts_large._get_max_output_bytes() > ts_small._get_max_output_bytes()
+    assert ts_large._get_max_output_bytes() > 128 << 10
 
 
 def test_set_context_token_provider_overrides_provider():
@@ -1121,21 +1124,21 @@ def test_estimate_tool_output_token_budget_matches_byte_budget():
     """The token-budget helper mirrors the existing byte-budget logic."""
     ts = KimiToolset(runtime=_MockRuntime(131_072))
 
-    # Empty context: capped by the default 128 KiB ceiling.
-    # total_budget_bytes = int(131072 * 4 * 0.5) = 262144 -> capped at 131072 -> tokens = 32768
-    assert ts.estimate_tool_output_token_budget(131_072, 0) == 32_768
+    # Empty context: half the total context window in tokens.
+    # total_budget_bytes = int(131072 * 4 * 0.5) = 262144 -> tokens = 65536
+    assert ts.estimate_tool_output_token_budget(131_072, 0) == 65_536
 
-    # Partial context: still capped by the default 128 KiB ceiling.
-    # remaining_budget_bytes = int((131072 - 65536) * 4 * 0.9) = 235929 -> capped -> tokens = 32768
-    assert ts.estimate_tool_output_token_budget(131_072, 65_536) == 32_768
+    # Partial context: bounded by remaining-after-reserve headroom
+    # ((131072 - 65536 used - 4096 safety margin) = 61440 tokens).
+    assert ts.estimate_tool_output_token_budget(131_072, 65_536) == 61_440
 
     # Near-full context: nothing fits after the safety margin, so the tool must
     # not produce output at all (the old 0.9 * remaining formula still emitted
     # 964 tokens here, which pushed the next request past the window).
     assert ts.estimate_tool_output_token_budget(131_072, 130_000) == 0
 
-    # Very large context: default ceiling applies.
-    assert ts.estimate_tool_output_token_budget(1_048_576, 0) == 32_768
+    # Very large context: half the window, no fixed 128 KiB ceiling.
+    assert ts.estimate_tool_output_token_budget(1_048_576, 0) == 524_288
 
 
 async def test_oversized_string_output_is_truncated():

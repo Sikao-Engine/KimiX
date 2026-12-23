@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from kimi_cli.config import Config
 from kimi_cli.soul.agent import Runtime
 from kimi_cli.tools import SkipThisTool
+from kimi_cli.tools.file.output_utils import resolve_max_context_size
 from kimi_cli.tools.utils import ToolResultBuilder
 from kimi_cli.utils.logging import logger as _logging_logger
 from kosong.tooling import CallableTool2, ToolReturnValue
@@ -86,7 +87,10 @@ class SearchWeb(CallableTool2[Params]):
     async def __call__(self, params: Params) -> ToolReturnValue:
         from kimi_cli.tools.web.providers import get_active_search_provider
 
-        builder = ToolResultBuilder(max_line_length=None)
+        builder = ToolResultBuilder(
+            max_line_length=None,
+            max_context_size=resolve_max_context_size(self._runtime),
+        )
 
         provider = get_active_search_provider(self._config)
         if provider is None:

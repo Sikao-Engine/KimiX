@@ -31,6 +31,77 @@ DEFAULT_MAX_LINES = 200
 #: hard cap used by :func:`truncate_line`.
 DEFAULT_MAX_LINE_LEN = 500
 
+#: Context-window baseline (tokens) at which unscaled built-in output limits apply.
+TOOL_CONTEXT_BASELINE_TOKENS = 100_000
+
+
+def context_limit_factor(
+    max_context_size: int | None,
+    *,
+    min_factor: float = 0.25,
+    max_factor: float = 16.0,
+) -> float:
+    """Return a context-window scaling factor clamped to ``[min_factor, max_factor]``.
+
+    Returns ``1.0`` (unscaled baseline limit) when the model context size is
+    unknown or non-positive. Unlike a hard-coded ceiling, a larger model
+    context window yields a proportionally larger output limit.
+    """
+    if (
+        not isinstance(max_context_size, int)
+        or isinstance(max_context_size, bool)
+        or max_context_size <= 0
+    ):
+        return 1.0
+    factor = max_context_size / TOOL_CONTEXT_BASELINE_TOKENS
+    return min(max(factor, min_factor), max_factor)
+
+
+def scaled_output_limit(
+    base: int,
+    max_context_size: int | None,
+    *,
+    min_factor: float = 0.25,
+    max_factor: float = 16.0,
+) -> int:
+    """Scale a baseline output limit (bytes or chars) by model context size."""
+    factor = context_limit_factor(
+        max_context_size, min_factor=min_factor, max_factor=max_factor
+    )
+    return max(1, int(base * factor))
+
+
+def resolve_max_context_size(source: Any) -> int | None:
+    """Best-effort extraction of ``max_context_size`` from a Runtime, LLM, or Session.
+
+    Pure duck-typing helper (no Runtime/Session import) returning ``None`` when
+    no positive integer context size can be found.
+    """
+    if source is None:
+        return None
+    candidates: list[Any] = []
+    if isinstance(source, int) and not isinstance(source, bool):
+        candidates.append(source)
+    candidates.append(getattr(source, "max_context_size", None))
+    llm = getattr(source, "llm", None)
+    candidates.append(getattr(llm, "max_context_size", None))
+    custom_config = getattr(source, "custom_config", None)
+    if isinstance(custom_config, dict):
+        candidates.append(custom_config.get("max_context_size"))
+        provider_dict = custom_config.get("provider_dict")
+        if isinstance(provider_dict, dict):
+            candidates.append(provider_dict.get("max_context_size"))
+        config_json = custom_config.get("config_json")
+        if isinstance(config_json, dict):
+            candidates.append(config_json.get("max_context_size"))
+            model_cfg = config_json.get("model")
+            if isinstance(model_cfg, dict):
+                candidates.append(model_cfg.get("max_context_size"))
+    for value in candidates:
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return None
+
 #: rtk protocol: ``42 matches in 3 files:`` at the top of the output.
 _RTK_HEADER_RE = re.compile(r"^(\d+) matches in (\d+) files:$")
 

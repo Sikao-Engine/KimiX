@@ -19,6 +19,7 @@ from pydantic import AliasChoices, BaseModel, Field, model_validator
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 from kimi_cli.tools.background.utils import BackgroundStream
 from kimi_cli.tools.common import (
+    resolve_shell_output_limit,
     ProcessTask,
     _build_session_output_block,
     _create_script_file,
@@ -440,7 +441,7 @@ class Run(CallableTool2[RunParams]):
 
                 if await task.thread_is_alive():
                     output = await task.stream.pop_output() if task.stream else ""
-                    output = await _maybe_export_output_async(output)
+                    output = await _maybe_export_output_async(output, source=self._session)
                     guidance = foreground_background_guidance(params.command)
                     if guidance:
                         message = f"Running in background. task_id: `{task_id}`. {guidance}"
@@ -478,7 +479,7 @@ class Run(CallableTool2[RunParams]):
                 )
                 # Optionally offload a very long output to a sub-agent
                 output_truncated = filter_truncated
-                if len(output) > 65536 and not params.output_path:
+                if len(output) > resolve_shell_output_limit(65536, self._session, max_factor=8.0) and not params.output_path:
                     # Preserve the full stream before replacing it with a
                     # summary: the token filter may have left it unchanged, so
                     # no original has been saved yet.
@@ -506,7 +507,7 @@ class Run(CallableTool2[RunParams]):
 
                 if not success and not expected:
                     if output and not params.output_path:
-                        if len(output) > 65536:
+                        if len(output) > resolve_shell_output_limit(65536, self._session, max_factor=8.0):
                             original_path = await _save_original_output_async(output, original_path)
                             output = await _summarize_long_output_async(
                                 self._session, params.command, output
@@ -554,7 +555,7 @@ class Run(CallableTool2[RunParams]):
                         brief="Command execution failed",
                     )
 
-                output = await _maybe_export_output_async(output)
+                output = await _maybe_export_output_async(output, source=self._session)
                 if not output_path:
                     output_path = _extract_export_path(output)
                 block = _build_session_output_block(
@@ -727,7 +728,7 @@ class Run(CallableTool2[RunParams]):
         if original_path is None:
             original_path = rtk_original_path
         output_truncated = filter_truncated or rtk_truncated
-        if len(output) > 65536:
+        if len(output) > resolve_shell_output_limit(65536, self._session, max_factor=8.0):
             # Preserve the full stream before replacing it with a summary: the
             # token filter may have left the output unchanged, so no original
             # has been saved yet and the summary would otherwise destroy it.
@@ -736,7 +737,7 @@ class Run(CallableTool2[RunParams]):
                 self._session, params.command, output
             )
             output_truncated = True
-        output = await _maybe_export_output_async(output)
+        output = await _maybe_export_output_async(output, source=self._session)
         output_path = _extract_export_path(output)
         return output, output_path, output_truncated, original_path
 

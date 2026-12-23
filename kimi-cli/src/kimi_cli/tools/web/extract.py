@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from kimi_cli.config import Config
 from kimi_cli.soul.agent import Runtime
+from kimi_cli.tools.file.output_utils import resolve_max_context_size
 from kimi_cli.tools.utils import ToolResultBuilder
 from kimi_cli.tools.web.content import (
     convert_base64_images_to_links,
@@ -94,7 +95,10 @@ class WebExtract(CallableTool2[Params]):
 
     @override
     async def __call__(self, params: Params) -> ToolReturnValue:
-        builder = ToolResultBuilder(max_line_length=None)
+        builder = ToolResultBuilder(
+            max_line_length=None,
+            max_context_size=resolve_max_context_size(self._runtime),
+        )
         try:
             # ── Normalize inputs + block embedded secrets (exfiltration prevention) ──
             # ``url_contains_secret`` checks the raw URL, the unquoted URL, and
@@ -201,7 +205,10 @@ class WebExtract(CallableTool2[Params]):
             effective_char_limit = (
                 params.char_limit
                 if params.char_limit is not None
-                else get_extract_char_limit(self._config)
+                else get_extract_char_limit(
+                self._config,
+                max_context_size=resolve_max_context_size(self._runtime),
+            )
             )
             for result in results:
                 if result.get("error"):
