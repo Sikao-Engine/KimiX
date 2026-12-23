@@ -44,7 +44,11 @@
         "state_flush_ms": 1000,
         "pin_max_entries": 4096,
         "default_context_size": 128000,
-        "auto_rotate_on": ["auth", "quota", "rate_limit", "server", "network", "timeout"],
-        "error_detail": true
+      "auto_rotate_on": ["auth", "quota", "rate_limit", "server", "network", "timeout"],
+      "error_detail": true,
+      "analyze": false,
+      "analyze_output": "",
+      "analyze_format": "auto",
+      "analyze_max_requests": 200
     }
 }

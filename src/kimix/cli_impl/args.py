@@ -337,6 +337,25 @@ def set_arg() -> tuple[str | None, argparse.Namespace]:
         default=False,
         help="Delete the middle state cache before starting",
     )
+    parser.add_argument(
+        "--analyze",
+        action="store_true",
+        default=False,
+        help="Enable middle analyze mode (agent research metrics)",
+    )
+    parser.add_argument(
+        "--analyze-output",
+        type=str,
+        default=None,
+        help="Write the analyze report to this file (implies --analyze)",
+    )
+    parser.add_argument(
+        "--analyze-format",
+        type=str,
+        choices=("auto", "json", "markdown"),
+        default=None,
+        help="Analyze report format: auto (by output extension), json, or markdown",
+    )
 
     # Parse args using parse_known_args first so we can detect a subcommand,
     # then re-parse with the appropriate subparser so subcommand-specific

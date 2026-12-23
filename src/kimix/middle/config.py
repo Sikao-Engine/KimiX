@@ -142,6 +142,11 @@ class MiddleSettings:
     heartbeat_s: float = 15.0
     max_connections: int = 100
     max_keepalive_connections: int = 20
+    # Analyze mode (traffic instrumentation for agent research).  Defaults off.
+    analyze: bool = False
+    analyze_output: str = ""
+    analyze_format: str = "auto"
+    analyze_max_requests: int = 200
 
 
 @dataclass
@@ -506,6 +511,7 @@ def _validate_settings(raw: dict[str, Any], warnings: list[str]) -> MiddleSettin
     _bool_setting("persist_state")
     _bool_setting("error_detail")
     _bool_setting("passthrough_unknown")
+    _bool_setting("analyze")
 
     def _nonneg_number(name: str, *, allow_int_only: bool = False) -> None:
         val = _get(name, getattr(settings, name))
@@ -541,6 +547,19 @@ def _validate_settings(raw: dict[str, Any], warnings: list[str]) -> MiddleSettin
     _min_int("max_request_bytes", 1)
     _min_int("max_connections", 1)
     _min_int("max_keepalive_connections", 1)
+    _min_int("analyze_max_requests", 1)
+
+    analyze_output = _get("analyze_output", settings.analyze_output)
+    if not isinstance(analyze_output, str):
+        errs.append("_middle.analyze_output must be a string")
+    else:
+        settings.analyze_output = analyze_output
+
+    analyze_format = _get("analyze_format", settings.analyze_format)
+    if analyze_format not in ("auto", "json", "markdown"):
+        errs.append("_middle.analyze_format must be one of auto, json, markdown")
+    else:
+        settings.analyze_format = analyze_format
 
     max_attempts = _get("max_attempts", settings.max_attempts)
     if max_attempts is not None:
@@ -575,6 +594,8 @@ def _validate_settings(raw: dict[str, Any], warnings: list[str]) -> MiddleSettin
 
 
 def _compute_config_hash(providers: dict[str, ProviderConfig], settings: MiddleSettings) -> str:
+    # Analyze-mode settings are intentionally excluded: toggling instrumentation
+    # must not change the routing identity or invalidate the persisted state file.
     canonical = {
         "providers": [
             {

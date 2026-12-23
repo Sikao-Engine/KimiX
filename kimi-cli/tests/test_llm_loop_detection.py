@@ -430,3 +430,152 @@ async def test_custom_sentence_window_survives_clone_and_thinking_effort(
     effort_cloned = with_thinking_effort(provider, "high")
     stream2 = await effort_cloned.generate("system", [], [])
     assert stream2._detector_factory().sentence_window == 33  # type: ignore[attr-defined]
+
+# ---------------------------------------------------------------------------
+# Regression: the reported "sentence repeated 1000 times in stream: '.'" false
+# positive happened on a *chunked* reasoning stream (each "..." arrived in tiny
+# chunks). Sentence counting must ignore punctuation-only fragments no matter
+# how the stream is split, while genuine repeated sentences stay detected.
+# ---------------------------------------------------------------------------
+
+
+def test_streamed_ellipsis_chunks_do_not_trip_sentence_counter() -> None:
+    text = "Hmm... let me think about this carefully. OK. Wait...\n" * 800
+    for chunk_size in (1, 2, 3, 7):
+        detector = TextLoopDetector()
+        for start in range(0, len(text), chunk_size):
+            assert not detector.feed(text[start : start + chunk_size]), (
+                f"chunk_size={chunk_size} tripped at {start}: {detector.last_reason}"
+            )
+        assert not any(
+            sentence.strip(".!?。！？；; ") == "" for sentence in detector._sentence_counts
+        ), detector._sentence_counts
+
+
+def test_sentence_split_across_chunks_still_detected() -> None:
+    detector = TextLoopDetector(phrase_threshold=4, word_threshold=100_000)
+    stream = ("Wait, I need to check that again. ") * 5
+    tripped = False
+    for start in range(0, len(stream), 5):
+        if detector.feed(stream[start : start + 5]):
+            tripped = True
+            break
+    assert tripped, "a repeated sentence split across chunks must still be detected"
+    assert "sentence repeated" in detector.last_reason
+
+
+def test_from_env_malformed_numbers_fall_back_to_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
+    monkeypatch.setenv("KIMIX_LOOP_CHAR_THRESHOLD", "abc")
+    monkeypatch.setenv("KIMIX_LOOP_WORD_THRESHOLD", "")
+    monkeypatch.setenv("KIMIX_LOOP_WORD_WINDOW", "  ")
+    monkeypatch.setenv("KIMIX_LOOP_PHRASE_THRESHOLD", "not-a-number")
+    monkeypatch.setenv("KIMIX_LOOP_MAX_PHRASE_CHARS", "")
+    monkeypatch.setenv("KIMIX_LOOP_SENTENCE_WINDOW", "xyz")
+    detector = TextLoopDetector.from_env()
+    assert detector is not None
+    assert detector.char_threshold == 500
+    assert detector.word_threshold == 500
+    assert detector.word_window == 10
+    assert detector.phrase_threshold == 1000
+    assert detector.max_phrase_chars == 512
+    assert detector.sentence_window == 2000
+
+
+# ---------------------------------------------------------------------------
+# Regression: only complete words may trigger repetition detection.
+# Partial fragments (punctuation tokens, numeric fragments, periodic substrings
+# inside a larger token, dotted identifiers split at chunks) must not count.
+# ---------------------------------------------------------------------------
+
+
+def test_word_counter_ignores_punctuation_only_and_numeric_tokens() -> None:
+    detector = TextLoopDetector(word_threshold=3, word_window=10, phrase_threshold=1000)
+    # Markdown table cells / separators are punctuation tokens, not words.
+    for _ in range(20):
+        assert not detector.feed("| | | | | | ")
+    assert detector._counts.get("|") is None
+
+    numeric = TextLoopDetector(word_threshold=3, word_window=10, phrase_threshold=1000)
+    for _ in range(20):
+        assert not numeric.feed("0 0 0 0 0 0 ")
+    assert numeric._counts.get("0") is None
+
+
+def test_block_repeat_inside_longer_word_does_not_trigger() -> None:
+    detector = TextLoopDetector(phrase_threshold=4, word_threshold=100_000)
+    assert not detector.feed("prefix" + "ab" * 20)
+    assert not detector.feed("x" + "hello" * 8)
+
+    # The same partial-word run split across chunks must also stay suppressed
+    # even after the bounded block buffer drops the original prefix.
+    chunked = TextLoopDetector(phrase_threshold=1000, word_threshold=100_000)
+    assert not chunked.feed("prefix")
+    for _ in range(1000):
+        assert not chunked.feed("ab")
+
+    # Genuine complete-word / delimiter-less loops still trigger.
+    assert TextLoopDetector(phrase_threshold=4, word_threshold=100_000).feed(
+        "hello hello hello hello "
+    )
+    assert TextLoopDetector(phrase_threshold=4, word_threshold=100_000).feed("ab" * 4)
+
+
+def test_whitespace_runs_do_not_trip_block_detector() -> None:
+    detector = TextLoopDetector(
+        phrase_threshold=4, char_threshold=1000, word_threshold=1000
+    )
+    assert not detector.feed(" " * 4)
+    assert not detector.feed("\n\n\n\n")
+    assert not detector.feed(" \t" * 4)
+
+
+def test_sentence_terminator_inside_word_is_not_a_boundary() -> None:
+    # Dotted identifiers / decimals split at chunk boundaries must not produce
+    # fake sentence fragments such as "configuration.".
+    detector = TextLoopDetector(phrase_threshold=1000, word_threshold=100_000)
+    for chunk in ("configur", "ation.", "manage", "ment.settings "):
+        assert not detector.feed(chunk)
+    assert not any("configuration" in key for key in detector._sentence_counts)
+    assert not any("management" in key for key in detector._sentence_counts)
+
+    numeric = TextLoopDetector(phrase_threshold=1000, word_threshold=100_000)
+    numeric._feed_sentences("12345678. 12345678. ")
+    assert not numeric._sentence_counts
+    numeric._feed_sentences("This is a real sentence. ")
+    assert numeric._sentence_counts == {"This is a real sentence.": 1}
+
+
+def test_unpunctuated_loop_detected_across_arbitrary_chunk_splits() -> None:
+    phrase = "让我再仔细检查一下这个问题"
+    for chunk_size in (1, 2, 3, 5, 7, 13, 26):
+        detector = TextLoopDetector()
+        text = phrase * 1000
+        tripped = False
+        for start in range(0, len(text), chunk_size):
+            if detector.feed(text[start : start + chunk_size]):
+                tripped = True
+                break
+        assert tripped, f"chunk_size={chunk_size} missed a real CJK loop"
+
+
+def test_from_env_non_positive_values_fall_back_to_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
+    monkeypatch.setenv("KIMIX_LOOP_CHAR_THRESHOLD", "0")
+    monkeypatch.setenv("KIMIX_LOOP_WORD_THRESHOLD", "-5")
+    monkeypatch.setenv("KIMIX_LOOP_WORD_WINDOW", "0")
+    monkeypatch.setenv("KIMIX_LOOP_PHRASE_THRESHOLD", "-1")
+    monkeypatch.setenv("KIMIX_LOOP_MAX_PHRASE_CHARS", "0")
+    monkeypatch.setenv("KIMIX_LOOP_SENTENCE_WINDOW", "-7")
+    detector = TextLoopDetector.from_env()
+    assert detector is not None
+    assert detector.char_threshold == 500
+    assert detector.word_threshold == 500
+    assert detector.word_window == 10
+    assert detector.phrase_threshold == 1000
+    assert detector.max_phrase_chars == 512
+    assert detector.sentence_window == 2000

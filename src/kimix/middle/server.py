@@ -20,6 +20,11 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.datastructures import MutableHeaders
 
 from . import __version__
+from .analyze import (
+    MiddleAnalyzer,
+    extract_response_message,
+    resolve_analyze_options,
+)
 from .config import MiddleConfig, MiddleSettings, ProviderConfig
 from .errors import (
     ROTATE_KINDS,
@@ -171,6 +176,7 @@ class MiddleRuntime:
         token: str | None = None,
         allow_remote: bool = False,
         state_path: Path | None = None,
+        analyzer: MiddleAnalyzer | None = None,
     ) -> None:
         self.config = config
         self.settings: MiddleSettings = config.settings
@@ -181,8 +187,74 @@ class MiddleRuntime:
         self.token = token
         self.allow_remote = allow_remote
         self.state_path = state_path or state_store.path
+        self.analyzer: MiddleAnalyzer | None = analyzer
         self.warned: set[str] = set()
         self.warnings_log: list[str] = []
+
+    # ── analyze mode hooks (failure-isolated) ────────────────────────────
+
+    def analyze_begin(self, ctx: RequestContext) -> None:
+        analyzer = self.analyzer
+        if analyzer is None:
+            return
+        try:
+            analyzer.on_request(
+                request_id=ctx.request_id_seed,
+                body=ctx.body,
+                model=ctx.requested_model,
+                stream=ctx.stream,
+                session_key=ctx.session_key,
+            )
+        except Exception:
+            logger.debug("middle analyze begin hook failed", exc_info=True)
+
+    def analyze_ok(
+        self,
+        ctx: RequestContext,
+        *,
+        message: dict[str, Any] | None,
+        usage: Any,
+        finish_reason: str | None,
+        provider_alias: str | None,
+        reasoning: str | None = None,
+    ) -> None:
+        analyzer = self.analyzer
+        if analyzer is None:
+            return
+        try:
+            analyzer.on_response(
+                request_id=ctx.request_id_seed,
+                message=message,
+                usage=usage,
+                finish_reason=finish_reason,
+                provider=provider_alias,
+                reasoning=reasoning,
+                attempts=len(ctx.attempts),
+            )
+        except Exception:
+            logger.debug("middle analyze response hook failed", exc_info=True)
+
+    def analyze_error(
+        self,
+        ctx: RequestContext,
+        *,
+        error_kind: str | None = None,
+        status: int | None = None,
+        provider_alias: str | None = None,
+    ) -> None:
+        analyzer = self.analyzer
+        if analyzer is None:
+            return
+        try:
+            analyzer.on_error(
+                request_id=ctx.request_id_seed,
+                error_kind=error_kind,
+                status=status,
+                provider=provider_alias,
+                attempts=len(ctx.attempts),
+            )
+        except Exception:
+            logger.debug("middle analyze error hook failed", exc_info=True)
 
     # ── persistence ──────────────────────────────────────────────────────
 
@@ -197,6 +269,12 @@ class MiddleRuntime:
     async def aclose(self) -> None:
         await self.state_store.flush_now(self.snapshot_for_disk)
         await self.upstream.aclose()
+        analyzer = self.analyzer
+        if analyzer is not None:
+            try:
+                analyzer.write()
+            except Exception:
+                logger.debug("middle analyze final write failed", exc_info=True)
 
     # ── translation helpers ──────────────────────────────────────────────
 
@@ -507,7 +585,21 @@ def create_app(
     allow_remote: bool = False,
     state_path: str | Path | None = None,
     host: str = "127.0.0.1",
+    analyze: bool | None = None,
+    analyze_output: str | Path | None = None,
+    analyze_format: str | None = None,
 ) -> FastAPI:
+    analyze_enabled, analyze_path, analyze_fmt = resolve_analyze_options(
+        config.settings, analyze, analyze_output, analyze_format
+    )
+    analyzer: MiddleAnalyzer | None = None
+    if analyze_enabled:
+        analyzer = MiddleAnalyzer(
+            output_path=analyze_path,
+            format=analyze_fmt,
+            max_requests=config.settings.analyze_max_requests,
+            config_hash=config.config_hash,
+        )
     if runtime is None:
         if state_path is not None:
             resolved_state_path = Path(state_path)
@@ -533,6 +625,7 @@ def create_app(
             token=token or None,
             allow_remote=allow_remote,
             state_path=resolved_state_path,
+            analyzer=analyzer,
         )
     else:
         if actual_port is not None:
@@ -540,6 +633,8 @@ def create_app(
         if token is not None:
             runtime.token = token or None
         runtime.allow_remote = allow_remote
+        if analyzer is not None:
+            runtime.analyzer = analyzer
 
     host_is_loopback = host.strip().lower().strip("[]") in _LOCALHOST_HOSTNAMES
     enforce_localhost = host_is_loopback and not runtime.allow_remote
@@ -593,6 +688,28 @@ def create_app(
     @app.get("/middle/state")
     async def middle_state() -> JSONResponse:
         return JSONResponse(content=runtime.state_view())
+
+    @app.get("/middle/analyze")
+    async def middle_analyze(request: Request) -> Any:
+        analyzer = runtime.analyzer
+        if analyzer is None:
+            return JSONResponse(content={"enabled": False})
+        report = analyzer.report()
+        fmt = (request.query_params.get("format") or "json").strip().lower()
+        if fmt in ("md", "markdown"):
+            return PlainTextResponse(
+                analyzer.render_markdown(report), media_type="text/markdown"
+            )
+        return JSONResponse(content=report)
+
+    @app.delete("/middle/analyze")
+    async def middle_analyze_delete() -> JSONResponse:
+        analyzer = runtime.analyzer
+        if analyzer is None:
+            return JSONResponse(content={"ok": True, "enabled": False, "cleared": False})
+        analyzer.reset()
+        analyzer.write()
+        return JSONResponse(content={"ok": True, "enabled": True, "cleared": True})
 
     @app.get("/middle/providers")
     async def middle_providers() -> JSONResponse:
@@ -789,6 +906,7 @@ async def _handle_chat(runtime: MiddleRuntime, request: Request) -> Any:
     ctx.explicit_fallback_false = explicit_fallback_false
     if explicit_fallback_false and len(config.providers) > 1:
         ctx.skipped_reason = "fallback=false"
+    runtime.analyze_begin(ctx)
 
     max_attempts = settings.max_attempts or max(1, len(config.providers) * 2)
 
@@ -831,7 +949,7 @@ async def _handle_chat(runtime: MiddleRuntime, request: Request) -> Any:
                 )
                 if not can_fallback:
                     terminal = runtime.terminal_error(ctx)
-                    return runtime.error_response(terminal, ctx)
+                    return _analyze_terminal(runtime, ctx, terminal)
                 outcome = None
                 break
 
@@ -935,6 +1053,14 @@ async def _handle_chat(runtime: MiddleRuntime, request: Request) -> Any:
                 request_id_seed=ctx.request_id_seed,
                 config_hash=config.config_hash[:8],
             )
+            response_message, response_finish = extract_response_message(translated)
+            runtime.analyze_ok(
+                ctx,
+                message=response_message,
+                usage=translated.get("usage"),
+                finish_reason=response_finish,
+                provider_alias=provider.alias,
+            )
             return JSONResponse(
                 content=translated,
                 headers={
@@ -962,7 +1088,7 @@ async def _handle_chat(runtime: MiddleRuntime, request: Request) -> Any:
                 adaptive_retries=adaptive_count,
             )
             terminal = runtime.terminal_error(ctx)
-            return runtime.error_response(terminal, ctx)
+            return _analyze_terminal(runtime, ctx, terminal)
 
         runtime.record_attempt(
             ctx,
@@ -979,4 +1105,23 @@ async def _handle_chat(runtime: MiddleRuntime, request: Request) -> Any:
         runtime.schedule_persist()
 
     terminal = runtime.terminal_error(ctx)
+    return _analyze_terminal(runtime, ctx, terminal)
+
+
+def _analyze_terminal(runtime: MiddleRuntime, ctx: RequestContext, terminal: TerminalError) -> JSONResponse:
+    error_code: str | None = None
+    payload = terminal.payload if isinstance(terminal.payload, dict) else None
+    if payload is not None:
+        error_block = payload.get("error")
+        if isinstance(error_block, dict):
+            code = error_block.get("code")
+            if isinstance(code, str):
+                error_code = code
+    provider_alias = ctx.attempts[-1].provider if ctx.attempts else None
+    runtime.analyze_error(
+        ctx,
+        error_kind=error_code,
+        status=terminal.status,
+        provider_alias=provider_alias,
+    )
     return runtime.error_response(terminal, ctx)

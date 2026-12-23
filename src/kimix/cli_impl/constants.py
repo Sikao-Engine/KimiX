@@ -41,8 +41,11 @@ def _build_help_str() -> str:
   --host <host> / --port <port> - Middle bind address (override _middle.host/port)
   --token <token> - Require Authorization: Bearer <token>
   --allow-remote - Allow non-loopback bind (also requires --token)
-  --doctor - Probe a running middle from the config and print version/port
-  --reset-state - Delete middle state cache before start
+    --doctor - Probe a running middle from the config and print version/port
+    --reset-state - Delete middle state cache before start
+    --analyze - Enable middle analyze mode (off by default)
+    --analyze-output <path> - Write the analyze report to this file (implies --analyze)
+    --analyze-format <auto|json|markdown> - Analyze report format (default auto)
 
 Available commands:
   {colorful_text('/file:<path>', fg=Color.YELLOW)} - Load a file and execute its content line by line

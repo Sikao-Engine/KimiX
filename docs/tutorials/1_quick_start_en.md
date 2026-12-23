@@ -145,8 +145,11 @@ kimix --config=<path>
 | `--host` / `--port` | Middle listen address; override `_middle.host` / `_middle.port` (defaults `127.0.0.1:4098`) |
 | `--token` | Require `Authorization: Bearer <token>` on middle requests |
 | `--allow-remote` | Allow binding middle to a non-loopback address (also requires `--token`) |
-| `--doctor` | Probe a running middle from its config and verify version/port/config hash |
-| `--reset-state` | Delete the middle state cache before starting |
+  | `--doctor` | Probe a running middle from its config and verify version/port/config hash |
+  | `--reset-state` | Delete the middle state cache before starting |
+  | `--analyze` | Enable middle analyze mode (agent research instrumentation, off by default) |
+  | `--analyze-output <path>` | Write the analyze report to this file (implies `--analyze`) |
+  | `--analyze-format <auto\|json\|markdown>` | Analyze report format (default auto by file extension) |
 
 > **Auto-loading skill directories**: On startup, Kimix also reads `.kimix/skill.json` in the current directory. If it contains a `skill_dir` field (string or array of strings) and the directories exist, they are automatically appended to the default skill search paths.
 

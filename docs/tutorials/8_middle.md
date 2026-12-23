@@ -59,8 +59,11 @@ kimix --middle --config=middle.json [options]
 | `--port <port>` | 监听端口（1–65535），覆盖 `_middle.port`（默认 `4098`）。 |
 | `--token <token>` | 要求所有请求携带 `Authorization: Bearer <token>`。 |
 | `--allow-remote` | 允许绑定到非回环地址；同时必须提供 `--token`。 |
-| `--doctor` | 按配置中的 host/port 探测已运行的 middle，打印版本、端口、别名和配置哈希。 |
-| `--reset-state` | 启动前删除磁盘状态缓存。 |
+  | `--doctor` | 按配置中的 host/port 探测已运行的 middle，打印版本、端口、别名和配置哈希。 |
+  | `--reset-state` | 启动前删除磁盘状态缓存。 |
+  | `--analyze` | 启用 analyze 模式（Agent 研究分析，默认关闭）。 |
+  | `--analyze-output <path>` | 把分析报告写入目标文件（等价于同时启用 `--analyze`）。 |
+  | `--analyze-format <auto\|json\|markdown>` | 报告格式；`auto` 根据输出文件扩展名推断（`.md`/`.markdown` → markdown，否则 json），默认 `auto`。 |
 
 监听地址优先级：**CLI 参数 > `_middle.host`/`_middle.port` > 默认值**。
 
@@ -160,8 +163,12 @@ kimix --middle --config=middle.json \
 | `error_detail` | `true` | 是否在错误响应中附加 `error.middle` 诊断块。 |
 | `passthrough_unknown` | `false` | 是否透传未知顶层请求字段（否则告警并丢弃）。 |
 | `max_request_bytes` | `67108864` | 请求体大小上限（64 MiB）。 |
-| `max_connections` / `max_keepalive_connections` | `100` / `20` | 上游 HTTP 连接池上限。 |
-
+  | `max_connections` / `max_keepalive_connections` | `100` / `20` | 上游 HTTP 连接池上限。 |
+  | `analyze` | `false` | 是否启用 analyze 模式（CLI `--analyze` 可覆盖）。 |
+  | `analyze_output` | `""` | 分析报告输出路径；为空时使用 `.kimix_cache/middle_analyze.json`（markdown 时为 `.md`）。 |
+  | `analyze_format` | `auto` | `auto` / `json` / `markdown`；`auto` 按扩展名推断。 |
+  | `analyze_max_requests` | `200` | 报告中保留的最近请求明细条数（聚合计数不受限制）。 |
+  ## 前端配置（Kimix 作为客户端）
 ## 前端配置（Kimix 作为客户端）
 
 | `url` | `port` | 结果 |
@@ -222,13 +229,71 @@ kimix --middle --config=middle.json \
 | `GET` | `/middle/state` | 游标、冷却、pin、参数 memo、学习到的 reasoning echo、最近失败、落盘时间戳。 |
 | `GET` | `/middle/providers` | 别名映射：上游模型、host、掩码 key、健康状态、冷却、fallback、weight 等。 |
 | `POST` | `/middle/rotate` | 手动移动游标：`{"to": "second_model"}` 或 `{"advance": 1}`。 |
-| `DELETE` | `/middle/state` | 删除状态文件并重置内存中的 auto 状态。 |
+  | `DELETE` | `/middle/state` | 删除状态文件并重置内存中的 auto 状态。 |
+  | `GET` | `/middle/analyze` | 返回当前 analyze 报告 JSON；`?format=markdown` 返回 Markdown 文本；未启用时返回 `{"enabled": false}`。 |
+  | `DELETE` | `/middle/analyze` | 清空内存中的分析计数并重写报告文件（研究实验之间方便重置）。 |
 
 所有响应都带 `X-Kimix-Middle: <config_hash[:8]>`；成功的 chat 响应还带 `middle-provider` 和 `middle-upstream-model`。请求省略 `stream` 时默认 `stream: true`。
 
 流式响应头包含 `Content-Type: text/event-stream; charset=utf-8`、`Cache-Control: no-cache`、`X-Accel-Buffering: no`，等待期间会周期性发送 `: keep-alive` 注释帧。
 
-## 状态持久化
+  ## Analyze 模式（Agent 研究分析）
+  analyze 模式是**默认关闭**的被动观测层：它只统计经过 middle 的 Chat Completions 流量，不改变路由、请求/响应翻译或错误处理。每次请求完成（成功或失败）后都会原子写一次目标文件；analyzer 内部异常被隔离，不会影响中转。
+
+  ### 启用方式
+  命令行参数优先于 `_middle` 配置：
+  ```bash
+  # JSON 报告
+  kimix --middle --config=middle.json --analyze --analyze-output=reports/run1.json
+
+  # Markdown 报告（按 .md 扩展名自动推断格式）
+  kimix --middle --config=middle.json --analyze-output=reports/run1.md
+
+  # 显式指定格式；只给 --analyze 时默认写入 .kimix_cache/middle_analyze.json
+  kimix --middle --config=middle.json --analyze --analyze-format=markdown
+  ```
+  也可以写在 `_middle` 中：
+  ```json
+  "_middle": {
+    "analyze": true,
+    "analyze_output": "reports/run1.json",
+    "analyze_format": "json",
+    "analyze_max_requests": 200
+  }
+  ```
+  启动时会打印 `analyze: enabled -> <path> (<format>)`。研究过程中可随时读取：
+  ```bash
+  curl http://127.0.0.1:4098/middle/analyze
+  curl "http://127.0.0.1:4098/middle/analyze?format=markdown"
+  curl -X DELETE http://127.0.0.1:4098/middle/analyze   # 清空并重写报告
+  ```
+
+  ### 报告内容
+  报告 schema 为 `1`，顶层包含 `summary`、`tools`、`sessions`、`requests`、`notes`。核心指标（`summary`）：
+
+  - **requests**：总请求数、成功/失败、进行中、流式/非流式数量，以及按请求保留的明细（`requests[]`：model、provider、stream、status、error_kind/status、finish_reason、latency_ms、usage、估算输入/输出 token、reasoning_blocks、tool_calls、tool_results、new_messages、session）。
+  - **agent**：`agent_loops`（模型回合数 = 成功完成的响应次数）、`tool_call_rounds`（包含至少一个 tool call 的回合数）、`tool_calls`（总工具调用数，也是每个工具计数之和）、`tool_calls_pending`（尚未配对到 tool 结果的调用）、`avg_tool_calls_per_loop`。
+  - **tokens**：
+    - `upstream_usage`：上游返回的 `prompt_tokens` / `completion_tokens` / `total_tokens` / `reasoning_tokens` / `cached_tokens` 累计值（上游未返回 usage 时为 0）。
+    - `estimated.unique_conversation`：按会话去重后的对话内容估算 token，按类别拆分：`system`、`user`、`assistant_text`、`reasoning`、`tool_arguments`、`tool_result`、`tool_definitions`。同一个消息在后续请求历史中回显不会重复计数（response 已由 analyzer 记录）。
+    - `estimated.context_total`：每次请求发送的完整上下文（历史重复计入）按类别累计，可观察上下文膨胀/压缩。
+    - `estimated.output_total`：每次响应生成内容按类别累计。
+  - **tools**：每个工具独立统计 `calls`、`completed`、`success`、`failure`、`pending`、`success_rate`、`failure_rate`、`failure_causes`、`schema_errors`、`result_error_kinds`、`argument_tokens_estimated`、`result_tokens_estimated`。失败原因分为：
+    - `llm_schema_error`：LLM 生成的调用不合法。`schema_errors` 细分 `unknown_tool`、`invalid_json`、`arguments_not_object`、`missing_required_argument`、`invalid_argument_type`、`invalid_enum_value`（依据请求里声明的 `tools` JSON Schema 做基础校验）。
+    - `tool_error`：工具自身返回错误。`result_error_kinds` 细分 `tool_error_marker`（`<system>ERROR:` 或 `ERROR:` 前缀）、`tool_error_result`（JSON 里 `is_error: true` / `ok: false` / `success: false`）、`tool_error_exit_code`（JSON 非零 `exit_code`/`returncode`）、`tool_error_traceback`。
+    - 当两者同时出现时优先归类为 `llm_schema_error`。
+  - **reasoning**：`blocks`（含非空 reasoning/thinking 的 assistant 响应块数）、`estimated_tokens`、`usage_reasoning_tokens`。
+  - **other**：`orphan_tool_results`（找不到对应调用的 tool 结果，例如中途接入已有会话）、`providers_used`、`sessions` 数。
+  - **sessions**：按会话聚合请求数、agent loops、工具调用/成功/失败、reasoning blocks、待配对调用等。会话 key 与 pin 规则一致（`body.user` → 会话头 → system + 首条 user 的 xxhash），报告中只保存哈希摘要。
+
+  ### 说明与限制
+  - token 估算使用语言感知字符启发式（ASCII ≈ 4 字符/token，CJK ≈ 1 字符/token，混合 ≈ 3.5 字符/token），不是分词器精确值；计费/配额请参考 `upstream_usage`。
+  - 同一会话内通过消息指纹做前缀 diff 去重；历史被大幅重写（如上下文压缩）时，已统计过的消息指纹不会重复计数。
+  - 报告不保存原始提示词、模型输出正文、工具参数原文或 key，只保存统计值与少量元数据（消息角色/类别/估算 token）。
+  - 请求明细只保留最近 `analyze_max_requests` 条（默认 200），聚合统计不受影响。
+  - analyze 相关设置不参与 `config_hash` 计算，因此开启/关闭分析不会让既有 `middle_state.json` 失效。
+  - 流式响应的 assistant 消息（content / reasoning / tool_calls 分片与末尾 usage）会被重组后再统计。
+  ## 状态持久化
 
 auto 模式状态写入 `_middle.state_path`（默认 `.kimix_cache/middle_state.json`），schema 版本为 `1`，包含游标、pin 表（key 为哈希）、冷却、参数 memo 与学习到的 reasoning-echo 策略。不会持久化提示词、消息、响应体、明文 key 或 Authorization 头。
 

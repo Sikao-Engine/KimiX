@@ -59,8 +59,11 @@ kimix --middle --config=middle.json [options]
 | `--port <port>` | Bind port (1–65535); overrides `_middle.port` (default `4098`). |
 | `--token <token>` | Require `Authorization: Bearer <token>` on every request. |
 | `--allow-remote` | Allow binding to a non-loopback address. Also requires `--token`. |
-| `--doctor` | Probe a running middle using the config's host/port and print version, port, aliases, and config hash. |
-| `--reset-state` | Delete the disk state cache before starting. |
+  | `--doctor` | Probe a running middle using the config's host/port and print version, port, aliases, and config hash. |
+  | `--reset-state` | Delete the disk state cache before starting. |
+  | `--analyze` | Enable analyze mode (agent research instrumentation, off by default). |
+  | `--analyze-output <path>` | Write the analysis report to this file (implies `--analyze`). |
+  | `--analyze-format <auto\|json\|markdown>` | Report format; `auto` infers from the output extension (`.md`/`.markdown` → markdown, otherwise json). Default `auto`. |
 
 Priority for the listen address is **CLI > `_middle.host`/`_middle.port` > defaults**.
 
@@ -160,8 +163,12 @@ Every top-level key other than `_middle` is a provider alias. Rules:
 | `error_detail` | `true` | Include the `error.middle` diagnostic block in error responses. |
 | `passthrough_unknown` | `false` | Forward unknown top-level request fields instead of dropping them with a warning. |
 | `max_request_bytes` | `67108864` | Maximum request body size (64 MiB). |
-| `max_connections` / `max_keepalive_connections` | `100` / `20` | Upstream HTTP client pool limits. |
-
+  | `max_connections` / `max_keepalive_connections` | `100` / `20` | Upstream HTTP client pool limits. |
+  | `analyze` | `false` | Enable analyze mode (CLI `--analyze` overrides). |
+  | `analyze_output` | `""` | Report output path; when empty defaults to `.kimix_cache/middle_analyze.json` (`.md` for markdown). |
+  | `analyze_format` | `auto` | `auto` / `json` / `markdown`; `auto` infers from the output extension. |
+  | `analyze_max_requests` | `200` | Number of most-recent request detail records kept in the report (aggregate counters are unbounded). |
+  ## Frontend Config (Kimix as Client)
 ## Frontend Config (Kimix as Client)
 
 | `url` | `port` | Result |
@@ -222,13 +229,71 @@ Errors are OpenAI-shaped. With `error_detail: true` (default), `error.middle` in
 | `GET` | `/middle/state` | Cursor, cooldowns, pins, param memo, learned reasoning echo, recent failures, save timestamps. |
 | `GET` | `/middle/providers` | Alias map with upstream model, host, masked key, health, cooldown, fallback, weight. |
 | `POST` | `/middle/rotate` | Manual ring movement: `{"to": "second_model"}` or `{"advance": 1}`. |
-| `DELETE` | `/middle/state` | Delete the state file and reset in-memory auto state. |
+  | `DELETE` | `/middle/state` | Delete the state file and reset in-memory auto state. |
+  | `GET` | `/middle/analyze` | Return the current analyze report as JSON; `?format=markdown` returns Markdown. When disabled returns `{"enabled": false}`. |
+  | `DELETE` | `/middle/analyze` | Clear in-memory analysis counters and rewrite the report file (handy between research runs). |
 
 Responses include `X-Kimix-Middle: <config_hash[:8]>`. Successful chat responses also include `middle-provider` and `middle-upstream-model`. Requests default to `stream: true` when `stream` is omitted.
 
 Streaming responses use `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache`, and `X-Accel-Buffering: no`, and periodically send `: keep-alive` comments while waiting.
 
-## State Persistence
+  ## Analyze Mode (Agent Research Instrumentation)
+  Analyze mode is a **passive, off-by-default** observer: it only measures Chat Completions traffic passing through the middle and never changes routing, request/response translation, or error handling. The target file is atomically rewritten after every completed request (success or failure); analyzer errors are isolated and cannot break the relay.
+
+  ### Enabling It
+  CLI flags override `_middle` config:
+  ```bash
+  # JSON report
+  kimix --middle --config=middle.json --analyze --analyze-output=reports/run1.json
+
+  # Markdown report (format inferred from the .md extension)
+  kimix --middle --config=middle.json --analyze-output=reports/run1.md
+
+  # Explicit format; --analyze alone writes .kimix_cache/middle_analyze.json
+  kimix --middle --config=middle.json --analyze --analyze-format=markdown
+  ```
+  Or configure it in `_middle`:
+  ```json
+  "_middle": {
+    "analyze": true,
+    "analyze_output": "reports/run1.json",
+    "analyze_format": "json",
+    "analyze_max_requests": 200
+  }
+  ```
+  Startup prints `analyze: enabled -> <path> (<format>)`. During a run you can inspect or clear it:
+  ```bash
+  curl http://127.0.0.1:4098/middle/analyze
+  curl "http://127.0.0.1:4098/middle/analyze?format=markdown"
+  curl -X DELETE http://127.0.0.1:4098/middle/analyze   # clear counters and rewrite the file
+  ```
+
+  ### Report Contents
+  Schema version is `1`; top-level keys are `summary`, `tools`, `sessions`, `requests`, and `notes`. Key metrics in `summary`:
+
+  - **requests**: total, ok/failed, in-flight, stream/non-stream counts, plus per-request detail records in `requests[]` (model, provider, stream, status, error_kind/status, finish_reason, latency_ms, usage, estimated input/output tokens, reasoning_blocks, tool_calls, tool_results, new_messages, session).
+  - **agent**: `agent_loops` (model turns = successful responses), `tool_call_rounds` (turns containing at least one tool call), `tool_calls` (total tool calls, equal to the sum of per-tool counts), `tool_calls_pending` (calls without a paired tool result yet), `avg_tool_calls_per_loop`.
+  - **tokens**:
+    - `upstream_usage`: cumulative provider-reported `prompt_tokens` / `completion_tokens` / `total_tokens` / `reasoning_tokens` / `cached_tokens` (zero when upstream omits usage).
+    - `estimated.unique_conversation`: deduplicated conversation-content token estimates by category: `system`, `user`, `assistant_text`, `reasoning`, `tool_arguments`, `tool_result`, `tool_definitions`. Echoed messages in later requests are not double counted (the response was already recorded).
+    - `estimated.context_total`: full prompt context per request (including repeated history) summed by category — use it to observe context growth/compaction.
+    - `estimated.output_total`: generated response content summed by category.
+  - **tools**: per-tool `calls`, `completed`, `success`, `failure`, `pending`, `success_rate`, `failure_rate`, `failure_causes`, `schema_errors`, `result_error_kinds`, `argument_tokens_estimated`, `result_tokens_estimated`. Failure causes:
+    - `llm_schema_error`: the model produced an invalid call. `schema_errors` breaks down `unknown_tool`, `invalid_json`, `arguments_not_object`, `missing_required_argument`, `invalid_argument_type`, `invalid_enum_value` (basic validation against the request's declared `tools` JSON schema).
+    - `tool_error`: the tool itself returned an error. `result_error_kinds` breaks down `tool_error_marker` (`<system>ERROR:` or `ERROR:` prefix), `tool_error_result` (JSON with `is_error: true` / `ok: false` / `success: false`), `tool_error_exit_code` (JSON non-zero `exit_code`/`returncode`), `tool_error_traceback`.
+    - When both apply, `llm_schema_error` wins.
+  - **reasoning**: `blocks` (assistant response blocks with non-empty reasoning/thinking), `estimated_tokens`, `usage_reasoning_tokens`.
+  - **other**: `orphan_tool_results` (tool results with no matching call, e.g. attaching mid-session), `providers_used`, `sessions` count.
+  - **sessions**: per-session aggregates (requests, agent loops, tool calls/success/failure, reasoning blocks, pending calls). Session keys follow the pin rules (`body.user` → session headers → xxhash of system + first user message); only a hash digest is stored in reports.
+
+  ### Notes and Limits
+  - Token estimates use a language-aware character heuristic (ASCII ≈ 4 chars/token, CJK ≈ 1 char/token, mixed ≈ 3.5 chars/token), not an exact tokenizer; use `upstream_usage` for billing/quota.
+  - Messages are deduplicated within a session by fingerprint prefix diff; when history is heavily rewritten (e.g. compaction), already-counted message fingerprints are not counted again.
+  - Reports never store raw prompts, model output text, raw tool arguments, or keys — only metrics and small metadata (message role/category/estimated tokens).
+  - Request detail records are capped at the most recent `analyze_max_requests` (default 200); aggregate counters are unaffected.
+  - Analyze settings are excluded from `config_hash`, so toggling analysis does not invalidate an existing `middle_state.json`.
+  - Streaming responses are reassembled (content / reasoning / tool_call fragments plus trailing usage) before metrics are recorded.
+  ## State Persistence
 
 Auto-mode state is written to `_middle.state_path` (default `.kimix_cache/middle_state.json`) with schema version `1`: cursor, pin table (hashed keys), cooldowns, parameter memo, and learned reasoning-echo policies. Nothing sensitive (prompts, messages, response bodies, raw keys, Authorization headers) is persisted.
 

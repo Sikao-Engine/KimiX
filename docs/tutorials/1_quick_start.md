@@ -220,8 +220,11 @@ Kimix 通过 JSON 配置文件初始化 LLM Provider。若启动时未通过 `--
 | `--host` / `--port` | Middle 监听地址与端口；覆盖 `_middle.host` / `_middle.port`（默认 `127.0.0.1:4098`） |
 | `--token` | 要求 middle 请求携带 `Authorization: Bearer <token>` |
 | `--allow-remote` | 允许 middle 绑定到非回环地址（同时必须提供 `--token`） |
-| `--doctor` | 根据配置探测已运行的 middle，检查版本、端口与配置哈希 |
-| `--reset-state` | 启动前删除 middle 状态缓存 |
+  | `--doctor` | 根据配置探测已运行的 middle，检查版本、端口与配置哈希 |
+  | `--reset-state` | 启动前删除 middle 状态缓存 |
+  | `--analyze` | 启用 middle analyze 模式（Agent 研究分析，默认关闭） |
+  | `--analyze-output <path>` | 输出 analyze 报告到目标文件（隐含 `--analyze`） |
+  | `--analyze-format <auto\|json\|markdown>` | analyze 报告格式（默认按扩展名自动推断） |
 
 **示例：**
 

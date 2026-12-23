@@ -23,6 +23,20 @@ def _resolve_state_path(config: MiddleConfig) -> Path:
     return candidate
 
 
+def _resolve_analyze(args: Any, config: MiddleConfig) -> tuple[bool, Path | None, str]:
+    from .analyze import resolve_analyze_options
+
+    cli_analyze = getattr(args, "analyze", None)
+    if cli_analyze is False:
+        cli_analyze = None
+    return resolve_analyze_options(
+        config.settings,
+        cli_analyze,
+        getattr(args, "analyze_output", None),
+        getattr(args, "analyze_format", None),
+    )
+
+
 def _reset_state(config: MiddleConfig) -> None:
     path = _resolve_state_path(config)
     try:
@@ -168,6 +182,8 @@ def middle_cli(args: Any) -> None:
 
     _check_port_available(host, port)
 
+    analyze_enabled, analyze_path, analyze_format = _resolve_analyze(args, config)
+
     from .server import create_app
 
     app = create_app(
@@ -176,6 +192,9 @@ def middle_cli(args: Any) -> None:
         token=token,
         allow_remote=allow_remote,
         host=host,
+        analyze=analyze_enabled,
+        analyze_output=str(analyze_path) if analyze_path is not None else None,
+        analyze_format=analyze_format,
     )
 
     display_host = host if host not in ("0.0.0.0", "::", "") else "127.0.0.1"
@@ -191,6 +210,11 @@ def middle_cli(args: Any) -> None:
         f"  ring: {', '.join(config.ring_order)} (auto -> {config.settings.ring})",
         flush=True,
     )
+    if analyze_enabled and analyze_path is not None:
+        print(
+            f"  analyze: enabled -> {analyze_path} ({analyze_format})",
+            flush=True,
+        )
     print("  paste into your FRONTEND config:", flush=True)
     print('    { "model": "auto", "type": "openai_legacy",', flush=True)
     print(f'      "url": "http://{url_host}/v1", "port": {port} }}', flush=True)

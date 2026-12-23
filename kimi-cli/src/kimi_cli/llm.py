@@ -367,18 +367,36 @@ def with_thinking_effort(
 
 _DEFAULT_PHRASE_THRESHOLD = 1000
 _DEFAULT_MAX_PHRASE_CHARS = 512
-_SENTENCE_END_RUN_RE = re.compile(r"[.!?。！？；;\n]+")
+_SENTENCE_END_RUN_RE = re.compile(r"[.!?。！？\n]+")
+# Terminators that always end a sentence/line regardless of the following
+# character: newlines and CJK punctuation (CJK text is written without spaces).
+_UNCONDITIONAL_SENTENCE_ENDS = frozenset("。！？\n")
 # Minimum alphanumeric characters for a fragment to count as a "sentence".
 # Bare punctuation and tiny fragments (".", "。", "OK.") are excluded from
 # sentence counters: e.g. each "..." used to emit two extra standalone "."
 # sentences, so ~500 ellipses falsely tripped the 1000x sentence rule. Genuine
 # consecutive loops of short fragments are still caught by the block detector.
+# A fragment made only of digits is not a sentence either.
 _MIN_SENTENCE_ALNUM_CHARS = 8
 # Scattered (non-consecutive) repeats are counted only inside a bounded sliding
 # window of recent sentences, never cumulatively over the whole stream.
 _MIN_SENTENCE_WINDOW = 50
 _SENTENCE_WINDOW_MULTIPLIER = 2
 _BLOCK_ANCHOR_CHARS = 12
+
+
+def _is_word_char(char: str) -> bool:
+    """Whether *char* extends a space-delimited word/token.
+
+    CJK/Kana/Hangul characters are deliberately treated as their own word
+    boundary: CJK text has no spaces, so requiring whitespace around a repeated
+    CJK block would disable delimiter-less CJK loop detection.
+    """
+    if not char:
+        return False
+    if char == "_":
+        return True
+    return char.isalnum() and ord(char) < 0x2E80
 
 
 class LoopDetectedError(ChatProviderError):
@@ -463,6 +481,8 @@ class TextLoopDetector:
         self._word_streak: int = 0
         self._sentence_buf: str = ""
         self._sentence_overflow: bool = False
+        self._sentence_pending: bool = False
+        self._sentence_pending_prev: str = ""
         self._last_sentence: str = ""
         self._sentence_streak: int = 0
         self._sentence_window: deque[str] = deque(maxlen=self.sentence_window)
@@ -470,6 +490,24 @@ class TextLoopDetector:
         self._block_buf: str = ""
         self._unit: str = ""
         self._unit_matched: int = 0
+        self._unit_extra: int = 0
+        self._unit_blocked: bool = False
+
+    @staticmethod
+    def _env_int(name: str, default: int) -> int:
+        """Read a positive integer env var; a missing, malformed or non-positive
+        value (e.g. ``KIMIX_LOOP_PHRASE_THRESHOLD=``, ``=abc`` or ``=0`` in a
+        shell profile) falls back to *default* instead of crashing the whole
+        prompt or making the detector hypersensitive (a threshold of 1 would
+        flag every single repetition as a loop)."""
+        raw = os.getenv(name, "").strip()
+        if not raw:
+            return default
+        try:
+            value = int(raw)
+        except ValueError:
+            return default
+        return value if value > 0 else default
 
     @classmethod
     def from_env(cls) -> TextLoopDetector | None:
@@ -477,17 +515,12 @@ class TextLoopDetector:
         enabled = os.getenv("KIMIX_LOOP_DETECTION_ENABLED", "1").strip().lower()
         if enabled not in {"1", "true", "yes", "on"}:
             return None
-        char_threshold = int(os.getenv("KIMIX_LOOP_CHAR_THRESHOLD", "500"))
-        word_threshold = int(os.getenv("KIMIX_LOOP_WORD_THRESHOLD", "500"))
-        word_window = int(os.getenv("KIMIX_LOOP_WORD_WINDOW", "10"))
-        phrase_threshold = int(
-            os.getenv("KIMIX_LOOP_PHRASE_THRESHOLD", str(_DEFAULT_PHRASE_THRESHOLD))
-        )
-        max_phrase_chars = int(
-            os.getenv("KIMIX_LOOP_MAX_PHRASE_CHARS", str(_DEFAULT_MAX_PHRASE_CHARS))
-        )
-        sentence_window_raw = os.getenv("KIMIX_LOOP_SENTENCE_WINDOW", "").strip()
-        sentence_window = int(sentence_window_raw) if sentence_window_raw else None
+        char_threshold = cls._env_int("KIMIX_LOOP_CHAR_THRESHOLD", 500)
+        word_threshold = cls._env_int("KIMIX_LOOP_WORD_THRESHOLD", 500)
+        word_window = cls._env_int("KIMIX_LOOP_WORD_WINDOW", 10)
+        phrase_threshold = cls._env_int("KIMIX_LOOP_PHRASE_THRESHOLD", _DEFAULT_PHRASE_THRESHOLD)
+        max_phrase_chars = cls._env_int("KIMIX_LOOP_MAX_PHRASE_CHARS", _DEFAULT_MAX_PHRASE_CHARS)
+        sentence_window = cls._env_int("KIMIX_LOOP_SENTENCE_WINDOW", 0) or None
         return cls(
             char_threshold=char_threshold,
             word_threshold=word_threshold,
@@ -552,7 +585,17 @@ class TextLoopDetector:
         # 4. Phrase / block loop: consecutive repeating character block.
         return self._feed_blocks(text)
 
+    @staticmethod
+    def _is_countable_word(word: str) -> bool:
+        """A word must contain at least one letter: bare punctuation tokens
+        (``.|``) and numeric fragments are not complete words and must never
+        drive the word-repeat counters (they used to trip on markdown tables or
+        numeric output at low thresholds)."""
+        return any(ch.isalpha() for ch in word)
+
     def _add_word(self, word: str) -> bool:
+        if not self._is_countable_word(word):
+            return False
         if word == self._last_word:
             self._word_streak += 1
         else:
@@ -578,32 +621,88 @@ class TextLoopDetector:
             return True
         return False
 
+    def _finish_sentence(self) -> bool:
+        sentence = " ".join(self._sentence_buf.split())
+        self._sentence_buf = ""
+        if self._is_countable_sentence(sentence) and self._record_sentence(sentence):
+            return True
+        return False
+
+    @staticmethod
+    def _needs_sentence_lookahead(run: str, prev_char: str) -> bool:
+        """An ASCII terminator run at the end of a chunk can only be classified
+        once the next character is known: ``configuration.management`` must not
+        split a single word/token at the dot, even when the stream happens to
+        break right after the dot."""
+        if any(ch in _UNCONDITIONAL_SENTENCE_ENDS for ch in run):
+            return False
+        return _is_word_char(prev_char)
+
+    @staticmethod
+    def _is_sentence_boundary(run: str, prev_char: str, next_char: str) -> bool:
+        if any(ch in _UNCONDITIONAL_SENTENCE_ENDS for ch in run):
+            return True
+        # A full stop between two word characters is part of the word/token
+        # (``file.py``, ``3.14``, ``e.g``), never a sentence boundary.
+        if _is_word_char(prev_char) and _is_word_char(next_char):
+            return False
+        return True
+
     def _feed_sentences(self, text: str) -> bool:
+        # Resolve a deferred terminator run using the first character of this
+        # chunk (lookahead across chunk boundaries).
+        if self._sentence_pending:
+            self._sentence_pending = False
+            prev_char = self._sentence_pending_prev
+            self._sentence_pending_prev = ""
+            if self._is_sentence_boundary("", prev_char, text[0]):
+                if self._finish_sentence():
+                    return True
+
         pos = 0
         for match in _SENTENCE_END_RUN_RE.finditer(text):
-            piece = text[pos:match.end()]
-            pos = match.end()
+            start, end = match.start(), match.end()
+            piece = text[pos:end]
+            run = match.group(0)
+            pos = end
             if self._sentence_overflow:
                 # Drop the whole run-on segment at its real boundary so its
                 # trailing fragment is never recorded as a sentence of its own.
                 self._sentence_buf = ""
                 self._sentence_overflow = False
                 continue
+            if start > 0:
+                prev_char = text[start - 1]
+            elif self._sentence_buf:
+                prev_char = self._sentence_buf[-1]
+            else:
+                prev_char = ""
             self._sentence_buf += piece
             if len(self._sentence_buf) > self.max_phrase_chars:
                 # This segment already reached its terminator and is too long;
                 # drop it whole and start fresh *after* its terminator.
                 self._sentence_buf = ""
                 continue
-            sentence = " ".join(self._sentence_buf.split())
-            self._sentence_buf = ""
-            if self._is_countable_sentence(sentence) and self._record_sentence(sentence):
+            if self._needs_sentence_lookahead(run, prev_char):
+                if end == len(text):
+                    self._sentence_pending = True
+                    self._sentence_pending_prev = prev_char
+                    continue
+                next_char = text[end]
+            else:
+                next_char = text[end] if end < len(text) else ""
+            if not self._is_sentence_boundary(run, prev_char, next_char):
+                # Terminator inside a word: keep buffering the token.
+                continue
+            if self._finish_sentence():
                 return True
         if not self._sentence_overflow:
             tail = text[pos:]
             if len(self._sentence_buf) + len(tail) > self.max_phrase_chars:
                 self._sentence_buf = ""
                 self._sentence_overflow = True
+                self._sentence_pending = False
+                self._sentence_pending_prev = ""
             else:
                 self._sentence_buf += tail
         return False
@@ -613,10 +712,13 @@ class TextLoopDetector:
         if not sentence:
             return False
         alnum = 0
+        has_alpha = False
         for ch in sentence:
             if ch.isalnum():
                 alnum += 1
-                if alnum >= _MIN_SENTENCE_ALNUM_CHARS:
+                if ch.isalpha():
+                    has_alpha = True
+                if alnum >= _MIN_SENTENCE_ALNUM_CHARS and has_alpha:
                     return True
         return False
 
@@ -688,7 +790,14 @@ class TextLoopDetector:
             idx += take
             pos = (pos + take) % period
         self._unit_matched += idx
-        repeats = self._unit_matched // period
+        if self._unit_blocked:
+            # This periodic run started in the middle of a larger word/token;
+            # keep suppressing it across chunks/buffer trims until it ends.
+            if idx < total:
+                self._unit = ""
+                self._unit_blocked = False
+            return False
+        repeats = (self._unit_matched + self._unit_extra) // period
         if repeats >= self.phrase_threshold:
             self.last_reason = (
                 f"phrase/block of {period} chars repeated {repeats} times "
@@ -714,17 +823,29 @@ class TextLoopDetector:
                 if period > limit:
                     break
                 if buf[-period:] == buf[-2 * period:-period]:
-                    return self._start_unit(buf[-period:])
+                    if self._start_unit(buf[-period:]):
+                        return True
+                    if self._unit:
+                        return False
                 idx = buf.rfind(anchor, 0, idx)
             return False
         for period in range(1, limit + 1):
             if buf[-period:] == buf[-2 * period:-period]:
-                return self._start_unit(buf[-period:])
+                if self._start_unit(buf[-period:]):
+                    return True
+                if self._unit:
+                    return False
         return False
 
     def _start_unit(self, unit: str) -> bool:
         buf = self._block_buf
         period = len(unit)
+        # Whitespace is never a word/phrase loop (the character loop ignores
+        # whitespace runs too): indentation or blank lines used to trip the
+        # block detector at low thresholds.
+        if not unit or unit.isspace():
+            self._unit = ""
+            return False
         repeats = 2
         pos = len(buf) - 3 * period
         while (
@@ -734,8 +855,29 @@ class TextLoopDetector:
         ):
             repeats += 1
             pos -= period
+        run_start = pos + period
+        initial_run_start = run_start
+        # Walk left over the partial period left by bounded-buffer trimming so
+        # the real start of the periodic run is found (or buffer head = unknown).
+        while run_start > 0 and buf[run_start - 1] == buf[run_start - 1 + period]:
+            run_start -= 1
+        # Only a complete word may trigger a repeat: a periodic block that
+        # starts in the middle of a larger word/token (``prefixababab...``) is
+        # a repeated character fragment, not a repeated word. Units containing
+        # whitespace are word/phrase repeats whose later occurrences are already
+        # delimited, so only inspect whitespace-free (single-token) units.
+        if run_start > 0 and " " not in unit:
+            prev_char = buf[run_start - 1]
+            if _is_word_char(prev_char) and _is_word_char(buf[run_start]):
+                self._unit = unit
+                self._unit_matched = repeats * period
+                self._unit_extra = 0
+                self._unit_blocked = True
+                return False
         self._unit = unit
         self._unit_matched = repeats * period
+        self._unit_extra = initial_run_start - run_start
+        self._unit_blocked = False
         if repeats >= self.phrase_threshold:
             self.last_reason = (
                 f"phrase/block of {period} chars repeated {repeats} times "

@@ -11,6 +11,7 @@ import httpx
 import orjson
 from starlette.responses import StreamingResponse
 
+from .analyze import StreamAccumulator
 from .errors import (
     ClassifiedError,
     FailKind,
@@ -315,6 +316,44 @@ def build_streaming_response(
         nonlocal opened, provider
         emitted = False
         switches = 0
+        analyze_active = getattr(runtime, "analyzer", None) is not None
+        accumulator = StreamAccumulator() if analyze_active else None
+        analysis_finished = False
+
+        def finish_analysis_ok(current_provider: Any) -> None:
+            nonlocal analysis_finished
+            if analysis_finished or not analyze_active:
+                return
+            analysis_finished = True
+            analyze_ok = getattr(runtime, "analyze_ok", None)
+            if analyze_ok is None or accumulator is None:
+                return
+            with contextlib.suppress(Exception):
+                analyze_ok(
+                    req_ctx,
+                    message=accumulator.build_message(),
+                    usage=accumulator.usage,
+                    finish_reason=accumulator.finish_reason,
+                    provider_alias=current_provider.alias
+                    if hasattr(current_provider, "alias")
+                    else getattr(provider, "alias", None),
+                )
+
+        def finish_analysis_error(error_kind: str | None) -> None:
+            nonlocal analysis_finished
+            if analysis_finished or not analyze_active:
+                return
+            analysis_finished = True
+            analyze_error = getattr(runtime, "analyze_error", None)
+            if analyze_error is None:
+                return
+            with contextlib.suppress(Exception):
+                analyze_error(
+                    req_ctx,
+                    error_kind=error_kind,
+                    provider_alias=getattr(provider, "alias", None),
+                )
+
         try:
             while True:
                 events = iter_translated_events(runtime, req_ctx, opened, provider)
@@ -343,6 +382,9 @@ def build_streaming_response(
                             break
                         if is_emitted_chunk(chunk):
                             emitted = True
+                        if accumulator is not None:
+                            with contextlib.suppress(Exception):
+                                accumulator.feed(chunk)
                         yield b"data: " + orjson.dumps(chunk) + b"\n\n"
                 except (asyncio.CancelledError, GeneratorExit):
                     raise
@@ -399,9 +441,14 @@ def build_streaming_response(
                         if nxt is not None:
                             opened, provider = nxt
                             switches += 1
+                            if accumulator is not None:
+                                accumulator = StreamAccumulator()
                             continue
                         payload = runtime.stream_error_payload(
                             req_ctx, failed_provider=provider, classified=classified, emitted=False
+                        )
+                        finish_analysis_error(
+                            getattr(classified.kind, "value", str(classified.kind))
                         )
                         yield b"data: " + orjson.dumps(payload) + b"\n\n"
                         yield b"data: [DONE]\n\n"
@@ -412,12 +459,17 @@ def build_streaming_response(
                     payload = runtime.stream_error_payload(
                         req_ctx, failed_provider=provider, classified=classified, emitted=emitted
                     )
+                    finish_analysis_error(
+                        getattr(classified.kind, "value", str(classified.kind))
+                    )
                     yield b"data: " + orjson.dumps(payload) + b"\n\n"
                     yield b"data: [DONE]\n\n"
                     return
                 break
+            finish_analysis_ok(provider)
             yield b"data: [DONE]\n\n"
         except (asyncio.CancelledError, GeneratorExit):
+            finish_analysis_error("cancelled")
             with contextlib.suppress(BaseException):
                 await runtime.upstream.close_opened(opened)
             raise
