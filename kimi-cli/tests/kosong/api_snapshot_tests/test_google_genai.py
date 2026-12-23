@@ -23,6 +23,17 @@ from kosong.contrib.chat_provider.google_genai import (  # noqa: E402
     GoogleGenAIStreamedMessage,
 )
 
+#: google-genai >= 3.0 defaults to the ``httpx2`` HTTP backend (and >= 3.0 also
+#: defaults the Gemini Developer API to ``v1`` instead of ``v1beta``).  respx
+#: only patches ``httpx``, so the backend has to be pinned back to ``httpx`` for
+#: the mocks below to intercept the requests instead of hitting the network.
+_HTTPX_BACKEND_ENV = "GOOGLE_GENAI_HTTP_CLIENT"
+
+
+@pytest.fixture(autouse=True)
+def _force_httpx_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(_HTTPX_BACKEND_ENV, "httpx")
+
 
 def make_response() -> dict[str, Any]:
     return {
@@ -65,7 +76,7 @@ TEST_CASES: dict[str, Case] = {
 
 async def test_google_genai_message_conversion():
     with respx.mock(base_url="https://generativelanguage.googleapis.com") as mock:
-        mock.route(method="POST", path__regex=r"/v1beta/models/.+:generateContent").mock(
+        mock.route(method="POST", path__regex=r"/v1(?:beta)?/models/.+:generateContent").mock(
             return_value=Response(200, json=make_response())
         )
         provider = GoogleGenAI(model="gemini-2.5-flash", api_key="test-key", stream=False)
@@ -503,7 +514,7 @@ async def test_google_genai_vertexai_message_conversion():
 
 async def test_google_genai_generation_kwargs():
     with respx.mock(base_url="https://generativelanguage.googleapis.com") as mock:
-        mock.route(method="POST", path__regex=r"/v1beta/models/.+:generateContent").mock(
+        mock.route(method="POST", path__regex=r"/v1(?:beta)?/models/.+:generateContent").mock(
             return_value=Response(200, json=make_response())
         )
         provider = GoogleGenAI(
@@ -541,7 +552,7 @@ async def test_google_genai_no_id_in_function_call_or_response():
     ]
 
     with respx.mock(base_url="https://generativelanguage.googleapis.com") as mock:
-        mock.route(method="POST", path__regex=r"/v1beta/models/.+:generateContent").mock(
+        mock.route(method="POST", path__regex=r"/v1(?:beta)?/models/.+:generateContent").mock(
             return_value=Response(200, json=make_response())
         )
         provider = GoogleGenAI(model="gemini-2.5-flash", api_key="test-key", stream=False)
@@ -562,7 +573,7 @@ async def test_google_genai_no_id_in_function_call_or_response():
 
 async def test_google_genai_with_thinking():
     with respx.mock(base_url="https://generativelanguage.googleapis.com") as mock:
-        mock.route(method="POST", path__regex=r"/v1beta/models/.+:generateContent").mock(
+        mock.route(method="POST", path__regex=r"/v1(?:beta)?/models/.+:generateContent").mock(
             return_value=Response(200, json=make_response())
         )
         provider = GoogleGenAI(
@@ -615,7 +626,7 @@ async def test_google_genai_malformed_tool_call_arguments_in_request(
     ]
 
     with respx.mock(base_url="https://generativelanguage.googleapis.com") as mock:
-        mock.route(method="POST", path__regex=r"/v1beta/models/.+:generateContent").mock(
+        mock.route(method="POST", path__regex=r"/v1(?:beta)?/models/.+:generateContent").mock(
             return_value=Response(200, json=make_response())
         )
         body = await capture_request(mock, provider, "", [], history)
@@ -655,7 +666,7 @@ async def test_google_genai_empty_tool_call_arguments_in_request():
     ]
 
     with respx.mock(base_url="https://generativelanguage.googleapis.com") as mock:
-        mock.route(method="POST", path__regex=r"/v1beta/models/.+:generateContent").mock(
+        mock.route(method="POST", path__regex=r"/v1(?:beta)?/models/.+:generateContent").mock(
             return_value=Response(200, json=make_response())
         )
         body = await capture_request(mock, provider, "", [], history)

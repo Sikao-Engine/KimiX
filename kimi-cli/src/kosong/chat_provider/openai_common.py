@@ -15,6 +15,7 @@ from typing import Any, TypeGuard, cast
 
 lazy import certifi
 lazy import httpx
+lazy import httpx2
 lazy import openai
 import orjson
 import regex as re
@@ -153,10 +154,6 @@ def close_openai_client(client: AsyncOpenAI) -> None:
     so we skip the ``getattr`` / ``callable`` / ``isawaitable`` guards.
     """
     try:
-        result = client.close()
-    except Exception:
-        return
-    try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         # No event loop running.  The client's original loop is gone.
@@ -164,6 +161,16 @@ def close_openai_client(client: AsyncOpenAI) -> None:
         # bound to the old loop (ProactorEventLoop on Windows raises
         # RuntimeError('Event loop is closed')).  Just abandon the
         # client — the OS will clean up the sockets on process exit.
+        #
+        # Resolve the loop *before* calling ``client.close()``: every SDK
+        # ``close()`` is a coroutine function, and creating the coroutine only
+        # to drop it leaks ``RuntimeWarning: coroutine 'AsyncAPIClient.close'
+        # was never awaited`` (openai 3.x renamed the class; the warning fires
+        # at GC time).
+        return
+    try:
+        result = client.close()
+    except Exception:
         return
     # Loop is running but we're in a sync context (e.g. on_retryable_error).
     # Create a task and keep a strong reference so it can run to completion.
@@ -172,18 +179,28 @@ def close_openai_client(client: AsyncOpenAI) -> None:
     task.add_done_callback(_on_close_task_done)
 
 
+def _is_shared_async_http_client(value: object) -> bool:
+    """Whether *value* is an injectable async http client for the OpenAI SDK.
+
+    The openai SDK 3.x is built on ``httpx2`` but still accepts the legacy
+    ``httpx.AsyncClient`` as ``http_client``; either one can be shared between
+    wrappers, so both must be recognised before deciding to close a client.
+    """
+    return isinstance(value, (httpx.AsyncClient, httpx2.AsyncClient))
+
+
 def close_replaced_openai_client(client: AsyncOpenAI, *, client_kwargs: Mapping[str, Any]) -> None:
     """
     Close a replaced OpenAI client unless it would close a shared external http client.
 
     When callers pass `http_client=...` to `AsyncOpenAI`, multiple wrappers may share the same
-    `httpx.AsyncClient`. Closing the replaced wrapper would also close that shared client and
-    break the new wrapper immediately.
+    ``httpx.AsyncClient`` / ``httpx2.AsyncClient``. Closing the replaced wrapper would also
+    close that shared client and break the new wrapper immediately.
     """
     shared_http_client = client_kwargs.get("http_client")
-    if isinstance(shared_http_client, httpx.AsyncClient) and getattr(client, "_client", None) is (
-        shared_http_client
-    ):
+    if _is_shared_async_http_client(shared_http_client) and getattr(
+        client, "_client", None
+    ) is shared_http_client:
         return
     close_openai_client(client)
 

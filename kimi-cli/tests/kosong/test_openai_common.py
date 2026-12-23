@@ -1,4 +1,6 @@
 import asyncio
+import gc
+import warnings
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -886,3 +888,100 @@ class TestExtractReasoningText:
             reasoning = "single pass"
 
         assert extract_reasoning_text(Msg(), "reasoning") == "single pass"
+
+
+class _ClosableClient:
+    """Duck-typed stand-in for ``openai.AsyncOpenAI`` recording ``close()`` calls."""
+
+    def __init__(self, closed: asyncio.Event | None = None) -> None:
+        self.close_calls = 0
+        self._closed = closed
+
+    def close(self) -> Any:
+        self.close_calls += 1
+
+        async def _close() -> None:
+            if self._closed is not None:
+                self._closed.set()
+
+        return _close()
+
+
+class TestClientCloseLifecycle:
+    """``close_openai_client`` must not leak un-awaited ``close()`` coroutines.
+
+    openai SDK 3.x exposes ``close()`` as a coroutine function (the class behind
+    ``AsyncOpenAI`` is ``openai._base_client.AsyncAPIClient``).  Calling it and
+    then discarding the coroutine (the old "no running loop" branch) leaks
+    ``RuntimeWarning: coroutine 'AsyncAPIClient.close' was never awaited``.
+    """
+
+    def test_no_running_loop_skips_close_call(self) -> None:
+        client = _ClosableClient()
+        openai_common.close_openai_client(client)  # type: ignore[arg-type]
+        assert client.close_calls == 0
+
+    def test_no_running_loop_emits_no_unawaited_warning(self) -> None:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            openai_common.close_openai_client(_ClosableClient())  # type: ignore[arg-type]
+            gc.collect()
+        leaked = [w for w in caught if "was never awaited" in str(w.message)]
+        assert leaked == [], [str(w.message) for w in leaked]
+
+    async def test_running_loop_awaits_close(self) -> None:
+        closed = asyncio.Event()
+        client = _ClosableClient(closed)
+        openai_common.close_openai_client(client)  # type: ignore[arg-type]
+        await asyncio.wait_for(closed.wait(), timeout=5)
+        assert client.close_calls == 1
+
+
+class TestCloseReplacedClient:
+    """``close_replaced_openai_client`` must honour both httpx generations.
+
+    The openai SDK 3.x is built on ``httpx2`` but still accepts a legacy
+    ``httpx.AsyncClient`` as ``http_client``; a shared client of either flavour
+    must never be closed through a replaced wrapper.
+    """
+
+    @pytest.mark.parametrize("shared_kind", ["httpx2", "httpx"])
+    async def test_shared_http_client_is_not_closed(
+        self, shared_kind: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import httpx2
+
+        shared: Any = httpx2.AsyncClient() if shared_kind == "httpx2" else httpx.AsyncClient()
+        try:
+            client = openai.AsyncOpenAI(
+                api_key="test-key",
+                base_url="https://example.com",
+                http_client=shared,
+            )
+            calls: list[object] = []
+            monkeypatch.setattr(openai_common, "close_openai_client", calls.append)
+            openai_common.close_replaced_openai_client(
+                client, client_kwargs={"http_client": shared}
+            )
+            assert calls == []
+        finally:
+            await shared.aclose()
+
+    async def test_unshared_client_is_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import httpx2
+
+        injected = httpx2.AsyncClient()
+        other = httpx2.AsyncClient()
+        try:
+            client = openai.AsyncOpenAI(
+                api_key="test-key",
+                base_url="https://example.com",
+                http_client=injected,
+            )
+            calls: list[object] = []
+            monkeypatch.setattr(openai_common, "close_openai_client", calls.append)
+            openai_common.close_replaced_openai_client(client, client_kwargs={"http_client": other})
+            assert calls == [client]
+        finally:
+            await injected.aclose()
+            await other.aclose()

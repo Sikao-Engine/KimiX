@@ -63,9 +63,10 @@ all = [
     "mypy>=1.5.0",
 ]
 
-[[tool.uv.index]]
-url = "https://mirrors.aliyun.com/pypi/simple/"
-default = true
+# NOTE: uv.lock is resolved against PyPI (files.pythonhosted.org).  Do not
+# re-add a ``[[tool.uv.index]]`` default override here without re-locking:
+# a stale/mismatched index makes ``uv lock --check`` / ``uv sync --locked``
+# (and every ``uv run``, which auto-relocks) fail.
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/kimix", "src/kimi_agent_sdk"]
