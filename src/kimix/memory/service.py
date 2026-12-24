@@ -193,8 +193,7 @@ class _PythonBackend:
                     raise ValidationError(f"Invalid anchor rel: {rel!r}")
                 if role not in mc.ANCHOR_ROLES or strength not in mc.ANCHOR_STRENGTHS:
                     raise ValidationError("Invalid anchor role or strength")
-                spec.pop("id", None)
-                aid = str(spec.pop("anchor_id", "") or "")
+                aid = str(spec.pop("id", "") or spec.pop("anchor_id", "") or "")
                 row = make_anchor_row(
                     spec,
                     repo_id=self.info.repo_id,

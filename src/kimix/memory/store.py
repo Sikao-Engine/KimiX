@@ -318,14 +318,14 @@ class Store:
             )
         _ = allow_hard_delete
 
-    @staticmethod
-    def check_base_version(row: dict[str, Any], base_version: int | None) -> None:
+    def check_base_version(self, row: dict[str, Any], base_version: int | None) -> None:
         if base_version is not None and int(row["version"]) != int(base_version):
             raise ConflictError(
                 f"Version conflict on {row['id']}: expected {base_version}, current {row['version']}",
                 memory_id=row["id"],
                 expected_version=int(base_version),
                 current_version=int(row["version"]),
+                current_item=self._enrich_memory(row),
             )
 
     # -- FTS synchronization -----------------------------------------------
