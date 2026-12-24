@@ -108,6 +108,7 @@ def test_impact_h0_h3_and_resolve_impacts_actions(git_repo_factory) -> None:
             by_id.setdefault(c["memory_id"], set()).add(c["hint_level"])
         assert "H0_RELOCATED" in by_id.get("m_keep", set())
         assert "H3_MISSING" in by_id.get("m_gone", set())
+        assert all(c["freshness"] == "broken" for c in rep["candidates"] if c["hint_level"] == "H3_MISSING")
         assert rep["batch_id"] is not None
 
         # Invariant: anchors.verified_rev_id unchanged after evaluate_change.

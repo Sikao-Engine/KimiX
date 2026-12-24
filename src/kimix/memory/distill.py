@@ -405,8 +405,8 @@ def apply_distill_bundle(
         if ts is not None:
             ts_life = "active" if (opts.lifecycle_mode == "active" and _item_promotable(ts)) else "draft"
             ts_trust = str(ts.get("trust_level") or "agent_inferred")
-            if opts.lifecycle_mode == "draft":
-                ts_trust = ts_trust if ts_trust in ("test_verified", "agent_inferred") else "agent_inferred"
+            if ts_trust not in ("test_verified", "agent_inferred", "untrusted_import"):
+                ts_trust = "agent_inferred"
             ts_res = service.add(
                 kind="task_summary",
                 title=str(ts["title"]),
@@ -477,7 +477,7 @@ def apply_distill_bundle(
                 )
                 patched.append(tgt)
                 cur_v = int(res["version"])
-                for a in it.get("anchors") or []:
+                for ai, a in enumerate(it.get("anchors") or []):
                     a_spec = dict(a)
                     rel = str(a_spec.pop("rel", "applies_to"))
                     lres = service.link(
@@ -486,7 +486,7 @@ def apply_distill_bundle(
                         rel=rel,
                         base_version=cur_v,
                         actor="agent:distill",
-                        idempotency_key=f"{ikey}:anchor:{a_spec.get('path')}:{a_spec.get('start_line')}",
+                        idempotency_key=f"{ikey}:anchor:{ai}:{rel}:{a_spec.get('path')}:{a_spec.get('start_line')}",
                     )
                     cur_v = int(lres["memory"]["version"])
             elif action == "SUPERSEDE":
@@ -523,7 +523,7 @@ def apply_distill_bundle(
                         idempotency_key=f"{ikey}:mmlink",
                     )
                     _ = lres
-                for a in it.get("anchors") or []:
+                for ai, a in enumerate(it.get("anchors") or []):
                     a_spec = dict(a)
                     rel = str(a_spec.pop("rel", "applies_to"))
                     service.link(
@@ -531,7 +531,7 @@ def apply_distill_bundle(
                         anchor=a_spec,
                         rel=rel,
                         actor="agent:distill",
-                        idempotency_key=f"{ikey}:anchor:{a_spec.get('path')}:{a_spec.get('start_line')}",
+                        idempotency_key=f"{ikey}:anchor:{ai}:{rel}:{a_spec.get('path')}:{a_spec.get('start_line')}",
                     )
                 linked.append(tgt)
 

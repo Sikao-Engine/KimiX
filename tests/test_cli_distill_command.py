@@ -285,3 +285,36 @@ def test_distill_patch_delta_link_only_and_secret_redaction(git_repo_factory, mo
         rel = svc.related("tgt1", depth=1)
         edge_pairs = {(e["src_id"], e["dst_id"]) for e in rel["edges"]}
         assert ("tgt1", "lnk1") in edge_pairs
+
+
+def test_distill_clamps_task_summary_trust_and_preserves_same_start_anchors(git_repo_factory) -> None:
+    repo = git_repo_factory()
+    from kimix.memory.distill import apply_distill_bundle
+
+    with open_repomem(repo, native=False) as svc:
+        svc.add(kind="lesson", title="target", body={"when": "w", "rule": "r"}, lifecycle="active", id="a_tgt")
+        bundle = {
+            "schema_version": 1,
+            "task_summary": {
+                "title": "Claimed human verified",
+                "body": {"goal": "g"},
+                "trust_level": "human_verified",
+                "anchors": [{"path": "mod.py", "start_line": 1, "end_line": 3, "rel": "evidence_at"}],
+            },
+            "items": [
+                {
+                    "action": "LINK_ONLY",
+                    "target_memory_id": "a_tgt",
+                    "anchors": [
+                        {"path": "mod.py", "start_line": 1, "end_line": 3, "rel": "applies_to"},
+                        {"path": "mod.py", "start_line": 1, "end_line": 6, "rel": "tested_by"},
+                    ],
+                },
+            ],
+        }
+        out = apply_distill_bundle(svc, bundle, parse_distill_args("active"), session_id="s-clamp")
+        ts_id = out["task_summary_id"]
+        assert ts_id is not None
+        assert svc.get(ts_id)["trust_level"] == "agent_inferred"
+        rels = {a["rel"] for a in svc.get("a_tgt")["anchors"]}
+        assert {"applies_to", "tested_by"}.issubset(rels)

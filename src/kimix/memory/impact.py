@@ -203,7 +203,7 @@ def evaluate_code_change(
         else:
             hint = "H1_CONTEXT"
 
-        if mstate in ("deleted", "moved_candidate", "ambiguous"):
+        if file_deleted or symbol_missing or mstate in ("deleted", "moved_candidate", "ambiguous"):
             fresh = "broken"
         elif mstate in ("modified", "partial") or watched_changed:
             fresh = "drifted"
