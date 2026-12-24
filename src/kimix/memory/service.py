@@ -996,11 +996,11 @@ class _PythonBackend:
                 if dst_id == src_id:
                     raise ValidationError("Self-links are not allowed")
                 self.store.require_memory(dst_id, conn=conn)
-                cur = conn.execute(
+                conn.execute(
                     "INSERT OR IGNORE INTO memory_links (src_id, dst_id, rel, weight, created_at) VALUES (?, ?, ?, ?, ?)",
                     (src_id, dst_id, rel, float(weight), now_iso()),
                 )
-                changed = int(cur.changes()) > 0
+                changed = int(conn.changes()) > 0
             else:
                 if rel not in mc.ANCHOR_RELS:
                     raise ValidationError(f"Invalid memory-anchor rel: {rel!r}")
@@ -1016,11 +1016,11 @@ class _PythonBackend:
                 a_ex = conn.execute("SELECT 1 FROM anchors WHERE id = ?", (anchor_id,)).fetchone()
                 if a_ex is None:
                     raise NotFoundError(f"Anchor not found: {anchor_id}")
-                cur = conn.execute(
+                conn.execute(
                     "INSERT OR IGNORE INTO memory_anchors (memory_id, anchor_id, rel, role, strength, weight) VALUES (?, ?, ?, ?, ?, ?)",
                     (src_id, anchor_id, rel, role, strength, float(weight)),
                 )
-                changed = int(cur.changes()) > 0
+                changed = int(conn.changes()) > 0
 
             row_after = src
             if changed:
@@ -1063,8 +1063,8 @@ class _PythonBackend:
                 if rel:
                     sql += " AND rel = ?"
                     vals.append(rel)
-                cur = conn.execute(sql, vals)
-                changed = int(cur.changes()) > 0
+                conn.execute(sql, vals)
+                changed = int(conn.changes()) > 0
             elif anchor_id is not None:
                 sql_a = "DELETE FROM memory_anchors WHERE memory_id = ? AND anchor_id = ?"
                 vals_a: list[Any] = [src_id, anchor_id]
@@ -1074,8 +1074,8 @@ class _PythonBackend:
                 if role is not None:
                     sql_a += " AND role = ?"
                     vals_a.append(role)
-                cur_a = conn.execute(sql_a, vals_a)
-                changed = int(cur_a.changes()) > 0
+                conn.execute(sql_a, vals_a)
+                changed = int(conn.changes()) > 0
             if changed:
                 new_ver = int(src["version"]) + 1
                 self.store.update_memory_columns(src_id, {}, int(src["version"]), conn=conn, now=now_iso())
@@ -1112,14 +1112,19 @@ class _PythonBackend:
             self.store.check_base_version(old_row, base_version)
             anchors_param = nm.get("anchors")
             if anchors_param is None:
-                anchors_param = [
-                    {
-                        "kind": a["kind"], "path": a["path"], "start_line": a["start_line"],
+                from .git_env import read_worktree_file_bytes
+
+                anchors_param = []
+                for a in self.store.memory_anchors_rows(id, conn=conn):
+                    pth = a.get("path")
+                    # Skip stale anchors pointing at files that no longer exist in worktree.
+                    if pth and a.get("kind") != "path_glob" and read_worktree_file_bytes(self.info.root, str(pth)) is None:
+                        continue
+                    anchors_param.append({
+                        "kind": a["kind"], "path": pth, "start_line": a["start_line"],
                         "end_line": a["end_line"], "symbol_key": a["symbol_key"], "watch_scope": a["watch_scope"],
                         "rel": a["rel"], "role": a["role"], "strength": a["strength"], "weight": a["weight"],
-                    }
-                    for a in self.store.memory_anchors_rows(id, conn=conn)
-                ]
+                    })
             new_row, _warn = self._add_in_tx(
                 conn,
                 kind=str(nm.get("kind") or old_row["kind"]),
@@ -1639,13 +1644,13 @@ class RepomemService:
     def import_jsonl(self, text: str, **params: Any) -> dict[str, Any]:
         records = parse_jsonl_records(text)
         if self.store is not None:
-            return import_records(self._py, records, **params)
+            return import_records(self, records, **params)
         return self._call("import_records", {"records": records, **params})
 
     def import_markdown(self, text: str, **params: Any) -> dict[str, Any]:
         records = parse_markdown_records(text)
         if self.store is not None:
-            return import_records(self._py, records, **params)
+            return import_records(self, records, **params)
         return self._call("import_records", {"records": records, **params})
 
     # Convenience wrappers used by CLI review / distill.

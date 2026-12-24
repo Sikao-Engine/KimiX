@@ -497,7 +497,6 @@ def apply_distill_bundle(
                         actor="agent:distill",
                         idempotency_key=f"{ikey}:mmlink",
                     )
-                    linked.append(tgt)
                     _ = lres
                 for a in it.get("anchors") or []:
                     a_spec = dict(a)

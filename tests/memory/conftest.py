@@ -35,6 +35,7 @@ def git_repo_factory(tmp_path: Path) -> Callable[..., Path]:
         _git(repo, "config", "user.email", "repomem-test@example.com")
         _git(repo, "config", "user.name", "RepoMem Test")
         _git(repo, "config", "commit.gpgsign", "false")
+        _git(repo, "config", "core.autocrlf", "false")
         _git(repo, "branch", "-M", "main")
         content = files if files is not None else {
             "mod.py": (

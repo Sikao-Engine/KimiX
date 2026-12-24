@@ -124,20 +124,12 @@ def parse_jsonl_records(text: str) -> list[dict[str, Any]]:
 
 def parse_markdown_records(text: str) -> list[dict[str, Any]]:
     """Parse Markdown frontmatter documents exported by export_markdown (plus plain fm docs)."""
+    import regex as re
+
+    fm_re = re.compile(r"(?:^|\n)---\r?\n(\{.*?\})\r?\n---", re.DOTALL)
     out: list[dict[str, Any]] = []
-    chunks = text.split("\n---\n")
-    for chunk in chunks:
-        c = chunk.strip()
-        if not c:
-            continue
-        if c.startswith("---\n"):
-            c = c[4:]
-        if not c.startswith("{"):
-            raise ValidationError("Markdown document missing JSON frontmatter")
-        end = c.find("\n---")
-        if end == -1:
-            raise ValidationError("Unclosed Markdown frontmatter block")
-        fm_raw = c[:end].strip()
+    for m in fm_re.finditer(text):
+        fm_raw = m.group(1).strip()
         try:
             fm = orjson.loads(fm_raw)
         except Exception as exc:
@@ -150,6 +142,8 @@ def parse_markdown_records(text: str) -> list[dict[str, Any]]:
                 out.append(rec)
         else:
             out.append(fm)
+    if not out and text.strip():
+        raise ValidationError("No valid RepoMem Markdown frontmatter blocks found")
     return out
 
 

@@ -103,7 +103,8 @@ def canonical_remote_url(url: str) -> str:
         else:
             return s.removesuffix(".git").strip("/").lower()
     path = path.strip().removesuffix("/").removesuffix(".git").strip("/")
-    return f"{host}/{path}" if path else host
+    path_l = path.lower()
+    return f"{host}/{path_l}" if path_l else host
 
 
 def compute_repo_id(root: Path, git_common_dir: Path) -> tuple[str, str | None]:
@@ -316,7 +317,7 @@ def snapshot_worktree(
     Caches changed file bytes into snapshot_files (via store_any) for later diffs.
     """
     root = info.root
-    head_sha = info.head_sha or head_commit_sha(root)
+    head_sha = head_commit_sha(root)
     branch = current_branch(root)
     porcelain = worktree_porcelain_paths(root)
     if scope_paths is not None:
@@ -371,7 +372,7 @@ def snapshot_worktree(
 def single_file_worktree_snapshot(info: GitRepoInfo, rel_path: str) -> dict[str, Any]:
     """Fast lazy file-scoped snapshot for read-only reverse_lookup on dirty worktree."""
     norm = normalize_repo_path(rel_path)
-    head_sha = info.head_sha or head_commit_sha(info.root)
+    head_sha = head_commit_sha(info.root)
     data = read_worktree_file_bytes(info.root, norm)
     fh = xxhash.xxh128_hexdigest(data) if data is not None else "deleted"
     th = xxhash.xxh128_hexdigest(
@@ -471,7 +472,7 @@ def changed_files_between(
             base_spec = base_s
         else:
             base_spec = base_s
-        args = ["diff", "-M", "--name-status", "-z", base_spec]
+        args = ["-c", "core.autocrlf=false", "diff", "-M", "--name-status", "-z", base_spec]
         extra_untracked = True
     else:
         base_commit = (
@@ -484,7 +485,7 @@ def changed_files_between(
             if target_s.startswith("commit:")
             else target_s
         )
-        args = ["diff", "-M", "--name-status", "-z", base_commit, target_commit]
+        args = ["-c", "core.autocrlf=false", "diff", "-M", "--name-status", "-z", base_commit, target_commit]
     rc, out, _ = run_git(args, info.root)
     results: list[dict[str, Any]] = []
     seen: set[str] = set()
