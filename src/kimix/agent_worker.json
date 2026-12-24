@@ -28,7 +28,9 @@
       "kimi_cli.tools.recall:memory",
       "kimi_cli.tools.research:research",
       "kimi_cli.tools.code_intel:code_intel",
-      "kimi_cli.tools.ask:ask"
+      "kimi_cli.tools.ask:ask",
+      "kimix.memory.tools:repomem_query",
+      "kimix.memory.tools:repomem_mutate"
     ],
     "disabled_tools": [
       "kimi_cli.tools.subagent:interrupt_agent",
@@ -42,7 +44,9 @@
       "skill",
       "subagent",
       "todo_list",
-      "web_search"
+      "web_search",
+      "repomem_query",
+      "repomem_mutate"
     ]
   }
 }

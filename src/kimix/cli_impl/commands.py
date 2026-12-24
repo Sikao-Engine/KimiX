@@ -4145,6 +4145,89 @@ def _cmd_reflection(task_split: list[str], text_arr: list[str]) -> tuple[None, b
     return None, False
 
 
+def _cmd_distill(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
+    """Distill current conversation context into RepoMem memories via Curator deltas."""
+    from kimix.memory.distill import (
+        apply_distill_bundle,
+        build_distill_prompt,
+        build_evidence_package,
+        extract_last_assistant_text,
+        parse_distill_args,
+        parse_distill_bundle,
+    )
+    from kimix.memory.errors import NotAGitRepoError, RepomemError
+    from kimix.memory.git_env import probe_git_repo
+    from kimix.memory.service import open_repomem
+
+    session = get_default_session()
+    if session is None:
+        print_error('No active session. Start a conversation first.')
+        return None, False
+    if not _context_is_non_empty(session):
+        print_error('Context is empty. /distill requires a non-empty context.')
+        return None, False
+    cli_session = getattr(getattr(session, '_cli', None), 'session', None)
+    work_dir = getattr(cli_session, 'work_dir', None) or Path.cwd()
+    try:
+        probe_git_repo(work_dir)
+    except NotAGitRepoError:
+        print_error('RepoMem /distill is only supported inside an initialized Git repository.')
+        return None, False
+
+    raw_args = ':'.join(task_split[1:]).strip() if len(task_split) >= 2 else ''
+    opts = parse_distill_args(raw_args)
+    try:
+        with open_repomem(work_dir) as svc:
+            evidence = build_evidence_package(
+                svc, session=session, base_rev=opts.base_rev, focus=opts.focus
+            )
+            if opts.dry_run:
+                print_info('RepoMem /distill dry-run evidence package:')
+                print(orjson.dumps(evidence, option=orjson.OPT_INDENT_2).decode('utf-8'))
+                print_info('Proposed distillation prompt:')
+                print(build_distill_prompt(evidence, opts))
+                return None, False
+
+            prompt_str = build_distill_prompt(evidence, opts)
+            try:
+                prompt(prompt_str=prompt_str, session=session, format_output=True)
+            except Exception as exc:
+                print_error(f'/distill LLM prompt failed: {exc}')
+                return None, False
+
+            raw_text = extract_last_assistant_text(session)
+            try:
+                bundle = parse_distill_bundle(raw_text)
+                sess_id = str(
+                    getattr(cli_session, 'id', None)
+                    or getattr(cli_session, 'session_id', None)
+                    or 'session'
+                )
+                result = apply_distill_bundle(
+                    svc, bundle, opts, session_id=sess_id, evidence=evidence
+                )
+            except RepomemError as exc:
+                print_error(f'/distill bundle rejected ({exc.code}): {exc}')
+                return None, False
+            print_success(
+                '/distill applied: '
+                f"created={result['counts']['created']} "
+                f"patched={result['counts']['patched']} "
+                f"superseded={result['counts']['superseded']} "
+                f"skipped={result['counts']['skipped']}"
+            )
+            if result.get('created'):
+                print_info(f"New memory IDs: {', '.join(result['created'])}")
+            if result.get('warnings'):
+                for w in result['warnings']:
+                    print_warning(w)
+    except RepomemError as exc:
+        print_error(f'/distill failed ({exc.code}): {exc}')
+    except Exception as exc:
+        print_error(f'/distill failed: {exc}')
+    return None, False
+
+
 def _cmd_continue(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
     """Resume the session's unfinished work by prompting the LLM to continue."""
     session = get_default_session()
@@ -4199,8 +4282,9 @@ _command_map = {
     'usage': _cmd_usage,
     'budget': _cmd_budget,
     'rollback': _cmd_rollback,
-    'summary': _cmd_summary,
-    'skill-save': _cmd_skill_save,
+      'summary': _cmd_summary,
+      'distill': _cmd_distill,
+      'skill-save': _cmd_skill_save,
     'skill_save': _cmd_skill_save,
 }
 # The generic /reflection_<tool>:<path> commands are generated from the spec table

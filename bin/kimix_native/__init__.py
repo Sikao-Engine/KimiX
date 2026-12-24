@@ -33,11 +33,16 @@ without the submodule behaves like ``KIMIX_NATIVE_GREP=0`` and routes to the
 shim's pure-Python engine mirror. Use ``kimix_native.grep.native_active()``
 to query the effective gate (it re-reads the env toggles on every call).
 
-The ``FS`` kernel (``kimix_native.fs``: canonical path keys + atomic
-whole-file write/append/read) uses the same pattern: the effective gate
-additionally requires the optional ``runtime_py.fs`` submodule, so a stale
-``runtime_py`` build without it behaves like ``KIMIX_NATIVE_FS=0``. Use
-``kimix_native.fs.native_active()`` to query the effective gate.
+  The ``FS`` kernel (``kimix_native.fs``: canonical path keys + atomic
+  whole-file write/append/read) uses the same pattern: the effective gate
+  additionally requires the optional ``runtime_py.fs`` submodule, so a stale
+  ``runtime_py`` build without it behaves like ``KIMIX_NATIVE_FS=0``. Use
+  ``kimix_native.fs.native_active()`` to query the effective gate.
+
+  The ``MEMORY`` kernel (``kimix_native.memory``: RepoMem Git-native memory
+  hashes, normalization, tokenization, redaction, line projection, and the
+  ``CppMemoryService`` SQLite/git engine) follows the same pattern with
+  ``KIMIX_NATIVE_MEMORY`` and ``runtime_py.memory``.
 
 Version gate: the compiled module is only used when the version it reports
 (``runtime_py.version()``, e.g. ``kimix-runtime 1.0.0``) matches the repo-root
