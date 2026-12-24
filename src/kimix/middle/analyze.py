@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .stream_log import SessionStreamLogger
+
 import orjson
 import regex as re
 import xxhash
@@ -626,7 +628,9 @@ class MiddleAnalyzer:
         max_requests: int = 200,
         config_hash: str = "",
         max_new_messages: int = 50,
+        stream_log_dir: Path | str | None = None,
     ) -> None:
+        self.stream_logger = SessionStreamLogger(stream_log_dir) if stream_log_dir is not None else None
         self.output_path = Path(output_path) if output_path is not None else None
         self.format = format if format in ("json", "markdown") else "json"
         self.max_requests = max(1, int(max_requests))
@@ -798,6 +802,15 @@ class MiddleAnalyzer:
             del self.requests[: len(self.requests) - self.max_requests]
         self._active[request_id] = record
         self.updated_at = now
+        if self.stream_logger is not None:
+            self.stream_logger.record_request(
+                request_id=request_id,
+                session_id=session_id,
+                body=body,
+                model=model,
+                stream=stream,
+                ts=now,
+            )
 
         tools = body.get("tools") if isinstance(body, dict) else None
         record.tool_index = build_tool_index(tools)
@@ -979,6 +992,16 @@ class MiddleAnalyzer:
 
     # ── completion hooks ─────────────────────────────────────────────────
 
+    def on_chunk(self, *, request_id: str, chunk: Any) -> None:
+        """Record one translated stream chunk emitted toward the client."""
+        if self.stream_logger is not None:
+            self.stream_logger.record_chunk(request_id=request_id, chunk=chunk)
+
+    def close(self) -> None:
+        """Close stream log handles (called on shutdown)."""
+        if self.stream_logger is not None:
+            self.stream_logger.close()
+
     def on_response(
         self,
         *,
@@ -990,6 +1013,15 @@ class MiddleAnalyzer:
         reasoning: str | None = None,
         attempts: int | None = None,
     ) -> None:
+        if self.stream_logger is not None:
+            self.stream_logger.record_response(
+                request_id=request_id,
+                status="ok",
+                message=message if isinstance(message, dict) else {"role": "assistant", "content": ""},
+                usage=usage,
+                finish_reason=finish_reason,
+                provider=provider,
+            )
         record = self._active.pop(request_id, None)
         if record is None:
             return
@@ -1060,6 +1092,14 @@ class MiddleAnalyzer:
         provider: str | None = None,
         attempts: int | None = None,
     ) -> None:
+        if self.stream_logger is not None:
+            self.stream_logger.record_response(
+                request_id=request_id,
+                status="error",
+                provider=provider,
+                error_kind=error_kind,
+                error_status=status,
+            )
         record = self._active.pop(request_id, None)
         if record is None:
             return

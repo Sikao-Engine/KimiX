@@ -33,7 +33,7 @@ class ToolSearchParams(BaseModel):
     )
     page: int = Field(default=1, ge=1, description="1-based page number for paginated results.")
     page_size: int = Field(
-        default=10,
+        default=5,
         ge=1,
         le=25,
         description="Maximum tools returned per page (1-25).",
@@ -53,18 +53,191 @@ class MCPInvokeParams(BaseModel):
     )
 
 
+_MAX_TOOL_SEARCH_CHARS = 4000
+_MAX_SUMMARY_PARAMS = 12
+_MAX_COMPACT_DESC = 160
+_TRIM_DROP_KEYS = frozenset({"title", "examples", "$defs", "definitions", "$schema", "$id", "$comment"})
+
+
+def _trim_schema(value: Any, *, max_desc: int = 200, drop_metadata: bool = False) -> Any:
+    """Recursively truncate schema descriptions and drop non-essential metadata."""
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, child in value.items():
+            if drop_metadata and key in _TRIM_DROP_KEYS:
+                continue
+            if key == "description" and isinstance(child, str) and len(child) > max_desc:
+                out[key] = child[: max_desc - 1].rstrip() + "…"
+            else:
+                out[key] = _trim_schema(
+                    child, max_desc=max_desc, drop_metadata=drop_metadata
+                )
+        return out
+    if isinstance(value, list):
+        return [
+            _trim_schema(item, max_desc=max_desc, drop_metadata=drop_metadata)
+            for item in value
+        ]
+    return value
+
+
+def _summarize_parameters(schema: dict[str, Any]) -> dict[str, str]:
+    """Compact a JSON schema into a short ``{param: "<type> (required)"}`` map."""
+    if not isinstance(schema, dict):
+        return {}
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return {}
+    required = set(schema.get("required") or [])
+    summary: dict[str, str] = {}
+    items = list(props.items())
+    for name, prop in items[:_MAX_SUMMARY_PARAMS]:
+        ptype = "any"
+        if isinstance(prop, dict):
+            t = prop.get("type")
+            if isinstance(t, str):
+                ptype = t
+            elif isinstance(t, list):
+                ptype = "|".join(str(x) for x in t)
+            elif isinstance(prop.get("anyOf"), list):
+                types = [
+                    str(x.get("type"))
+                    for x in prop["anyOf"]
+                    if isinstance(x, dict) and x.get("type")
+                ]
+                if types:
+                    ptype = "|".join(types)
+            if prop.get("enum"):
+                ptype += " enum"
+        summary[str(name)] = f"{ptype} (required)" if name in required else ptype
+    if len(items) > _MAX_SUMMARY_PARAMS:
+        summary["..."] = f"+{len(items) - _MAX_SUMMARY_PARAMS} more"
+    return summary
+
+
+def _short_description(text: str) -> str:
+    cleaned = " ".join((text or "").split())
+    if not cleaned:
+        return ""
+    first = cleaned.split(". ", 1)[0]
+    if len(first) > _MAX_COMPACT_DESC:
+        first = first[: _MAX_COMPACT_DESC - 1].rstrip() + "…"
+    return first
+
+
 def _format_entry(entry: ToolSearchEntry, score: float | None = None) -> dict[str, Any]:
+    """Full schema entry (used for ``exact_name`` lookups)."""
     payload: dict[str, Any] = {
         "name": entry.name,
         "server": entry.server,
         "source": entry.source,
         "tier": "second_class" if entry.second_class else "deferred",
         "description": entry.description,
-        "parameters": entry.parameters,
+        "parameters": _trim_schema(entry.parameters, max_desc=200),
     }
     if score is not None:
         payload["score"] = score
     return payload
+
+
+def _format_entry_compact(
+    entry: ToolSearchEntry, score: float | None = None
+) -> dict[str, Any]:
+    """Compact search-hit entry: short description + summarized parameters."""
+    payload: dict[str, Any] = {
+        "name": entry.name,
+        "server": entry.server,
+        "source": entry.source,
+        "tier": "second_class" if entry.second_class else "deferred",
+        "description": _short_description(entry.description),
+        "params": _summarize_parameters(entry.parameters),
+    }
+    if score is not None:
+        payload["score"] = score
+    return payload
+
+
+def _shrink_payload_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    out = dict(entry)
+    desc = out.get("description")
+    if isinstance(desc, str) and len(desc) > _MAX_COMPACT_DESC:
+        out["description"] = desc[: _MAX_COMPACT_DESC - 1].rstrip() + "…"
+    if "parameters" in out:
+        out["parameters"] = _trim_schema(
+            out["parameters"], max_desc=80, drop_metadata=True
+        )
+    return out
+
+
+def _serialize_capped(payload: dict[str, Any]) -> str:
+    """Serialize *payload* as JSON capped at ``_MAX_TOOL_SEARCH_CHARS``."""
+    raw = orjson.dumps(payload).decode("utf-8")
+    if len(raw) <= _MAX_TOOL_SEARCH_CHARS:
+        return raw
+    payload = dict(payload)
+    tools = payload.get("tools")
+    if isinstance(tools, list):
+        payload["tools"] = [
+            _shrink_payload_entry(t) if isinstance(t, dict) else t for t in tools
+        ]
+        raw = orjson.dumps(payload).decode("utf-8")
+        while len(raw) > _MAX_TOOL_SEARCH_CHARS and len(payload["tools"]) > 1:
+            payload["tools"] = payload["tools"][:-1]
+            payload["truncated"] = True
+            payload["hint"] = (
+                "Use exact_name or narrower query/page_size to inspect remaining tools."
+            )
+            raw = orjson.dumps(payload).decode("utf-8")
+    if len(raw) > _MAX_TOOL_SEARCH_CHARS:
+        payload["truncated"] = True
+        payload.setdefault(
+            "hint", "Use exact_name or narrower query/page_size to inspect remaining tools."
+        )
+        raw = orjson.dumps(payload).decode("utf-8")
+    # Deep-compact huge single schemas: shorten descriptions and drop trailing
+    # optional properties until the payload fits.
+    for desc_len, max_props in ((80, 12), (40, 8), (0, 6), (0, 4), (0, 2)):
+        if len(raw) <= _MAX_TOOL_SEARCH_CHARS:
+            break
+        compacted: list[Any] = []
+        for item in payload.get("tools") or []:
+            if not isinstance(item, dict):
+                compacted.append(item)
+                continue
+            entry = dict(item)
+            desc = entry.get("description")
+            if isinstance(desc, str):
+                entry["description"] = desc[:desc_len] if desc_len else ""
+            params = entry.get("parameters")
+            if isinstance(params, dict):
+                params = _trim_schema(
+                    params, max_desc=desc_len, drop_metadata=True
+                )
+                props = params.get("properties")
+                if isinstance(props, dict) and len(props) > max_props:
+                    required = list(params.get("required") or [])
+                    keep: list[str] = []
+                    for req in required:
+                        if req in props and req not in keep:
+                            keep.append(req)
+                    for key in props:
+                        if len(keep) >= max_props:
+                            break
+                        if key not in keep:
+                            keep.append(key)
+                    params["properties"] = {
+                        key: props[key] for key in keep if key in props
+                    }
+                    params["required"] = [
+                        req for req in required if req in params["properties"]
+                    ]
+                entry["parameters"] = params
+            compacted.append(entry)
+        payload["tools"] = compacted
+        raw = orjson.dumps(payload).decode("utf-8")
+    if len(raw) > _MAX_TOOL_SEARCH_CHARS:
+        raw = raw[: _MAX_TOOL_SEARCH_CHARS - 3] + "..."
+    return raw
 
 
 _MAX_NAMED_SECOND_CLASS = 12
@@ -186,7 +359,8 @@ class ToolSearchTool(CallableTool2[ToolSearchParams]):
                     "page": params.page,
                     "page_size": params.page_size,
                     "total_matches": total,
-                    "tools": [_format_entry(e) for e in entries],
+                    "tools": [_format_entry_compact(e) for e in entries],
+                    "schema_hint": "Use tool_search(exact_name='<name>') for full parameter schema if needed.",
                 },
                 entries=entries,
                 brief=f"Listed {len(entries)}/{total} tools for {params.server}",
@@ -206,7 +380,8 @@ class ToolSearchTool(CallableTool2[ToolSearchParams]):
                 "page": params.page,
                 "page_size": params.page_size,
                 "total_matches": total,
-                "tools": [_format_entry(h.entry, score=h.score) for h in hits],
+                "tools": [_format_entry_compact(h.entry, score=h.score) for h in hits],
+                "schema_hint": "Use tool_search(exact_name='<name>') for full parameter schema if needed.",
             },
             entries=[h.entry for h in hits],
             brief=f"Found {len(hits)}/{total} matching tools",
@@ -229,7 +404,7 @@ class ToolSearchTool(CallableTool2[ToolSearchParams]):
             )
             brief = f"{brief} (activated: {len(activated)})"
         return ToolOk(
-            output=orjson.dumps(payload, option=orjson.OPT_INDENT_2).decode("utf-8"),
+            output=_serialize_capped(payload),
             brief=brief,
         )
 

@@ -1060,14 +1060,11 @@ def _command_saved_message(command: str, ext: str, tool_name: str) -> str:
     or short commands (saving them adds no value).  Callers append the result
     to the tool ``message`` unconditionally.
     """
-    if not command or len(command) <= 50:
+    if not command or len(command) <= 400:
         return ""
     script_path = _create_script_file(command, ext=ext)
     saved = f"[command saved to {_display_temp_path(script_path)}]"
-    return (
-        f"{saved} Edit the saved script and run it again with this tool"
-        f" ({tool_name}) to retry."
-    )
+    return saved
 
 
 def resolve_shell_output_limit(
@@ -1617,37 +1614,102 @@ def _build_session_output_block(
     output_path: str | None = None,
     output_truncated: bool = False,
     original_path: str | None = None,
+    include_session_fields: bool | None = None,
 ) -> str:
-    """Build a YAML-like metadata block for interactive/background sessions.
+    """Build a compact YAML-like metadata block for tool output.
 
-    The block is appended to tool output so callers get structured metadata
-    (task_id, status, elapsed_seconds, exit-code meaning, failure hint, etc.)
-    alongside the raw process output.
+    Completed foreground commands (``status == "completed"`` and
+    ``include_session_fields`` not True) omit ``task_id``/``status`` and
+    ``elapsed_seconds`` — the task is already finished.  Running/background/
+    interactive sessions keep ``task_id`` and ``status`` (needed for
+    ``job_output``/continuation).  Null/false optional fields are always
+    omitted, while ``exit_code: <N>`` stays on its own line (100% compatible
+    with ``verification_classifier.extract_exit_code``).
     """
-    lines = [
-        f"task_id: {task_id}",
-        f"status: {status}",
-        f"exit_code: {exit_code if exit_code is not None else 'null'}",
-        f"exit_code_meaning: {exit_code_meaning if exit_code_meaning else 'null'}",
-        f"failure_hint: {failure_hint if failure_hint else 'null'}",
-        "output: |",
-    ]
+    if include_session_fields is None:
+        include_session_fields = status != "completed"
+    lines: list[str] = []
+    if include_session_fields:
+        lines.append(f"task_id: {task_id}")
+        lines.append(f"status: {status}")
+    lines.append(f"exit_code: {exit_code if exit_code is not None else 'null'}")
+    if exit_code_meaning:
+        lines.append(f"exit_code_meaning: {exit_code_meaning}")
+    if failure_hint:
+        lines.append(f"failure_hint: {failure_hint}")
+    lines.append("output: |")
     if output:
         lines.extend(textwrap.indent(output.rstrip("\n"), "  ").splitlines())
     else:
         lines.append("  (no output)")
-    lines.append(f"output_truncated: {str(output_truncated).lower()}")
-    lines.append(f"output_path: {output_path if output_path else 'null'}")
-    lines.append(
-        f"wait_matched: {str(wait_matched).lower() if wait_matched is not None else 'null'}"
-    )
-    lines.append(
-        f"elapsed_seconds: {elapsed_seconds:.2f}" if elapsed_seconds is not None else "elapsed_seconds: null"
-    )
-    lines.append(
-        f"original_path: {original_path if original_path else 'null'}"
-    )
+    if output_truncated:
+        lines.append("output_truncated: true")
+    if output_path:
+        lines.append(f"output_path: {output_path}")
+    if wait_matched is not None:
+        lines.append(f"wait_matched: {str(wait_matched).lower()}")
+    if include_session_fields and elapsed_seconds is not None:
+        lines.append(f"elapsed_seconds: {elapsed_seconds:.2f}")
+    if original_path:
+        lines.append(f"original_path: {original_path}")
     return "\n".join(lines)
+
+
+_BRACE_ONLY_RE = re.compile(r"^[\s\[\](){},;:]+$")
+_STRUCTURED_CODE_LINE_RE = re.compile(
+    r"^\s*(?:def |class |function |import |from \S+ import |return\b|const |let |var |"
+    r"if\s*\(|for\s*\(|while\s*\(|switch\s*\(|public |private |static |package |"
+    r"@Override|\}|\]|\)|,|\{|\[)",
+)
+_DIFF_HUNK_RE = re.compile(r"(?m)^@@ .* @@")
+_NUMBERED_CODE_RE = re.compile(r"(?m)^\s*\d+(?:\t|→|: )")
+
+
+def _looks_like_structured_or_code(output: str) -> bool:
+    """Fast heuristic: JSON/AST braces, indented source code, diff, numbered dump.
+
+    Destructive output folding (common-indent removal, near-dup collapse,
+    ``(N repeats)`` dedup) destroys nesting/brace matching on code and
+    structured output, so the token filter skips those stages entirely.
+    """
+    if not output:
+        return False
+    stripped = output.strip()
+    if not stripped:
+        return False
+    if stripped[0] in "{[":  # possible JSON / AST
+        try:
+            orjson.loads(stripped)
+            return True
+        except Exception:
+            pass
+        if stripped[0] in "{[}" and len(stripped.splitlines()) >= 2:
+            # Brace-heavy AST/object dump that may not be strict JSON
+            brace_only = sum(
+                1
+                for line in stripped.splitlines()
+                if line.strip() and _BRACE_ONLY_RE.match(line)
+            )
+            if brace_only >= 3:
+                return True
+    if _DIFF_HUNK_RE.search(output):
+        return True
+    lines = output.splitlines()
+    if len(lines) >= 2:
+        brace_only = sum(
+            1 for line in lines if line.strip() and _BRACE_ONLY_RE.match(line)
+        )
+        if brace_only >= 3:
+            return True
+        code_lines = sum(
+            1 for line in lines if _STRUCTURED_CODE_LINE_RE.match(line)
+        )
+        if code_lines >= 3:
+            return True
+        numbered = sum(1 for line in lines if _NUMBERED_CODE_RE.match(line))
+        if numbered >= 3:
+            return True
+    return False
 
 
 def _dedup_output(
@@ -1684,6 +1746,9 @@ def _dedup_output(
     """
     if not output:
         return ""
+    nonempty = [line for line in output.splitlines() if line.strip()]
+    if nonempty and all(_BRACE_ONLY_RE.match(line) for line in nonempty):
+        return output
     # Native acceleration: kimix_native.stream.LineProcessor (dedup_mode
     # 1=counter / 2=block, block_window=max_block_lines).
     if _native_use_native("STREAM") and _NATIVE_STREAM is not None:
@@ -1705,6 +1770,11 @@ def _dedup_output(
         result: list[str] = []
         for line in lines:
             cnt = counts[line]
+            # Never collapse structural/punctuation-only lines (braces, brackets,
+            # commas): collapsing closing braces destroys code/JSON nesting.
+            if not line.strip() or _BRACE_ONLY_RE.match(line):
+                result.append(line)
+                continue
             if cnt > threshold:
                 if line not in emitted:
                     emitted.add(line)
@@ -2163,6 +2233,10 @@ async def _token_filter_output(
         honestly; pure ANSI-code stripping does not count as truncation.
     """
     apply_dedup = token_kill and not rtk_rewritten
+    # Structural-safety guard even when token_kill=True: code/JSON/AST/diff
+    # output must never be mangled by common-indent removal, near-dup collapse
+    # or repeated-line dedup.
+    run_lossy = apply_dedup and not _looks_like_structured_or_code(output)
     has_filter = apply_dedup or (max_lines is not None)
 
     if not has_filter:
@@ -2192,7 +2266,7 @@ async def _token_filter_output(
     # stages (4, 6, 7, 8): timestamp/path prefix folding, banner drop,
     # intra-line repetition and near-duplicate collapse.  All annotated
     # stages emit count-bearing markers so nothing is hidden silently.
-    if apply_dedup:
+    if run_lossy:
         from kimi_cli.tools.file.micro_compress import (
             MicroCompressConfig,
         )
@@ -2213,7 +2287,7 @@ async def _token_filter_output(
         )
 
     # Step 3: Dedup (preserves line order)
-    if apply_dedup:
+    if run_lossy:
         output = _dedup_output(output, max_block_lines=max_block_lines)
 
     # Step 4: Truncate (head/tail fold), keeping the first diagnostic line

@@ -1348,6 +1348,59 @@ def _get_config_recognized_keys() -> set[str]:
     )
 
 
+def _apply_cli_env_overrides(cfg: Config, provider_dict: dict[str, Any] | None) -> None:
+    """Apply CLI / env overrides: non_interactive, thinking_effort, adaptive reasoning."""
+    lc_cfg = getattr(cfg, "loop_control", None)
+    config_lc = (
+        provider_dict.get("loop_control")
+        if isinstance(provider_dict, dict)
+        and isinstance(provider_dict.get("loop_control"), dict)
+        else {}
+    )
+
+    # non_interactive: explicit config field wins; else CLI/env computed value.
+    if lc_cfg is not None and "non_interactive" not in config_lc:
+        cli_value = getattr(base, "_default_non_interactive", None)
+        env_raw = os.environ.get("KIMIX_NON_INTERACTIVE", "").strip().lower()
+        env_value: bool | None = (
+            True
+            if env_raw in ("1", "true", "yes")
+            else (False if env_raw in ("0", "false", "no") else None)
+        )
+        if cli_value is not None:
+            lc_cfg.non_interactive = bool(cli_value)
+        elif env_value is not None:
+            lc_cfg.non_interactive = env_value
+
+    # thinking_effort: CLI flag > KIMIX_THINKING_EFFORT > provider/config value.
+    valid_efforts = ("off", "low", "medium", "high", "xhigh", "max")
+    cli_effort = getattr(base, "_default_thinking_effort", None)
+    env_effort = os.environ.get("KIMIX_THINKING_EFFORT", "").strip().lower() or None
+    chosen_effort: str | None = None
+    if isinstance(cli_effort, str) and cli_effort in valid_efforts:
+        chosen_effort = cli_effort
+    elif env_effort in valid_efforts:
+        chosen_effort = env_effort
+    if chosen_effort is not None:
+        cfg.thinking_effort = chosen_effort  # type: ignore[assignment]
+        explicit_default_thinking = (
+            isinstance(provider_dict, dict) and "default_thinking" in provider_dict
+        )
+        if not explicit_default_thinking:
+            cfg.default_thinking = chosen_effort != "off"
+
+    # adaptive_reasoning_enabled: CLI flag > KIMIX_ADAPTIVE_REASONING.
+    if lc_cfg is not None:
+        cli_adaptive = getattr(base, "_default_adaptive_reasoning", None)
+        env_adaptive = os.environ.get("KIMIX_ADAPTIVE_REASONING", "").strip().lower()
+        if cli_adaptive is not None:
+            lc_cfg.adaptive_reasoning_enabled = bool(cli_adaptive)
+        elif env_adaptive in ("1", "true", "yes"):
+            lc_cfg.adaptive_reasoning_enabled = True
+        elif env_adaptive in ("0", "false", "no"):
+            lc_cfg.adaptive_reasoning_enabled = False
+
+
 def _create_config(provider_dict: dict[str, Any] | None = None) -> tuple[Config, dict[str, Any] | None]:
     from kimix.ui.printing import print_warning
 
@@ -1393,6 +1446,12 @@ def _create_config(provider_dict: dict[str, Any] | None = None) -> tuple[Config,
         config_data["provider"] = _build_llm_provider(provider_dict)
 
         cfg = Config.model_validate(config_data)
+
+    # --- Process-level CLI / env overrides (non-interactive, reasoning) ---
+    try:
+        _apply_cli_env_overrides(cfg, provider_dict)
+    except Exception:
+        pass
 
     token_budget = getattr(base, "_default_token_budget", None)
     if isinstance(token_budget, int) and not isinstance(token_budget, bool) and token_budget > 0:

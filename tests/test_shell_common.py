@@ -104,6 +104,31 @@ class TestBashArgv:
         argv, _env = shell_common.bash_argv("echo hi", login=False)
         assert argv == ["/bin/bash", "-c", "echo hi"]
 
+    def test_default_is_non_login(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from kimi_cli.tools.file.bash import bash_tool
+
+        monkeypatch.setattr(bash_tool, "find_bash", lambda: "/bin/bash")
+        argv, _env = shell_common.bash_argv("echo hi")
+        assert argv == ["/bin/bash", "-c", "echo hi"]
+
+    def test_login_argv_preserves_path_on_git_bash(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from kimi_cli.tools.file.bash import bash_tool
+
+        monkeypatch.setattr(bash_tool, "find_bash", lambda: r"C:\Git\bin\bash.exe")
+        monkeypatch.setattr(bash_tool, "_is_git_bash_install", lambda _p: True)
+        monkeypatch.setattr(bash_tool.sys, "platform", "win32")
+        monkeypatch.setenv("PATH", r"C:\be\venv\Scripts;C:\Windows")
+        argv, env = shell_common.bash_argv("echo hi", login=True)
+        assert argv[0] == r"C:\Git\bin\bash.exe"
+        assert argv[1] == "-l"
+        assert env.get("MSYS2_PATH_TYPE") == "inherit"
+        assert env.get("KIMIX_INHERITED_PATH", "").endswith(
+            r"C:\be\venv\Scripts;C:\Windows"
+        )
+        assert "cygpath -up" in argv[3]
+
     def test_fallback_to_bash_name(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from kimi_cli.tools.file.bash import bash_tool
 
@@ -119,8 +144,15 @@ class TestBashFileArgv:
 
         monkeypatch.setattr(bash_tool, "find_bash", lambda: "/bin/bash")
         argv, env = shell_common.bash_file_argv("/tmp/run.sh")
-        assert argv == ["/bin/bash", "-l", "/tmp/run.sh"]
+        assert argv == ["/bin/bash", "/tmp/run.sh"]
         assert isinstance(env, dict)
+
+    def test_login_argv_opt_in(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from kimi_cli.tools.file.bash import bash_tool
+
+        monkeypatch.setattr(bash_tool, "find_bash", lambda: "/bin/bash")
+        argv, _env = shell_common.bash_file_argv("/tmp/run.sh", login=True)
+        assert argv == ["/bin/bash", "-l", "/tmp/run.sh"]
 
 
 class TestWrapPwshCommand:

@@ -216,7 +216,8 @@ async def test_tool_search_bm25_exact_server_and_pagination() -> None:
     assert not res.return_value.is_error
     data = orjson.loads(res.return_value.output)
     assert data["tools"][0]["name"] == "mcp__github__create_pull_request"
-    assert "head" in data["tools"][0]["parameters"]["properties"]
+    assert "head" in data["tools"][0]["params"]
+    assert data["tools"][0]["params"]["head"] == "string"
 
     # Cross-lingual CJK query
     res_cjk = await _run(ts, _call("tool_search", {"query": "发送频道消息"}, call_id="tc-2"))

@@ -237,8 +237,9 @@ class TestRunStartModes:
             result = await run(RunParams(command="python -c print(1)"))
 
             assert isinstance(result, ToolOk)
-            assert "run_test" in result.output
-            assert "status: completed" in result.output
+            assert "task_id:" not in result.output
+            assert "status:" not in result.output
+            assert "exit_code: 0" in result.output
             assert "mock output" in result.output
 
     async def test_background_with_wait_for_pattern(self, mock_session: MagicMock) -> None:
@@ -326,6 +327,7 @@ class TestRunOriginalSavedSuffix:
     async def test_success_message_includes_original_path_after_dedup(
         self, mock_session: MagicMock
     ) -> None:
+        mock_session.custom_config.get.return_value = {"shell": {"dedup_output": True}}
         run = _run_instance(mock_session)
         with (
             patch("kimi_cli.tools.file.run.ProcessTask") as mock_pt,

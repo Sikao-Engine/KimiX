@@ -1,0 +1,71 @@
+"""Worker manifest toolset budget + Windows single-primary-shell policy tests."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import orjson
+import pytest
+
+from kimi_cli.soul.agent import Runtime, load_agent
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+WORKER_MANIFEST = REPO_ROOT / "src" / "kimix" / "agent_worker.json"
+
+
+@pytest.mark.asyncio
+async def test_worker_initial_tool_schema_budget(runtime: Runtime) -> None:
+    agent = await load_agent(WORKER_MANIFEST, runtime, mcp_configs=[])
+    toolset = agent.toolset
+    tools = toolset.sorted_tools
+    names = {tool.name for tool in tools}
+    demoted = {"skill", "compact", "fetch_url", "subagent", "todo_list"}
+    assert demoted.isdisjoint(names), f"second-class tools leaked: {demoted & names}"
+    assert demoted <= set(toolset.second_class_tools)
+    # Core coding tools stay first class.
+    for core in ("read", "edit", "write", "grep", "glob", "python", "job_output", "tool_search"):
+        assert core in names, f"missing first-class core tool: {core}"
+    total_chars = len(orjson.dumps([tool.model_dump() for tool in tools]))
+    assert total_chars <= 18_000, f"initial tool schema too large: {total_chars} chars"
+    if sys.platform == "win32" and "bash" in names:
+        # Single-primary-shell: pwsh is discoverable but not in the initial list.
+        assert "pwsh" not in names
+        assert "pwsh" in toolset.second_class_tools
+
+
+@pytest.mark.asyncio
+async def test_windows_pwsh_fallback_first_class_when_no_bash(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform != "win32":
+        pytest.skip("Windows-only shell policy")
+    import kimi_cli.tools.file.bash.bash_tool as bash_tool
+    import kimi_cli.tools.file.bash.pwsh_tool as pwsh_tool
+
+    monkeypatch.setattr(bash_tool, "find_bash", lambda: None)
+    monkeypatch.setattr(bash_tool, "_should_enable_bash", lambda: False)
+    monkeypatch.setattr(bash_tool, "_find_git_bash_windows", lambda: None)
+    monkeypatch.setattr(pwsh_tool, "find_pwsh", lambda: r"C:\pwsh\pwsh.exe")
+    agent = await load_agent(WORKER_MANIFEST, runtime, mcp_configs=[])
+    names = {tool.name for tool in agent.toolset.sorted_tools}
+    assert "pwsh" in names
+    assert "pwsh" not in agent.toolset.second_class_tools
+
+
+def test_build_tool_search_description_stays_concise() -> None:
+    from kimi_cli.tools.tool_search import build_tool_search_description
+
+    desc = build_tool_search_description(
+        [
+            "skill",
+            "compact",
+            "fetch_url",
+            "web_search",
+            "subagent",
+            "todo_list",
+            "pwsh",
+        ]
+    )
+    assert len(desc) < 700
+    assert "skill" in desc and "pwsh" in desc

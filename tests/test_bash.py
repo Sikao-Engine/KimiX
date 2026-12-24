@@ -6488,6 +6488,9 @@ class TestBashRtkRewrite:
         ), patch(
             "kimi_cli.tools.file.bash.bash_tool._should_enable_bash", return_value=True
         ):
+            mock_session.custom_config.get.return_value = {
+                "shell": {"rtk_rewrite": True}
+            }
             bash = Bash(session=mock_session)
 
             with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask") as mock_pt:
@@ -7112,7 +7115,7 @@ class TestShellSafetyWiring:
         ):
             result = await bash_instance(BashParams(cmd="no_such_cmd_xyz"))
         assert isinstance(result, ToolError)
-        assert "exit_code_meaning:" in result.output
+        assert "exit_code_meaning:" not in result.output
         assert "failure_hint:" in result.output
         assert "command was not found" in result.output.lower()
         assert "Hint:" in result.message
@@ -7143,8 +7146,11 @@ class TestShellSafetyWiring:
         ):
             result = await bash_instance(BashParams(cmd="echo hi"))
         assert isinstance(result, ToolOk)
-        assert "exit_code_meaning: null" in result.output
-        assert "failure_hint: null" in result.output
+        assert "exit_code_meaning: null" not in result.output
+        assert "failure_hint: null" not in result.output
+        assert "exit_code: 0" in result.output
+        assert "task_id:" not in result.output
+        assert "status:" not in result.output
 
     # -- timeout branch guidance -------------------------------------------
 
@@ -7329,6 +7335,7 @@ class TestBashOriginalSavedSuffix:
     async def test_message_includes_original_path_after_dedup(
         self, bash_instance: Bash
     ) -> None:
+        bash_instance._dedup_output_enabled = True
         process_task = self._completed_process_task(output="ERROR\n" * 10)
         with patch(
             "kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=process_task
@@ -7389,7 +7396,7 @@ class TestBashOriginalSavedSuffix:
         ):
             result = await bash_instance(BashParams(cmd="echo hi"))
         assert isinstance(result, ToolOk)
-        assert "output_truncated: false" in result.output
+        assert "output_truncated" not in result.output
 
     async def test_dedup_sets_output_truncated(
         self, bash_instance: Bash
@@ -7397,6 +7404,7 @@ class TestBashOriginalSavedSuffix:
         """Dedup collapses repeated lines, which also drops content: the
         block must report output_truncated: true."""
         repeated = "ERROR: timeout\n" * 10
+        bash_instance._dedup_output_enabled = True
         process_task = self._completed_process_task(output=repeated)
         with patch(
             "kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=process_task
@@ -7458,6 +7466,7 @@ class TestBashOriginalSavedSuffix:
     ) -> None:
         """When the (always-on) dedup already saved the pre-filter original,
         summarization must reuse that path instead of writing a new file."""
+        bash_instance._dedup_output_enabled = True
         long_output = self._repeated_block_output()
         assert len(long_output) > 65536
         save_calls: list[tuple[str, str | None]] = []
@@ -7565,8 +7574,8 @@ class TestBashFailedCommandSaved:
     async def test_long_failed_command_is_saved_to_sh_file(
         self, bash_instance: Bash
     ) -> None:
-        long_cmd = "echo start && " + "true && " * 30 + "false"
-        assert len(long_cmd) > 50
+        long_cmd = "echo start && " + "true && " * 120 + "false"
+        assert len(long_cmd) > 400
         process_task = self._failed_process_task()
         with patch(
             "kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=process_task
@@ -7577,7 +7586,7 @@ class TestBashFailedCommandSaved:
         saved = result.message.split("[command saved to ", 1)[1].split("]", 1)[0]
         assert saved.endswith(".sh")
         assert Path(saved).read_text(encoding="utf-8") == long_cmd
-        assert "Edit the saved script and run it again with this tool (bash) to retry." in result.message
+        assert "Edit the saved script" not in result.message
 
     async def test_short_failed_command_not_saved(self, bash_instance: Bash) -> None:
         process_task = self._failed_process_task()
@@ -7635,8 +7644,8 @@ class TestPowershellFailedCommandSaved:
     async def test_long_failed_command_is_saved_to_ps1_file(
         self, pwsh_instance: Powershell
     ) -> None:
-        long_cmd = "Write-Output 'start'; " + "Write-Host 'x'; " * 20 + "exit 1"
-        assert len(long_cmd) > 50
+        long_cmd = "Write-Output 'start'; " + "Write-Host 'x'; " * 80 + "exit 1"
+        assert len(long_cmd) > 400
         process_task = self._failed_process_task()
         with patch(
             "kimi_cli.tools.file.bash.pwsh_tool.ProcessTask", return_value=process_task
@@ -7647,7 +7656,7 @@ class TestPowershellFailedCommandSaved:
         saved = result.message.split("[command saved to ", 1)[1].split("]", 1)[0]
         assert saved.endswith(".ps1")
         assert Path(saved).read_text(encoding="utf-8") == long_cmd
-        assert "Edit the saved script and run it again with this tool (pwsh) to retry." in result.message
+        assert "Edit the saved script" not in result.message
 
     async def test_short_failed_command_not_saved(
         self, pwsh_instance: Powershell

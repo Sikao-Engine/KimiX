@@ -72,30 +72,60 @@ def prepare_bash_command(command: str) -> str:
     return inspect_bash_command(command).command
 
 
-def bash_argv(command: str, *, login: bool = True) -> tuple[list[str], dict[str, str]]:
+def _prepend_inherited_path(command: str, bash_path: str, env: dict[str, str]) -> str:
+    """Preserve the caller's PATH across a Git Bash login profile.
+
+    ``bash -l`` sources ``/etc/profile``, which rewrites ``PATH`` from
+    ``ORIGINAL_PATH`` and places ``/mingw64/bin:/usr/bin`` ahead of any
+    caller-prepended directories.  When running Git Bash in login mode we hand
+    the inherited Windows PATH through ``KIMIX_INHERITED_PATH`` and prepend its
+    POSIX form (via ``cygpath -up``) so caller toolchains stay first on PATH.
+    """
+    inherited = env.get("PATH", "")
+    if not inherited:
+        return command
+    from kimi_cli.tools.file.bash import bash_tool as _bt
+
+    if sys.platform != "win32" or not _bt._is_git_bash_install(bash_path):
+        return command
+    env.setdefault("KIMIX_INHERITED_PATH", inherited)
+    prefix = (
+        'if [ -n "${KIMIX_INHERITED_PATH:-}" ]; then '
+        'export PATH="$(cygpath -up "$KIMIX_INHERITED_PATH"):$PATH"; fi; '
+    )
+    return prefix + command
+
+
+def bash_argv(command: str, *, login: bool = False) -> tuple[list[str], dict[str, str]]:
     """Return ``(argv, env)`` executing the *already prepared* *command* via bash.
 
-    ``login`` selects ``bash -l -c`` (login shell; used by the todo runner)
-    vs ``bash -c`` (used by the Bash tool's one-shot path).  The command is
-    MSYSTEM-neutralized on Git Bash and run with the shared bash subprocess
-    environment.
+    ``login`` selects ``bash -l -c`` (login shell; optional) vs ``bash -c``
+    (the default — non-login so ``/etc/profile`` cannot clobber a
+    caller-prepended PATH).  The command is MSYSTEM-neutralized on Git Bash
+    and run with the shared bash subprocess environment.
     """
     tool = _bash_tool()
     bash_path = tool.find_bash() or "bash"
+    env = tool._bash_subprocess_env()
     neutralized = tool._with_msystem_neutralized(command, bash_path)
-    args = (
-        [bash_path, "-l", "-c", neutralized]
-        if login
-        else [bash_path, "-c", neutralized]
-    )
-    return args, tool._bash_subprocess_env()
+    if login:
+        neutralized = _prepend_inherited_path(neutralized, bash_path, env)
+        args = [bash_path, "-l", "-c", neutralized]
+    else:
+        args = [bash_path, "-c", neutralized]
+    return args, env
 
 
-def bash_file_argv(script_path: str) -> tuple[list[str], dict[str, str]]:
-    """Return ``(argv, env)`` executing a ``.sh`` script file via bash."""
+def bash_file_argv(script_path: str, *, login: bool = False) -> tuple[list[str], dict[str, str]]:
+    """Return ``(argv, env)`` executing a ``.sh`` script file via bash.
+
+    Defaults to a non-login shell (``bash <script>``) so the login profile
+    cannot overwrite a caller-prepended PATH.
+    """
     tool = _bash_tool()
     bash_path = tool.find_bash() or "bash"
-    return [bash_path, "-l", script_path], tool._bash_subprocess_env()
+    args = [bash_path, "-l", script_path] if login else [bash_path, script_path]
+    return args, tool._bash_subprocess_env()
 
 
 # ── PowerShell ───────────────────────────────────────────────────────────────

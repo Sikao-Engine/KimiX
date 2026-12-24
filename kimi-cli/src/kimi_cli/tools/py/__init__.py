@@ -55,10 +55,7 @@ class Params(BaseModel):
     code: str = Field(
         default="",
         validation_alias=AliasChoices("code", "source_code", "file"),
-        description=(
-            "Python code or an existing .py file path. "
-            + accepts_alias_text("code", "file", word=False)
-        ),
+        description="Python code or an existing .py file path.",
     )
     output_path: str | None = Field(
         default=None,
@@ -67,24 +64,15 @@ class Params(BaseModel):
     timeout: int = timeout_field()
     mode: Literal["execute", "send", "interactive", "ptc"] = Field(
         default="execute",
-        description=(
-            "'execute': run and wait. 'send': background, return task_id. "
-            "'interactive': persistent REPL, return task_id. "
-            "'ptc': Programmatic Tool Calling via `tools.<name>(...)` in one script."
-        ),
+        description="'execute' (wait), 'send' (background), 'interactive' (REPL), or 'ptc' (tools.<name>()).",
     )
     ptc_tools: list[str] | None = Field(
         default=None,
-        description=(
-            "Allowlisted tool names for mode='ptc'; default: all non-recursive session tools."
-        ),
+        description="Allowlisted tool names for mode='ptc'.",
     )
     ptc_sandbox: bool = Field(
         default=True,
-        description=(
-            "mode='ptc': isolate child env (scrubbed vars, temp workdir, optional AST guard "
-            "via python.ptc_strict_sandbox)."
-        ),
+        description="mode='ptc': isolate child env and workdir.",
     )
     task_id: str | None = task_id_field("code", tail="running a new script")
     wait_for_pattern: str | None = wait_for_pattern_field()
@@ -126,13 +114,9 @@ def _venv_python_candidates(venv_dir: Path) -> list[Path]:
 class python(CallableTool2[Params]):  # noqa: N801
     name: str = "python"
     description: str = (
-        "Execute Python code or a .py file (auto-detected via `code`). "
-        "Use mode='ptc' for Programmatic Tool Calling (`tools.<name>(...)` / `tools.batch(...)`) "
-        "to loop, branch, and filter host tool results in one turn without bloating history. "
-        "Scripts run with a resolved interpreter (project .venv, else backend). "
-        "Install packages with '<python> -m pip install <pkg>' or 'uv pip install <pkg>' "
-        "in the project dir — not bare 'pip install'. "
-        "The child env is scrubbed of private-looking vars by default. "
+        "Execute Python code or a .py file. "
+        "mode='ptc' runs Programmatic Tool Calling (`tools.<name>(...)`). "
+        "Install packages with '<python> -m pip install <pkg>', not bare 'pip install'. "
         + _interactive_scope_text("mode='send'", sessions=False, close_hint=False)
     )
     params: type[Params] = Params
@@ -149,28 +133,68 @@ class python(CallableTool2[Params]):  # noqa: N801
         self._runtime: Runtime | None = runtime
         self._semaphore = asyncio.Semaphore(8)
         self._resolved_python: str | None = None
+        self._resolved_python_key: tuple[str, str, str, str] | None = None
 
     def set_toolset(self, toolset: KimiToolset | None) -> None:
         """Bind or update the host KimiToolset used by ``mode='ptc'``."""
         self._toolset = toolset
+
+    def _workspace_dir(self) -> Path:
+        """Return the session's workspace directory (fallback: current dir)."""
+        try:
+            wd = getattr(self._session, "work_dir", None)
+            if wd is not None:
+                text = str(wd)
+                # Guard against virtual/mock paths (``<MagicMock ...>``).
+                if text and not text.startswith("<"):
+                    candidate = Path(text)
+                    if candidate.is_dir():
+                        return candidate
+        except Exception:
+            pass
+        return Path.cwd()
+
+    @staticmethod
+    def _is_host_kimix_venv(candidate: Path | str) -> bool:
+        """True when *candidate* resolves to Kimix's own runtime interpreter."""
+        try:
+            return Path(candidate).resolve() == Path(sys.executable).resolve()
+        except OSError:
+            return False
+
+    def _python_cache_key(self) -> tuple[str, str, str, str]:
+        return (
+            os.environ.get("KIMIX_PYTHON_EXECUTABLE", ""),
+            str(self._workspace_dir()),
+            os.environ.get("PATH", ""),
+            os.environ.get("VIRTUAL_ENV", ""),
+        )
 
     def _resolve_python(self, params: Params) -> str:
         """Resolve the Python executable used to run scripts.
 
         Priority order:
           1. ``KIMIX_PYTHON_EXECUTABLE`` env var (explicit override).
-          2. A project ``.venv`` next to the session dir / cwd (walking up),
+          2. A project ``.venv`` at/above the session workspace (walking up),
              probing this host's venv layout first (see
              ``_venv_python_candidates``).
-          3. ``VIRTUAL_ENV`` env var (active venv).
-          4. ``sys.executable`` (fallback, backward compatible).
+          3. PATH lookup (``python`` then ``python3``), skipping WindowsApps
+             Store stubs — picks up an activated/ prepended venv.
+          4. ``VIRTUAL_ENV`` env var (active venv).
+          5. ``sys.executable`` (fallback, backward compatible).
 
-        The result is cached, but the cached path is re-validated on each call
-        so a deleted/moved interpreter triggers re-resolution.
+        The result is cached, but re-resolved whenever the cache key (override,
+        workspace, PATH, VIRTUAL_ENV) changes or the cached interpreter vanishes.
         """
-        if self._resolved_python and Path(self._resolved_python).is_file():
+        key = self._python_cache_key()
+        if (
+            self._resolved_python
+            and self._resolved_python_key == key
+            and Path(self._resolved_python).is_file()
+        ):
             return self._resolved_python
         self._resolved_python = self._resolve_python_uncached()
+        self._resolved_python_key = key
         return self._resolved_python
 
     def _resolve_python_uncached(self) -> str:
@@ -178,27 +202,38 @@ class python(CallableTool2[Params]):  # noqa: N801
         override = os.environ.get("KIMIX_PYTHON_EXECUTABLE")
         if override and Path(override).is_file():
             return override
-        # 2. project .venv next to the session dir / cwd, walking up
-        bases: list[Path] = []
-        with contextlib.suppress(TypeError):
-            bases.append(Path(self._session.dir))
-        bases.append(Path.cwd())
-        for base in bases:
-            for parent in (base, *base.parents):
-                for candidate in _venv_python_candidates(parent / ".venv"):
-                    if candidate.is_file():
-                        return str(candidate)
-        # 3. VIRTUAL_ENV
+        # 2. project .venv at/above the session workspace (never fall back to an
+        #    unrelated cwd .venv or an ancestor host Kimix .venv ahead of PATH)
+        work_dir = self._workspace_dir()
+        for parent in (work_dir, *work_dir.parents):
+            for candidate in _venv_python_candidates(parent / ".venv"):
+                if not candidate.is_file():
+                    continue
+                if parent != work_dir and self._is_host_kimix_venv(candidate):
+                    continue
+                return str(candidate)
+        # 3. PATH lookup (skip WindowsApps Store stubs)
+        import shutil
+
+        from kimi_cli.utils.environment import is_windows_apps_stub
+
+        for name in ("python", "python3"):
+            found = shutil.which(name)
+            if found and not is_windows_apps_stub(found) and Path(found).is_file():
+                return found
+        # 4. VIRTUAL_ENV
         venv = os.environ.get("VIRTUAL_ENV")
         if venv:
             for candidate in _venv_python_candidates(Path(venv)):
                 if candidate.is_file():
                     return str(candidate)
-        # 4. fallback
+        # 5. fallback
         return sys.executable
 
     @staticmethod
-    def _build_env(python_exe: str, scrub_env: bool = False) -> dict[str, str] | None:
+    def _build_env(
+        python_exe: str, scrub_env: bool = False, work_dir: Path | None = None
+    ) -> dict[str, str] | None:
         """Build a child-process env that pins pip/python to the resolved venv.
 
         The shared ``bin`` directory is always prepended to PATH so that any
@@ -238,27 +273,84 @@ class python(CallableTool2[Params]):  # noqa: N801
             and (exe.parent.parent / "pyvenv.cfg").is_file()
         )
 
+        work_entry: str | None = None
+        if work_dir is not None:
+            with contextlib.suppress(OSError):
+                if Path(work_dir).is_dir():
+                    work_entry = str(work_dir)
+
+        def _add_work_dir(env: dict[str, str]) -> dict[str, str]:
+            """Prepend the workspace root to PYTHONPATH (dedup first entry)."""
+            if work_entry is None:
+                return env
+            existing = env.get("PYTHONPATH", "")
+            parts = [p for p in existing.split(path_sep) if p] if existing else []
+            norm = os.path.normcase(work_entry)
+            if parts and os.path.normcase(parts[0]) == norm:
+                return env
+            parts = [p for p in parts if os.path.normcase(p) != norm]
+            env["PYTHONPATH"] = path_sep.join([work_entry] + parts)
+            return env
+
         if not is_venv:
             # A scrubbed env must never degrade to None: callers interpret None
             # as "inherit the unscrubbed parent environment".
             if scrub_env:
-                return base_env if already_first else _prepend(base_env)
-            return None if already_first else _prepend(base_env)
+                env = base_env if already_first else _prepend(base_env)
+                return _add_work_dir(env)
+            if already_first and work_entry is None:
+                return None
+            env = dict(base_env) if already_first else _prepend(dict(base_env))
+            return _add_work_dir(env)
         env = base_env
         env["VIRTUAL_ENV"] = str(exe.parent.parent)
         venv_bin_dir = str(exe.parent)
         entries = [e for e in current_path.split(path_sep) if e and e != bin_dir]
         env["PATH"] = path_sep.join([bin_dir, venv_bin_dir] + entries)
-        return env
+        return _add_work_dir(env)
 
     @staticmethod
-    def _module_not_found_hint(output: str, python_exe: str) -> str:
+    def _module_not_found_hint(
+        output: str, python_exe: str, work_dir: Path | None = None
+    ) -> str:
         """Return a remediation hint when the output shows ModuleNotFoundError."""
         match = re.search(r"ModuleNotFoundError: No module named ['\"]([^'\"]+)['\"]", output)
         if not match:
             return ""
+        module_name = match.group(1)
+        top_pkg = module_name.split(".")[0]
+        root_dir = work_dir if work_dir is not None else Path.cwd()
+        search_roots = [root_dir]
+        try:
+            cwd = Path.cwd()
+            if cwd != root_dir:
+                search_roots.append(cwd)
+        except OSError:
+            pass
+        # 1. local workspace module?
+        for root in search_roots:
+            if (
+                (root / f"{top_pkg}.py").is_file()
+                or (root / top_pkg).is_dir()
+                or (root / "src" / f"{top_pkg}.py").is_file()
+                or (root / "src" / top_pkg).is_dir()
+                or (root / "lib" / f"{top_pkg}.py").is_file()
+            ):
+                return (
+                    f" Hint: '{module_name}' is a local workspace module (not a PyPI "
+                    f"package) — check the import path/module name; the workspace "
+                    f"root ({root_dir}) is already on PYTHONPATH."
+                )
+        # 2. Kimix's own host interpreter?
+        if python._is_host_kimix_venv(python_exe):
+            return (
+                f" Hint: '{python_exe}' is Kimix's own runtime venv; do not pip install "
+                f"'{top_pkg}' into it. Use the project's interpreter instead (activate "
+                f"its .venv or prepend it to PATH / set KIMIX_PYTHON_EXECUTABLE)."
+            )
+        # 3. genuine third-party package
         return (
-            f" Hint: retry with '{python_exe}' -m pip install {match.group(1)} "
+            f" Hint: retry with '{python_exe}' -m pip install {module_name} "
             "(plain 'pip install' may target a different environment)."
         )
 
@@ -445,7 +537,10 @@ class python(CallableTool2[Params]):  # noqa: N801
                 bool(cfg.get("scrub_env", True)) and not bool(cfg.get("env_passthrough", False))
             )
             redact_on = bool(cfg.get("redact_secrets", True))
-            base_env = self._build_env(python_exe, scrub_env=scrub_on)
+            ptc_work_dir = None if params.ptc_sandbox else self._workspace_dir()
+            base_env = self._build_env(
+                python_exe, scrub_env=scrub_on, work_dir=ptc_work_dir
+            )
             if base_env is not None:
                 child_env = dict(base_env)
             elif scrub_on:
@@ -456,7 +551,9 @@ class python(CallableTool2[Params]):  # noqa: N801
                 child_env = dict(os.environ)
             child_env["KIMIX_PTC_PORT"] = str(port)
             child_env["KIMIX_PTC_TOKEN"] = bridge.token
-            child_cwd = temp_cwd_ctx.name if temp_cwd_ctx is not None else None
+            child_cwd = temp_cwd_ctx.name if temp_cwd_ctx is not None else (
+                str(ptc_work_dir) if ptc_work_dir is not None and ptc_work_dir.is_dir() else None
+            )
 
             process_task = ProcessTask(
                 python_exe,
@@ -566,11 +663,12 @@ class python(CallableTool2[Params]):  # noqa: N801
         cfg = self._python_config()
         scrub_on = bool(cfg.get("scrub_env", True)) and not bool(cfg.get("env_passthrough", False))
         redact_on = bool(cfg.get("redact_secrets", True))
+        work_dir = self._workspace_dir()
         process_task = ProcessTask(
             python_exe,
             args,
-            cwd=None,
-            env=self._build_env(python_exe, scrub_env=scrub_on),
+            cwd=str(work_dir) if work_dir.is_dir() else None,
+            env=self._build_env(python_exe, scrub_env=scrub_on, work_dir=work_dir),
             scrub_env=scrub_on,
             redact=redact_on,
             append_newline=True,
@@ -600,7 +698,7 @@ class python(CallableTool2[Params]):  # noqa: N801
                 message=(
                     f"Interactive Python started. task_id: `{task_id}`. "
                     "Send 'exit()' to close the session."
-                    + self._module_not_found_hint(output, python_exe)
+                    + self._module_not_found_hint(output, python_exe, work_dir=work_dir)
                 ),
                 brief="Interactive Python started",
             )
@@ -654,11 +752,12 @@ class python(CallableTool2[Params]):  # noqa: N801
         cfg = self._python_config()
         scrub_on = bool(cfg.get("scrub_env", True)) and not bool(cfg.get("env_passthrough", False))
         redact_on = bool(cfg.get("redact_secrets", True))
+        work_dir = self._workspace_dir()
         process_task = ProcessTask(
             python_exe,
             args,
-            cwd=None,
-            env=self._build_env(python_exe, scrub_env=scrub_on),
+            cwd=str(work_dir) if work_dir.is_dir() else None,
+            env=self._build_env(python_exe, scrub_env=scrub_on, work_dir=work_dir),
             scrub_env=scrub_on,
             redact=redact_on,
         )
@@ -777,7 +876,7 @@ class python(CallableTool2[Params]):  # noqa: N801
                     output=output,
                     message=_append_elapsed(
                         f"Python execution failed (interpreter: {python_exe})"
-                        + self._module_not_found_hint(output, python_exe),
+                        + self._module_not_found_hint(output, python_exe, work_dir=work_dir),
                         spent_seconds,
                     ),
                     brief="Python execution error"
@@ -810,7 +909,7 @@ class python(CallableTool2[Params]):  # noqa: N801
             msg = (
                 f"{source_label}: `{display_script_path}` failed "
                 f"(interpreter: {python_exe})"
-                + self._module_not_found_hint(output, python_exe)
+                + self._module_not_found_hint(output, python_exe, work_dir=work_dir)
             )
             if suffix:
                 msg = f"{msg} {suffix}"
@@ -820,12 +919,16 @@ class python(CallableTool2[Params]):  # noqa: N801
                 brief="Python execution error"
             )
 
-        success_message = f"{source_label}: `{display_script_path}`"
         if suffix:
-            success_message = f"{success_message} {suffix}"
+            success_message = (
+                f"{source_label}: `{display_script_path}` {suffix}"
+            )
+            message = _append_elapsed(success_message, spent_seconds)
+        else:
+            message = ""
         return ToolOk(
             output=block,
-            message=_append_elapsed(success_message, spent_seconds),
+            message=message,
             brief=f"Python {'file' if is_file_mode else 'code'} executed"
         )
 
@@ -896,7 +999,9 @@ class python(CallableTool2[Params]):  # noqa: N801
             wait_matched=matched, elapsed_seconds=elapsed,
             message=(
                 f"Sent to `{task_id}`. Status: {status}."
-                + self._module_not_found_hint(output, self._resolve_python(params))
+                + self._module_not_found_hint(
+                    output, self._resolve_python(params), work_dir=self._workspace_dir()
+                )
             ),
             brief="Data sent and output retrieved",
         )
@@ -922,7 +1027,7 @@ class python(CallableTool2[Params]):  # noqa: N801
         # Python tool doesn't rewrite commands with RTK binary, so rtk_rewritten=False.
         output, original_path, filter_truncated = await _token_filter_output(
             output,
-            token_kill=True,
+            token_kill=bool(self._python_config().get("dedup_output", False)),
             max_lines=params.max_lines,
             rtk_rewritten=False,
         )
@@ -980,6 +1085,7 @@ class python(CallableTool2[Params]):  # noqa: N801
             output_path=output_path,
             output_truncated=output_truncated,
             original_path=original_path,
+            include_session_fields=True,
         )
         suffix = _original_saved_message(original_path)
         if suffix:
@@ -1021,7 +1127,9 @@ class python(CallableTool2[Params]):  # noqa: N801
             msg = (
                 f"{source_label}: `{display_script_path}` failed "
                 f"(interpreter: {python_exe})"
-                + self._module_not_found_hint(output, python_exe)
+                + self._module_not_found_hint(
+                    output, python_exe, work_dir=self._workspace_dir()
+                )
             )
             if suffix:
                 msg = f"{msg} {suffix}"

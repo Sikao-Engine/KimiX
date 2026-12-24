@@ -147,6 +147,8 @@ class MiddleSettings:
     analyze_output: str = ""
     analyze_format: str = "auto"
     analyze_max_requests: int = 200
+    stream_log: bool = True
+    stream_log_dir: str = ""
 
 
 @dataclass
@@ -512,6 +514,7 @@ def _validate_settings(raw: dict[str, Any], warnings: list[str]) -> MiddleSettin
     _bool_setting("error_detail")
     _bool_setting("passthrough_unknown")
     _bool_setting("analyze")
+    _bool_setting("stream_log")
 
     def _nonneg_number(name: str, *, allow_int_only: bool = False) -> None:
         val = _get(name, getattr(settings, name))
@@ -554,6 +557,12 @@ def _validate_settings(raw: dict[str, Any], warnings: list[str]) -> MiddleSettin
         errs.append("_middle.analyze_output must be a string")
     else:
         settings.analyze_output = analyze_output
+
+    stream_log_dir = _get("stream_log_dir", settings.stream_log_dir)
+    if not isinstance(stream_log_dir, str):
+        errs.append("_middle.stream_log_dir must be a string")
+    else:
+        settings.stream_log_dir = stream_log_dir
 
     analyze_format = _get("analyze_format", settings.analyze_format)
     if analyze_format not in ("auto", "json", "markdown"):

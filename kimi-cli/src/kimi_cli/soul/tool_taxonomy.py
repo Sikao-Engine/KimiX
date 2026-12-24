@@ -199,9 +199,29 @@ def is_docs_only_path(path: str | None) -> bool:
     return p.name.lower() in _DOC_FILE_NAMES
 
 
+_SCRATCH_PATH_SEGMENTS: frozenset[str] = frozenset(
+    {".bench-tmp", ".kimix_cache", "__pycache__"}
+)
+
+
+def is_scratch_path(path: str | None) -> bool:
+    """True when *path* names a scratch/temp file (repro script, cache)."""
+    if not path:
+        return False
+    normalized = str(path).replace("\\", "/").strip()
+    if not normalized:
+        return False
+    if normalized.startswith(("/tmp/", "tmp/", "/var/tmp/")):
+        return True
+    parts = [p for p in normalized.split("/") if p]
+    return any(part in _SCRATCH_PATH_SEGMENTS for part in parts)
+
+
 def is_code_edit_path(path: str | None, *, tool_name: str | None = None) -> bool:
     """True when an edit targets source/config code (requires verification)."""
     if tool_name in PLAN_EDIT_TOOLS:
+        return False
+    if is_scratch_path(path):
         return False
     if not path:
         # Unknown target: conservative (unless it is a known plan tool).

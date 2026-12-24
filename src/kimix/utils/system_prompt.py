@@ -27,6 +27,8 @@ Read files/skills first; act on evidence.
 Persist until done; one action per turn.
 Use `python` for long commands; on error retry, adjust, or decompose.
 Verify with tests/checks — never declare done from reading alone.
+Make minimal, idiomatic fixes using standard semantics; never subclass built-ins or override __eq__ to mask edge-case ambiguity.
+Avoid re-reading unchanged files or re-running full test suites when targeted checks suffice.
 ''',
     'sp_worker_optional': '{YOLO}\n{SUBAGENT}\n{TRIVIAL}\n',
     'sp_worker_process': 'PID {PID}: NEVER stop your own process.\n',

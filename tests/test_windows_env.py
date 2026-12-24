@@ -316,6 +316,57 @@ class TestRefreshWindowsEnv:
             refresh_windows_env()
             assert os.environ["PATH"] == r"C:\A;C:\B"
 
+    def test_refresh_preserves_caller_prepended_path(self) -> None:
+        fake_winreg = _make_fake_winreg(
+            hklm_path=r"C:\System;C:\NewWinGet", hkcu_path=r"C:\User\Python315"
+        )
+        existing = r"C:\be\venv_sympy\Scripts;C:\be\maven\bin;C:\System"
+        with (
+            patch.dict(os.environ, {"PATH": existing}, clear=True),
+            patch("kimi_cli.utils.environment.winreg", fake_winreg, create=True),
+            patch("kimi_cli.utils.environment.sys.platform", "win32"),
+            patch("ctypes.windll", create=True),
+        ):
+            from kimi_cli.utils.environment import refresh_windows_env
+            refresh_windows_env()
+            parts = os.environ["PATH"].split(";")
+            assert parts[:2] == [r"C:\be\venv_sympy\Scripts", r"C:\be\maven\bin"]
+            assert r"C:\NewWinGet" in parts
+            assert r"C:\User\Python315" in parts
+            assert parts.count(r"C:\System") == 1
+
+    def test_refresh_preserves_caller_pathext(self) -> None:
+        fake_winreg = _make_fake_winreg(
+            hklm_pathext=".COM;.EXE", hkcu_pathext=".PS1"
+        )
+        with (
+            patch.dict(os.environ, {"PATHEXT": ".CUSTOM;.EXE"}, clear=True),
+            patch("kimi_cli.utils.environment.winreg", fake_winreg, create=True),
+            patch("kimi_cli.utils.environment.sys.platform", "win32"),
+            patch("ctypes.windll", create=True),
+        ):
+            from kimi_cli.utils.environment import refresh_windows_env
+            refresh_windows_env()
+            parts = os.environ["PATHEXT"].split(";")
+            assert parts[0] == ".CUSTOM"
+            assert ".COM" in parts and ".PS1" in parts
+            assert parts.count(".EXE") == 1
+
+    def test_refresh_dedups_trailing_slash_variants(self) -> None:
+        fake_winreg = _make_fake_winreg(hklm_path=r"C:\Tool\\;C:\B", hkcu_path=r"C:\C")
+        with (
+            patch.dict(os.environ, {"PATH": r"C:\Tool"}, clear=True),
+            patch("kimi_cli.utils.environment.winreg", fake_winreg, create=True),
+            patch("kimi_cli.utils.environment.sys.platform", "win32"),
+            patch("ctypes.windll", create=True),
+        ):
+            from kimi_cli.utils.environment import refresh_windows_env
+            refresh_windows_env()
+            parts = os.environ["PATH"].split(";")
+            # First-seen spelling is kept; the trailing-slash variant is dropped.
+            assert parts.count(r"C:\Tool") == 1
+            assert not any(p != r"C:\Tool" and p.rstrip("\\") == r"C:\Tool" for p in parts)
+
     def test_non_windows_is_noop(self) -> None:
         """On non-Windows the function returns early without changes."""
         with (

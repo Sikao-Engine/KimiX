@@ -537,7 +537,7 @@ async def test_probe07b_obfuscated_dangerous_command_still_refused() -> None:
 async def test_probe08_rtk_wrapping_applied_and_find_skipped(
     command: str, expected: str
 ) -> None:
-    tool = _tool()
+    tool = _tool(shell={"rtk_rewrite": True})
     task = _process_task()
     with patch("kimi_cli.tools.common._rtk_available", return_value=True), patch(
         "kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=task
@@ -782,7 +782,7 @@ async def test_probe13b_invalid_utf8_escape_sequence_does_not_crash() -> None:
 
 
 async def test_probe14_very_long_single_line_is_folded() -> None:
-    tool = _tool()
+    tool = _tool(shell={"dedup_output": True})
     line = "b" * (OUTPUT_LIMIT + 1)
     display, _path, truncated, original_path = await tool._process_output(
         BashParams(cmd="echo probe"), line
@@ -823,7 +823,9 @@ def test_probe15_shared_launcher_arguments(monkeypatch: Any) -> None:
     argv_plain, _env = shell_common.bash_argv("echo hi", login=False)
     assert argv_plain == ["/bin/bash", "-c", "echo hi"]
     argv_file, _env2 = shell_common.bash_file_argv("/tmp/run.sh")
-    assert argv_file == ["/bin/bash", "-l", "/tmp/run.sh"]
+    assert argv_file == ["/bin/bash", "/tmp/run.sh"]
+    argv_file_login, _env3 = shell_common.bash_file_argv("/tmp/run.sh", login=True)
+    assert argv_file_login == ["/bin/bash", "-l", "/tmp/run.sh"]
 
     monkeypatch.setattr(pwsh_tool, "find_pwsh", lambda: r"C:\pwsh.exe")
     pwsh_args, hint = shell_common.pwsh_argv("Get-Date")  # type: ignore[misc]

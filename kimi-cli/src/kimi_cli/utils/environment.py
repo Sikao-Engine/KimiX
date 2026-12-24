@@ -75,14 +75,22 @@ def _read_registry_value(hive: int, subkey: str, name: str) -> tuple[str | None,
 
 
 def _merge_dedup_paths(*sources: str) -> str:
-    """Merge semicolon-separated sources, dedup case-insensitively."""
+    """Merge semicolon-separated sources, dedup case-insensitively.
+
+    The dedup key ignores case and a trailing slash/backslash (so
+    ``C:\\Tool`` and ``C:\\Tool\\`` collapse) while the first-seen spelling is
+    preserved in the output.
+    """
     seen: set[str] = set()
     merged: list[str] = []
     for src in sources:
         for part in src.split(";"):
             part = part.strip()
-            if part and part.lower() not in seen:
-                seen.add(part.lower())
+            if not part:
+                continue
+            key = part.rstrip("\\/").lower()
+            if key not in seen:
+                seen.add(key)
                 merged.append(part)
     return ";".join(merged)
 
@@ -260,9 +268,12 @@ def refresh_windows_env() -> None:
     """Refresh ``os.environ["PATH"]`` and ``os.environ["PATHEXT"]``
     from the Windows registry.
 
-    Reads both the system (HKLM) and user (HKCU) values,
-    expands REG_EXPAND_SZ entries via the Windows API, and
-    merges them into the current process environment.
+    Reads both the system (HKLM) and user (HKCU) values, expands
+    REG_EXPAND_SZ entries via the Windows API, and merges them into the current
+    process environment.  Process-inherited PATH/PATHEXT entries take precedence:
+    the registry entries are *appended* (deduplicated) rather than overwriting
+    the caller's PATH, so caller-prepended toolchain directories (an activated
+    virtualenv, a benchmark-provided ``C:\\be\\...\\bin``) survive a refresh.
 
     After calling this function, ``shutil.which`` and
     ``subprocess.Popen`` can locate binaries installed by
@@ -295,7 +306,8 @@ def refresh_windows_env() -> None:
         path_parts.append(usr_val)
 
     if path_parts:
-        os.environ["PATH"] = _merge_dedup_paths(*path_parts)
+        existing_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = _merge_dedup_paths(existing_path, *path_parts)
 
     # --- PATHEXT ---
     sys_val, sys_type = _read_registry_value(
@@ -320,7 +332,8 @@ def refresh_windows_env() -> None:
         pathext_parts.append(usr_val)
 
     if pathext_parts:
-        os.environ["PATHEXT"] = _merge_dedup_paths(*pathext_parts)
+        existing_pathext = os.environ.get("PATHEXT", "")
+        os.environ["PATHEXT"] = _merge_dedup_paths(existing_pathext, *pathext_parts)
 
 
 # Backward-compatibility alias matching the kimix naming convention.

@@ -592,6 +592,69 @@ def _canonical_tool_arguments(arguments: str) -> str:
     return arguments
 
 
+def _norm_overlap_path(path: str) -> str:
+    import os as _os
+
+    try:
+        return _os.path.normcase(_os.path.realpath(str(path)))
+    except (OSError, ValueError):
+        return _os.path.normcase(str(path))
+
+
+def _read_range(arguments: str) -> tuple[int, int] | None:
+    """Parse ``(offset, limit)`` from read-tool arguments (defaults 1/2000)."""
+    try:
+        parsed = orjson.loads(arguments) if arguments and arguments.strip() else {}
+    except Exception:
+        parsed = {}
+    if not isinstance(parsed, dict):
+        return None
+    offset = parsed.get("offset", parsed.get("line_offset", 1))
+    limit = parsed.get("limit", parsed.get("n_lines", 2000))
+    if not isinstance(offset, int) or not isinstance(limit, int):
+        return None
+    if offset <= 0 or limit <= 0:
+        return None
+    return offset, limit
+
+
+def _ranges_overlap(first: tuple[int, int], second: tuple[int, int]) -> bool:
+    first_start, first_len = first
+    second_start, second_len = second
+    first_end = first_start + first_len - 1
+    second_end = second_start + second_len - 1
+    return first_start <= second_end and second_start <= first_end
+
+
+def _is_superseded_test_output(
+    history: Sequence[Message], index: int
+) -> tuple[bool, str, int]:
+    """A later run of the exact same shell/test command supersedes this output."""
+    info = _tool_call_info(history, index)
+    if info is None:
+        return (False, "", 0)
+    name = info[0].lower()
+    if name not in ("bash", "pwsh", "run", "python"):
+        return (False, "", 0)
+    msg = history[index]
+    text = "".join(
+        part.text for part in msg.content if isinstance(part, TextPart)
+    )
+    if not text.strip():
+        return (False, "", 0)
+    for j in range(index + 1, len(history)):
+        if history[j].role != "tool":
+            continue
+        if not _same_tool_operation(history, index, j):
+            continue
+        later_text = "".join(
+            part.text for part in history[j].content if isinstance(part, TextPart)
+        )
+        if later_text.strip():
+            return (True, "superseded_test_output", max(len(text) // 4, 1))
+    return (False, "", 0)
+
+
 def _is_superseded_read(
     history: Sequence[Message],
     index: int,
@@ -603,34 +666,79 @@ def _is_superseded_read(
     msg = history[index]
     if msg.role != "tool":
         return (False, "", 0)
-
     text = ""
     for part in msg.content:
         if isinstance(part, TextPart):
             text += part.text
-
     if not text.strip():
         return (False, "", 0)
-
     # Rough estimate of savings
     savings = max(len(text) // 4, 1)
-
-    # Check if a later tool result for the same path exists (simple heuristic)
-    # Look for a later tool result with similar content
+    tool_info = _tool_call_info(history, index)
+    tool_name = (tool_info[0] if tool_info else "").lower()
+    read_tools = ("read", "readfile", "read_file")
+    is_read_tool = bool(tool_name) and tool_name in read_tools
+    target_path = tool_info[2] if tool_info else None
+    first_range = _read_range(tool_info[1]) if tool_info else None
+    intervening_edit = False
     for j in range(index + 1, len(history)):
         if history[j].role != "tool":
             continue
-        if not _same_tool_operation(history, index, j):
+        later_info = _tool_call_info(history, j)
+        later_name = (later_info[0] if later_info else "").lower()
+        if (
+            target_path
+            and later_info is not None
+            and later_name
+            in ("edit", "write", "apply_patch", "hasedit", "replace", "strreplace")
+        ):
+            later_path = later_info[2]
+            if later_path and _norm_overlap_path(later_path) == _norm_overlap_path(
+                target_path
+            ):
+                intervening_edit = True
             continue
         later_text = ""
         for part in history[j].content:
             if isinstance(part, TextPart):
                 later_text += part.text
+        if not _same_tool_operation(history, index, j):
+            same_path_later_read = (
+                is_read_tool
+                and later_info is not None
+                and later_name in read_tools
+                and target_path
+                and later_info[2]
+                and _norm_overlap_path(later_info[2])
+                == _norm_overlap_path(target_path)
+                and bool(later_text.strip())
+            )
+            # Same-file later read after an intervening edit: older read is stale.
+            if same_path_later_read and intervening_edit:
+                return (True, "superseded_read", savings)
+            # Overlapping sub-range/identical read of the same unchanged file.
+            if same_path_later_read:
+                second_range = _read_range(later_info[1]) if later_info else None
+                if (
+                    first_range is None
+                    or second_range is None
+                    or _ranges_overlap(first_range, second_range)
+                ):
+                    return (True, "superseded_read", savings)
+            continue
         if later_text and "Tool output is empty" in later_text:
             return (True, "superseded_read", savings)
         if later_text and len(later_text) < len(text) // 2:
             return (True, "superseded_read", savings)
-
+        # Equal-length / overlapping reread of the same range is superseded too.
+        if is_read_tool and later_text.strip():
+            second_range = _read_range(later_info[1]) if later_info else None
+            if (
+                first_range is None
+                or second_range is None
+                or _ranges_overlap(first_range, second_range)
+            ):
+                return (True, "superseded_read", savings)
     return (False, "", 0)
 
 
@@ -989,8 +1097,10 @@ class ContextPruner:
         micro_compress_min_saved_chars: int = 64,
         min_cache_prefix_depth: int | None = None,
         cache_loss_penalty: float | None = None,
+        soft_prune_token_threshold: int = 48_000,
     ) -> None:
         self._enabled = enabled
+        self._soft_prune_token_threshold = max(0, int(soft_prune_token_threshold))
         self._trigger_ratio = trigger_ratio
         self._target_ratio = target_ratio
         self._stable_prefix_messages = stable_prefix_messages
@@ -1082,13 +1192,44 @@ class ContextPruner:
                 earliest_removed_index=None,
             )
 
-        # Policy: Trigger check
+        # Policy: Trigger check (+ absolute-token soft trigger for large windows)
+        soft_only = False
         if context_usage < self._trigger_ratio:
-            return PruningResult(
-                messages=list(history),
-                elided=[],
-                freed_tokens=0,
-                earliest_removed_index=None,
+            if self._soft_prune_token_threshold > 0:
+                soft_tokens = count_message_tokens(history, model=model)
+                if soft_tokens > self._soft_prune_token_threshold:
+                    soft_only = True
+            if not soft_only:
+                return PruningResult(
+                    messages=list(history),
+                    elided=[],
+                    freed_tokens=0,
+                    earliest_removed_index=None,
+                )
+        if soft_only:
+            soft_base = self._soft_prune_superseded(
+                history,
+                current_turn_index=current_turn_index,
+                min_cache_prefix_depth=min_cache_prefix_depth,
+                protected_refs=protected_refs,
+                model=model,
+            )
+            if not soft_base.elided:
+                return PruningResult(
+                    messages=list(history),
+                    elided=[],
+                    freed_tokens=0,
+                    earliest_removed_index=None,
+                )
+            return self._finalize_prune_result(
+                history,
+                soft_base,
+                tier_c_records=[],
+                tier_c_freed=0,
+                tier_c_changes=set(),
+                current_step=current_step,
+                context_usage=context_usage,
+                model=model,
             )
 
         target_tokens = int(max_context_size * self._target_ratio)
@@ -1161,6 +1302,105 @@ class ContextPruner:
             current_step=current_step,
             context_usage=context_usage,
             model=model,
+        )
+
+    def _soft_prune_superseded(
+        self,
+        history: Sequence[Message],
+        *,
+        current_turn_index: int | None = None,
+        min_cache_prefix_depth: int | None = None,
+        protected_refs: set[str] | frozenset[str] | None = None,
+        model: str | None = None,
+        min_savings_tokens: int = 4_000,
+    ) -> PruningResult:
+        """Soft absolute-token pass: prune ONLY superseded reads/test outputs."""
+        if not self._substantive_enabled:
+            return PruningResult(
+                messages=list(history),
+                elided=[],
+                freed_tokens=0,
+                earliest_removed_index=None,
+            )
+        protected = _compute_protected_indices(
+            history,
+            stable_prefix_messages=self._stable_prefix_messages,
+            recent_messages_protected=self._recent_messages_protected,
+            current_turn_index=current_turn_index,
+            min_cache_prefix_depth=min_cache_prefix_depth,
+            protected_refs=protected_refs,
+        )
+        candidates: list[tuple[int, int, str]] = []
+        total_savings = 0
+        for i in range(len(history)):
+            if i in protected:
+                continue
+            msg = history[i]
+            if msg.role != "tool":
+                continue
+            if any(not isinstance(part, TextPart) for part in msg.content):
+                continue
+            text = _join_text_parts(msg.content)
+            if len(text) < _MIN_ELISION_ORIGINAL_CHARS:
+                continue
+            is_sup, kind, savings = _is_superseded_read(history, i)
+            if not is_sup:
+                is_sup, kind, savings = _is_superseded_test_output(history, i)
+            if not is_sup:
+                continue
+            candidates.append((i, savings, kind))
+            total_savings += savings
+        if total_savings < min_savings_tokens or not candidates:
+            return PruningResult(
+                messages=list(history),
+                elided=[],
+                freed_tokens=0,
+                earliest_removed_index=None,
+            )
+        result_messages: list[Message] = []
+        elided_records: list[ElidedRecord] = []
+        changes: set[int] = set()
+        total_freed = 0
+        by_index = {idx: (savings, kind) for idx, savings, kind in candidates}
+        for i, msg in enumerate(history):
+            if i not in by_index:
+                result_messages.append(msg)
+                continue
+            savings, kind = by_index[i]
+            text = _join_text_parts(msg.content)
+            content_key = (
+                msg.role,
+                xxhash.xxh64(text.encode("utf-8", errors="replace")).hexdigest(),
+            )
+            ref = self._content_refs.get(content_key)
+            if ref is None:
+                ref = f"prune_{self._ref_counter}"
+                self._ref_counter += 1
+                self._content_refs[content_key] = ref
+            stub_text = _build_elision_stub(kind, ref, savings, text)
+            if len(stub_text) >= len(text):
+                result_messages.append(msg)
+                continue
+            changes.add(i)
+            total_freed += savings
+            elided_records.append(
+                ElidedRecord(
+                    index=i,
+                    role=msg.role,
+                    kind=kind,
+                    summary=f"{kind} at index {i}",
+                    original_text=text,
+                    ref=ref,
+                )
+            )
+            result_messages.append(
+                msg.model_copy(update={"content": [TextPart(text=stub_text)]})
+            )
+        return PruningResult(
+            messages=result_messages,
+            elided=elided_records,
+            freed_tokens=total_freed,
+            earliest_removed_index=min(changes) if changes else None,
         )
 
     def _python_prune(

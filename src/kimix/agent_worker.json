@@ -33,6 +33,15 @@
     "disabled_tools": [
       "kimi_cli.tools.subagent:interrupt_agent",
       "kimi_cli.tools.file.run:Run"
+    ],
+    "second_class_tools": [
+      "skill",
+      "compact",
+      "fetch_url",
+      "web_search",
+      "subagent",
+      "todo_list",
+      "read_image"
     ]
   }
 }

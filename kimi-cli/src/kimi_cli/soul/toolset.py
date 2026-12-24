@@ -1921,6 +1921,38 @@ class KimiToolset:
         """Forget every activation (``/clear`` drops the search results too)."""
         self._activated_tools.clear()
 
+    def mark_second_class(self, tool_names: Iterable[str]) -> list[str]:
+        """Manifest-level override: demote already-loaded tools to second class."""
+        marked: list[str] = []
+        for raw in tool_names:
+            name = str(raw or "").strip()
+            if not name:
+                continue
+            if name not in self._tool_dict and ":" in name:
+                try:
+                    from kimi_cli.tools import resolve_tool_class
+
+                    module_name, _, attr = name.rpartition(":")
+                    import importlib
+
+                    module = importlib.import_module(module_name)
+                    cls = resolve_tool_class(module, attr)
+                    name = str(getattr(cls, "name", "") or name)
+                except Exception:
+                    pass
+            if name not in self._tool_dict:
+                continue
+            if name in self._second_class_tools:
+                continue
+            self._second_class_tools.add(name)
+            self._activated_tools.discard(name)
+            marked.append(name)
+        if marked:
+            self._sync_search_tool_registration()
+            for name in marked:
+                self._notify_mutation("tool_added", name, self.get_tool_source(name))
+        return marked
+
     def _sync_search_tool_registration(self) -> None:
         """Keep ``tool_search`` registered/visible *iff* something is searchable.
 

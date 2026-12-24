@@ -208,6 +208,15 @@ class MiddleRuntime:
         except Exception:
             logger.debug("middle analyze begin hook failed", exc_info=True)
 
+    def analyze_chunk(self, ctx: RequestContext, chunk: dict[str, Any]) -> None:
+        analyzer = self.analyzer
+        if analyzer is None:
+            return
+        try:
+            analyzer.on_chunk(request_id=ctx.request_id_seed, chunk=chunk)
+        except Exception:
+            logger.debug("middle analyze chunk hook failed", exc_info=True)
+
     def analyze_ok(
         self,
         ctx: RequestContext,
@@ -275,6 +284,10 @@ class MiddleRuntime:
                 analyzer.write()
             except Exception:
                 logger.debug("middle analyze final write failed", exc_info=True)
+            try:
+                analyzer.close()
+            except Exception:
+                logger.debug("middle analyze stream log close failed", exc_info=True)
 
     # ── translation helpers ──────────────────────────────────────────────
 
@@ -588,10 +601,24 @@ def create_app(
     analyze: bool | None = None,
     analyze_output: str | Path | None = None,
     analyze_format: str | None = None,
+    stream_log_dir: str | Path | None = None,
+    stream_log: bool | None = None,
 ) -> FastAPI:
     analyze_enabled, analyze_path, analyze_fmt = resolve_analyze_options(
         config.settings, analyze, analyze_output, analyze_format
     )
+    sl_dir: Path | None = None
+    effective_stream_log = stream_log if stream_log is not None else getattr(config.settings, "stream_log", True)
+    if analyze_enabled and effective_stream_log:
+        raw_sl = stream_log_dir if stream_log_dir is not None else (getattr(config.settings, "stream_log_dir", "") or None)
+        if raw_sl:
+            sl_dir = Path(raw_sl)
+            if not sl_dir.is_absolute():
+                base = analyze_path.parent if analyze_path is not None else Path.cwd()
+                sl_dir = base / sl_dir
+        else:
+            base = analyze_path.parent if analyze_path is not None else Path.cwd()
+            sl_dir = base / "streams"
     analyzer: MiddleAnalyzer | None = None
     if analyze_enabled:
         analyzer = MiddleAnalyzer(
@@ -599,6 +626,7 @@ def create_app(
             format=analyze_fmt,
             max_requests=config.settings.analyze_max_requests,
             config_hash=config.config_hash,
+            stream_log_dir=sl_dir,
         )
     if runtime is None:
         if state_path is not None:

@@ -28,8 +28,8 @@ def test_glob_description(runtime):
     assert windows_path_hint not in glob_tool.base.description
     assert glob_tool.base.description == snapshot(
         """\
-Find files by glob. Returns file paths — never directories — including hidden/ignored (VCS metadata excluded), in modification-time order: up to 100 paths (first 100 with a note; full list saved elsewhere). Does not enumerate directory entries.
-Use `read` to open matches (up to 1000 collected; omitted count reported in `message`).
+Find files by glob (no "/" matches basename at any depth). Returns file paths in mtime order, up to 100 (full list saved elsewhere).
+Use `read` to open matches (up to 1000; omitted count in `message`).
 
 """
     )

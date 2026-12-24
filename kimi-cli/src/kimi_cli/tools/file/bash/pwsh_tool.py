@@ -326,10 +326,14 @@ class Powershell(CallableTool2[PowershellParams]):
             self._hardline_enabled = shell_cfg.get("hardline", True)
             self._redact_secrets = shell_cfg.get("redact_secrets", True)
             self._self_kill_guard_enabled = shell_cfg.get("self_kill_guard", True)
+            self._dedup_output_enabled = bool(shell_cfg.get("dedup_output", False))
+            self._rtk_rewrite_enabled = bool(shell_cfg.get("rtk_rewrite", False))
         else:
             self._hardline_enabled = True
             self._redact_secrets = True
             self._self_kill_guard_enabled = True
+            self._dedup_output_enabled = False
+            self._rtk_rewrite_enabled = False
 
         # Proactive self-kill hint: make the agent's own PID visible up front
         # so the model avoids targeting it; the guard below blocks attempts.
@@ -435,7 +439,7 @@ class Powershell(CallableTool2[PowershellParams]):
 
         # Rewrite known commands through RTK before any PS5.1 syntax transform.
         rtk_cmd, rtk_rewritten = _maybe_rewrite_shell_command_with_rtk(
-            params.command, True, pwsh=True
+            params.command, self._rtk_rewrite_enabled, pwsh=True
         )
         if self._pwsh_path is not None:
             # PowerShell 7 is available: run the command as-is without syntax transforms.
@@ -775,13 +779,13 @@ class Powershell(CallableTool2[PowershellParams]):
             # differ"): report the meaning instead of "failed ... run it again".
             msg = (meaning or "expected non-zero exit") + transform_warning
         else:
-            msg = "[rtk] success" if rtk_rewritten else "success"
+            msg = "[rtk] success" if rtk_rewritten else ""
             msg += transform_warning
         if suffix:
-            msg = f"{msg} {suffix}"
+            msg = f"{msg} {suffix}" if msg else suffix
         return ToolOk(
             output=block,
-            message=_append_elapsed(msg, spent_seconds),
+            message=_append_elapsed(msg, spent_seconds) if msg else "",
             brief="Command executed successfully",
             display_block=ShellDisplayBlock(language="powershell"),
         )
@@ -868,7 +872,7 @@ class Powershell(CallableTool2[PowershellParams]):
         # In particular, configured command policy and PS5.1 compatibility
         # must not disappear merely because execution is asynchronous.
         rtk_cmd, rtk_rewritten = _maybe_rewrite_shell_command_with_rtk(
-            params.command, True, pwsh=True
+            params.command, self._rtk_rewrite_enabled, pwsh=True
         )
         note = ""
         if self._pwsh_path is not None:
@@ -998,7 +1002,7 @@ class Powershell(CallableTool2[PowershellParams]):
         await stream.pop_output()
 
         rtk_cmd, rtk_rewritten = _maybe_rewrite_shell_command_with_rtk(
-            params.command, True, pwsh=True
+            params.command, self._rtk_rewrite_enabled, pwsh=True
         )
         input_text = rtk_cmd
         if not input_text.endswith("\n"):
@@ -1049,7 +1053,7 @@ class Powershell(CallableTool2[PowershellParams]):
         # Run token filter pipeline (dedup, truncate)
         output, original_path, filter_truncated = await _token_filter_output(
             output,
-            token_kill=True,
+            token_kill=bool(getattr(self, "_dedup_output_enabled", False)),
             max_lines=params.max_lines,
             rtk_rewritten=rtk_rewritten,
         )

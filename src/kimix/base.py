@@ -191,6 +191,10 @@ _default_provider: dict[str, Any] | None = None
 _default_sub_providers: list[dict[str, Any]] = []
 _default_manually_cot: bool = False
 _default_token_budget: int | None = None
+# Tri-state CLI overrides (None = not specified on the command line / env).
+_default_non_interactive: bool | None = None
+_default_thinking_effort: str | None = None
+_default_adaptive_reasoning: bool | None = None
 
 # Common skill directory paths (relative to current working directory)
 COMMON_SKILL_DIRS: list[str] = [
@@ -248,6 +252,24 @@ def set_default_budget_limits(token_budget: int | None = None) -> None:
     """Set process-wide task token budget overrides (CLI --token-budget)."""
     global _default_token_budget
     _default_token_budget = token_budget
+
+
+def set_default_non_interactive(value: bool | None) -> None:
+    """Set process-wide non-interactive override (CLI / piped stdin)."""
+    global _default_non_interactive
+    _default_non_interactive = value
+
+
+def set_default_thinking_effort(value: str | None) -> None:
+    """Set process-wide thinking-effort override (--thinking-effort)."""
+    global _default_thinking_effort
+    _default_thinking_effort = value
+
+
+def set_default_adaptive_reasoning(value: bool | None) -> None:
+    """Set process-wide adaptive-reasoning override (--adaptive-reasoning)."""
+    global _default_adaptive_reasoning
+    _default_adaptive_reasoning = value
 
 
 def get_default_sub_provider(role: str = "sub_agent") -> dict[str, Any] | None:

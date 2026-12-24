@@ -50,6 +50,13 @@ class AgentSpec(BaseModel):
     disabled_tools: list[str] | None | Inherit = Field(
         default=inherit, description="Tools to disable (excluded at load time)"
     )
+    second_class_tools: list[str] | None | Inherit = Field(
+        default=inherit,
+        description="Loaded tools withheld from the initial tool list (second class)",
+    )
+    shell: str | None = Field(
+        default=None, description="Preferred shell tool name ('bash' or 'powershell')"
+    )
     subagents: dict[str, SubagentSpec] | None | Inherit = Field(
         default=inherit, description="Subagents"
     )
@@ -76,6 +83,8 @@ class ResolvedAgentSpec:
     exclude_tools: list[str]
     disabled_tools: list[str]
     subagents: dict[str, SubagentSpec]
+    second_class_tools: list[str] = ()  # type: ignore[assignment]
+    shell: str | None = None
 
 
 def load_agent_spec(agent_file: Path) -> ResolvedAgentSpec:
@@ -100,6 +109,8 @@ def load_agent_spec(agent_file: Path) -> ResolvedAgentSpec:
         agent_spec.exclude_tools = []
     if isinstance(agent_spec.disabled_tools, Inherit):
         agent_spec.disabled_tools = []
+    if isinstance(agent_spec.second_class_tools, Inherit):
+        agent_spec.second_class_tools = []
     if isinstance(agent_spec.subagents, Inherit):
         agent_spec.subagents = {}
     return ResolvedAgentSpec(
@@ -113,6 +124,8 @@ def load_agent_spec(agent_file: Path) -> ResolvedAgentSpec:
         exclude_tools=agent_spec.exclude_tools or [],
         disabled_tools=agent_spec.disabled_tools or [],
         subagents=agent_spec.subagents or {},
+        second_class_tools=list(agent_spec.second_class_tools or []),
+        shell=agent_spec.shell,
     )
 
 
@@ -183,5 +196,17 @@ def _load_agent_spec(agent_file: Path) -> AgentSpec:
             base_agent_spec.disabled_tools = merged_disabled
         if not isinstance(agent_spec.subagents, Inherit):
             base_agent_spec.subagents = agent_spec.subagents
+        if not isinstance(agent_spec.second_class_tools, Inherit):
+            base_sc = base_agent_spec.second_class_tools
+            merged_sc: list[str] = (
+                [] if isinstance(base_sc, Inherit) or base_sc is None else list(base_sc)
+            )
+            if agent_spec.second_class_tools is not None:
+                for entry in agent_spec.second_class_tools:
+                    if entry not in merged_sc:
+                        merged_sc.append(entry)
+            base_agent_spec.second_class_tools = merged_sc
+        if agent_spec.shell is not None:
+            base_agent_spec.shell = agent_spec.shell
         agent_spec = base_agent_spec
     return agent_spec

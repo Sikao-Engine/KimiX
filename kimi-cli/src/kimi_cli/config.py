@@ -364,6 +364,13 @@ an empty/whitespace-only final response triggers the continuation turn."""
     verification_gate_max_nudges: int = Field(default=2, ge=0, le=10)
     """Maximum number of verification-gate nudges per turn before the gate
     lets the turn finish anyway (deadlock prevention). Default is 2."""
+    non_interactive: bool = Field(default=False)
+    """When true the run has no human at the terminal: verification-gate
+    nudges and ``[blocker-report]`` injections are suppressed, and the
+    CLI-layer closing reminder rounds are disabled. Populated at the CLI
+    entrypoint (piped stdin / ``--non-interactive`` / ``KIMIX_NON_INTERACTIVE``)
+    — never inferred via ``sys.stdin.isatty()`` inside the soul layer, so unit
+    tests running under pytest keep interactive semantics. Default is false."""
     adaptive_retry_enabled: bool = Field(default=True)
     """When true (default), failing verification/tool results are classified
     and fed into the per-turn evidence-gated retry policy: repeating the same
@@ -507,6 +514,12 @@ an empty/whitespace-only final response triggers the continuation turn."""
     """Number of recent user/assistant turns (plus their tool messages)
     to protect from pruning. Default is 6."""
 
+    prune_soft_token_threshold: int = Field(default=48_000, ge=0)
+    """Absolute-token soft pruning trigger: even on large context windows where
+    percentage usage stays below ``prune_trigger_ratio``, superseded reads /
+    duplicate test outputs are pruned once total context tokens exceed this
+    threshold (only Tier-B superseded candidates, savings floor 4k tokens,
+    cooldown and cache-prefix floor still honored). 0 disables. Default 48000."""
     prune_min_free_tokens: int = Field(default=2_000, ge=0)
     """Minimum token savings required to justify a prune pass.
     If the pass would free fewer tokens, it is skipped.

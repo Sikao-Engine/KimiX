@@ -1059,6 +1059,7 @@ class KimiSoul:
             stable_prefix_messages=self._loop_control.prune_stable_prefix_messages,
             recent_messages_protected=self._loop_control.prune_recent_messages_protected,
             min_free_tokens=self._loop_control.prune_min_free_tokens,
+            soft_prune_token_threshold=self._loop_control.prune_soft_token_threshold,
             cooldown_steps=self._loop_control.prune_cooldown_steps,
             min_usage_growth=self._loop_control.prune_min_usage_growth,
             max_fraction_per_pass=self._loop_control.prune_max_fraction_per_pass,
@@ -1864,11 +1865,16 @@ class KimiSoul:
                     decision.action == "escalate_blocker"
                     and decision.blocker_report is not None
                 ):
-                    if self._blocker_report_injected:
+                    report = decision.blocker_report
+                    if getattr(self._loop_control, "non_interactive", False):
+                        # No human to fix the environment: record telemetry only,
+                        # never inject a [blocker-report] user message.
+                        self._last_blocker_report = report.to_dict()
+                        decision_action = "none"
+                    elif self._blocker_report_injected:
                         decision_action = "none"
                     else:
                         self._blocker_report_injected = True
-                        report = decision.blocker_report
                         self._last_blocker_report = report.to_dict()
                         text = report.render()
                         if not text.startswith("[blocker-report]"):
@@ -4475,6 +4481,7 @@ class KimiSoul:
                 if (
                     step_outcome.stop_reason == "no_tool_calls"
                     and self._loop_control.verification_gate_enabled
+                    and not getattr(self._loop_control, "non_interactive", False)
                 ):
                     gate_msg = await self._verification_gate.check(self)
                     with suppress(Exception):

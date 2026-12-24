@@ -306,14 +306,15 @@ async def test_probe06_conflict_markers_refused_and_allowed(
     assert not res_ok.is_error
     assert await allowed.read_text() == original.replace("before", "start", 1)
 
-    # A bare `=======` separator is treated as a marker (whole-file pre-guard).
+    # A bare `=======` line without matching `<<<<<<<` / `>>>>>>>` (e.g. an RST
+    # heading underline) is NOT a conflict block and must be allowed.
     bare_sep = temp_work_dir / "bare_sep.txt"
     await bare_sep.write_text("a\n=======\nb\n")
     res_sep = await edit_file_tool(
         EditParams(path=str(bare_sep), edits=[ReplaceEditItem(old="a", new="A")])
     )
-    assert res_sep.is_error
-    assert res_sep.brief == "Conflict markers detected"
+    assert not res_sep.is_error
+    assert await bare_sep.read_text() == "A\n=======\nb\n"
 
     # 8 '=' characters are NOT a 7-char marker and must not be refused.
     eight = temp_work_dir / "eight.txt"

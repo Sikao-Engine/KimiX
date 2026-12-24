@@ -185,6 +185,10 @@ def _bash_subprocess_env() -> dict[str, str]:
     if sys.platform == "win32":
         env.setdefault("MSYS_NO_PATHCONV", "1")
         env.setdefault("MSYS2_ARG_CONV_EXCL", "*")
+        # Keep the caller-inherited Windows PATH inside MSYS2 instead of
+        # letting /etc/profile discard it (Git for Windows honors
+        # MSYS2_PATH_TYPE=inherit).
+        env.setdefault("MSYS2_PATH_TYPE", "inherit")
     return env
 
 
@@ -698,17 +702,9 @@ class BashParams(BaseModel):
     cmd: str = Field(
         default="",
         alias="command",  # LLM can use "command" instead of "cmd"
-        description=(
-            "Bash command, session input, or path to an existing `.sh` script file "
-            "(executed via bash). "
-            + accepts_alias_text("cmd", "command", word=False)
-        ),
+        description="Bash command or path to an existing `.sh` script file (executed via bash).",
     )
-    mode: Literal["execute", "send", "interactive"] = mode_field(
-        execute_desc="run now.",
-        send_desc="background, return task_id.",
-        interactive_desc="persistent REPL, return task_id.",
-    )
+    mode: Literal["execute", "send", "interactive"] = mode_field(execute_desc="run now.", send_desc="background.", interactive_desc="REPL.")
     timeout: int = timeout_field()
     task_id: str | None = task_id_field("cmd")
     wait_for_pattern: str | None = wait_for_pattern_field()
@@ -781,10 +777,14 @@ class Bash(CallableTool2[BashParams]):
             self._hardline_enabled = shell_cfg.get("hardline", True)
             self._redact_secrets = shell_cfg.get("redact_secrets", True)
             self._self_kill_guard_enabled = shell_cfg.get("self_kill_guard", True)
+            self._dedup_output_enabled = bool(shell_cfg.get("dedup_output", False))
+            self._rtk_rewrite_enabled = bool(shell_cfg.get("rtk_rewrite", False))
         else:
             self._hardline_enabled = True
             self._redact_secrets = True
             self._self_kill_guard_enabled = True
+            self._dedup_output_enabled = False
+            self._rtk_rewrite_enabled = False
 
         # Windows-only: state the automatic Git Bash fix rules so the model does
         # not hand-roll Windows spellings the fixer already handles (and knows
@@ -916,7 +916,7 @@ class Bash(CallableTool2[BashParams]):
                 if isinstance(safe_cmd, ToolError):
                     return safe_cmd
                 rtk_cmd, rtk_rewritten = _maybe_rewrite_shell_command_with_rtk(
-                    safe_cmd, True, exclude_read=True
+                    safe_cmd, self._rtk_rewrite_enabled, exclude_read=True
                 )
                 startup_cmd = "\n".join(
                     part for part in (bootstrap, rtk_cmd) if part
@@ -988,7 +988,7 @@ class Bash(CallableTool2[BashParams]):
         if isinstance(safe_cmd, ToolError):
             return safe_cmd
         rtk_cmd, rtk_rewritten = _maybe_rewrite_shell_command_with_rtk(
-            safe_cmd, True, exclude_read=True
+            safe_cmd, self._rtk_rewrite_enabled, exclude_read=True
         )
         forbidden = self._forbidden_error(rtk_cmd, display_command=params.cmd)
         if forbidden is not None:
@@ -1197,12 +1197,12 @@ class Bash(CallableTool2[BashParams]):
             # that ran exactly as intended.
             msg = meaning or "expected non-zero exit"
         else:
-            msg = "[rtk] success" if rtk_rewritten else "success"
+            msg = "[rtk] success" if rtk_rewritten else ""
         if suffix:
-            msg = f"{msg} {suffix}"
+            msg = f"{msg} {suffix}" if msg else suffix
         return ToolOk(
             output=block,
-            message=_append_elapsed(msg, spent_seconds),
+            message=_append_elapsed(msg, spent_seconds) if msg else "",
             brief="Command executed successfully",
             display_block=ShellDisplayBlock(language="shell"),
         )
@@ -1319,7 +1319,7 @@ class Bash(CallableTool2[BashParams]):
         if isinstance(safe_cmd, ToolError):
             return safe_cmd
         rtk_cmd, rtk_rewritten = _maybe_rewrite_shell_command_with_rtk(
-            safe_cmd, True, exclude_read=True
+            safe_cmd, self._rtk_rewrite_enabled, exclude_read=True
         )
         forbidden = self._forbidden_error(rtk_cmd, display_command=params.cmd)
         if forbidden is not None:
@@ -1482,7 +1482,7 @@ class Bash(CallableTool2[BashParams]):
         # Run token filter post-process pipeline (dedup, truncate)
         output, original_path, filter_truncated = await _token_filter_output(
             output,
-            token_kill=True,
+            token_kill=bool(getattr(self, "_dedup_output_enabled", False)),
             max_lines=params.max_lines,
             rtk_rewritten=rtk_rewritten,
         )

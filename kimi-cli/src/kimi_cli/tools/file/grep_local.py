@@ -145,50 +145,33 @@ class Params(BaseModel):
     model_config = {"populate_by_name": True}
 
     pattern: str = Field(
-        description="Regular expression to search for (ripgrep syntax)."
+        description="Regex pattern (ripgrep syntax)."
     )
     path: str | list[str] = Field(
-        description=(
-            "File or directory to search. Defaults to the session workspace; "
-            "a relative path resolves against it. Paths outside the workspace "
-            "are allowed (absolute, or relative via `..`) — search is "
-            "read-only. Also accepts embedded "
-            "line-range selectors (`file.py:50-100`, `file.py:50+10`, "
-            "`file.py:301-`, `file.py:5-16,960-973`, `..` alias), archive "
-            "members (`bundle.zip:src/foo.ts`, combined "
-            "`bundle.zip:src/foo.ts:50-100`), and multi-entry strings "
-            "(`\"src; tests\"`) or lists."
-        ),
+        description="File/dir to search.",
         default=".",
     )
     grouped: bool | None = Field(
         description=(
-            "Group content-mode results by file with `# path` headers and "
-            "`*N|`/` N|` match/context markers. None = auto: grouped only "
-            "when a line-range selector or archive member is used; True "
-            "force grouped; False force legacy `path:line:text` output."
+            "Group by file (None = auto)."
         ),
         default=None,
     )
     record: bool = Field(
         description=(
-            "Persist the deduplicated matched-file list (relative paths) in "
-            "the session so a follow-up read/edit pass can operate on "
-            "exactly the files this grep surfaced."
+            "Persist matched files."
         ),
         default=True,
     )
     include: str | None = Field(
         validation_alias=AliasChoices("include", "glob"),
         description=(
-            "One glob filter for which files to search (e.g. `*.ts`, "
-            "`*.{js,jsx}`). Not a list; negation is not supported. "
-            + alias_note("include", "glob", word=False)
+            "Glob filter (e.g. `*.ts`)."
         ),
         default=None,
     )
     output_mode: Literal["files_with_matches", "count_matches", "content"] = Field(
-        description="Output format: 'files_with_matches', 'count_matches', or 'content'.",
+        description="'files_with_matches', 'count_matches', or 'content'.",
         default="files_with_matches",
     )
 
@@ -207,22 +190,22 @@ class Params(BaseModel):
     before_context: int | None = Field(
         default=None,
         alias="-B",
-        description="Lines before match (content mode only)."
+        description="Lines before match."
     )
     after_context: int | None = Field(
         default=None,
         alias="-A",
-        description="Lines after match (content mode only)."
+        description="Lines after match."
     )
     context: int | None = Field(
         default=None,
         alias="-C",
-        description="Lines around match (content mode only)."
+        description="Lines around match."
     )
     line_number: bool = Field(
         default=True,
         alias="-n",
-        description="Show line numbers (content mode only)."
+        description="Show line numbers."
     )
     ignore_case: bool = Field(
         default=False,
@@ -244,34 +227,29 @@ class Params(BaseModel):
         ge=0,
     )
     multiline: bool = Field(
-        description="Multiline regex mode. Patterns containing a newline or a "
-        "`\\n` regex escape automatically enable multiline mode.",
+        description="Multiline regex mode.",
         default=False,
     )
     include_ignored: bool = Field(
-        description="Include .gitignore files.",
+        description="Include ignored files.",
         default=False,
     )
     timeout: int = Field(
-        description="Maximum time in seconds to wait for the search to complete.",
+        description="Timeout seconds.",
         default=60,
         ge=1,
     )
     deduplicate_output: bool = Field(
         default=True,
         validation_alias=AliasChoices("deduplicate_output", "token_kill"),  # backward compat
-        description="Deduplicate repeated output lines via rtk (token-saving filter). "
-        "Set to False to see raw, unfiltered output.",
+        description="Deduplicate repeated lines.",
     )
     max_output_lines: int = Field(
         default=500,
         alias="fold",
         ge=0,
         description=(
-            "Maximum number of lines in the final tool output. Longer results "
-            "are head+tail folded with an omitted-count marker and a summary "
-            "in `message`. 0 = unlimited (the byte cap still applies). "
-            "Applied after offset/head_limit pagination."
+            "Max output lines (0 = unlimited)."
         ),
     )
 

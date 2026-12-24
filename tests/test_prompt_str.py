@@ -170,9 +170,10 @@ class TestEscapeFilePaths:
         assert escape_file_paths("  hello world  \n") == "hello world"
 
     @patch("kimix.utils.prompt_str.Path.exists", return_value=True)
-    def test_escapes_real_path(self, mock_exists):
+    def test_real_path_delivered_verbatim(self, mock_exists):
         text = "check src/kimix/utils.py for details"
-        assert escape_file_paths(text) == "check `src/kimix/utils.py` for details"
+        assert escape_file_paths(text) == text
+        assert "`" not in escape_file_paths(text)
 
     @patch("kimix.utils.prompt_str.Path.exists", return_value=False)
     def test_does_not_escape_nonexistent_path(self, mock_exists):
@@ -180,18 +181,17 @@ class TestEscapeFilePaths:
         assert escape_file_paths(text) == text
 
     @patch("kimix.utils.prompt_str.Path.exists", return_value=True)
-    def test_path_escaping_plus_character_removal(self, mock_exists):
+    def test_path_kept_verbatim_plus_character_removal(self, mock_exists):
         text = "check src/kimix/utils.py\u200b for details"
         result = escape_file_paths(text)
-        assert "`src/kimix/utils.py`" in result
+        assert result == "check src/kimix/utils.py for details"
         assert "\u200b" not in result
 
     @patch("kimix.utils.prompt_str.Path.exists", return_value=True)
     def test_paths_in_quotes_unchanged(self, mock_exists):
         text = 'check "src/kimix/utils.py" for details'
         result = escape_file_paths(text)
-        assert '`src/kimix/utils.py`' not in result
-        assert '"src/kimix/utils.py"' in result
+        assert result == text
 
     @patch("kimix.utils.prompt_str.Path.exists", return_value=True)
     def test_paths_in_fenced_code_unchanged(self, mock_exists):
@@ -201,8 +201,20 @@ class TestEscapeFilePaths:
     @patch("kimix.utils.prompt_str.Path.exists", return_value=True)
     def test_path_layout_is_preserved(self, mock_exists):
         text = "1.check src/kimix/utils.py\n2.for details"
-        result = escape_file_paths(text)
-        assert result == "1.check `src/kimix/utils.py`\n2.for details"
+        assert escape_file_paths(text) == text
+
+    @patch("kimix.utils.prompt_str.Path.exists", return_value=True)
+    def test_wrap_paths_opt_in(self, mock_exists):
+        text = "check src/kimix/utils.py for details"
+        assert (
+            escape_file_paths(text, wrap_paths=True)
+            == "check `src/kimix/utils.py` for details"
+        )
+
+    @patch("kimix.utils.prompt_str.Path.exists", return_value=True)
+    def test_prepare_prompt_text_adds_zero_backticks(self, mock_exists):
+        text = "Fix bug in sympy/utilities/iterables.py and src/foo.js"
+        assert prepare_prompt_text(text) == text
 
     def test_url_ignored(self):
         text = "visit https://example.com/path"

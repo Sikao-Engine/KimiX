@@ -195,6 +195,8 @@ def middle_cli(args: Any) -> None:
         analyze=analyze_enabled,
         analyze_output=str(analyze_path) if analyze_path is not None else None,
         analyze_format=analyze_format,
+        stream_log_dir=getattr(args, "stream_log_dir", None),
+        stream_log=getattr(args, "stream_log", None),
     )
 
     display_host = host if host not in ("0.0.0.0", "::", "") else "127.0.0.1"
@@ -215,6 +217,9 @@ def middle_cli(args: Any) -> None:
             f"  analyze: enabled -> {analyze_path} ({analyze_format})",
             flush=True,
         )
+        if getattr(args, "stream_log", None) is not False:
+            sl_dir = getattr(args, "stream_log_dir", None) or (str(analyze_path.parent / "streams"))
+            print(f"  stream log: enabled -> {sl_dir} (*.jsonl per session)", flush=True)
     print("  paste into your FRONTEND config:", flush=True)
     print('    { "model": "auto", "type": "openai_legacy",', flush=True)
     print(f'      "url": "http://{url_host}/v1", "port": {port} }}', flush=True)

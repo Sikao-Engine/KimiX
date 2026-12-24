@@ -92,6 +92,19 @@ class TurnVerificationAnalysis:
             return None
         return max(self.failing_verifications, key=lambda c: c.position)
 
+    @property
+    def active_failing_verifications(self) -> list[VerificationCheck]:
+        """Failures not superseded by a later edit or a later passing check."""
+        cutoff = max(self.last_edit_pos, self.last_passing_verification_pos)
+        return [c for c in self.failing_verifications if c.position > cutoff]
+
+    @property
+    def latest_active_failing_verification(self) -> VerificationCheck | None:
+        active = self.active_failing_verifications
+        if not active:
+            return None
+        return max(active, key=lambda c: c.position)
+
 
 # ---------------------------------------------------------------------------
 # Argument parsing helpers
@@ -266,10 +279,256 @@ _PYTHON_RUNNERS = frozenset({"python", "python3", "py"})
 _SCRIPT_RUNNERS = frozenset({"uv", "poetry", "pdm", "pipenv"})
 _WRAPPER_TOKENS = frozenset({"rtk", "npx", "bunx", "pnpx", "pipx"})
 
-_SEGMENT_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _PS_ENV_ASSIGN_RE = re.compile(r"^\$env:[A-Za-z_][A-Za-z0-9_]*=.*$", re.IGNORECASE)
 _TOKEN_RE = re.compile(r'"([^"]*)"|\'([^\']*)\'|(\S+)')
+_VAR_REF_RE = re.compile(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$")
+_POSIX_VAR_ASSIGN_RE = re.compile(
+    r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=('[^']*'|\"[^\"]*\"|[^\s;&|]+)"
+)
+_PS_VAR_ASSIGN_RE = re.compile(
+    r"^\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:'([^']*)'|\"([^\"]*)\"|([^\s;&|]+))"
+)
+
+_NODE_RUNNERS: frozenset[str] = frozenset({"node", "nodejs", "deno", "bun"})
+_NODE_VERIFY_KEYWORDS: tuple[str, ...] = (
+    "jest",
+    "vitest",
+    "mocha",
+    "ava",
+    "tap",
+    "jasmine",
+    "eslint",
+    "tsc",
+    "test",
+    "spec",
+    "check",
+    "verify",
+    "repro",
+    "smoke",
+)
+_GRADLE_MVN_VERIFY: frozenset[str] = frozenset(
+    {
+        "test",
+        "check",
+        "verify",
+        "build",
+        "compile",
+        "test-compile",
+        "package",
+        "install",
+        "integration-test",
+        "surefire:test",
+        "failsafe:integration-test",
+    }
+)
+_MVN_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "-f",
+        "--file",
+        "-s",
+        "--settings",
+        "-gs",
+        "-pl",
+        "--projects",
+        "-T",
+        "-P",
+        "--project-dir",
+        "-b",
+        "-x",
+        "--tests",
+    }
+)
+_SCRIPT_VERIFY_RE = re.compile(
+    r"(^|[._/-])(test|tests|doctest|check|checks|verify|smoke)([._-]|$)"
+)
+_PYTHON_SCRIPT_VERIFY_KEYWORDS = ("test", "check", "verify", "smoke", "repro", "doctest", "syntax_check")
+_PY_INLINE_MARKERS = (
+    r"\bassert\b",
+    r"\bpytest\b",
+    r"\bunittest\b",
+    r"\bpy_compile\b",
+    r"ast\.parse",
+    r"\bdoctest\b",
+    r"\bsys\.exit\b",
+    r"raise\s+AssertionError",
+)
+_NODE_INLINE_MARKERS = (
+    r"\bassert\b",
+    r"expect\s*\(",
+    r"strictEqual",
+    r"deepEqual",
+    r"deepStrictEqual",
+    r"process\.exit",
+    r"throw\s+new\s+Error",
+    r"console\.assert",
+)
+
+
+def _split_shell_segments_safe(command: str) -> list[str]:
+    """Split *command* on top-level ``&&``/``||``/``;``/``|``/newlines.
+
+    Quote- and heredoc-aware: separators inside single/double quotes,
+    PowerShell here-strings (``@'...'@`` / ``@"..."@``) and POSIX heredocs
+    (``<<'EOF' ... EOF`` / ``<<-EOF ... EOF``) never split.  A heredoc body
+    stays attached to the segment that owns its ``<<`` marker.
+    """
+    segments: list[str] = []
+    buf: list[str] = []
+    i, n = 0, len(command)
+    quote: str | None = None
+    pending_heredocs: list[tuple[str, bool]] = []
+    while i < n:
+        ch = command[i]
+        # PowerShell here-string start (@' / @")
+        if quote is None and ch == "@" and i + 1 < n and command[i + 1] in ("'", '"'):
+            q = command[i + 1]
+            end_marker = q + "@"
+            idx = command.find(end_marker, i + 2)
+            if idx == -1:
+                buf.append(command[i:])
+                i = n
+            else:
+                stop = idx + len(end_marker)
+                buf.append(command[i:stop])
+                i = stop
+            continue
+        # POSIX heredoc marker (ignore bash here-string <<<)
+        if (
+            quote is None
+            and command.startswith("<<", i)
+            and not command.startswith("<<<", i)
+        ):
+            j = i + 2
+            strip_tabs = False
+            if j < n and command[j] == "-":
+                strip_tabs = True
+                j += 1
+            while j < n and command[j] in " \t":
+                j += 1
+            delim_chars: list[str] = []
+            while j < n and command[j] not in " \t\r\n;&|<>":
+                c = command[j]
+                if c in ("'", '"'):
+                    q = c
+                    j += 1
+                    while j < n and command[j] != q:
+                        delim_chars.append(command[j])
+                        j += 1
+                    if j < n:
+                        j += 1
+                elif c == "\\" and j + 1 < n:
+                    delim_chars.append(command[j + 1])
+                    j += 2
+                else:
+                    delim_chars.append(c)
+                    j += 1
+            delim = "".join(delim_chars)
+            if delim:
+                pending_heredocs.append((delim, strip_tabs))
+            buf.append(command[i:j])
+            i = j
+            continue
+        if quote is not None:
+            buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(command[i + 1])
+            i += 2
+            continue
+        if ch == "\n":
+            buf.append(ch)
+            i += 1
+            if pending_heredocs:
+                for delim, strip_tabs in pending_heredocs:
+                    while i < n:
+                        nl = command.find("\n", i)
+                        line_end = n if nl == -1 else nl
+                        line = command[i:line_end]
+                        buf.append(line)
+                        i = line_end
+                        if i < n:
+                            buf.append("\n")
+                            i += 1
+                        candidate = line.lstrip("\t") if strip_tabs else line
+                        if candidate.rstrip("\r") == delim:
+                            break
+                pending_heredocs = []
+            continue
+        if ch == ";":
+            segments.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        if ch == "|":
+            segments.append("".join(buf))
+            buf = []
+            i += 2 if i + 1 < n and command[i + 1] == "|" else 1
+            continue
+        if ch == "&" and i + 1 < n and command[i + 1] == "&":
+            segments.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    segments.append("".join(buf))
+    return [seg.strip() for seg in segments if seg.strip()]
+
+
+def _extract_shell_vars(segments: Sequence[str]) -> dict[str, str]:
+    """Capture simple variable assignments (``PY=/path``, ``$py = '...'``)."""
+    table: dict[str, str] = {}
+    for seg in segments:
+        match = _POSIX_VAR_ASSIGN_RE.match(seg)
+        if match:
+            value = match.group(2).strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            table[match.group(1)] = value
+            continue
+        match = _PS_VAR_ASSIGN_RE.match(seg)
+        if match:
+            value = match.group(2) or match.group(3) or match.group(4) or ""
+            table[match.group(1)] = value
+    return table
+
+
+def _lookup_shell_var(name: str, shell_vars: dict[str, str] | None) -> str | None:
+    if not shell_vars:
+        return None
+    if name in shell_vars:
+        return shell_vars[name]
+    lowered = name.lower()
+    for key, value in shell_vars.items():
+        if key.lower() == lowered:
+            return value
+    return None
+
+
+def _resolve_var_token(token: str, shell_vars: dict[str, str] | None) -> str:
+    """Expand a leading ``$VAR`` / ``${VAR}`` / ``"$VAR"`` token if known."""
+    raw = token.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        raw = raw[1:-1]
+    match = _VAR_REF_RE.match(raw)
+    if not match:
+        return token
+    value = _lookup_shell_var(match.group(1), shell_vars)
+    return value if value else token
 
 
 def _tokenize_segment(segment: str) -> list[str]:
@@ -290,10 +549,20 @@ def _norm_token(token: str) -> str:
     return base
 
 
-def _strip_leading_noise(tokens: list[str]) -> list[str]:
+def _strip_leading_noise(
+    tokens: list[str], shell_vars: dict[str, str] | None = None
+) -> list[str]:
     i = 0
     while i < len(tokens):
         tok = tokens[i]
+        # PowerShell call operator (`& 'python.exe' ...`) / dot-sourcing.
+        if tok in ("&", ".") and i + 1 < len(tokens):
+            i += 1
+            continue
+        if tok.startswith("&") and len(tok) > 2 and tok[1] in ("'", '"'):
+            tokens = [tok[1:], *tokens[i + 1 :]]
+            i = 0
+            continue
         if _ENV_ASSIGN_RE.match(tok) or _PS_ENV_ASSIGN_RE.match(tok):
             i += 1
             continue
@@ -306,6 +575,15 @@ def _strip_leading_noise(tokens: list[str]) -> list[str]:
             ):
                 i += 1
             continue
+        if norm == "set" and i + 1 < len(tokens):
+            # `set -e` / `set -euo pipefail`: not a verification command.
+            return []
+        if tok.startswith("$"):
+            resolved = _resolve_var_token(tok, shell_vars)
+            if resolved != tok:
+                tokens = [resolved, *tokens[i + 1 :]]
+                i = 0
+                continue
         break
     return tokens[i:]
 
@@ -325,8 +603,14 @@ def _command_matches_configured(command: str, configured_commands: Sequence[str]
     return False
 
 
-def _segment_is_verification(segment: str) -> bool:
-    tokens = _strip_leading_noise(_tokenize_segment(segment))
+def _contains_any(text: str, patterns: Sequence[str]) -> bool:
+    return any(re.search(pattern, text) for pattern in patterns)
+
+
+def _segment_is_verification(
+    segment: str, *, shell_vars: dict[str, str] | None = None
+) -> bool:
+    tokens = _strip_leading_noise(_tokenize_segment(segment), shell_vars)
     if not tokens:
         return False
 
@@ -341,8 +625,16 @@ def _segment_is_verification(segment: str) -> bool:
             continue
         if head in _SCRIPT_RUNNERS:
             rest = tokens[1:]
+            # Skip runner-level flags before the subcommand (e.g. `uv run --no-sync pytest`).
+            idx = 0
+            while idx < len(rest) and rest[idx].startswith("-"):
+                idx += 1
+            rest = rest[idx:]
             if rest and _norm_token(rest[0]) == "run":
                 tokens = rest[1:]
+                # Skip flags after `run` (e.g. `uv run --no-sync pytest -q`).
+                while tokens and tokens[0].startswith("-"):
+                    tokens = tokens[1:]
                 continue
             return False
         if head in ("run",) and len(tokens) > 1:
@@ -355,26 +647,46 @@ def _segment_is_verification(segment: str) -> bool:
     head = _norm_token(tokens[0])
     rest = tokens[1:]
     rest_norm = [_norm_token(tok) for tok in rest]
+    has_heredoc = "<<" in segment
 
     if head in _DIRECT_VERIFICATION_TOKENS:
         return True
 
     if head in _PYTHON_RUNNERS:
+        if ("-c" in rest_norm or has_heredoc) and _contains_any(
+            segment, _PY_INLINE_MARKERS
+        ):
+            return True
         for idx, tok in enumerate(rest_norm):
             if tok == "-m" and idx + 1 < len(rest_norm):
                 if rest_norm[idx + 1] in _PYTHON_MODULE_VERIFY:
                     return True
             if tok.endswith("syntax_check.py") or tok.endswith("syntax_check"):
                 return True
-            if tok == "-c" and idx + 1 < len(rest):
-                code = rest[idx + 1]
-                if re.search(r"\bassert\b", code) or any(
-                    mod in code for mod in ("pytest", "unittest", "py_compile", "ast.parse")
-                ):
-                    return True
-            if tok.endswith(".py") and (
-                "test" in tok or "check" in tok or "verify" in tok
+            if tok.endswith(".py") and any(
+                keyword in tok for keyword in _PYTHON_SCRIPT_VERIFY_KEYWORDS
             ):
+                return True
+        for raw_tok in rest:
+            if raw_tok.startswith("-"):
+                continue
+            normalized_path = raw_tok.replace("\\", "/").lower()
+            if _SCRIPT_VERIFY_RE.search(normalized_path):
+                return True
+        return False
+
+    if head in _NODE_RUNNERS:
+        if "--check" in rest_norm or "-c" in rest_norm or "--test" in rest_norm:
+            return True
+        if ("-e" in rest_norm or "--eval" in rest_norm or has_heredoc) and _contains_any(
+            segment, _NODE_INLINE_MARKERS
+        ):
+            return True
+        for raw_tok in rest:
+            if raw_tok.startswith("-"):
+                continue
+            lowered = raw_tok.replace("\\", "/").lower()
+            if any(keyword in lowered for keyword in _NODE_VERIFY_KEYWORDS):
                 return True
         return False
 
@@ -406,18 +718,40 @@ def _segment_is_verification(segment: str) -> bool:
         return bool(words and words[0] in _XMAKE_VERIFY)
 
     if head in ("gradle", "gradlew", "mvn", "mvnw"):
-        words = [tok for tok in rest_norm if not tok.startswith("-")]
-        return bool(words and words[0] in _GRADLE_MVN_VERIFY)
+        return _gradle_mvn_is_verification(rest_norm)
 
     if head == "dotnet":
         words = [tok for tok in rest_norm if not tok.startswith("-")]
         return bool(words and words[0] in _DOTNET_VERIFY)
 
-    # `./run_tests.sh`, `test_suite.py`, ... runnable check scripts.
-    if head.startswith("./") or "/" in tokens[0] or head.endswith(".py") or head.endswith(".sh"):
-        if re.search(r"(^|[._-])(test|tests|check|checks|verify)([._-]|$)", head):
+    # `./run_tests.sh`, `bin/test`, `bin/doctest`, `test_suite.py`, ...
+    if (
+        head.startswith("./")
+        or "/" in tokens[0]
+        or tokens[0].startswith("./")
+        or head.endswith(".py")
+        or head.endswith(".sh")
+    ):
+        if _SCRIPT_VERIFY_RE.search(head):
             return True
 
+    return False
+
+
+def _gradle_mvn_is_verification(rest_norm: Sequence[str]) -> bool:
+    """True when a Maven/Gradle invocation runs a verify/test goal."""
+    idx = 0
+    while idx < len(rest_norm):
+        tok = rest_norm[idx]
+        if tok.startswith("-"):
+            if tok in _MVN_VALUE_FLAGS:
+                idx += 2
+                continue
+            idx += 1
+            continue
+        if tok in _GRADLE_MVN_VERIFY or tok.endswith(":test") or tok.endswith(":check"):
+            return True
+        idx += 1
     return False
 
 
@@ -435,13 +769,14 @@ def is_shell_verification_command(
     if not command or not command.strip():
         return False
     command = command.strip()
-    segments = [seg.strip() for seg in _SEGMENT_SPLIT_RE.split(command) if seg.strip()]
+    segments = _split_shell_segments_safe(command)
     if not segments:
         return False
+    shell_vars = _extract_shell_vars(segments)
 
     leading_tokens = [
-        _norm_token(_strip_leading_noise(_tokenize_segment(seg))[0])
-        if _strip_leading_noise(_tokenize_segment(seg))
+        _norm_token(_strip_leading_noise(_tokenize_segment(seg), shell_vars)[0])
+        if _strip_leading_noise(_tokenize_segment(seg), shell_vars)
         else ""
         for seg in segments
     ]
@@ -453,7 +788,9 @@ def is_shell_verification_command(
     for seg in segments:
         if _command_matches_configured(seg, configured_commands):
             return True
-    return any(_segment_is_verification(seg) for seg in segments)
+    return any(
+        _segment_is_verification(seg, shell_vars=shell_vars) for seg in segments
+    )
 
 
 def is_python_verification_code(

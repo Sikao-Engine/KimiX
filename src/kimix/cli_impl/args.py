@@ -288,6 +288,33 @@ def set_arg() -> tuple[str | None, argparse.Namespace]:
         help="Print a breakdown of startup timings before the first prompt",
     )
     parser.add_argument(
+        "--non-interactive",
+        dest="non_interactive",
+        action="store_true",
+        default=None,
+        help="Run without a human at the terminal (suppress gate nudges / blocker reports)",
+    )
+    parser.add_argument(
+        "--interactive",
+        dest="non_interactive",
+        action="store_false",
+        default=None,
+        help="Force interactive mode even when stdin is not a TTY",
+    )
+    parser.add_argument(
+        "--thinking-effort",
+        type=str,
+        choices=("off", "low", "medium", "high", "xhigh", "max"),
+        default=None,
+        help="Override thinking_effort from the provider config",
+    )
+    parser.add_argument(
+        "--adaptive-reasoning",
+        action="store_true",
+        default=None,
+        help="Enable adaptive per-step reasoning effort",
+    )
+    parser.add_argument(
         "-s",
         "--skill-dir",
         type=str,
@@ -356,6 +383,19 @@ def set_arg() -> tuple[str | None, argparse.Namespace]:
         default=None,
         help="Analyze report format: auto (by output extension), json, or markdown",
     )
+    parser.add_argument(
+        "--stream-log-dir",
+        type=str,
+        default=None,
+        help="Directory for full per-session stream .jsonl logs (default: <analyze output dir>/streams)",
+    )
+    parser.add_argument(
+        "--no-stream-log",
+        dest="stream_log",
+        action="store_false",
+        default=None,
+        help="Disable full per-session stream .jsonl recording in analyze mode",
+    )
 
     # Parse args using parse_known_args first so we can detect a subcommand,
     # then re-parse with the appropriate subparser so subcommand-specific
@@ -388,6 +428,22 @@ def set_arg() -> tuple[str | None, argparse.Namespace]:
     # provider config or initialize any agent/session state in this process.
     if args.command is None and args.connect is not None:
         return "connect", args
+
+    # Process-wide CLI/env overrides (consumed by kimix.utils.config._create_config).
+    non_interactive = getattr(args, "non_interactive", None)
+    if non_interactive is None:
+        env_ni = os.environ.get("KIMIX_NON_INTERACTIVE", "").strip().lower()
+        if env_ni in ("1", "true", "yes"):
+            non_interactive = True
+        elif env_ni in ("0", "false", "no"):
+            non_interactive = False
+        else:
+            non_interactive = not sys.stdin.isatty()
+    base.set_default_non_interactive(bool(non_interactive))
+    if getattr(args, "thinking_effort", None):
+        base.set_default_thinking_effort(args.thinking_effort)
+    if getattr(args, "adaptive_reasoning", None):
+        base.set_default_adaptive_reasoning(True)
 
     if getattr(args, "profile_startup", False):
         startup_profile.enable()

@@ -381,8 +381,47 @@ _TEST_NAME_RE = re.compile(r"^(?:FAILED|ERROR)\s+(?P<nodeid>\S+)", re.MULTILINE)
 # ---------------------------------------------------------------------------
 
 
+_ENVELOPE_LINE_RE = re.compile(
+    r"^(?:task_id|status|exit_code|exit_code_meaning|failure_hint|output_truncated|"
+    r"output_path|wait_matched|elapsed_seconds|original_path|output)\s*:",
+    re.IGNORECASE,
+)
+_CODE_LINE_RE = re.compile(
+    r"^\s*(?:#|//|def |class |function |import |from |console\.|const |let |var |"
+    r"assert\b|print\s*\(|raise |return |if |for |while |echo |printf |write-output |"
+    r"write-host )",
+    re.IGNORECASE,
+)
+_CMD_NOT_FOUND_NAME_RES = (
+    re.compile(r"(?:^|:\s*)(?:line \d+:\s*)?([A-Za-z0-9_.\-]+):\s*command not found", re.IGNORECASE),
+    re.compile(
+        r"['\"]([^'\"]+)['\"]\s+is not recognized as an internal or external command",
+        re.IGNORECASE,
+    ),
+    re.compile(r"['\"]([^'\"]+)['\"]\s+not found\b", re.IGNORECASE),
+    re.compile(r"\bprogram\s+['\"]?([^'\"\s]+)['\"]?\s+not found", re.IGNORECASE),
+)
+
+
+def _strip_envelope_and_echoed_command(
+    raw_text: str, command: str | None = None
+) -> str:
+    """Strip leading shell metadata envelope lines from a tool output block."""
+    lines: list[str] = []
+    for raw in str(raw_text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if _ENVELOPE_LINE_RE.match(line):
+            continue
+        if line.startswith("<system>") and line.endswith("</system>"):
+            continue
+        lines.append(raw)
+    return "\n".join(lines)
+
+
 def _first_error_line(text: str) -> str:
-    for raw in str(text or "").splitlines():
+    for raw in _strip_envelope_and_echoed_command(text).splitlines():
         line = raw.strip()
         if not line:
             continue
@@ -391,6 +430,40 @@ def _first_error_line(text: str) -> str:
         if len(line) > 240:
             line = line[:240]
         return line
+    return ""
+
+
+def _looks_like_code_or_echo(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if _CODE_LINE_RE.match(stripped):
+        return True
+    if len(stripped) >= 2 and stripped[0] in ("'", '"') and stripped[-1] == stripped[0]:
+        return True
+    if stripped.endswith((";", ")", "}", ",")) and ("'" in stripped or '"' in stripped):
+        return True
+    return False
+
+
+def _extract_command_head(command: str | None) -> str:
+    """Normalized executable + first subcommand tokens (heredoc bodies ignored)."""
+    if not command:
+        return ""
+    text = str(command)
+    lines = text.splitlines()
+    first_line = lines[0] if lines else ""
+    parts = [p.strip("\"'") for p in first_line.strip().split() if p.strip()]
+    return " ".join(parts[:3]).lower()[:120]
+
+
+def _extract_command_not_found_name(line: str) -> str:
+    for pattern in _CMD_NOT_FOUND_NAME_RES:
+        match = pattern.search(line)
+        if match:
+            name = match.group(1).strip().strip("\"'")
+            if name and name.lower() not in ("bash", "sh", "zsh", "cmd", "powershell"):
+                return name.lower()
     return ""
 
 
@@ -557,8 +630,17 @@ def _environment_signal(
     changed_stems: set[str],
     work_dir: Path | None,
 ) -> str | None:
-    if _ENV_COMMAND_NOT_FOUND_RE.search(text):
-        return "command_not_found"
+    cleaned = _strip_envelope_and_echoed_command(text)
+    for raw_line in cleaned.splitlines():
+        if _looks_like_code_or_echo(raw_line):
+            continue
+        if _ENV_COMMAND_NOT_FOUND_RE.search(raw_line):
+            missing_cmd = _extract_command_not_found_name(raw_line)
+            return (
+                f"command_not_found:{missing_cmd}"
+                if missing_cmd
+                else "command_not_found"
+            )
     missing = _MISSING_MODULE_RE.search(text)
     if missing is not None:
         module = missing.group("module")
@@ -815,7 +897,17 @@ def analyze_failure(
             )
         else:
             basis = _first_error_line(raw_text)
-        signature_basis = f"{failure_class}|{basis or raw_text[:200]}"
+            cmd_head = _extract_command_head(command)
+            if environment_signals or cmd_head:
+                signals_part = ",".join(sorted(environment_signals))
+                signature_basis = (
+                    f"{failure_class}|{cmd_head}|{signals_part}|"
+                    f"{basis or raw_text[:200]}"
+                )
+            else:
+                signature_basis = f"{failure_class}|{basis or raw_text[:200]}"
+        if diagnostics:
+            signature_basis = f"{failure_class}|{basis or raw_text[:200]}"
         signature = xxhash.xxh64(signature_basis.encode("utf-8", errors="replace")).hexdigest()[:16]
 
         if not summary:

@@ -177,6 +177,31 @@ async def test_read_cache_dedup_pointer_force_reread_and_edit_invalidation(
     assert "beta CHANGED" in after_clear.output
 
 
+async def test_read_cache_subrange_covering_pointer(
+    read_file_tool, runtime, temp_work_dir: KaosPath
+) -> None:
+    runtime.soul = SimpleNamespace(
+        _current_turn_id="turn-1",
+        _context=SimpleNamespace(history=[object()]),
+    )
+    f = Path(str(temp_work_dir)) / "range.txt"
+    f.write_text("".join(f"line {i} content\n" for i in range(1, 301)), encoding="utf-8")
+    first = await read_file_tool(ReadParams(path=str(f), offset=1, limit=300))
+    assert not first.is_error
+    assert "line 100 content" in first.output
+    # Sub-range of an already-cached unchanged read returns the cached pointer.
+    second = await read_file_tool(ReadParams(path=str(f), offset=100, limit=100))
+    assert not second.is_error
+    assert second.output.startswith("[unchanged since turn ")
+    assert "already in context" in second.output
+    # force_reread bypasses both exact and covering lookups.
+    forced = await read_file_tool(
+        ReadParams(path=str(f), offset=100, limit=100, force_reread=True)
+    )
+    assert not forced.is_error
+    assert "line 100 content" in forced.output
+
+
 async def test_read_cache_telemetry_turn_summary(
     read_file_tool, write_file_tool, session, temp_work_dir: KaosPath
 ) -> None:

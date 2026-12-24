@@ -241,6 +241,8 @@ def _get_cli_closing_reminder_rounds(session: Session) -> int:
     cli = getattr(session, "_cli", None)
     soul = getattr(cli, "soul", None) if cli is not None else None
     loop_control = getattr(soul, "_loop_control", None)
+    if getattr(loop_control, "non_interactive", False) is True:
+        return 0
     rounds = getattr(loop_control, "cli_closing_reminder_rounds", None)
     if not isinstance(rounds, int) or rounds < 0:
         return 1
@@ -1232,19 +1234,16 @@ async def _run_single_prompt(
 def prepare_prompt_text(prompt_str: str, *, sanitize: bool = True) -> str:
     """The text actually sent for a user prompt.
 
-    ``sanitize`` runs :func:`escape_file_paths`, which wraps detected file paths
-    in backticks and removes only characters a tokenizer cannot encode (lone
-    surrogates, Unicode noncharacters, invisible padding, C0/C1 controls).  It
-    does not normalize Unicode, fold case, or collapse whitespace and
-    punctuation, so the wording reaches the model unchanged; a caller that owns
-    byte-exact text can still pass ``sanitize=False`` to skip the path wrapping
-    as well.
+    Prompts are delivered verbatim: with ``sanitize=True`` only tokenizer-hostile
+    characters are dropped (lone surrogates, Unicode noncharacters, invisible
+    padding, C0/C1 controls) — paths are never wrapped in backticks, and no
+    Unicode normalization, case folding or whitespace/punctuation collapse is
+    applied.  ``sanitize=False`` returns the exact trimmed text.
     """
     text = prompt_str.strip()
     if not sanitize:
         return text
     from kimix.utils.prompt_str import escape_file_paths
-
     return escape_file_paths(text)
 
 

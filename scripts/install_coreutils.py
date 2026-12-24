@@ -138,8 +138,11 @@ def _refresh_path_from_registry() -> None:
         for src in sources:
             for part in src.split(";"):
                 part = part.strip()
-                if part and part.lower() not in seen:
-                    seen.add(part.lower())
+                if not part:
+                    continue
+                key = part.rstrip("\\/").lower()
+                if key not in seen:
+                    seen.add(key)
                     merged.append(part)
         return ";".join(merged)
 
@@ -166,7 +169,8 @@ def _refresh_path_from_registry() -> None:
         path_parts.append(usr_val)
 
     if path_parts:
-        os.environ["PATH"] = _merge_dedup(*path_parts)
+        existing = os.environ.get("PATH", "")
+        os.environ["PATH"] = _merge_dedup(existing, *path_parts)
 
     # --- PATHEXT ---
     sys_val, sys_type = _read(
@@ -191,7 +195,8 @@ def _refresh_path_from_registry() -> None:
         pathext_parts.append(usr_val)
 
     if pathext_parts:
-        os.environ["PATHEXT"] = _merge_dedup(*pathext_parts)
+        existing_ext = os.environ.get("PATHEXT", "")
+        os.environ["PATHEXT"] = _merge_dedup(existing_ext, *pathext_parts)
 
 
 def _ensure_in_user_path(dirpath: str) -> None:

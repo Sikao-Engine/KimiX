@@ -385,6 +385,10 @@ def build_streaming_response(
                         if accumulator is not None:
                             with contextlib.suppress(Exception):
                                 accumulator.feed(chunk)
+                        analyze_chunk = getattr(runtime, "analyze_chunk", None)
+                        if analyze_chunk is not None:
+                            with contextlib.suppress(Exception):
+                                analyze_chunk(req_ctx, chunk)
                         yield b"data: " + orjson.dumps(chunk) + b"\n\n"
                 except (asyncio.CancelledError, GeneratorExit):
                     raise

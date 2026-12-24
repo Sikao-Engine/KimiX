@@ -210,6 +210,7 @@ async def format_session_result(
         output_path=output_path,
         output_truncated=output_truncated,
         original_path=original_path,
+        include_session_fields=True,
     )
     suffix = _original_saved_message(original_path)
     if suffix:

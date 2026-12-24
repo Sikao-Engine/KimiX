@@ -217,29 +217,22 @@ class _Replacer:
         return f"`{path.replace('\\', '/')}`{trailing}"
 
 
-def escape_file_paths(
+def sanitize_prompt_text(
     text: str,
     *,
     max_chars: int = 0,
     truncate_msg: str = "",
 ) -> str:
-    """Wrap the legal file paths in *text* in backticks, then drop only
-    characters that can make a tokenizer fail.
+    """Drop only tokenizer-hostile characters; deliver the wording verbatim.
 
-    The character pass removes lone surrogates, Unicode noncharacters,
-    invisible padding (zero-width spaces, soft hyphens, bidi marks) and C0/C1
-    control characters — nothing else.  Case, wording, punctuation runs,
-    whitespace, Unicode form (NFKC is *not* applied), Traditional Chinese, and
-    code blocks all reach the model exactly as given; rewriting them changed
-    meaning.
-
-    Paths already inside quotes/backticks/brackets or fenced code are left
-    untouched; URLs, pure fractions and bare dates are ignored.
+    Removes lone surrogates, Unicode noncharacters, invisible padding
+    (zero-width spaces, soft hyphens, bidi marks) and C0/C1 control characters
+    — nothing else.  No path rewriting, no normalization, no case/punctuation/
+    whitespace policy: prompts are delivered verbatim (minus those chars).
 
     Args:
         text: Raw prompt or tool-result text.
         max_chars: Optional hard limit for the returned text (0 = no limit).
-            Truncation is always explicit, never a silent side effect.
         truncate_msg: Optional suffix kept instead of the truncated tail when
             *max_chars* is hit.
 
@@ -248,20 +241,36 @@ def escape_file_paths(
     """
     if not isinstance(text, str):
         text = str(text)
-
-    # Escape file paths
-    if "/" in text or "\\" in text:
-        text = _PATH_RE.sub(_Replacer(text), text)
-
-    # Character validity only — no normalization, no case/punctuation/spacing
-    # policy: the text must keep its original meaning.
     text = _strip_invalid_unicode(text)
     text = clean_text(text, keep_newlines=True)
-
     if max_chars > 0 and len(text) > max_chars:
         text = text[:max_chars]
         if truncate_msg:
             if len(truncate_msg) < max_chars:
                 text = text[: max_chars - len(truncate_msg)] + truncate_msg
-
     return text.strip()
+
+
+def escape_file_paths(
+    text: str,
+    *,
+    max_chars: int = 0,
+    truncate_msg: str = "",
+    wrap_paths: bool = False,
+) -> str:
+    """Character-safe prompt delivery (verbatim by default).
+
+    By default this is :func:`sanitize_prompt_text`: only tokenizer-hostile
+    characters are removed and existing filesystem paths are **not** rewritten
+    into backticks (automatic path wrapping silently mutated 7/28 benchmark user
+    prompts, breaking verbatim prompt delivery and session-log matching).
+    Pass ``wrap_paths=True`` only if a legacy caller explicitly wants the old
+    backtick wrapping behavior.
+    """
+    if not isinstance(text, str):
+        text = str(text)
+    if wrap_paths and ("/" in text or "\\" in text):
+        text = _PATH_RE.sub(_Replacer(text), text)
+    return sanitize_prompt_text(
+        text, max_chars=max_chars, truncate_msg=truncate_msg
+    )

@@ -174,141 +174,123 @@ class Params(BaseModel):
     file_path: str | list[str] = Field(
         validation_alias=AliasChoices("file_path", "path"),
         description=(
-            "Path to read, resolved by the filesystem backend. "
-            + alias_note("file_path", "path", word=False)
-            + " Single path or list; `glob=True` treats it as a glob pattern "
-            "(`*`, `?`, `[...]`; `src/**/*.ts` OK, all-wildcard `**` rejected)."
+            "Path(s) to read (string or list)."
         ),
     )
     offset: int | list[int] = Field(
         default=1,
         validation_alias=AliasChoices("offset", "line_offset"),
         description=(
-            "1-based first line to return. Defaults to 1. "
-            + alias_note("offset", "line_offset", word=False)
-            + f" Negative = from end; max abs {MAX_LINES}."
+            "First line (1-based; negative = end)."
         ),
     )
     limit: int | list[int] = Field(
         default=2000,
         validation_alias=AliasChoices("limit", "n_lines"),
         description=(
-            "Maximum number of lines to return. Defaults to 2000. "
-            + alias_note("limit", "n_lines", word=False)
-            + f" Max {MAX_LINES}."
+            "Max lines."
         ),
     )
     max_char: int | list[int] | None = Field(
         default=None,
         description=(
-            "Max content characters to return (from `char_offset`; excludes "
-            "line-number prefixes). Defaults to a context-scaled budget "
-            "(~16000 chars on a 100k context window)."
+            "Max chars."
         ),
     )
     char_offset: int | list[int] = Field(
         default=0,
         description=(
-            "Content-character offset to start from (excludes line-number prefixes)."
+            "Char offset."
         ),
     )
     glob: bool = Field(
         default=False,
         description=(
-            "Treat `file_path` as a glob pattern (e.g. '*.py', 'src/**/*.ts') "
-            "instead of a literal path."
+            "Glob pattern mode."
         ),
     )
     show_line_numbers: bool = Field(
         default=True,
-        description="Prefix lines with line numbers (default); False returns raw content.",
+        description="Line numbers (default true).",
     )
     archive_member: str | None = Field(
         default=None,
         description=(
-            "Member to read inside an archive; omit to list root entries. "
-            "Supports zip/tar (incl. compressed) and bare gz/bz2/xz."
+            "Archive member (omit = list)."
         ),
     )
     sql_query: str | None = Field(
         default=None,
         description=(
-            "Read-only SELECT query for SQLite files (≤1000 rows). "
-            "Incompatible with sql_table/sql_* params."
+            "Read-only SQLite SELECT query."
         ),
     )
     sql_table: str | None = Field(
         default=None,
-        description="Table to browse in a SQLite file.",
+        description="SQLite table to browse.",
     )
     sql_where: str | None = Field(
         default=None,
         description=(
-            "WHERE fragment for sql_table (no statement terminators, comments, "
-            "or LIMIT/UNION)."
+            "WHERE fragment."
         ),
     )
     sql_order: str | None = Field(
         default=None,
-        description="ORDER BY column for sql_table: 'col' or 'col:asc|desc'.",
+        description="ORDER BY column.",
     )
     sql_limit: int | None = Field(
         default=None,
         ge=1,
         le=500,
-        description="Max rows for sql_table (default 20, max 500).",
+        description="Max rows (default 20).",
     )
     sql_offset: int | None = Field(
         default=None,
         ge=0,
-        description="Offset for sql_table queries.",
+        description="Row offset.",
     )
     pdf_page: int | None = Field(
         default=None,
         ge=1,
         description=(
-            "Render this PDF page as an image (requires image_in). "
-            "Omit to extract the text layer instead."
+            "PDF page to render as image."
         ),
     )
     profile_raw: bool = Field(
         default=False,
         description=(
-            "Return raw .cpuprofile/.sample.txt content instead of the bottleneck summary."
+            "Raw profile data."
         ),
     )
     render_markdown: bool = Field(
         default=True,
         description=(
-            "Render supported documents (.docx as markdown; .md/.html as plain text) "
-            "by default; False = legacy extractor."
+            "Render documents as markdown."
         ),
     )
     outline: bool = Field(
         default=False,
         description=(
-            "Return a compact structural outline (classes, methods, functions, "
-            "signatures, L12-L48 line ranges, imports summary) instead of the "
-            "full body. Unavailable for non-code files."
+            "Return compact outline."
         ),
     )
     symbol: str | None = Field(
         default=None,
         description=(
-            "Read ONLY the named symbol's span (`ClassName.method_name` or a "
-            "top-level function/class), with small context, line-numbered."
+            "Read named symbol span."
         ),
     )
     force_reread: bool = Field(
         default=False,
         description=(
-                            "Ignore the cross-turn read dedup cache and re-emit full content."
+                            "Bypass read cache."
         ),
     )
     connect: bool = Field(
         default=True,
         description=(
-            "Query the session server (e.g. an LSP bridge) for extra info; set false to skip."
+            "Query session server."
         ),
     )
 
@@ -1007,6 +989,21 @@ class ReadFile(CallableTool2[Params]):
                                 cache_key,
                                 current_history_len=current_history_len,
                             )
+                            if cache_hit is None and not params.outline and not params.symbol:
+                                cache_hit = cache.lookup_covering(
+                                    canonical_path,
+                                    line_offset,
+                                    n_lines,
+                                    content_xxh64=content_xxh,
+                                    mtime_ns=stat_mtime_ns,
+                                    size=stat_size,
+                                    outline=params.outline,
+                                    symbol=params.symbol,
+                                    show_line_numbers=show_line_numbers,
+                                    current_history_len=current_history_len,
+                                    char_offset=char_offset,
+                                    max_char=max_char,
+                                )
             except Exception:
                 cache_hit = None
 
@@ -1066,6 +1063,12 @@ class ReadFile(CallableTool2[Params]):
                 lines_count = output_text.count("\n") + (
                     1 if output_text and not output_text.endswith("\n") else 0
                 )
+                msg_text = str(result.message or "")
+                was_truncated = (
+                    "NOTE: output window shows" in msg_text
+                    or ("Max " in msg_text and "reached" in msg_text)
+                    or "were truncated" in msg_text
+                )
                 cache.record(
                     ReadCacheEntry(
                         key=cache_key,
@@ -1085,6 +1088,7 @@ class ReadFile(CallableTool2[Params]):
                         max_char=max_char,
                         char_offset=char_offset,
                         show_line_numbers=show_line_numbers,
+                        truncated=was_truncated,
                     )
                 )
             except Exception:

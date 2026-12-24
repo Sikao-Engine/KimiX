@@ -494,6 +494,9 @@ class TestPowershellRtkRewrite:
         with patch("kimi_cli.tools.common._rtk_available", return_value=True), patch(
             "kimi_cli.tools.file.bash.pwsh_tool.find_pwsh", return_value=r"C:\pwsh\pwsh.exe"
         ):
+            mock_session.custom_config.get.return_value = {
+                "shell": {"rtk_rewrite": True}
+            }
             pwsh = Powershell(session=mock_session)
 
             with patch("kimi_cli.tools.file.bash.pwsh_tool.ProcessTask") as mock_pt:

@@ -126,80 +126,68 @@ class Params(BaseModel):
 
     file_path: str = Field(
         validation_alias=AliasChoices("file_path", "path"),
-        description="Path to write, resolved by the filesystem backend. "
-        + alias_note("file_path", "path", word=False),
+        description="File path.",
     )
     content: str = Field(
         validation_alias=AliasChoices("content", "text"),
-        description="Full UTF-8 text content to write. "
-        + alias_note("content", "text", word=False),
+        description="UTF-8 content.",
     )
     justification: str | None = Field(
         default=None,
         description=(
-            "Optional reason shown to the user in the approval prompt for this write."
+            "Approval reason."
         ),
     )
     mode: Literal["overwrite", "append"] = Field(
-        description="Overwrite or append.",
+        description="'overwrite' or 'append'.",
         default="overwrite",
     )
     auto_fix_json: bool = Field(
         default=True,
-        description="Repair broken JSON before writing; False fails on invalid JSON.",
+        description="Repair broken JSON.",
     )
     mkdir: bool = Field(
         default=True,
-        description="Create missing parent directories; False fails if the parent does not exist.",
+        description="Create parent dirs.",
     )
     show_diff: bool = Field(
         default=False,
-        description="When True, include a unified diff in the tool output.",
+        description="Include unified diff.",
     )
     allow_conflicts: bool = Field(
         default=False,
         description=(
-            "Allow writing content that still contains conflict markers "
-            "(overrides the marker guard); default refuses."
+            "Allow conflict markers."
         ),
     )
     allow_auto_generated: bool = Field(
         default=False,
         description=(
-            "Allow overwriting files that appear to be auto-generated "
-            "(overrides the generated-file guard); default refuses."
+            "Allow auto-generated files."
         ),
     )
     expected_hash: str | None = Field(
         default=None,
         description=(
-            "Optional xxh64 content hash of the current file (as shown by "
-            "`read` / snapshot tags). When provided and the on-disk content no "
-            "longer matches, the write is rejected as a stale version before "
-            "modifying anything."
+            "Optional xxh64 hash."
         ),
     )
     expected_sha256: str | None = Field(
         default=None,
         description=(
-            "Optional sha256 hex digest of the current file content. Rejects "
-            "the write as stale when it no longer matches on-disk content."
+            "Optional sha256 hash."
         ),
     )
     patch_id: str | None = Field(
         default=None,
         description=(
-            "Optional idempotency key: repeating a patch_id that already "
-            "committed successfully in this session returns success without "
-            "re-applying the write."
+            "Idempotency key."
         ),
     )
     connect: bool = Field(
         default=True,
         description=(
-            "Query the session server (e.g. an LSP bridge sub-process) before "
-            "this operation and include its reply as extra information in the "
-            "result message. Set false to skip."
+            "Query session server."
         ),
     )
 

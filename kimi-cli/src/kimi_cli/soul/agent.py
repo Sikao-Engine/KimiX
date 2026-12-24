@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import sys
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
@@ -702,6 +703,16 @@ async def load_agent(
         tools = _filter_excluded_tools(tools, excluded_tools)
     toolset.load_tools(tools, tool_deps)
 
+    # Manifest-level second-class demotions (e.g. subagent/todo_list for worker)
+    if agent_spec.second_class_tools:
+        toolset.mark_second_class(agent_spec.second_class_tools)
+
+    # Windows single-primary-shell policy: when both shells loaded, PowerShell
+    # is demoted to second class (discoverable via tool_search) unless the
+    # manifest prefers pwsh or the operator opted into both shells.
+    if sys.platform == "win32":
+        _apply_windows_shell_policy(toolset, agent_spec, runtime)
+
     # Load plugin tools
     from kimi_cli.plugin.manager import get_plugins_dir
     from kimi_cli.plugin.tool import load_plugin_tools
@@ -741,6 +752,32 @@ async def load_agent(
         toolset=toolset,
         runtime=runtime
     )
+
+
+def _apply_windows_shell_policy(toolset: KimiToolset, agent_spec: Any, runtime: Runtime) -> None:
+    """Enforce a single primary shell on Windows (bash first, pwsh second-class)."""
+    names = {name for name in ("bash", "pwsh") if toolset.find(name) is not None}
+    if len(names) < 2:
+        return
+    enable_both = False
+    try:
+        session = getattr(runtime, "session", None)
+        custom_config = getattr(session, "custom_config", None)
+        if isinstance(custom_config, dict):
+            config_json = custom_config.get("config_json")
+            if isinstance(config_json, dict):
+                shell_cfg = config_json.get("shell")
+                if isinstance(shell_cfg, dict):
+                    enable_both = bool(shell_cfg.get("enable_both_shells", False))
+    except Exception:
+        enable_both = False
+    if enable_both:
+        return
+    preferred = (getattr(agent_spec, "shell", None) or "").strip().lower()
+    if preferred in ("powershell", "pwsh"):
+        toolset.mark_second_class(["bash"])
+    else:
+        toolset.mark_second_class(["pwsh"])
 
 
 def _resolve_tool_entry_class(entry: str) -> type | None:

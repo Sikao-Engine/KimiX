@@ -33,6 +33,9 @@ def tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> python:
     session.dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.delenv("KIMIX_PYTHON_EXECUTABLE", raising=False)
     monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    # Deterministic PATH: no pre-existing python, so the sys.executable fallback
+    # tests stay independent of the host machine's PATH.
+    monkeypatch.setenv("PATH", "")
     # Isolate cwd from any real project .venv on this machine.
     monkeypatch.chdir(tmp_path)
     t = python(session=session)
@@ -135,6 +138,67 @@ class TestResolvepython:
         windows_py.touch()
         assert tool._resolve_python(PythonParams(mode="interactive")) == sys.executable
 
+    def test_resolve_python_prefers_path_over_host_sys_executable(
+        self, tool: python, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_dir = tmp_path / "fakebin"
+        fake_dir.mkdir()
+        fake = fake_dir / ("python.exe" if os.name == "nt" else "python")
+        fake.write_text("")
+        if os.name != "nt":
+            fake.chmod(0o755)
+        monkeypatch.setenv("PATH", str(fake_dir))
+        monkeypatch.setenv("PATHEXT", ".EXE;.BAT;.CMD")
+        resolved = tool._resolve_python(PythonParams(mode="interactive"))
+        assert os.path.normcase(resolved) == os.path.normcase(str(fake))
+
+    def test_resolve_python_skips_windows_apps_stub(
+        self, tool: python, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stub_dir = tmp_path / "WindowsApps"
+        stub_dir.mkdir()
+        stub = stub_dir / ("python.exe" if os.name == "nt" else "python")
+        stub.write_text("")
+        if os.name != "nt":
+            stub.chmod(0o755)
+        monkeypatch.setenv("PATH", str(stub_dir))
+        monkeypatch.setenv("PATHEXT", ".EXE;.BAT;.CMD")
+        assert tool._resolve_python(PythonParams(mode="interactive")) == sys.executable
+
+    def test_resolve_python_ignores_unrelated_cwd_venv_when_workspace_set(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A workspace without `.venv` must use PATH python, not an unrelated cwd `.venv`."""
+        cwd_dir = tmp_path / "kimix_repo"
+        cwd_dir.mkdir()
+        _venv_python(cwd_dir / ".venv")
+
+        work_dir = tmp_path / "bench_task"
+        work_dir.mkdir()
+        path_bin = tmp_path / "project_bin"
+        path_bin.mkdir()
+        path_py = path_bin / ("python.exe" if os.name == "nt" else "python")
+        path_py.write_text("")
+        if os.name != "nt":
+            path_py.chmod(0o755)
+
+        monkeypatch.chdir(cwd_dir)
+        monkeypatch.setenv("PATH", str(path_bin))
+        monkeypatch.setenv("PATHEXT", ".EXE;.BAT;.CMD")
+        monkeypatch.delenv("KIMIX_PYTHON_EXECUTABLE", raising=False)
+        monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+        from types import SimpleNamespace
+
+        session = SimpleNamespace(
+            dir=cwd_dir,
+            work_dir=work_dir,
+            id="s-bench",
+            custom_config={},
+        )
+        t = python(session)
+        resolved = t._resolve_python(PythonParams(mode="interactive"))
+        assert os.path.normcase(resolved) == os.path.normcase(str(path_py))
+
 
 class TestBuildEnv:
     @pytest.fixture
@@ -227,14 +291,29 @@ class TestModuleNotFoundHint:
     def test_no_hint_for_other_errors(self) -> None:
         assert python._module_not_found_hint("ValueError: bad", "python") == ""
 
+    def test_module_not_found_hint_local_module_no_pip_install(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "solution.py").write_text("X = 1\n", encoding="utf-8")
+        hint = python._module_not_found_hint(
+            "ModuleNotFoundError: No module named 'solution'",
+            r"C:\proj\.venv\Scripts\python.exe",
+            work_dir=tmp_path,
+        )
+        assert "pip install solution" not in hint
+        assert "local" in hint.lower()
+        assert "PYTHONPATH" in hint
 
-@pytest.mark.asyncio
-async def test_failed_run_includes_hint(tool: python) -> None:
-    """End-to-end: a ModuleNotFoundError failure surfaces the pip hint."""
-    result = await tool(PythonParams(code="import definitely_missing_pkg_xyz", timeout=30))
-    message = str(result.message)
-    assert "-m pip install definitely_missing_pkg_xyz" in message
-    assert "interpreter:" in message
+    def test_module_not_found_hint_host_venv_no_pip_pollution(
+        self, tmp_path: Path
+    ) -> None:
+        hint = python._module_not_found_hint(
+            "ModuleNotFoundError: No module named 'requests'",
+            sys.executable,
+            work_dir=tmp_path,
+        )
+        assert "-m pip install requests" not in hint
+        assert "Kimix's own runtime venv" in hint
 
 
 # ---------------------------------------------------------------------------
@@ -276,16 +355,17 @@ def _fake_process_task(monkeypatch: pytest.MonkeyPatch, output: str = "fake outp
 
 class TestProcessTaskWiring:
     @pytest.mark.asyncio
-    async def test_process_task_runs_without_cwd(
+    async def test_process_task_runs_in_workspace_cwd(
         self, tool: python, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The python tool no longer forwards a working directory."""
+        """The python tool runs scripts with the workspace as cwd + PYTHONPATH."""
         mock_cls = _fake_process_task(monkeypatch)
         result = await tool(PythonParams(code="print('x')"))
         assert isinstance(result, ToolOk)
         mock_cls.assert_called_once()
         kwargs = mock_cls.call_args.kwargs
-        assert kwargs["cwd"] is None
+        assert kwargs["cwd"] is not None
+        assert "PYTHONPATH" in kwargs["env"]
 
     @pytest.mark.asyncio
     async def test_defaults_forward_scrub_env_and_redact(
@@ -340,8 +420,9 @@ class TestOriginalSavedSuffix:
     async def test_message_includes_original_path_after_dedup(
         self, tool: python, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        repeated = "ERROR\n" * 10
-        _fake_process_task(monkeypatch, output=repeated)
+        repeat_output = "ERROR\n" * 10
+        _fake_process_task(monkeypatch, output=repeat_output)
+        tool._session.custom_config = {"config_json": {"python": {"dedup_output": True}}}
         result = await tool(PythonParams(code="print('x')"))
         assert isinstance(result, ToolOk)
         assert "[original saved to .kimix_cache/tmp_" in result.message
@@ -636,8 +717,8 @@ class TestScriptTempFolder:
         _fake_process_task(monkeypatch, output="ok")
         result = await tool(PythonParams(code="print('ok')"))
         assert isinstance(result, ToolOk)
-        assert ".kimix_cache/tmp_" in str(result.message)
-        assert "sessions" not in str(result.message)
+        assert str(result.message) == ""
+        assert "sessions" not in str(result.output)
         assert not list(Path(tool._session.dir).glob("*.py"))
 
 
@@ -702,6 +783,7 @@ class TestOutputTruncatedFlag:
     ) -> None:
         repeated = "ERROR: timeout\n" * 10
         _fake_process_task(monkeypatch, output=repeated)
+        tool._session.custom_config = {"config_json": {"python": {"dedup_output": True}}}
         result = await tool(PythonParams(code="print('x')"))
         assert isinstance(result, ToolOk)
         assert "output_truncated: true" in result.output
@@ -713,7 +795,7 @@ class TestOutputTruncatedFlag:
         _fake_process_task(monkeypatch, output="plain output")
         result = await tool(PythonParams(code="print('x')"))
         assert isinstance(result, ToolOk)
-        assert "output_truncated: false" in result.output
+        assert "output_truncated" not in result.output
 
 
 # ---------------------------------------------------------------------------

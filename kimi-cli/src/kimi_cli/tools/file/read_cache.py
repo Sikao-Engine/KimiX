@@ -43,6 +43,7 @@ class ReadCacheEntry:
     max_char: int = 16000
     char_offset: int = 0
     show_line_numbers: bool = True
+    truncated: bool = False
 
 
 class ReadCache:
@@ -111,6 +112,61 @@ class ReadCache:
             self.entries.pop(key, None)
             return None
         return entry
+
+    def lookup_covering(
+        self,
+        canonical_path: str,
+        offset: int,
+        limit: int,
+        *,
+        content_xxh64: str,
+        mtime_ns: int,
+        size: int,
+        outline: bool = False,
+        symbol: str | None = None,
+        show_line_numbers: bool = True,
+        current_history_len: int | None = None,
+        char_offset: int = 0,
+        max_char: int | None = None,
+    ) -> ReadCacheEntry | None:
+        """Return an earlier untruncated read whose line range covers the request.
+
+        Enables sub-range dedup: reading lines 1-300 then lines 100-200 returns
+        the cached pointer instead of re-emitting already-in-context content.
+        Never mutates earlier messages (zero prompt-cache invalidation).
+        """
+        if outline or symbol or offset <= 0 or limit <= 0:
+            return None
+        target = _canonical(canonical_path)
+        req_end = offset + limit - 1
+        for entry in self.entries.values():
+            if _canonical(entry.canonical_path) != target:
+                continue
+            if (
+                entry.content_xxh64 != content_xxh64
+                or entry.mtime_ns != mtime_ns
+                or entry.size != size
+            ):
+                continue
+            if entry.outline or entry.symbol or entry.truncated:
+                continue
+            if bool(entry.show_line_numbers) != bool(show_line_numbers):
+                continue
+            if entry.char_offset != char_offset:
+                continue
+            if max_char is not None and entry.max_char < max_char:
+                continue
+            if (
+                current_history_len is not None
+                and entry.history_len > max(0, current_history_len)
+            ):
+                continue
+            if entry.offset > offset:
+                continue
+            entry_end = entry.offset + max(0, entry.lines) - 1
+            if entry_end >= req_end:
+                return entry
+        return None
 
     def record(self, entry: ReadCacheEntry) -> None:
         self.entries[entry.key] = entry

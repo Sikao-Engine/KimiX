@@ -363,16 +363,18 @@ def _mismatch_detail(
 
 
 def _find_conflict_markers(text: str) -> list[tuple[int, str]]:
-    found: list[tuple[int, str]] = []
-    for i, line in enumerate(text.replace("\r\n", "\n").splitlines(), 1):
-        stripped = line.strip()
-        if (
-            stripped in _CONFLICT_MARKERS
-            or stripped.startswith("<<<<<<< ")
-            or stripped.startswith(">>>>>>> ")
-        ):
-            found.append((i, line))
-    return found
+    """Return ``(line, label)`` entries for complete conflict blocks only.
+
+    Uses the strict state-machine scanner so standalone ``=======`` RST/Markdown
+    underlines are not mistaken for conflict markers.
+    """
+    from kimi_cli.tools.file.conflict_detect import scan_conflict_lines
+
+    blocks = scan_conflict_lines(text.replace("\r\n", "\n").splitlines())
+    return [
+        (b.start_line, f"<<<<<<< ... ======= ... >>>>>>> (L{b.start_line}-L{b.end_line})")
+        for b in blocks
+    ]
 
 
 class Params(BaseModel):

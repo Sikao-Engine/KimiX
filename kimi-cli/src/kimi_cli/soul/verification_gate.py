@@ -70,6 +70,7 @@ class VerificationGate:
         self._max_nudges = max(0, max_nudges)
         self._nudges = 0
         self._gate_turn_id = ""
+        self._real_user_anchor_value = ""
         # Objective verification evidence for the current turn, attached via
         # TaskTokenLedger.record_task_outcome.
         self._last_evidence: dict[str, Any] | None = None
@@ -90,6 +91,39 @@ class VerificationGate:
             self._last_completion_report = None
             self._last_failure_analysis = None
 
+    @staticmethod
+    def _real_user_anchor(soul: KimiSoul) -> str:
+        """Identify the real user message that owns the current nudge budget.
+
+        Scans history backwards for the latest real (non system-reminder, non
+        internal-marker) user message and returns a hash of its index+content.
+        Falls back to ``soul._current_turn_id`` when history has no real user
+        message (synthetic unit-test histories).
+        """
+        try:
+            history = list(soul.context.history)
+        except Exception:
+            history = []
+        for idx in range(len(history) - 1, -1, -1):
+            msg = history[idx]
+            if msg.role != "user" or is_system_reminder_message(msg):
+                continue
+            text = msg.extract_text(" ")
+            if any(marker in text for marker in _INTERNAL_USER_MARKERS):
+                continue
+            import xxhash
+
+            return xxhash.xxh64(f"{idx}:{text}".encode("utf-8", "ignore")).hexdigest()
+        return str(getattr(soul, "_current_turn_id", "") or "")
+
+    def _reset_turn_state(self, turn_id: str, *, reset_nudges: bool) -> None:
+        self._gate_turn_id = turn_id
+        if reset_nudges:
+            self._nudges = 0
+        self._last_evidence = None
+        self._last_completion_report = None
+        self._last_failure_analysis = None
+
     @property
     def last_completion_report(self) -> CompletionReport | None:
         """Structured completion report from the latest gate check."""
@@ -101,7 +135,17 @@ class VerificationGate:
         return self._last_failure_analysis
 
     def _sync_turn(self, soul: KimiSoul) -> None:
-        self.begin_turn(soul._current_turn_id)  # pyright: ignore[reportPrivateUsage]
+        turn_id = soul._current_turn_id  # pyright: ignore[reportPrivateUsage]
+        anchor = self._real_user_anchor(soul)
+        if anchor != self._real_user_anchor_value:
+            # A genuinely new real user message owns a fresh nudge budget.
+            self._real_user_anchor_value = anchor
+            self._reset_turn_state(turn_id, reset_nudges=True)
+            return
+        if turn_id != self._gate_turn_id:
+            # Same real user message, but the soul rotated its internal turn id:
+            # refresh evidence without granting a fresh nudge budget.
+            self._reset_turn_state(turn_id, reset_nudges=False)
 
     @property
     def last_evidence(self) -> dict[str, Any] | None:
@@ -241,7 +285,10 @@ class VerificationGate:
     ) -> str:
         edited = self._edited_files_label(analysis)
         failing_after_edit = [
-            c for c in analysis.failing_verifications if c.position > analysis.last_edit_pos
+            c
+            for c in analysis.failing_verifications
+            if c.position > analysis.last_edit_pos
+            and c.position > analysis.last_passing_verification_pos
         ]
         if failing_after_edit:
             worst = max(failing_after_edit, key=lambda c: c.position)
@@ -251,28 +298,20 @@ class VerificationGate:
             ]
             if worst.detail and worst.detail not in ("tool reported an error",):
                 lines.append(f"Failure detail: {worst.detail}.")
-            if analysis.failing_verifications:
+            if failing_after_edit:
                 lines.append(
-                    f"Failing verification count: {len(analysis.failing_verifications)}."
+                    f"Failing verification count: {len(failing_after_edit)}."
                 )
             lines.append(
                 "Fix the failure and re-run verification before finishing."
             )
             text = "\n".join(lines)
         else:
-            latest_failure = analysis.latest_failing_verification
-            if latest_failure is not None:
-                text = (
-                    f"No passing verification ran after editing {edited}. "
-                    f"Your last verification command {self._format_check_failure(latest_failure)} "
-                    "failed; fix it and run a verification command after your edit."
-                )
-            else:
-                text = (
-                    f"You modified code this turn but ran no verification after editing {edited} "
-                    "(no tests/check commands). "
-                    "Run the project's tests or a verification command before finishing."
-                )
+            text = (
+                f"You modified code this turn but ran no verification after editing {edited} "
+                "(no tests/check commands). "
+                "Run the project's tests or a verification command before finishing."
+            )
         if (
             failure_analysis is not None
             and failure_analysis.failure_class == "pre_existing"
@@ -673,6 +712,10 @@ class VerificationGate:
         # check below would otherwise fire on every ``write_plan`` turn and
         # force an extra turn after the planner already answered.
         if getattr(getattr(soul, "runtime", None), "read_only", False) is True:
+            return None
+        # Mutual exclusion: the host already told the model to stop and report
+        # a blocker — never simultaneously demand "fix and re-run" this turn.
+        if getattr(soul, "_blocker_report_injected", False) is True:
             return None
 
         self._sync_turn(soul)

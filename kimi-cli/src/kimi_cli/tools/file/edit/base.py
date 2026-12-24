@@ -279,14 +279,14 @@ class BaseEditTool:
         """Pre-apply guard: refuse files containing conflict markers."""
         if allow_conflicts:
             return None
-        markers = ["<<<<<<<", "=======", ">>>>>>>"]
-        found: list[tuple[int, str]] = []
-        for i, line in enumerate(content.replace("\r\n", "\n").splitlines(), 1):
-            stripped = line.strip()
-            if stripped in markers or stripped.startswith("<<<<<<< ") or stripped.startswith(">>>>>>> "):
-                found.append((i, line))
-        if found:
-            lines_str = "\n".join(f"  line {n}: {text}" for n, text in found)
+        from kimi_cli.tools.file.conflict_detect import scan_conflict_lines
+
+        blocks = scan_conflict_lines(content.replace("\r\n", "\n").splitlines())
+        if blocks:
+            lines_str = "\n".join(
+                f"  line {b.start_line}-{b.end_line}: <<<<<<< ... ======= ... >>>>>>>"
+                for b in blocks
+            )
             return ToolError(
                 message=(
                     f"Conflict markers detected in `{display_path}`; refusing to edit.\n{lines_str}\n"

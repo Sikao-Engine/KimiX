@@ -446,35 +446,30 @@ class Params(BaseModel):
 
     pattern: str = Field(
         description=(
-            "Glob pattern to match file paths against (e.g. `**/*.ts`). A "
-            "pattern with no \"/\" matches the basename at any depth (`*` and "
-            "`*.ts` search the whole tree); include a separator to anchor depth. "
-            "All-wildcard recursive patterns (``**``, ``**/*``) are not accepted."
+            "Glob pattern (e.g. `**/*.ts`)."
         )
     )
     path: str | None = Field(
         validation_alias=AliasChoices("path", "directory"),
         description=(
-            "Directory to search in. Defaults to the session workspace; a "
-            "relative path resolves against it. "
-            + alias_note("path", "directory", word=False)
+            "Directory (default workspace)."
         ),
         default=None,
     )
     include_dirs: bool = Field(
-        description="Include directories in results.",
+        description="Include directories.",
         default=False,
     )
     respect_gitignore: bool = Field(
         default=True,
-        description="Default True: skip .gitignore-matched files. False: include all.",
+        description="Skip ignored files (default true).",
     )
     verbose: bool = Field(
         default=False,
-        description="Include size, mtime, and type per match.",
+        description="Verbose metadata.",
     )
     timeout: int = Field(
-        description="Max seconds to wait for the search.",
+        description="Timeout seconds.",
         default=10,
         ge=1,
     )
@@ -483,9 +478,7 @@ class Params(BaseModel):
         alias="fold",
         ge=0,
         description=(
-            "Max result lines to show. Longer results are head+tail folded with "
-            "an omitted-count marker (total in `message`). 0 = unlimited; the "
-            "MAX_MATCHES collection cap still applies."
+            "Max lines (0 = unlimited)."
         ),
     )
 

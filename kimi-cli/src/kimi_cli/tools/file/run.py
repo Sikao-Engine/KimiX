@@ -216,9 +216,11 @@ class Run(CallableTool2[RunParams]):
         if isinstance(shell_cfg, dict):
             self._hardline_enabled = shell_cfg.get("hardline", True)
             self._redact_secrets = shell_cfg.get("redact_secrets", True)
+            self._dedup_output_enabled = bool(shell_cfg.get("dedup_output", False))
         else:
             self._hardline_enabled = True
             self._redact_secrets = True
+            self._dedup_output_enabled = False
 
     def _hardline_blocked(self, command: str) -> ToolError | None:
         return hardline_blocked(
@@ -473,7 +475,7 @@ class Run(CallableTool2[RunParams]):
                 # Apply token filter pipeline (dedup, truncate)
                 output, original_path, filter_truncated = await _token_filter_output(
                     output,
-                    token_kill=True,
+                    token_kill=bool(getattr(self, "_dedup_output_enabled", False)),
                     max_lines=params.max_lines,
                     rtk_rewritten=rtk_rewritten,
                 )
@@ -721,7 +723,7 @@ class Run(CallableTool2[RunParams]):
         # Run token filter pipeline (dedup, truncate)
         output, original_path, filter_truncated = await _token_filter_output(
             output,
-            token_kill=True,
+            token_kill=bool(getattr(self, "_dedup_output_enabled", False)),
             max_lines=params.max_lines,
             rtk_rewritten=rtk_rewritten,
         )

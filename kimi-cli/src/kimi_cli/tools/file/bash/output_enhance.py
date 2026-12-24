@@ -116,8 +116,34 @@ def annotate_failure(output: str, command: str, exit_code: int | None) -> str | 
     if not output:
         return None
     if _native_use_native("TOOLS") and _NATIVE_TOOLS is not None and output.isascii():
-        return _NATIVE_TOOLS.annotate_failure(output, command, exit_code)
-    return _compat_tools()._compat_annotate_failure(output, command, exit_code)
+        hint = _NATIVE_TOOLS.annotate_failure(output, command, exit_code)
+    else:
+        hint = _compat_tools()._compat_annotate_failure(output, command, exit_code)
+    return _sanitize_module_hint(hint)
+
+
+import regex as _re
+
+_PIP_HINT_RE = _re.compile(
+    r"Install it \(e\.g\. `pip install [^`]+`\) or check the environment\."
+)
+
+
+def _sanitize_module_hint(hint: str | None) -> str | None:
+    """Drop the blind ``pip install`` suggestion from the missing-module hint.
+
+    The shell hint cannot know whether the module is a local workspace file
+    (e.g. ``solution.py``) or a third-party package, so recommending a bare
+    ``pip install <name>`` sends the model after a non-existent PyPI package.
+    Both the native and pure-Python paths produce the same wording, so this
+    post-filter keeps them byte-identical.
+    """
+    if not hint or "pip install" not in hint:
+        return hint
+    return _PIP_HINT_RE.sub(
+        "Check the import path / PYTHONPATH, or install it into the interpreter the project uses.",
+        hint,
+    )
 
 
 def shell_exit_hint(

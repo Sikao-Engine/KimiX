@@ -56,7 +56,7 @@ def test_build_block_original_path_null_when_none() -> None:
         status="completed",
         output="hello",
     )
-    assert "original_path: null" in block
+    assert "original_path: null" not in block
 
 
 # ---------------------------------------------------------------------------
@@ -84,5 +84,6 @@ def test_build_block_null_meaning_and_hint_when_unset() -> None:
         status="completed",
         output="hello",
     )
-    assert "exit_code_meaning: null" in block
-    assert "failure_hint: null" in block
+    assert "exit_code_meaning: null" not in block
+    assert "failure_hint: null" not in block
+    assert "task_id:" not in block

@@ -100,28 +100,20 @@ class TaskOutputParams(BaseModel):
         default=None,
         validation_alias=AliasChoices("job_id", "task_id"),
         description=(
-            "Job id returned by the tool that started the background work. "
-            "When None, lists all tasks. "
-            + accepts_alias_text("job_id", "task_id", word=False)
+            "Job id returned by the background tool; None lists all tasks."
         ),
     )
     action: Literal["get", "list", "stop"] = Field(
         default="get",
         description=(
-            "'get': Return output from the job specified by `job_id` (default). "
-            "'list': List all jobs (when job_id is empty). "
-            "'stop': Stop the job specified by `job_id` and return its final output."
+            "'get' (default), 'list', or 'stop'."
         ),
     )
     wait: bool = Field(
         default=False,
         validation_alias=AliasChoices("wait", "block"),
         description=(
-            "Block until the job reaches a terminal status or the timeout expires. "
-            "A timed-out wait returns [status: running] and leaves the job alive. "
-            + accepts_alias_text("wait", "block", word=False)
-            + " When False (default), return immediately with whatever output is "
-            "available so far."
+            "Block until done or timeout; false returns immediately."
         ),
     )
     timeout: int = Field(
@@ -130,9 +122,7 @@ class TaskOutputParams(BaseModel):
         ge=1,
         le=MAX_JOB_OUTPUT_TIMEOUT_SECONDS,
         description=(
-            "Max wait in seconds (only meaningful with wait: true), capped "
-            "at the schema maximum. "
-            + accepts_alias_text("timeout", "timeout_ms", word=False)
+            "Max wait in seconds (with wait=true)."
         ),
     )
     output_path: str | None = Field(

@@ -380,17 +380,13 @@ class SloppyModeExecutor:
                 if approval_error is not None:
                     return approval_error
 
-                if params.allow_conflicts:
-                    pass
-                else:
-                    markers = ["<<<<<<<", "=======", ">>>>>>>"]
-                    for i, line in enumerate(prep.content.replace("\r\n", "\n").splitlines(), 1):
-                        stripped = line.strip()
-                        if stripped in markers or stripped.startswith("<<<<<<< ") or stripped.startswith(">>>>>>> "):
-                            return ToolError(
-                                message=f"Conflict markers detected in `{prep.display_path}` at line {i}; refusing to edit.",
-                                brief="Conflict markers detected",
-                            )
+                conflict_err = await tool._check_conflicts(
+                    prep.display_path,
+                    prep.content,
+                    allow_conflicts=params.allow_conflicts,
+                )
+                if conflict_err is not None:
+                    return conflict_err
 
                 if not tool._session.file_mtime.mark_dirty(str(prep.p)):
                     return ToolError(
