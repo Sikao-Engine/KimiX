@@ -197,7 +197,10 @@ def test_non_interactive_applies_worker_cost_defaults() -> None:
     _apply_worker_cost_defaults(lc, {})
     assert lc.prune_soft_token_threshold == _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD
     assert lc.compaction_soft_token_threshold == _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD
-    assert lc.task_token_budget == _WORKER_TASK_TOKEN_BUDGET
+    # Never early stop a normal run: the worker defaults must NOT pin a task
+    # budget (a budget hard-stops the turn while the provider is still fine).
+    assert lc.task_token_budget is None
+    assert _WORKER_TASK_TOKEN_BUDGET > 610_806  # legacy reference value only
     # K-6: routine steps drop from `thinking_effort: high` to the adaptive default.
     assert lc.adaptive_reasoning_enabled is True
 
@@ -240,7 +243,8 @@ def test_apply_cli_env_overrides_populates_worker_defaults(monkeypatch: pytest.M
     assert lc.non_interactive is True
     assert lc.prune_soft_token_threshold == 24_000
     assert lc.compaction_soft_token_threshold == 50_000
-    assert lc.task_token_budget == 1_000_000
+    # Unlimited task budget: the model quits the session, not a hard stop.
+    assert lc.task_token_budget is None
     assert lc.adaptive_reasoning_enabled is True
     assert lc.async_compaction_enabled is False
     assert lc.tool_output_max_bytes == 32_768
@@ -255,7 +259,7 @@ def test_apply_cli_env_overrides_populates_worker_defaults(monkeypatch: pytest.M
         cfg3, {"model": "ds_flash", "type": "openai_legacy", "url": "http://127.0.0.1:1"}
     )
     assert cfg3.loop_control.adaptive_reasoning_enabled is False
-    assert cfg3.loop_control.task_token_budget == 1_000_000
+    assert cfg3.loop_control.task_token_budget is None
     monkeypatch.delenv("KIMIX_ADAPTIVE_REASONING", raising=False)
 
     # Interactive stays untouched.
@@ -432,6 +436,9 @@ class TestConvergenceGate:
 
     def test_python_verification_uses_edited_paths(self) -> None:
         gate = ConvergenceGate(enabled=True, max_redundant=2)
+        # `changed_files` only classifies the python snippet; the gate is armed
+        # by an edit observed in this turn (never by the session-scoped store).
+        _edit_step(gate, 0)
         out = gate.observe_step(
             _assistant(_call("c1", "python", {"code": "import solution"})),
             [_result("c1", "ok")],

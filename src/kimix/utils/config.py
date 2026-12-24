@@ -1364,10 +1364,14 @@ def _get_config_recognized_keys() -> set[str]:
 #   * no background async compaction at turn end (a one-shot run gets `/exit`
 #     right after the answer, so the turn-end compaction request was sent 17
 #     times and never answered);
-#   * give the task a generous hard token budget (1M, above the observed
-#     worst-case run) with the usual soft warning at 80% and a one-shot
-#     wrap-up window at the hard limit (a 600K hard stop truncated T30 and
-#     T02 in the middle of repairing an edit);
+#   * NEVER cut a running session short: the task token budget stays unlimited
+#     (``None``) and the hard stop stays advisory.  While the remote provider
+#     answers normally the model itself decides when the task is done — a
+#     budget hard stop truncated T30/T02 mid-repair and ended sessions the
+#     model had not finished.  An operator who wants a limit pins
+#     ``loop_control.task_token_budget`` (and ``budget_hard_stop_enabled``)
+#     explicitly in the config; the soft warning / wrap-up directives still
+#     fire for that explicit budget;
 #   * adapt per-step reasoning effort (medium for routine steps, high only
 #     when needed) but cap it at medium in worker runs: the reasoning stream
 #     was the entire output gap vs the comparator (15 runs sat at ``high``);
@@ -1376,6 +1380,8 @@ def _get_config_recognized_keys() -> set[str]:
 # Any explicit value in the config's ``loop_control`` block wins.
 _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD = 24_000
 _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD = 50_000
+#: Legacy reference value kept for documentation/tests only — it is NOT
+#: applied: auto-pinning a task budget makes the guard hard-stop a normal run.
 _WORKER_TASK_TOKEN_BUDGET = 1_000_000
 _WORKER_TOOL_OUTPUT_MAX_BYTES = 32_768
 _WORKER_EXPLORATION_NUDGE_STEPS = 8
@@ -1383,7 +1389,6 @@ _WORKER_EXPLORATION_NUDGE_STEPS = 8
 _WORKER_COST_DEFAULTS: dict[str, Any] = {
     "prune_soft_token_threshold": _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD,
     "compaction_soft_token_threshold": _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD,
-    "task_token_budget": _WORKER_TASK_TOKEN_BUDGET,
     "tool_output_max_bytes": _WORKER_TOOL_OUTPUT_MAX_BYTES,
     "async_compaction_enabled": False,
     "adaptive_reasoning_enabled": True,

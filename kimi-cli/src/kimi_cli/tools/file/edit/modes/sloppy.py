@@ -160,7 +160,8 @@ def _find_fuzzy_block(content: str, block_lines: list[str], threshold: float = 0
     """
     if not block_lines:
         return None
-    content_lines = content.splitlines()
+    raw_lines = content.splitlines(keepends=True)
+    content_lines = [line.rstrip("\r\n") for line in raw_lines]
     window_size = len(block_lines)
     if window_size > len(content_lines):
         return None
@@ -175,12 +176,17 @@ def _find_fuzzy_block(content: str, block_lines: list[str], threshold: float = 0
             best_idx = i
     if best_score < threshold:
         return None
-    # Convert line index to character range.
-    start_char = sum(len(line) + 1 for line in content_lines[:best_idx])
-    end_char = start_char + sum(
-        len(line) + 1
-        for line in content_lines[best_idx : best_idx + window_size]
-    ) - 1
+    # Convert the line index to a character range over the *original* content
+    # (keepends): assuming a single "\n" per line silently produced an offset
+    # that drifted into the middle of a line on CRLF files.
+    start_char = sum(len(line) for line in raw_lines[:best_idx])
+    span = sum(len(line) for line in raw_lines[best_idx : best_idx + window_size])
+    tail = raw_lines[best_idx + window_size - 1] if window_size else ""
+    if tail.endswith("\r\n"):
+        span -= 2  # never swallow the trailing line ending of the last line
+    elif tail.endswith("\n"):
+        span -= 1
+    end_char = start_char + span
     return start_char, end_char
 
 

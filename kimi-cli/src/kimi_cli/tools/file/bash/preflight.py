@@ -110,8 +110,18 @@ def _resolve(cwd: Path, target: str) -> Path:
 
 
 def _has_shell_syntax(token: str) -> bool:
-    """True when *token* is not a plain literal path (expansion, glob, flag)."""
-    if not token or token.startswith("-") or token == "~" or token.startswith("~/"):
+    """True when *token* is not a plain literal path (expansion, glob, flag).
+
+    Also true for paths the platform cannot resolve from the filesystem here:
+    on Windows a Git-Bash/MSYS path (``/dev/null``, ``/tmp/x``, ``/home/...``)
+    is not ``<drive>:/dev/null`` — those are shell-virtual and must be left to
+    the shell instead of being rejected as missing.
+    """
+    if not token or token.startswith("-") or token.startswith("~"):
+        return True
+    if os.name == "nt" and token.startswith("/") and not _WINDOWS_POSIX_DRIVE_RE.match(
+        token
+    ):
         return True
     return any(ch in token for ch in ("$", "`")) or any(
         c in token for c in _GLOB_CHARS

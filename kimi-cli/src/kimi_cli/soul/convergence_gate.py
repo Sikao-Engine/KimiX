@@ -39,7 +39,12 @@ from typing import Any
 
 import regex as re
 
-from kimi_cli.soul.tool_taxonomy import COMMAND_PARAM_KEYS, EDIT_TOOLS, EXECUTION_TOOLS
+from kimi_cli.soul.tool_taxonomy import (
+    COMMAND_PARAM_KEYS,
+    EDIT_TOOLS,
+    EXECUTION_TOOLS,
+    PLAN_EDIT_TOOLS,
+)
 from kosong.message import TextPart
 from kosong.tooling import ToolReturnValue
 
@@ -66,18 +71,25 @@ _SHELL_TOOL_NAMES = frozenset({"bash", "pwsh", "shell", "terminal", "run"})
 #: Patterns for a shell command that writes source files (kimix_defection.md
 #: D5: T03/T17/T23 edited through ``python - <<PY`` heredocs instead of the
 #: edit tool, bypassing the edit syntax guard and the dirty state).
+#: The destination of a redirect / ``tee`` must look like a source file:
+#: writing ``/dev/null`` or a ``.log`` is not an edit.
+_SOURCE_EXTS = (
+    r"py|pyi|js|jsx|ts|tsx|mjs|cjs|java|go|rs|rb|c|h|cc|cpp|cs|kt|scala|"
+    r"json|ya?ml|toml"
+)
 _SHELL_WRITE_PATTERNS = (
     re.compile(r"\bsed\s+(?:-[A-Za-z]*i\b|--in-place\b)"),
     re.compile(r"\bperl\s+-[A-Za-z]*i\b"),
-    re.compile(r"\btee\s+(?:-a\s+)?[^\s|&;]+"),
+    re.compile(rf"\btee\s+(?:-a\s+)?[^\s|&;]+\.(?:{_SOURCE_EXTS})\b", re.IGNORECASE),
     re.compile(
-        r"(?<!>)>>?\s*[^\s|&;]+\.(?:py|pyi|js|jsx|ts|tsx|mjs|cjs|java|go|rs|rb|"
-        r"c|h|cc|cpp|cs|kt|scala|json|ya?ml|toml)\b",
+        rf"(?<!>)>>?\s*[^\s|&;]+\.(?:{_SOURCE_EXTS})\b",
         re.IGNORECASE,
     ),
     re.compile(r"\bwrite_text\s*\(|\bwrite_bytes\s*\("),
     re.compile(r"\bopen\s*\([^)]*['\"][wax][b+]?['\"]"),
-    re.compile(r"\b(?:cp|mv|install)\s+"),
+    # ``cp`` / ``mv`` only.  ``install`` is deliberately absent: ``pip install``
+    # and ``npm install`` are dependency commands, not source edits.
+    re.compile(r"\b(?:cp|mv)\s+"),
 )
 
 
@@ -95,25 +107,32 @@ def is_shell_source_write(lowered_tool_name: str, command: str) -> bool:
 
 
 def exploration_directive(streak: int, threshold: int) -> str:
-    """One-shot directive: the pre-edit exploration budget is spent."""
+    """One-shot directive: the pre-edit exploration budget is spent.
+
+    Returned as plain user-message text (never a standalone
+    ``<system-reminder>`` message): ``strip_system_reminders`` runs at the top
+    of every ``_step`` and would delete a reminder-only user message before the
+    model ever saw it, turning the nudge into a silent no-op.  Same rule as
+    ``_make_verification_gate_prompt``.
+    """
     return (
-        "\n\n<system-reminder>\n"
         f"{EXPLORATION_DIRECTIVE} You have made {streak} consecutive read-only "
-        "steps without editing any file (budget: "
-        f"{threshold}). Stop exploring: apply the fix now with edit/write, then "
-        "run the verification command. Every extra exploratory step replays the "
-        "whole prompt.\n</system-reminder>"
+        f"steps without editing any file (budget: {threshold}). Stop exploring: "
+        "apply the fix now with edit/write, then run the verification command. "
+        "Every extra exploratory step replays the whole prompt."
     )
 
 
 def verification_nudge_directive() -> str:
-    """One-shot directive: an edit is in, but nothing verified it yet."""
+    """One-shot directive: an edit is in, but nothing verified it yet.
+
+    Plain user-message text for the same reason as :func:`exploration_directive`.
+    """
     return (
-        "\n\n<system-reminder>\n"
         f"{VERIFY_NUDGE_DIRECTIVE} You changed source files but have not run any "
         "verification command since the last edit. Run the project's test/check "
         "command for the change now, fix what fails, then finish with a short "
-        "summary.\n</system-reminder>"
+        "summary."
     )
 
 #: Edit spellings accepted in addition to ``tool_taxonomy.EDIT_TOOLS``.
@@ -348,10 +367,6 @@ class ConvergenceGate:
         )
         if not self._enabled:
             return outcome
-        if changed_files:
-            # The working-state store only records successful edit-tool calls:
-            # a non-empty list is edit evidence from an earlier step this turn.
-            self._edited = True
         result_list = list(results or ())
         if not result_list:
             return outcome
@@ -381,6 +396,10 @@ class ConvergenceGate:
             combined, is_error = _result_text(return_value)
             lowered = tool_name.lower()
 
+            if tool_name in PLAN_EDIT_TOOLS:
+                # Plan documents are never source code: editing one must not
+                # arm the "you edited code, verify it" state.
+                continue
             if tool_name in EDIT_TOOLS or lowered in _EXTRA_EDIT_TOOLS:
                 if not is_error:
                     # A fresh edit invalidates the clean pass and arms the gate:
@@ -484,6 +503,12 @@ class ConvergenceGate:
 
         outcome.clean_command = self._clean_command
         outcome.clean_step = self._clean_step
+        if redundant_indexes and edited_here:
+            # A file changed in this same step: the clean pass the earlier call
+            # repeated is already stale, so "verification already passed ... no
+            # file changed since" would be a false statement to the model.
+            redundant_indexes = []
+            outcome.redundant_calls = 0
         if redundant_indexes:
             outcome.redundant = True
             if not edited_here:

@@ -795,6 +795,20 @@ class ApplyPatch(CallableTool2[Params]):
                             f"NOT applied: `{plan.display_path}` would not parse "
                             "after this patch, so it was reverted to its previous content."
                         )
+                        # The file on disk is back to the old text: keep the
+                        # write-tracking / snapshots consistent with it, or a
+                        # later stale-anchor edit refuses a correct edit.
+                        old_text = plan.old_text or ""
+                        with contextlib.suppress(Exception):
+                            record_tool_file_write(plan.p, old_text)
+                        if self._session is not None:
+                            with contextlib.suppress(Exception):
+                                record_content_snapshot(
+                                    self._session,
+                                    str(plan.p),
+                                    old_text,
+                                    seen_lines=None,
+                                )
                     notes.extend(gate_notes)
             except Exception as exc:
                 logger.debug("apply_patch bookkeeping failed: {error}", error=str(exc))

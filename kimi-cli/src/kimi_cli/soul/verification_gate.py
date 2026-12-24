@@ -52,6 +52,9 @@ _MAX_EVIDENCE_CHECKS = 10
 _IMPACT_HINT_TIMEOUT_S = 4.0
 
 #: Internal user-message markers that must not be treated as a new turn start.
+#: The convergence / budget directives are injected as plain user messages
+#: (a ``<system-reminder>``-only message is stripped before the model sees it),
+#: so they must be listed here or they would grant a fresh nudge budget.
 _INTERNAL_USER_MARKERS = (
     "[verification-gate]",
     "[loop-recovery]",
@@ -59,6 +62,12 @@ _INTERNAL_USER_MARKERS = (
     "[retry-policy]",
     "[blocker-report]",
     "[memory]",
+    "[exploration-budget]",
+    "[verify]",
+    "[budget-warning]",
+    "[budget-wrap-up]",
+    "[converged]",
+    "[shell-write]",
     "Recovering from ",
 )
 

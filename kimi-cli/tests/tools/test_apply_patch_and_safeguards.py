@@ -728,3 +728,34 @@ async def test_apply_patch_outside_workspace_requests_edit_outside_action(
     assert not ret.is_error, ret.message
     assert recorded_actions == [FileActions.EDIT_OUTSIDE]
     assert outside.read_text(encoding="utf-8") == "a = 2\n"
+
+
+async def test_apply_patch_revert_restores_write_tracking(
+    runtime: Runtime, approval: Approval, session: Session, temp_work_dir: KaosPath
+) -> None:
+    """A reverted patch must leave the write-tracking on the restored content.
+
+    `record_tool_file_write` is consulted by the stale-anchor snapshot recovery:
+    if it still held the rejected (unparsable) text, a later correct edit based
+    on the restored file would be refused as a stale anchor.
+    """
+    from kimi_cli.tools.concurrency import is_last_tool_file_write
+
+    root = Path(str(temp_work_dir))
+    target = root / "broken.py"
+    original = "def f():\n    return 1\n"
+    target.write_text(original, encoding="utf-8")
+
+    patch = _patch_for(
+        "broken.py",
+        original,
+        "def f(:\n    return 1\n",
+    )
+    tool = ApplyPatch(runtime, approval, session)
+    with tool_call_context("apply_patch"):
+        result = await tool(ApplyPatchParams(patch=patch))
+
+    assert result.is_error
+    assert result.brief == "Patch reverted (syntax error)"
+    assert target.read_text(encoding="utf-8") == original
+    assert is_last_tool_file_write(target, original)

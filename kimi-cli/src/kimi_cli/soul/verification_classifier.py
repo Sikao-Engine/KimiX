@@ -607,6 +607,34 @@ def _contains_any(text: str, patterns: Sequence[str]) -> bool:
     return any(re.search(pattern, text) for pattern in patterns)
 
 
+def _python_inline_code(rest_norm: Sequence[str]) -> bool:
+    """True when the *python* interpreter itself runs inline code via ``-c``.
+
+    Only a ``-c`` that comes before any script path / ``-m <module>`` belongs
+    to the interpreter.  A ``-c`` after ``-m`` (``python -m pytest -c
+    pyproject.toml``) or after a script (``python manage.py test -c settings``)
+    is an argument of that program: treating it as inline code sent those
+    real runner commands down the ``_PY_INLINE_MARKERS`` path and classified
+    them as *not* a verification.
+    """
+    value_flags = ("-W", "-X", "-Q")
+    idx = 0
+    while idx < len(rest_norm):
+        tok = rest_norm[idx]
+        if tok == "-c" or (tok.startswith("-c") and len(tok) > 2):
+            return True
+        if tok in ("-m", "-"):
+            return False
+        if tok in value_flags:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return False  # first positional token is a script path
+    return False
+
+
 def _segment_is_verification(
     segment: str, *, shell_vars: dict[str, str] | None = None
 ) -> bool:
@@ -653,7 +681,7 @@ def _segment_is_verification(
         return True
 
     if head in _PYTHON_RUNNERS:
-        if "-c" in rest or has_heredoc:
+        if _python_inline_code(rest_norm) or has_heredoc:
             # Inline code (`python -c` / `python - <<EOF`): only real
             # assertion / test-runner evidence counts.  Falling through to
             # the filename-keyword scan below classified any heredoc that
