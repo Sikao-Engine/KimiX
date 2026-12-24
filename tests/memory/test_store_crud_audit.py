@@ -72,6 +72,7 @@ def test_archive_restore_and_hard_delete_fts_cleanup(git_repo_factory) -> None:
     repo = git_repo_factory()
     with open_repomem(repo, native=False, actor_role="human") as svc:
         m = svc.add(kind="fact", title="uniquezebra title", body={"statement": "bodyzebra"}, lifecycle="active", id="m1")["memory"]
+        assert m["id"] == "m1"
         arch = svc.archive("m1", base_version=1)
         assert arch["changed"] is True
         again = svc.archive("m1", base_version=1)

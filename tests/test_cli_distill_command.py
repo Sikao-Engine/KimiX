@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import orjson
 from pathlib import Path
 from types import SimpleNamespace
 
+import orjson
 import pytest
 
 from kimix.cli_impl import commands, constants

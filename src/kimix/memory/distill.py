@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import orjson
 import regex as re
@@ -339,6 +339,31 @@ def _item_promotable(item: dict[str, Any]) -> bool:
     return False
 
 
+class _NativeServiceTx:
+    """Whole-bundle transaction context for the C++ engine backend."""
+
+    def __init__(self, service: RepomemService) -> None:
+        self._service = service
+
+    def __enter__(self) -> "_NativeServiceTx":
+        self._service._call("tx_begin", {})
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Literal[False]:
+        if exc_type is None:
+            self._service._call("tx_commit", {})
+        else:
+            try:
+                self._service._call("tx_rollback", {})
+            except Exception:
+                pass
+        return False
+
+
+def _native_service_tx(service: RepomemService) -> _NativeServiceTx:
+    return _NativeServiceTx(service)
+
+
 def apply_distill_bundle(
     service: RepomemService,
     bundle: dict[str, Any],
@@ -374,7 +399,7 @@ def apply_distill_bundle(
     if service.store is not None:
         tx_cm = service.store.tx()
     else:
-        tx_cm = contextlib.nullcontext()
+        tx_cm = _native_service_tx(service)
 
     with tx_cm:
         if ts is not None:

@@ -68,14 +68,24 @@ def blob_hash(data: bytes) -> str:
 def range_hash(text: str, start_line: int, end_line: int) -> str:
     nm = _native_memory()
     if nm is not None:
-        return str(nm.range_hash(text, int(start_line), int(end_line)))
+        try:
+            return str(nm.range_hash(text, int(start_line), int(end_line)))
+        except ValueError as exc:
+            raise _py.ValidationError(
+                str(exc), start_line=int(start_line), end_line=int(end_line)
+            ) from None
     return _py.range_hash(text, int(start_line), int(end_line))
 
 
 def norm_hash(text: str, start_line: int, end_line: int) -> str:
     nm = _native_memory()
     if nm is not None:
-        return str(nm.norm_hash(text, int(start_line), int(end_line)))
+        try:
+            return str(nm.norm_hash(text, int(start_line), int(end_line)))
+        except ValueError as exc:
+            raise _py.ValidationError(
+                str(exc), start_line=int(start_line), end_line=int(end_line)
+            ) from None
     return _py.norm_hash(text, int(start_line), int(end_line))
 
 
