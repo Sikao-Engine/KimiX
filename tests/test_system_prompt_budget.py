@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 
 from kimix.utils.system_prompt import get_system_prompt, SystemPromptType
 
@@ -135,28 +136,25 @@ class TestSubAgentPrompt:
         prompt = prompt_func(runtime)
         assert "self-contained final result" not in prompt
 
-    def test_subagent_prompt_forbids_todo_operations(self, tmp_path: Path):
+    @pytest.mark.parametrize(
+        "role",
+        [
+            SystemPromptType.Worker,
+            SystemPromptType.TrivialSubAgent,
+            SystemPromptType.Supervisor,
+            SystemPromptType.Student,
+        ],
+    )
+    def test_prompt_does_not_mention_todo_tools(self, tmp_path: Path, role):
         prompt_func = get_system_prompt(
             work_dir=tmp_path,
-            agent_role=SystemPromptType.TrivialSubAgent,
+            agent_role=role,
             max_system_prompt_tokens=10_000,
         )
         runtime = _make_runtime(tmp_path)
         prompt = prompt_func(runtime)
-        # Sub-agent must never do todo-tracking; the parent owns it.
-        assert "Track with todo_* tools." not in prompt
-        assert "Never use `todo_list`" in prompt
-
-    def test_worker_prompt_keeps_todo_tracking(self, tmp_path: Path):
-        prompt_func = get_system_prompt(
-            work_dir=tmp_path,
-            agent_role=SystemPromptType.Worker,
-            max_system_prompt_tokens=10_000,
-        )
-        runtime = _make_runtime(tmp_path)
-        prompt = prompt_func(runtime)
-        assert "Track with todo_* tools." in prompt
-        assert "Never use `todo_list`" not in prompt
+        assert "todo_list" not in prompt
+        assert "todo_*" not in prompt
 
 
 class TestSubAgentToolList:

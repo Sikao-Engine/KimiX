@@ -11,8 +11,9 @@ These tests pin the prompt contract:
 - it tells the weaker model to call ``ask`` when uncertain — unconditionally,
   even when the provider is identical to the supervisor's;
 - it keeps the worker conventions (PID, AGENTS.md, skills) and lets the Student
-  track its own ``todo_list`` and delegate through ``subagent``, while staying
-  free of the contradictory Sub-Agent, Trivial and ``Yolo: never ask`` clauses.
+  delegate through ``subagent`` without mentioning todo tools in the prompt,
+  while staying free of the contradictory Sub-Agent, Trivial and
+  ``Yolo: never ask`` clauses.
 """
 
 from __future__ import annotations
@@ -93,15 +94,13 @@ class TestStudentImplementationInstructions:
     ):
         assert marker in _student_prompt(tmp_path)
 
-    def test_tracks_its_own_todo_list(self, tmp_path: Path):
+    def test_prompt_does_not_mention_todo_tools(self, tmp_path: Path):
         prompt = _student_prompt(tmp_path)
-        assert "Track with todo_* tools." in prompt
-        assert "Never use `todo_list`" not in prompt
-        assert "the supervisor owns task tracking" not in prompt
+        assert "todo_list" not in prompt
+        assert "todo_*" not in prompt
 
     def test_tells_student_it_may_delegate_via_subagent(self, tmp_path: Path):
         prompt = _student_prompt(tmp_path)
-        assert "`todo_list` to track plan steps" in prompt
         assert "`subagent`" in prompt
         assert "you still own and verify the result" in prompt
 

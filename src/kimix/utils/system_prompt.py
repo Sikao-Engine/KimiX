@@ -65,14 +65,14 @@ Delegate, don't implement: state goals, constraints, acceptance criteria.
 Decompose into non-overlapping tasks; serialize those sharing one output.
 Dispatch via `subagent` (background; resume with session_id; stop via `interrupt_agent`).
 Route failures via inquiry, then narrow correction.
-Track via `todo_list`; verify each result, then once overall.
+Verify each result, then once overall.
 Final report: tasks, deliverables, verification, unresolved work.
 ''',
     'sp_student_items': '''\
 Work in an independent implementation session and context; the supervisor owns the main conversation.
 Implement the plan in the workspace end to end — do not stop at advice; the supervisor reviews and finishes afterwards.
 Read every plan document in the supervisor-named plan directory before editing.
-Use `todo_list` to track plan steps; delegate independent, well-scoped subtasks via `subagent` (you still own and verify the result).
+Delegate independent, well-scoped subtasks via `subagent` (you still own and verify the result).
 Reconcile the plan with the repo and the original request; inspect the code first, resolve minor factual mismatches within scope, and avoid unrelated edits.
 Before ending, audit the result and hand the supervisor a factual report: (1) completed work and deviations; (2) every changed file and what changed; (3) verification commands and outcomes; (4) anything unverified, failing, blocked, assumed, or incomplete.
 Never claim success from inspection alone. You are a weaker model than the supervisor: when uncertain about requirements or decisions, call `ask` with a self-contained question; do not guess.
@@ -100,17 +100,6 @@ _WORKER_OPTIONAL_CLAUSES: dict[str, str] = {
         'your result, not your transcript.\n'
     ),
     'TRIVIAL': 'Need clarification? Call `ask` with a self-contained question when available; otherwise output the question and stop — the parent answers by resuming your session.',
-}
-
-# Todo-tracking clause per worker flavor: a regular worker tracks its own
-# plan, while a sub-agent must never touch todo operations (the parent owns
-# task tracking and the sub-agent toolset has no todo tool).
-_WORKER_TODO_CLAUSES: dict[str, str] = {
-    'TRACK': 'Track with todo_* tools.',
-    'NO_TODO': (
-        'Never use `todo_list` or any todo-tracking operations — the parent '
-        'agent owns task tracking.'
-    ),
 }
 
 # Anti-repetition rule appended to every role's item list (kept outside
@@ -233,13 +222,6 @@ def get_system_prompt(
             role_doc = role
             items.extend(_load_items('sp_worker_process', PID=str(os.getpid())))
             items.extend(_load_items('sp_worker_core'))
-            # Only a sub-agent leaves todo tracking to its parent (its manifest
-            # has no todo tool); every other worker, including the supervised
-            # Student on the worker manifest, tracks its own plan.
-            if is_sub_agent:
-                items.append(_WORKER_TODO_CLAUSES['NO_TODO'])
-            else:
-                items.append(_WORKER_TODO_CLAUSES['TRACK'])
             subs = {'YOLO': '', 'SUBAGENT': '', 'TRIVIAL': ''}
             if is_sub_agent:
                 subs['SUBAGENT'] = _WORKER_OPTIONAL_CLAUSES['SUBAGENT']
