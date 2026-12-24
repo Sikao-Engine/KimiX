@@ -151,8 +151,13 @@ def _find_exact_block(content: str, block_lines: list[str]) -> tuple[int, int] |
     return start, start + len(needle)
 
 
-def _find_fuzzy_block(content: str, block_lines: list[str], threshold: float = 0.75) -> tuple[int, int] | None:
-    """Locate *block_lines* in *content* using a line-window fuzzy match."""
+def _find_fuzzy_block(content: str, block_lines: list[str], threshold: float = 0.95) -> tuple[int, int] | None:
+    """Locate *block_lines* in *content* using a line-window fuzzy match.
+
+    The default threshold is 0.95 (was 0.75): a fuzzy block match replaces the
+    whole matched window, so anything looser can silently re-indent or corrupt
+    code (kimix_defection.md: 6 fuzzy edits at 90-98% produced 3 syntax errors).
+    """
     if not block_lines:
         return None
     content_lines = content.splitlines()
@@ -358,6 +363,7 @@ class SloppyModeExecutor:
             # Write all files after every op succeeded.
             results: list[str] = []
             post_write_infos: list[str] = []
+            reverted_files: list[str] = []
             for prep, new_content in new_contents.values():
                 if new_content == prep.content:
                     return ToolError(
@@ -431,13 +437,30 @@ class SloppyModeExecutor:
                     arg=params.model_dump(),
                 )
                 await guard.observe_applied(str(prep.p), prep.content, new_content)
-                notes = await guard.finish()
+                notes = await guard.finish(
+                    revert_on_failure=not getattr(params, "allow_conflicts", False)
+                )
+                if guard.reverted:
+                    reverted_files.append(prep.display_path)
+                    try:
+                        record_tool_file_write(prep.p, prep.content)
+                    except Exception:
+                        pass
+                    results[-1] = (
+                        f"NOT applied: `{prep.display_path}` would not parse after "
+                        "this edit, so it was reverted to its previous content."
+                    )
                 if notes:
                     results[-1] += "\n" + "\n".join(notes)
 
             message = "\n".join(results)
             if post_write_infos:
                 message = merge_message(message, "\n".join(post_write_infos))
+            if reverted_files:
+                return ToolError(
+                    message=message,
+                    brief="Edit reverted (syntax error)",
+                )
             return ToolReturnValue(
                 is_error=False,
                 output="",

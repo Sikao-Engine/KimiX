@@ -20,14 +20,27 @@ async def test_worker_initial_tool_schema_budget(runtime: Runtime) -> None:
     toolset = agent.toolset
     tools = toolset.sorted_tools
     names = {tool.name for tool in tools}
-    demoted = {"skill", "compact", "fetch_url", "subagent", "todo_list"}
+    demoted = {
+        "skill",
+        "compact",
+        "fetch_url",
+        "subagent",
+        "todo_list",
+        # kimix_defection.md K-4: cold tools deferred behind tool_search.
+        "glob",
+        "python",
+        "job_output",
+    }
     assert demoted.isdisjoint(names), f"second-class tools leaked: {demoted & names}"
     assert demoted <= set(toolset.second_class_tools)
     # Core coding tools stay first class.
-    for core in ("read", "edit", "write", "grep", "glob", "python", "job_output", "tool_search"):
+    for core in ("read", "edit", "write", "grep", "bash", "tool_search"):
         assert core in names, f"missing first-class core tool: {core}"
     total_chars = len(orjson.dumps([tool.model_dump() for tool in tools]))
-    assert total_chars <= 18_000, f"initial tool schema too large: {total_chars} chars"
+    # Was 18_000 (16.2K body / 17.6K on the wire): the report measured 9 tools /
+    # 17_642 schema chars against the control's 7 tools / 9_236, so the trimmed
+    # surface must land at or below parity.
+    assert total_chars <= 9_000, f"initial tool schema too large: {total_chars} chars"
     if sys.platform == "win32" and "bash" in names:
         # Single-primary-shell: pwsh is discoverable but not in the initial list.
         assert "pwsh" not in names
@@ -65,7 +78,13 @@ def test_build_tool_search_description_stays_concise() -> None:
             "subagent",
             "todo_list",
             "pwsh",
+            "glob",
+            "python",
+            "job_output",
         ]
     )
     assert len(desc) < 700
     assert "skill" in desc and "pwsh" in desc
+    # Deferred core tools must still be discoverable by name.
+    for name in ("glob", "python", "job_output"):
+        assert f"`{name}`" in desc

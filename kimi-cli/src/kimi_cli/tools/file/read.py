@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import override
 
 from pydantic import AliasChoices, BaseModel, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 from rapidfuzz import fuzz
 
 from kaos.path import KaosPath
@@ -191,103 +192,103 @@ class Params(BaseModel):
             "Max lines."
         ),
     )
-    max_char: int | list[int] | None = Field(
+    max_char: SkipJsonSchema[int | list[int] | None] = Field(
         default=None,
         description=(
             "Max chars."
         ),
     )
-    char_offset: int | list[int] = Field(
+    char_offset: SkipJsonSchema[int | list[int]] = Field(
         default=0,
         description=(
             "Char offset."
         ),
     )
-    glob: bool = Field(
+    glob: SkipJsonSchema[bool] = Field(
         default=False,
         description=(
             "Glob pattern mode."
         ),
     )
-    show_line_numbers: bool = Field(
+    show_line_numbers: SkipJsonSchema[bool] = Field(
         default=True,
         description="Line numbers (default true).",
     )
-    archive_member: str | None = Field(
+    archive_member: SkipJsonSchema[str | None] = Field(
         default=None,
         description=(
             "Archive member (omit = list)."
         ),
     )
-    sql_query: str | None = Field(
+    sql_query: SkipJsonSchema[str | None] = Field(
         default=None,
         description=(
             "Read-only SQLite SELECT query."
         ),
     )
-    sql_table: str | None = Field(
+    sql_table: SkipJsonSchema[str | None] = Field(
         default=None,
         description="SQLite table to browse.",
     )
-    sql_where: str | None = Field(
+    sql_where: SkipJsonSchema[str | None] = Field(
         default=None,
         description=(
             "WHERE fragment."
         ),
     )
-    sql_order: str | None = Field(
+    sql_order: SkipJsonSchema[str | None] = Field(
         default=None,
         description="ORDER BY column.",
     )
-    sql_limit: int | None = Field(
+    sql_limit: SkipJsonSchema[int | None] = Field(
         default=None,
         ge=1,
         le=500,
         description="Max rows (default 20).",
     )
-    sql_offset: int | None = Field(
+    sql_offset: SkipJsonSchema[int | None] = Field(
         default=None,
         ge=0,
         description="Row offset.",
     )
-    pdf_page: int | None = Field(
+    pdf_page: SkipJsonSchema[int | None] = Field(
         default=None,
         ge=1,
         description=(
             "PDF page to render as image."
         ),
     )
-    profile_raw: bool = Field(
+    profile_raw: SkipJsonSchema[bool] = Field(
         default=False,
         description=(
             "Raw profile data."
         ),
     )
-    render_markdown: bool = Field(
+    render_markdown: SkipJsonSchema[bool] = Field(
         default=True,
         description=(
             "Render documents as markdown."
         ),
     )
-    outline: bool = Field(
+    outline: SkipJsonSchema[bool] = Field(
         default=False,
         description=(
             "Return compact outline."
         ),
     )
-    symbol: str | None = Field(
+    symbol: SkipJsonSchema[str | None] = Field(
         default=None,
         description=(
             "Read named symbol span."
         ),
     )
-    force_reread: bool = Field(
+    force_reread: SkipJsonSchema[bool] = Field(
         default=False,
         description=(
                             "Bypass read cache."
         ),
     )
-    connect: bool = Field(
+    connect: SkipJsonSchema[bool] = Field(
         default=True,
         description=(
             "Query session server."

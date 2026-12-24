@@ -35,13 +35,16 @@
       "kimi_cli.tools.file.run:Run"
     ],
     "second_class_tools": [
-      "skill",
       "compact",
       "fetch_url",
-      "web_search",
+      "glob",
+      "job_output",
+      "python",
+      "read_image",
+      "skill",
       "subagent",
       "todo_list",
-      "read_image"
+      "web_search"
     ]
   }
 }

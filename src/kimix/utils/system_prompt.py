@@ -25,10 +25,17 @@ _TEMPLATES: dict[str, str] = {
     'sp_worker_core': '''\
 Read files/skills first; act on evidence.
 Persist until done; one action per turn.
-Use `python` for long commands; on error retry, adjust, or decompose.
-Verify with tests/checks — never declare done from reading alone.
+Use `bash`/`python` for long commands; on error retry, adjust, or decompose.
+Verify with tests/checks — never declare done from reading alone; run the acceptance examples the prompt states, not only repo tests.
+Edit files with `edit`/`write`, never a silent string replace in bash; scripted edits: assert old text exists, re-read after.
 Make minimal, idiomatic fixes using standard semantics; never subclass built-ins or override __eq__ to mask edge-case ambiguity.
 Avoid re-reading unchanged files or re-running full test suites when targeted checks suffice.
+Deferred tools (`python`, `glob`, `job_output`, …): load via `tool_search(exact_name=...)`.
+Grep the symbol or test name first, then read a narrow span — not shell cat/find; batch shell steps.
+Maven: `mvn -o -q` offline, targeted `-Dtest=`; on Windows use `cmd //c mvn.cmd ...` (the POSIX `mvn` script fails with a classworlds ClassNotFoundException).
+Stateful classes: consume or reset state per call; self-test repeated calls on one instance.
+Once a targeted test passes after your last edit, stop — do not re-run it or the full suite.
+Final answer: what changed + how it was verified; no code or output dumps.
 ''',
     'sp_worker_optional': '{YOLO}\n{SUBAGENT}\n{TRIVIAL}\n',
     'sp_worker_process': 'PID {PID}: NEVER stop your own process.\n',
@@ -211,6 +218,12 @@ def get_system_prompt(
                      KIMI_WORK_DIR=str(args.KIMI_WORK_DIR)))
         if args.KIMI_OS == 'Windows':
             items.extend(_load_items('sp_windows_item'))
+        # Workspace without .git metadata: `git` always fails (exit 128).
+        try:
+            if not (work_dir_path / '.git').exists():
+                items.append('No `.git` here: skip `git` commands.')
+        except OSError:
+            pass
 
         def worker_logic(role: str, is_sub_agent: bool = False, *, supervised: bool = False):
             nonlocal tool_conventions

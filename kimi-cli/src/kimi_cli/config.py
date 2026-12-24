@@ -288,6 +288,17 @@ an empty/whitespace-only final response triggers the continuation turn."""
     output is truncated to what fits after the reserve) instead of being
     reserved here. Default is 75000."""
 
+    compaction_soft_token_threshold: int = Field(default=0, ge=0)
+    """Absolute-token compaction ceiling: 0 disables (percentage trigger only).
+
+    When > 0, auto-compaction triggers as soon as the context reaches this many
+    tokens, even while the percentage trigger
+    (``compaction_trigger_ratio`` / reserve, computed from the window) is still
+    far away on a large window.  It caps the per-request replay cost of long
+    sessions: a 128K window no longer lets the prompt grow to ~96K before the
+    first compaction, because every request re-sends the whole prompt
+    (including cache reads).  Default 0 (disabled)."""
+
     compaction_trigger_ratio: float = Field(default=0.8, ge=0.5, le=0.99)
     """Context usage ratio threshold for auto-compaction. Default is 0.8 (80%).
 
@@ -364,6 +375,23 @@ an empty/whitespace-only final response triggers the continuation turn."""
     verification_gate_max_nudges: int = Field(default=2, ge=0, le=10)
     """Maximum number of verification-gate nudges per turn before the gate
     lets the turn finish anyway (deadlock prevention). Default is 2."""
+    convergence_gate_enabled: bool = Field(default=True)
+    """When true, a verification call that repeats an already-clean pass with
+    no file edit in between is flagged as redundant: a stop directive is
+    appended to its tool result, and after
+    ``convergence_gate_max_redundant_verifications`` consecutive redundant
+    steps the directive escalates to demand a text-only summary. Stops the
+    "self-test already passed, keep verifying" tail that dominates long
+    sessions (kimix_defection.md K-2/K-6). The gate is advisory only: it never
+    ends the turn on the tool-calling step itself. Default is true."""
+    convergence_gate_max_redundant_verifications: int = Field(default=2, ge=1, le=10)
+    """Consecutive redundant-verification steps tolerated before the directive
+    escalates to a text-only stop request. Default is 2."""
+    exploration_nudge_steps: int = Field(default=0, ge=0, le=100)
+    """Step budget for pre-edit exploration: after this many consecutive
+    read-only steps without a single edit, a one-shot directive tells the model
+    to stop exploring and make the change (then verify). 0 disables. Default 0
+    (opt-in; workers set it via the non-interactive cost defaults)."""
     non_interactive: bool = Field(default=False)
     """When true the run has no human at the terminal: verification-gate
     nudges and ``[blocker-report]`` injections are suppressed, and the
@@ -405,6 +433,13 @@ an empty/whitespace-only final response triggers the continuation turn."""
     )
     """Default thinking effort for standard steps when adaptive reasoning is
     enabled. Default medium."""
+    adaptive_reasoning_max_effort: str = Field(
+        default="high", pattern="^(low|medium|high)$"
+    )
+    """Ceiling for the per-step thinking effort chosen by adaptive reasoning.
+    ``high`` keeps the full range; workers pin it to ``medium`` so a complex
+    task label or a failing test cannot push every step to ``high`` output.
+    Default high."""
     specialist_review_enabled: bool = Field(default=False)
     """When true, risk-triggered specialist review (security, concurrency,
     schema, test coverage) runs pre-completion over changed files/diffs and
@@ -520,6 +555,11 @@ an empty/whitespace-only final response triggers the continuation turn."""
     duplicate test outputs are pruned once total context tokens exceed this
     threshold (only Tier-B superseded candidates, savings floor 4k tokens,
     cooldown and cache-prefix floor still honored). 0 disables. Default 48000."""
+    tool_output_max_bytes: int = Field(default=0, ge=0)
+    """Absolute ceiling for a single inline tool result (bytes). 0 keeps the
+    window-derived budget only. Workers pin this to 32 KiB (~8K tokens) so one
+    huge grep/node dump can never exceed the compaction threshold on its own.
+    Default 0."""
     prune_min_free_tokens: int = Field(default=2_000, ge=0)
     """Minimum token savings required to justify a prune pass.
     If the pass would free fewer tokens, it is skipped.
@@ -694,6 +734,19 @@ an empty/whitespace-only final response triggers the continuation turn."""
     """When true, crossing 100% of a configured budget stops the turn after a
     structured checkpoint (budget_checkpoint.json + context checkpoint).
     Default is true."""
+    budget_wrap_up_grace_ratio: float = Field(default=0.25, ge=0.0, le=1.0)
+    """Non-interactive (task-scoped) runs only: extra budget granted once when
+    the hard limit is first reached, expressed as a fraction of the budget, so
+    the model can finish the edit it is in the middle of and run its
+    verification instead of being truncated mid-repair. A second crossing of
+    ``1 + grace`` (or ``budget_wrap_up_max_steps`` steps inside the grace
+    window) hard-stops the run. 0 disables the grace window. Default 0.25."""
+    budget_soft_escalation_steps: int = Field(default=2, ge=1, le=20)
+    """Steps tolerated after the 80% soft warning before a one-shot wrap-up
+    directive tells the model to stop exploring and only edit/verify. Default 2."""
+    budget_wrap_up_max_steps: int = Field(default=4, ge=1, le=20)
+    """Maximum steps allowed inside the non-interactive grace window before
+    the run is hard-stopped regardless of the remaining grace tokens. Default 4."""
 
     @model_validator(mode="after")
     def validate_prune_ratios(self) -> Self:

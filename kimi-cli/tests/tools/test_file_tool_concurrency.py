@@ -452,10 +452,12 @@ async def test_lock_held_through_parse_guard(
     finish_started = asyncio.Event()
 
     class _SlowGuard:
+        reverted: dict = {}
+
         async def observe_applied(self, *args, **kwargs):
             return None
 
-        async def finish(self):
+        async def finish(self, **kwargs):
             finish_started.set()
             await allow_finish.wait()
             return []

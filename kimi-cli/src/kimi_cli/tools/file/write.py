@@ -4,6 +4,7 @@ from typing import Literal, override
 
 import json_repair
 from pydantic import AliasChoices, BaseModel, Field, field_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from kaos.path import KaosPath
 from kimi_cli import logger
@@ -142,49 +143,49 @@ class Params(BaseModel):
         description="'overwrite' or 'append'.",
         default="overwrite",
     )
-    auto_fix_json: bool = Field(
+    auto_fix_json: SkipJsonSchema[bool] = Field(
         default=True,
         description="Repair broken JSON.",
     )
-    mkdir: bool = Field(
+    mkdir: SkipJsonSchema[bool] = Field(
         default=True,
         description="Create parent dirs.",
     )
-    show_diff: bool = Field(
+    show_diff: SkipJsonSchema[bool] = Field(
         default=False,
         description="Include unified diff.",
     )
-    allow_conflicts: bool = Field(
+    allow_conflicts: SkipJsonSchema[bool] = Field(
         default=False,
         description=(
             "Allow conflict markers."
         ),
     )
-    allow_auto_generated: bool = Field(
+    allow_auto_generated: SkipJsonSchema[bool] = Field(
         default=False,
         description=(
             "Allow auto-generated files."
         ),
     )
-    expected_hash: str | None = Field(
+    expected_hash: SkipJsonSchema[str | None] = Field(
         default=None,
         description=(
             "Optional xxh64 hash."
         ),
     )
-    expected_sha256: str | None = Field(
+    expected_sha256: SkipJsonSchema[str | None] = Field(
         default=None,
         description=(
             "Optional sha256 hash."
         ),
     )
-    patch_id: str | None = Field(
+    patch_id: SkipJsonSchema[str | None] = Field(
         default=None,
         description=(
             "Idempotency key."
         ),
     )
-    connect: bool = Field(
+    connect: SkipJsonSchema[bool] = Field(
         default=True,
         description=(
             "Query session server."
@@ -703,8 +704,32 @@ class WriteFile(CallableTool2[Params]):
             arg=params.model_dump(),
             enabled_for_write=True,
         )
+        if not file_existed:
+            guard.mark_created(str(logical_path))
         await guard.observe_applied(str(logical_path), old_text, new_text)
-        notes = await guard.finish()
+        notes = await guard.finish(
+            revert_on_failure=(
+                fmt_error is None
+                and not getattr(params, "allow_conflicts", False)
+            )
+        )
+        if guard.reverted:
+            # The parse guard rolled the write back (or removed a new file that
+            # would not parse): report a failure instead of success.
+            with contextlib.suppress(Exception):
+                record_tool_file_write(p, old_text)
+                record_content_snapshot(
+                    self._session, str(p), old_text, seen_lines=None
+                )
+            msg = (
+                f"{'[out of work-dir] ' if _outside else ''}Write NOT applied: "
+                f"{display_path} would not parse after this write, so it was "
+                "reverted to its previous content.\n\n" + "\n\n".join(notes)
+            )
+            return ToolError(
+                message=merge_message(msg, post_write_info),
+                brief="Write reverted (syntax error)",
+            )
 
         if fmt_error:
             msg = f"{'[out of work-dir] ' if _outside else ''}File successfully {action_desc}, but {fmt_error} Path: {display_path}"

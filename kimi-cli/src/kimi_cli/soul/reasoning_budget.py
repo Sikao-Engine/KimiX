@@ -192,6 +192,7 @@ def compute_reasoning_effort(
     post_escalation: bool = False,
     uncertainty: Any = 0.0,
     default_effort: str = "medium",
+    max_effort: str = "high",
     supported_efforts: Iterable[str] | str | None = None,
     enabled: bool = True,
 ) -> ReasoningBudgetDecision:
@@ -258,6 +259,11 @@ def compute_reasoning_effort(
                 f"{reason}; clamped '{effort}' to '{selected}' "
                 f"(supported: {', '.join(supported)})"
             )
+        ceiling = _norm_effort(max_effort, default="high")
+        if EFFORT_RANKS.index(selected) > EFFORT_RANKS.index(ceiling):
+            reason = f"{reason}; capped '{selected}' to '{ceiling}' (max_effort)"
+            selected = ceiling
+            clamped = True
         if not enabled:
             reason = f"{reason} (adaptive reasoning disabled; decision computed only)"
         return ReasoningBudgetDecision(

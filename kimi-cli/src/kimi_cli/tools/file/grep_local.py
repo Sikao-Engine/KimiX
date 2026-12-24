@@ -30,6 +30,7 @@ from typing import Any, Literal, override
 
 import regex as re
 from pydantic import AliasChoices, BaseModel, Field, field_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from kimi_cli._ripgrep_common import (
     RG_VERSION,
@@ -151,13 +152,13 @@ class Params(BaseModel):
         description="File/dir to search.",
         default=".",
     )
-    grouped: bool | None = Field(
+    grouped: SkipJsonSchema[bool | None] = Field(
         description=(
             "Group by file (None = auto)."
         ),
         default=None,
     )
-    record: bool = Field(
+    record: SkipJsonSchema[bool] = Field(
         description=(
             "Persist matched files."
         ),
@@ -187,12 +188,12 @@ class Params(BaseModel):
             )
         return canonical
 
-    before_context: int | None = Field(
+    before_context: SkipJsonSchema[int | None] = Field(
         default=None,
         alias="-B",
         description="Lines before match."
     )
-    after_context: int | None = Field(
+    after_context: SkipJsonSchema[int | None] = Field(
         default=None,
         alias="-A",
         description="Lines after match."
@@ -221,30 +222,30 @@ class Params(BaseModel):
         default=500,
         ge=0,
     )
-    offset: int = Field(
+    offset: SkipJsonSchema[int] = Field(
         description="Skip first N results.",
         default=0,
         ge=0,
     )
-    multiline: bool = Field(
+    multiline: SkipJsonSchema[bool] = Field(
         description="Multiline regex mode.",
         default=False,
     )
-    include_ignored: bool = Field(
+    include_ignored: SkipJsonSchema[bool] = Field(
         description="Include ignored files.",
         default=False,
     )
-    timeout: int = Field(
+    timeout: SkipJsonSchema[int] = Field(
         description="Timeout seconds.",
         default=60,
         ge=1,
     )
-    deduplicate_output: bool = Field(
+    deduplicate_output: SkipJsonSchema[bool] = Field(
         default=True,
         validation_alias=AliasChoices("deduplicate_output", "token_kill"),  # backward compat
         description="Deduplicate repeated lines.",
     )
-    max_output_lines: int = Field(
+    max_output_lines: SkipJsonSchema[int] = Field(
         default=500,
         alias="fold",
         ge=0,

@@ -1348,6 +1348,73 @@ def _get_config_recognized_keys() -> set[str]:
     )
 
 
+# ── Non-interactive (worker) cost defaults ────────────────────────────────
+# A non-interactive run is one task with no human to cut it short, so the
+# client has to bound the tail itself (kimix_defection.md K-2/K-3):
+#   * prune superseded reads / duplicate test output once the context passes
+#     24K tokens (the interactive default only kicks in at 48K);
+#   * compact once the context passes 50K tokens even on a 1M window whose
+#     percentage trigger is far away — every request replays the whole
+#     prompt, so an unbounded context is paid for on every single step; the
+#     ceiling is 50K (not 30K) because a 30K line made 19/28 runs compact
+#     (205K compaction tokens, T30 compacted twice in a row);
+#   * cap a single inline tool result at 32 KiB (~8K tokens): one grep/node
+#     dump of 131,072 bytes (~34K tokens) exceeded the old 30K compaction
+#     threshold all by itself and triggered two compactions in T30;
+#   * no background async compaction at turn end (a one-shot run gets `/exit`
+#     right after the answer, so the turn-end compaction request was sent 17
+#     times and never answered);
+#   * give the task a generous hard token budget (1M, above the observed
+#     worst-case run) with the usual soft warning at 80% and a one-shot
+#     wrap-up window at the hard limit (a 600K hard stop truncated T30 and
+#     T02 in the middle of repairing an edit);
+#   * adapt per-step reasoning effort (medium for routine steps, high only
+#     when needed) but cap it at medium in worker runs: the reasoning stream
+#     was the entire output gap vs the comparator (15 runs sat at ``high``);
+#   * nudge the model to stop exploring after 8 read-only steps without an
+#     edit (the worst runs spent 23-24 exploratory requests before editing).
+# Any explicit value in the config's ``loop_control`` block wins.
+_WORKER_PRUNE_SOFT_TOKEN_THRESHOLD = 24_000
+_WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD = 50_000
+_WORKER_TASK_TOKEN_BUDGET = 1_000_000
+_WORKER_TOOL_OUTPUT_MAX_BYTES = 32_768
+_WORKER_EXPLORATION_NUDGE_STEPS = 8
+
+_WORKER_COST_DEFAULTS: dict[str, Any] = {
+    "prune_soft_token_threshold": _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD,
+    "compaction_soft_token_threshold": _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD,
+    "task_token_budget": _WORKER_TASK_TOKEN_BUDGET,
+    "tool_output_max_bytes": _WORKER_TOOL_OUTPUT_MAX_BYTES,
+    "async_compaction_enabled": False,
+    "adaptive_reasoning_enabled": True,
+    "adaptive_reasoning_max_effort": "medium",
+    "exploration_nudge_steps": _WORKER_EXPLORATION_NUDGE_STEPS,
+}
+
+
+def _apply_worker_cost_defaults(
+    lc_cfg: Any,
+    config_lc: dict[str, Any],
+    explicit: frozenset[str] = frozenset(),
+) -> None:
+    """Bound context replay and total cost for a non-interactive run.
+
+    Only fills fields the config did not set explicitly: an operator or a
+    benchmark harness that pins ``loop_control`` keeps full control.  Fields
+    already decided by a CLI flag / environment variable are listed in
+    *explicit* and are left untouched too.
+    """
+    if lc_cfg is None or getattr(lc_cfg, "non_interactive", False) is not True:
+        return
+    for field, value in _WORKER_COST_DEFAULTS.items():
+        if field in config_lc or field in explicit:
+            continue
+        try:
+            setattr(lc_cfg, field, value)
+        except Exception:
+            continue
+
+
 def _apply_cli_env_overrides(cfg: Config, provider_dict: dict[str, Any] | None) -> None:
     """Apply CLI / env overrides: non_interactive, thinking_effort, adaptive reasoning."""
     lc_cfg = getattr(cfg, "loop_control", None)
@@ -1390,15 +1457,28 @@ def _apply_cli_env_overrides(cfg: Config, provider_dict: dict[str, Any] | None) 
             cfg.default_thinking = chosen_effort != "off"
 
     # adaptive_reasoning_enabled: CLI flag > KIMIX_ADAPTIVE_REASONING.
+    adaptive_explicit = False
     if lc_cfg is not None:
         cli_adaptive = getattr(base, "_default_adaptive_reasoning", None)
         env_adaptive = os.environ.get("KIMIX_ADAPTIVE_REASONING", "").strip().lower()
         if cli_adaptive is not None:
             lc_cfg.adaptive_reasoning_enabled = bool(cli_adaptive)
+            adaptive_explicit = True
         elif env_adaptive in ("1", "true", "yes"):
             lc_cfg.adaptive_reasoning_enabled = True
+            adaptive_explicit = True
         elif env_adaptive in ("0", "false", "no"):
             lc_cfg.adaptive_reasoning_enabled = False
+            adaptive_explicit = True
+
+    # Non-interactive (worker) runs bound their own tail: prune/compact
+    # thresholds, a task token budget and adaptive reasoning effort (explicit
+    # config / CLI / env values win).
+    _apply_worker_cost_defaults(
+        lc_cfg,
+        config_lc,
+        frozenset({"adaptive_reasoning_enabled"}) if adaptive_explicit else frozenset(),
+    )
 
 
 def _create_config(provider_dict: dict[str, Any] | None = None) -> tuple[Config, dict[str, Any] | None]:

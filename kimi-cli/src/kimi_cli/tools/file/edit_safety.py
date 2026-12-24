@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +38,10 @@ class EditParseGuard:
     """Per-call observer for edit/write parse safety.
 
     Mirrors oh-my-pi's per-tool-call `parseFailures` map and post-execute repair
-    loop. All failures are best-effort and never turn a committed edit into an
-    error.
+    loop.  When an edit leaves the file unparsable and the automatic repair
+    cannot fix it, ``finish()`` rolls the file back to its previous content and
+    records the path in :attr:`reverted` so the caller returns a failed tool
+    result (never "successfully edited ... Applied anyway").
 
     Early smoke checks: after the parse guard runs, ``finish()``
     surfaces (a) structured post-write diagnostics recorded by the session
@@ -65,6 +68,19 @@ class EditParseGuard:
         # Paths observed in this call (prev, next) — used by the smoke checks.
         self._observed: dict[str, tuple[str, str]] = {}
         self._recorder = create_edit_blackbox_recorder(session, variant, arg)
+        #: Files whose edit was rolled back to their previous content because it
+        #: left the file unparsable and no automatic repair succeeded.  Callers
+        #: must turn a non-empty mapping into a failed tool result.
+        self.reverted: dict[str, AppliedEditSnapshot] = {}
+        #: Files that still do not parse and could not be rolled back either.
+        self.unrepaired: dict[str, AppliedEditSnapshot] = {}
+        #: Paths the edit created (did not exist before): a rollback removes
+        #: them instead of writing an empty file.
+        self._created: set[str] = set()
+
+    def mark_created(self, path: str) -> None:
+        """Record that *path* did not exist before this edit."""
+        self._created.add(str(path))
 
     async def observe_applied(self, path: str, prev: str, next: str) -> None:
         """Record a committed transition and detect introduced parse failures."""
@@ -85,20 +101,36 @@ class EditParseGuard:
         except Exception as e:
             logger.debug("EditParseGuard.observe_applied failed", error=str(e))
 
-    async def finish(self) -> list[str]:
-        """Attempt repairs for any stashed parse failures and return note strings."""
+    async def finish(self, *, revert_on_failure: bool = True) -> list[str]:
+        """Repair or revert any stashed parse failures and return note strings.
+
+        A parse failure that the automatic repair could not fix is **rolled
+        back** to the previous content by default (``revert_on_failure=True``):
+        an edit that leaves the file unparsable must fail and leave the file
+        as it was, never report "successfully edited" together with "no longer
+        parses ... Applied anyway" (T02/T06/T30 all committed broken syntax
+        that way).  Callers inspect :attr:`reverted` and return a failed tool
+        result so the model re-issues the edit with an exact ``old_string``.
+        Callers that already report their own hard error (e.g. a format
+        validation failure) pass ``revert_on_failure=False`` to keep the
+        legacy "warn only" behavior.
+        """
         notes: list[str] = []
         failed_paths = set(self._parse_failures.keys())
         for path, snapshot in self._parse_failures.items():
             try:
-                repair = await attempt_edit_auto_repair(
-                    self._session,
-                    snapshot.path,
-                    snapshot.prev,
-                    snapshot.next,
-                    complete=self._complete,
-                    enabled_for_write=self._enabled_for_write,
-                )
+                repair = None
+                try:
+                    repair = await attempt_edit_auto_repair(
+                        self._session,
+                        snapshot.path,
+                        snapshot.prev,
+                        snapshot.next,
+                        complete=self._complete,
+                        enabled_for_write=self._enabled_for_write,
+                    )
+                except Exception as e:
+                    logger.debug("EditParseGuard.finish repair failed", error=str(e))
                 display = self._display_path(snapshot.path)
                 if repair:
                     notes.append(
@@ -106,15 +138,29 @@ class EditParseGuard:
                         f"an automatic syntax repair ({repair.model}) applied:\n{repair.diff}\n"
                         "Review the repaired region in case the repair guessed wrong."
                     )
-                else:
+                    continue
+                if revert_on_failure and await self._revert(snapshot):
+                    self.reverted[snapshot.path] = snapshot
                     notes.append(
-                        f"Warning: {display} no longer parses after this edit. "
-                        "Applied anyway; re-read the edited region and fix the syntax, "
-                        "or revert if unintended."
+                        f"Edit reverted: {display} no longer parses after this edit, "
+                        "so the change was rolled back and the file was restored to its "
+                        "previous content. Re-read the region and re-issue the edit with "
+                        "an exact old_string copied from the file (fuzzy matches must "
+                        "match the file's own indentation; below 95% similarity is refused)."
                     )
-            except Exception as e:
-                logger.debug("EditParseGuard.finish repair failed", error=str(e))
-                display = self._display_path(path)
+                    continue
+                self.unrepaired[snapshot.path] = snapshot
+                notes.append(
+                    f"Warning: {display} no longer parses after this edit. "
+                    "Applied anyway; re-read the edited region and fix the syntax, "
+                    "or revert if unintended."
+                )
+            except Exception as e:  # noqa: BLE001 — finish must never raise
+                logger.debug("EditParseGuard.finish failed", error=str(e))
+                try:
+                    display = self._display_path(path)
+                except Exception:
+                    display = str(path)
                 notes.append(
                     f"Warning: {display} no longer parses after this edit. "
                     "Applied anyway; re-read the edited region and fix the syntax, "
@@ -126,6 +172,33 @@ class EditParseGuard:
         except Exception as e:
             logger.debug("EditParseGuard.finish smoke check failed", error=str(e))
         return notes
+
+    async def _revert(self, snapshot: AppliedEditSnapshot) -> bool:
+        """Restore *snapshot.path* to its previous content (or remove a new file)."""
+        try:
+            from kaos.path import KaosPath
+
+            target = KaosPath(snapshot.path)
+            if not snapshot.prev and snapshot.path in self._created:
+                raw = Path(str(target))
+                if raw.exists():
+                    raw.unlink()
+            else:
+                await target.write_text(snapshot.prev, encoding="utf-8")
+            with contextlib.suppress(Exception):
+                from kimi_cli.tools.file.fs_cache import (
+                    invalidate_retrieval_caches_after_write,
+                )
+
+                work_dir = getattr(self._session, "work_dir", None)
+                if work_dir is not None:
+                    await invalidate_retrieval_caches_after_write(
+                        work_dir, self._session, snapshot.path
+                    )
+            return True
+        except Exception as e:  # noqa: BLE001 — rollback is best-effort
+            logger.debug("EditParseGuard.finish revert failed", error=str(e))
+            return False
 
     async def _smoke_checks(self, failed_paths: set[str]) -> list[str]:
         """Fast post-edit smoke checks (bridge diagnostics + optional lint)."""

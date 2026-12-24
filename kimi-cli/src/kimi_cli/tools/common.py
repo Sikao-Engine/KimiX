@@ -6,6 +6,7 @@ import io
 import os
 import shutil
 import signal
+import sys
 import textwrap
 import time
 import uuid
@@ -2516,6 +2517,72 @@ def _kill_registered_process_trees() -> None:
 atexit.register(_kill_registered_process_trees)
 
 
+def _local_ansi_codepage() -> str | None:
+    """Return the machine's non-UTF-8 code page (e.g. ``cp936``), if any."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            acp = int(ctypes.windll.kernel32.GetACP())
+            if acp and acp != 65001:
+                return f"cp{acp}"
+        except Exception:
+            pass
+    try:
+        import locale
+
+        preferred = locale.getpreferredencoding(False)
+    except Exception:
+        preferred = ""
+    normalized = preferred.lower().replace("-", "").replace("_", "")
+    if preferred and normalized not in ("utf8", "ascii"):
+        return preferred
+    return None
+
+
+class SmartStreamDecoder:
+    """Decode child-process bytes: UTF-8 strict first, then the local code page.
+
+    JVM/native tools on a Chinese Windows print GBK (cp936); decoding their
+    bytes as UTF-8 with ``errors='replace'`` turned every message into U+FFFD
+    (763 replacement chars in T21).  Bytes are buffered per line so a multi-byte
+    character split across reads is never mangled, and each line is decoded as
+    UTF-8 strict, then the local code page, then UTF-8 ``errors='replace'``.
+    """
+
+    def __init__(self) -> None:
+        self._buf = b""
+        self._fallback = _local_ansi_codepage()
+
+    def _decode_line(self, raw: bytes) -> str:
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            pass
+        if self._fallback:
+            try:
+                return raw.decode(self._fallback)
+            except (UnicodeDecodeError, LookupError):
+                pass
+        return raw.decode("utf-8", errors="replace")
+
+    def decode(self, data: bytes, final: bool = False) -> str:
+        if data:
+            self._buf += data
+        if final:
+            text = self._decode_line(self._buf) if self._buf else ""
+            self._buf = b""
+            return text
+        parts: list[str] = []
+        while True:
+            idx = self._buf.find(b"\n")
+            if idx == -1:
+                break
+            parts.append(self._decode_line(self._buf[: idx + 1]))
+            self._buf = self._buf[idx + 1 :]
+        return "".join(parts)
+
+
 class ProcessTask:
     """Run a subprocess in the background with stream output and input support."""
 
@@ -2633,7 +2700,7 @@ class ProcessTask:
                 raise RuntimeError("Subprocess stdout is None")
 
             async def read_stdout() -> None:
-                decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+                decoder = SmartStreamDecoder()
                 try:
                     while True:
                         if self._stop_event.is_set():
@@ -2670,7 +2737,7 @@ class ProcessTask:
             async def read_stderr() -> None:
                 if process.stderr is None:
                     return
-                decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+                decoder = SmartStreamDecoder()
                 try:
                     while True:
                         if self._stop_event.is_set():
@@ -2766,7 +2833,7 @@ class ProcessTask:
             try:
                 remaining_stdout = await process.stdout.read()
                 if remaining_stdout:
-                    text = remaining_stdout.decode('utf-8', errors='replace')
+                    text = SmartStreamDecoder().decode(remaining_stdout, final=True)
                     text = filter_output(text)
                     if self.redact:
                         text = redact_sensitive_output(text)
@@ -2778,7 +2845,7 @@ class ProcessTask:
                 try:
                     remaining_stderr = await process.stderr.read()
                     if remaining_stderr:
-                        text = remaining_stderr.decode('utf-8', errors='replace')
+                        text = SmartStreamDecoder().decode(remaining_stderr, final=True)
                         text = filter_output(text)
                         if self.redact:
                             text = redact_sensitive_output(text)

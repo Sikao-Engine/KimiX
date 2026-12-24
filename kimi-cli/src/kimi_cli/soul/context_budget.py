@@ -166,11 +166,15 @@ def compaction_threshold(
     safety_margin_tokens: int | None = None,
     min_free_context_ratio: float = MIN_FREE_CONTEXT_RATIO,
     max_policy_free_ratio: float = MAX_POLICY_FREE_RATIO,
+    soft_token_threshold: int = 0,
 ) -> int:
     """Return the smallest token count at which compaction must run.
 
-    ``min(ratio * window, window - reserve)``: the ratio is the policy ceiling,
-    the reserve is the hard constraint, and whichever is earlier wins.
+    ``min(ratio * window, window - reserve, soft_token_threshold)`` where a
+    positive ``soft_token_threshold`` is an absolute ceiling that applies even
+    on a large window whose percentage threshold is far away.  The ratio is the
+    policy ceiling, the reserve is the hard constraint, and whichever is earlier
+    wins.
     """
     window = max(0, max_context_size)
     if window <= 0:
@@ -183,7 +187,10 @@ def compaction_threshold(
         min_free_context_ratio=min_free_context_ratio,
         max_policy_free_ratio=max_policy_free_ratio,
     )
-    return math.floor(min(window * trigger_ratio, window - reserve))
+    threshold = math.floor(min(window * trigger_ratio, window - reserve))
+    if soft_token_threshold > 0:
+        threshold = min(threshold, soft_token_threshold)
+    return threshold
 
 
 def output_headroom(

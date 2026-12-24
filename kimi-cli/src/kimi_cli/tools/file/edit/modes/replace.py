@@ -48,6 +48,18 @@ _BASE_DESCRIPTION = (
 )
 
 
+def _dedent_block(text: str) -> list[str]:
+    """Return *text*'s lines with trailing whitespace stripped and the block's
+    common leading indentation removed (line endings normalized)."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip() for line in normalized.split("\n")]
+    indents = [len(line) - len(line.lstrip(" \t")) for line in lines if line]
+    minimum = min(indents) if indents else 0
+    if minimum <= 0:
+        return lines
+    return [line[minimum:] if len(line) >= minimum else line.lstrip() for line in lines]
+
+
 class ReplaceModeExecutor:
     """Executor for literal-replace edits with fuzzy fallback."""
 
@@ -114,14 +126,28 @@ class ReplaceModeExecutor:
         return None
 
     def _find_best_fuzzy_match(
-        self, target: str, content: str, cutoff: float = 75.0
+        self, target: str, content: str, cutoff: float = 95.0
     ) -> tuple[str, float] | None:
-        """Find the best fuzzy match of target in content."""
+        """Find the best acceptable fuzzy match of *target* in *content*.
+
+        A candidate is only accepted when replacing it cannot silently shift
+        code around (the fuzzy fallback swaps the whole matched chunk for
+        ``new``):
+
+        * a **single-line** candidate with ``fuzz.ratio >= cutoff`` (default
+          95, raised from 75: "helo world" is 95.2%, T30's broken edit was 90%);
+        * a **multi-line** candidate only when it is an exact text match after
+          removing the block's common indentation and trailing whitespace — a
+          pure indentation drift.  T02 (97%), T06 (98%) and T30 (90%) were all
+          multi-line matches whose inner indentation did not line up with the
+          file, and all three produced syntax errors;
+        * never an ambiguous tie: two windows with the same best score are
+          refused instead of guessing (the old code silently picked the first).
+        """
         norm_target = self._normalize_line_endings(target)
         norm_content = self._normalize_line_endings(content)
 
-        best_score = 0.0
-        best_original = None
+        candidates: list[tuple[float, str]] = []
 
         target_lines = norm_target.splitlines()
         target_line_count = len(target_lines)
@@ -132,21 +158,26 @@ class ReplaceModeExecutor:
         if target_line_count == 1:
             for orig_line, norm_line in zip(original_lines, norm_lines, strict=False):
                 score = fuzz.ratio(norm_target, norm_line)
-                if score > best_score:
-                    best_score = score
-                    best_original = orig_line
+                if score >= cutoff:
+                    candidates.append((score, orig_line))
         else:
+            dedented_target = _dedent_block(norm_target)
             for i in range(len(norm_lines) - target_line_count + 1):
                 window = "\n".join(norm_lines[i : i + target_line_count])
+                if _dedent_block(window) != dedented_target:
+                    continue
                 score = fuzz.ratio(norm_target, window)
-                if score > best_score:
-                    best_score = score
-                    best_original = "\n".join(original_lines[i : i + target_line_count])
+                candidates.append(
+                    (score, "\n".join(original_lines[i : i + target_line_count]))
+                )
 
-        if best_score >= cutoff:
-            return best_original, best_score
-
-        return None
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        best_score, best_original = candidates[0]
+        if len(candidates) > 1 and best_score - candidates[1][0] < 0.01:
+            return None
+        return best_original, best_score
 
     def _apply_replace_all(
         self,
@@ -548,7 +579,34 @@ class ReplaceModeExecutor:
                     arg=params.model_dump(),
                 )
                 await guard.observe_applied(str(logical_path), original_content, new_content)
-                notes = await guard.finish()
+                # A format/schema error already fails the call with its own
+                # brief: keep the legacy warn-only parse note for that path.
+                notes = await guard.finish(
+                    revert_on_failure=(
+                        fmt_error is None
+                        and not getattr(params, "allow_conflicts", False)
+                    )
+                )
+                if guard.reverted:
+                    # The parse guard rolled the file back to its previous content:
+                    # report a failure so the model re-issues the edit with an exact
+                    # old_string instead of assuming success ("successfully edited"
+                    # plus "no longer parses ... Applied anyway" produced T02/T06/T30).
+                    with contextlib.suppress(Exception):
+                        record_tool_file_write(p, original_content)
+                        record_content_snapshot(
+                            tool._session, str(p), original_content, seen_lines=None
+                        )
+                    msg = (
+                        f"{tool._out_prefix(_outside)}Edit NOT applied: "
+                        f"{display_logical_path} would not parse after this edit, so "
+                        "the file was restored to its previous content.\n\n"
+                        + "\n\n".join(notes)
+                    )
+                    return ToolError(
+                        message=merge_message(msg, post_write_info),
+                        brief="Edit reverted (syntax error)",
+                    )
 
                 if fmt_error:
                     msg = f"{tool._out_prefix(_outside)}File successfully edited, but {fmt_error}"

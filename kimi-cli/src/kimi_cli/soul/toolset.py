@@ -1697,10 +1697,33 @@ class KimiToolset:
             - self._context_reserve_tokens(max_context_size),
         )
         remaining_budget_bytes = (remaining_tokens * _TOOL_OUTPUT_BYTES_PER_TOKEN) // inflight
-        return max(
+        budget = max(
             0,
             min(total_budget_bytes, remaining_budget_bytes),
         )
+        ceiling = self._tool_output_byte_ceiling()
+        if ceiling is not None:
+            budget = min(budget, ceiling)
+        return budget
+
+    def _tool_output_byte_ceiling(self) -> int | None:
+        """Configured absolute ceiling for one inline tool result (bytes).
+
+        ``loop_control.tool_output_max_bytes`` pins it (workers set 32 KiB):
+        the window-derived budget grows to megabytes on a 1M-context model, and
+        a single huge grep dump then exceeds the compaction threshold by itself
+        (T30: a 131,072-byte grep output ≈ 34K tokens at a 30K threshold →
+        compaction right after compaction).
+        """
+        config = getattr(self._runtime, "config", None)
+        if config is None:
+            return None
+        loop_control = getattr(config, "loop_control", None)
+        raw = getattr(loop_control, "tool_output_max_bytes", 0)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        value = int(raw)
+        return value if value > 0 else None
 
     def estimate_tool_output_token_budget(
         self,
@@ -1726,13 +1749,16 @@ class KimiToolset:
         llm = getattr(self._runtime, "llm", None)
         max_context = getattr(llm, "max_context_size", None)
         if not isinstance(max_context, int) or max_context <= 0:
-            return _DEFAULT_TOOL_OUTPUT_MAX_BYTES
-
-        current_tokens = 0
-        if self._context_token_provider is not None:
-            current_tokens = self._context_token_provider()
-
-        return self._estimate_tool_output_byte_budget(max_context, current_tokens)
+            budget = _DEFAULT_TOOL_OUTPUT_MAX_BYTES
+        else:
+            current_tokens = 0
+            if self._context_token_provider is not None:
+                current_tokens = self._context_token_provider()
+            budget = self._estimate_tool_output_byte_budget(max_context, current_tokens)
+        ceiling = self._tool_output_byte_ceiling()
+        if ceiling is not None:
+            budget = min(budget, ceiling)
+        return budget
 
     async def _dump_oversized_output_info(
         self, output: str | ContentPart | list[ContentPart], tool_name: str
@@ -2968,12 +2994,14 @@ class KimiToolset:
                                 f"Tool output exceeded {output_size} bytes "
                                 f"(limit {max_bytes}); returned a head+tail preview. "
                                 f"{' '.join(saved_parts)}; use `read` (offset/limit) "
-                                f"or `grep` to inspect it."
+                                f"or `grep` to inspect it. Next time narrow the command "
+                                f"itself with `| head`/`| tail` or `grep`."
                             )
                         else:
                             notice = (
                                 f"Tool output exceeded {output_size} bytes "
-                                f"(limit {max_bytes}); returned a head+tail preview inline."
+                                f"(limit {max_bytes}); returned a head+tail preview inline. "
+                                f"Narrow the command itself with `| head`/`| tail` or `grep`."
                             )
                         new_message = (
                             f"{base_message}\n{notice}" if base_message else notice

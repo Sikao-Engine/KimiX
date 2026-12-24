@@ -2,9 +2,17 @@
 
 The guard is driven by cumulative :class:`~kimi_cli.soul.token_ledger.TaskTokenLedger`
 totals (including subagents, swarm samples and compaction calls) measured from a
-per-turn baseline captured at turn start.  It is checked at step boundaries in
-:meth:`kimi_cli.soul.kimisoul.KimiSoul._agent_loop` and before spawning
-subagent / swarm batches.
+baseline captured at the first turn of the task.  It is checked at step
+boundaries in :meth:`kimi_cli.soul.kimisoul.KimiSoul._agent_loop` and before
+spawning subagent / swarm batches.
+
+A *non-interactive* run (``loop_control.non_interactive``) is one task with no
+human to cut it short, so there the baseline is task-scoped: a hard stop ends
+the turn, and a later turn in the same session keeps spending from the same
+baseline instead of silently getting a fresh allowance (``kimix_defection.md``
+K-4: T30 was hard-stopped twice and still ended at 208% of its budget because
+every new turn re-based the counter to zero).  An explicit ``reset_turn`` (the
+``/budget`` command) is the only way to re-base.
 
 Behavior:
 - ``ratio >= budget_soft_warning_ratio`` (default 0.8): emit a single one-shot
@@ -30,6 +38,7 @@ from kimi_cli.soul.token_ledger import LedgerTotals, TaskTokenLedger
 from kimi_cli.utils.logging import logger
 
 __all__ = [
+    "BUDGET_WRAP_UP_MARKER",
     "BudgetDecision",
     "BudgetExceededError",
     "BudgetGuard",
@@ -38,12 +47,14 @@ __all__ = [
     "format_budget_report",
     "format_hard_stop_message",
     "format_soft_warning",
+    "format_wrap_up_directive",
     "parse_token_budget",
     "write_budget_checkpoint",
 ]
 
 CHECKPOINT_FILENAME = "budget_checkpoint.json"
 BUDGET_WARNING_MARKER = "[budget-warning]"
+BUDGET_WRAP_UP_MARKER = "[budget-wrap-up]"
 BUDGET_EXHAUSTED_MARKER = "[budget-exhausted]"
 
 
@@ -73,7 +84,7 @@ class BudgetStatus:
 class BudgetDecision:
     """Result of a budget check at a step/dispatch boundary."""
 
-    kind: Literal["ok", "soft", "hard"]
+    kind: Literal["ok", "soft", "wrap_up", "hard"]
     status: BudgetStatus
     message: str = ""
 
@@ -105,7 +116,14 @@ class BudgetGuard:
         self._loop_control = loop_control
         self._turn_id: str | None = None
         self._baseline_tokens: int = 0
+        self._baseline_turn_id: str | None = None
         self._soft_warned_turns: set[str] = set()
+        # Wrap-up state (soft-warning escalation + the one-shot grace window).
+        self._soft_pending: str | None = None
+        self._soft_steps: int = 0
+        self._grace_granted: bool = False
+        self._wrap_up_turn: str | None = None
+        self._wrap_up_steps: int = 0
 
     # ── config accessors (live: /budget mutates loop_control in place) ──
 
@@ -133,13 +151,57 @@ class BudgetGuard:
         raw = getattr(self._loop_control, "budget_hard_stop_enabled", True)
         return True if raw is None else bool(raw)
 
+    @property
+    def soft_escalation_steps(self) -> int:
+        raw = getattr(self._loop_control, "budget_soft_escalation_steps", 2)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return 2
+        return max(1, int(raw))
+
+    @property
+    def wrap_up_grace_ratio(self) -> float:
+        raw = getattr(self._loop_control, "budget_wrap_up_grace_ratio", 0.25)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return 0.25
+        return max(0.0, min(float(raw), 1.0))
+
+    @property
+    def wrap_up_max_steps(self) -> int:
+        raw = getattr(self._loop_control, "budget_wrap_up_max_steps", 4)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return 4
+        return max(1, int(raw))
+
+    @property
+    def task_scoped(self) -> bool:
+        """True when one budget covers the whole run (non-interactive worker).
+
+        Interactive sessions keep a per-turn baseline: a human keeps driving the
+        conversation and ``/budget`` is the explicit escape hatch.  A worker run
+        is a single unattended task, so the allowance must not be re-based by
+        every new turn.
+        """
+        return bool(getattr(self._loop_control, "non_interactive", False))
+
     # ── turn baseline ──────────────────────────────────────────────────
 
     def begin_turn(self, turn_id: str) -> None:
-        """Capture the cumulative spend baseline for a fresh turn."""
+        """Capture the spend baseline for a fresh turn.
+
+        Task-scoped runs (non-interactive) only capture it once: subsequent
+        turns continue from the same baseline so a resumed session cannot
+        spend the budget again.
+        """
         totals = self._ledger.totals() if self._ledger is not None else LedgerTotals()
+        if self._turn_id != turn_id:
+            self._soft_pending = None
+            self._soft_steps = 0
+            self._wrap_up_turn = None
+            self._wrap_up_steps = 0
         self._turn_id = turn_id
-        self._baseline_tokens = totals.total_tokens
+        if not (self.task_scoped and self._baseline_turn_id is not None):
+            self._baseline_tokens = totals.total_tokens
+        self._baseline_turn_id = turn_id
         # A fresh turn id starts with a clean warning slate; prune old entries.
         if len(self._soft_warned_turns) > 64:
             self._soft_warned_turns.clear()
@@ -151,11 +213,18 @@ class BudgetGuard:
             self._soft_warned_turns.clear()
         else:
             self._soft_warned_turns.discard(turn_id)
+        # Raising the budget re-arms the whole escalation chain, grace included.
+        self._soft_pending = None
+        self._soft_steps = 0
+        self._grace_granted = False
+        self._wrap_up_turn = None
+        self._wrap_up_steps = 0
         if self._ledger is not None:
             totals = self._ledger.totals()
             # Re-base to the current cumulative spend so raising the budget
             # mid-turn does not instantly re-trigger with the old spend.
             self._baseline_tokens = totals.total_tokens
+            self._baseline_turn_id = turn_id or self._turn_id or ""
 
     # ── evaluation ─────────────────────────────────────────────────────
 
@@ -182,23 +251,77 @@ class BudgetGuard:
         *,
         totals_all: LedgerTotals | None = None,
     ) -> BudgetDecision:
-        """Evaluate the budget; returns an ``ok`` / ``soft`` / ``hard`` decision.
+        """Evaluate the budget; returns ``ok`` / ``soft`` / ``wrap_up`` / ``hard``.
 
-        The soft warning is one-shot per turn: the first check that crosses the
-        soft threshold returns ``soft``, subsequent checks in the same turn
-        return ``ok`` until the hard threshold is reached.
+        * ``soft`` is a one-shot warning per turn: the first check that crosses
+          the soft threshold returns it.
+        * ``wrap_up`` is an advisory directive that does **not** end the turn:
+          it fires ``soft_escalation_steps`` steps after the soft warning when
+          the model has not wrapped up (T02/T30 spent another ~120K tokens
+          after the warning), and once when a non-interactive run first reaches
+          the hard limit (the one-shot grace window that lets it finish the
+          edit it is in the middle of and run the verification instead of being
+          truncated mid-repair).
+        * ``hard`` ends the turn.
         """
         if turn_id is not None and turn_id != self._turn_id:
             self.begin_turn(turn_id)
         status = self.compute_status(totals_all)
         if not status.has_budget:
             return BudgetDecision("ok", status)
+        key = turn_id or self._turn_id or ""
+
+        # Soft-warning escalation: the warning was ignored for N steps.
+        if self._soft_pending == key and key != self._wrap_up_turn:
+            self._soft_steps += 1
+            if self._soft_steps >= self.soft_escalation_steps:
+                self._soft_pending = None
+                self._wrap_up_turn = key
+                self._wrap_up_steps = 0
+                return BudgetDecision(
+                    "wrap_up",
+                    status,
+                    format_wrap_up_directive(status, reason="soft"),
+                )
+
         if self.hard_stop_enabled and status.ratio >= 1.0:
-            return BudgetDecision("hard", status, format_hard_stop_message(status))
+            grace = self.wrap_up_grace_ratio if self.task_scoped else 0.0
+            if grace > 0 and not self._grace_granted:
+                # Task-scoped (non-interactive) runs get one wrap-up window:
+                # finish the current edit + verification, then stop.
+                self._grace_granted = True
+                self._soft_pending = None
+                self._wrap_up_turn = key
+                self._wrap_up_steps = 0
+                return BudgetDecision(
+                    "wrap_up",
+                    status,
+                    format_wrap_up_directive(
+                        status,
+                        reason="grace",
+                        grace_ratio=grace,
+                        max_steps=self.wrap_up_max_steps,
+                    ),
+                )
+            if grace > 0:
+                self._wrap_up_steps += 1
+                within_grace = (
+                    status.ratio < 1.0 + grace
+                    and self._wrap_up_steps <= self.wrap_up_max_steps
+                )
+                if within_grace:
+                    return BudgetDecision("ok", status)
+            return BudgetDecision(
+                "hard",
+                status,
+                format_hard_stop_message(status, non_interactive=self.task_scoped),
+            )
+
         if status.ratio >= self.soft_warning_ratio:
-            key = turn_id or self._turn_id or ""
             if key not in self._soft_warned_turns:
                 self._soft_warned_turns.add(key)
+                self._soft_pending = key
+                self._soft_steps = 0
                 return BudgetDecision(
                     "soft",
                     status,
@@ -212,7 +335,7 @@ class BudgetGuard:
         """Write the structured + conversation checkpoint and build the error."""
         if status is None:
             status = self.compute_status()
-        message = format_hard_stop_message(status)
+        message = format_hard_stop_message(status, non_interactive=self.task_scoped)
         try:
             checkpoint_path = await write_budget_checkpoint(soul, status=status)
         except Exception as exc:  # noqa: BLE001 — checkpoint must never mask stop
@@ -271,7 +394,44 @@ def format_soft_warning(status: BudgetStatus, soft_ratio: float) -> str:
     return "\n".join(lines)
 
 
-def format_hard_stop_message(status: BudgetStatus) -> str:
+def format_wrap_up_directive(
+    status: BudgetStatus,
+    *,
+    reason: str = "soft",
+    grace_ratio: float = 0.0,
+    max_steps: int = 4,
+) -> str:
+    """Build the advisory wrap-up directive (never stops the turn by itself)."""
+    lines = [f"{BUDGET_WRAP_UP_MARKER} <system-reminder>"]
+    if reason == "grace":
+        total = int(status.token_budget or 0)
+        limit = int(total * (1.0 + grace_ratio))
+        remaining = max(0, limit - int(status.tokens_used))
+        lines.append(
+            f"Task budget hard limit reached ({status.tokens_used:,} used / "
+            f"{total:,}). One wrap-up window was granted: ~{remaining:,} tokens "
+            f"and at most {max_steps} steps."
+        )
+        lines.append(
+            "Use it only to finish what is broken: fix the last edit if it left a "
+            "file unparsable, make the smallest remaining change, run the "
+            "verification command, then stop with a short summary. No new exploration."
+        )
+    else:
+        lines.append(
+            f"Wrap-up mode: {_pct(status.ratio)} of the task budget is used "
+            f"({status.tokens_used:,} used / {status.token_budget:,}) and no wrap-up "
+            "happened after the budget warning."
+        )
+        lines.append(
+            "Stop all read-only exploration now. Make the change (edit/write), run "
+            "the verification command, then stop with a short summary."
+        )
+    lines.append("</system-reminder>")
+    return "\n".join(lines)
+
+
+def format_hard_stop_message(status: BudgetStatus, *, non_interactive: bool = False) -> str:
     """Build the user-facing hard-stop summary."""
     detail = (
         f"token budget exhausted: {status.tokens_used:,} used / "
@@ -279,6 +439,12 @@ def format_hard_stop_message(status: BudgetStatus) -> str:
         if status.token_budget is not None
         else f"budget exhausted: {status.tokens_used:,} tokens"
     )
+    if non_interactive:
+        return (
+            f"{BUDGET_EXHAUSTED_MARKER} Task {detail}. The run was stopped at the "
+            "hard limit and a checkpoint was written (non-interactive run: there "
+            "is no resume step)."
+        )
     return (
         f"{BUDGET_EXHAUSTED_MARKER} Task {detail}. The turn was stopped and a "
         "checkpoint was written. Resume with a higher budget, e.g. "

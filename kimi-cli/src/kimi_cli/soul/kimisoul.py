@@ -130,6 +130,11 @@ from kimi_cli.soul.verification_classifier import (
     parse_tool_arguments,
 )
 from kimi_cli.soul.verification_gate import VerificationGate
+from kimi_cli.soul.convergence_gate import (
+    ConvergenceGate,
+    exploration_directive,
+    verification_nudge_directive,
+)
 from kimi_cli.soul.error_log import (
     PHASE_OVERFLOW_RECOVERY_FAILED,
     PHASE_STEP_RETRIES_EXHAUSTED,
@@ -952,7 +957,16 @@ class KimiSoul:
         self._verification_gate = VerificationGate(
             max_nudges=self._loop_control.verification_gate_max_nudges,
         )
+        # Convergence gate (kimix_defection.md K-2/K-6): once an edit has a
+        # clean verification pass on record, repeated verification is flagged
+        # and the turn is ended instead of replaying a long context again.
+        self._convergence_gate = ConvergenceGate.from_loop_control(self._loop_control)
         self._last_verification_evidence: dict[str, Any] | None = None
+        # Cost nudges driven by the convergence gate's step observation:
+        # the pre-edit exploration budget and the "edited, not verified yet" note.
+        self._last_convergence_outcome: Any | None = None
+        self._exploration_nudge_fired: bool = False
+        self._verify_nudged_for_edit: bool = False
         # Acceptance criteria store (failure-isolated), adaptive
         # retry policy and the completion report for the current turn.
         self._acceptance_criteria_store: AcceptanceCriteriaStore | None = None
@@ -1580,6 +1594,9 @@ class KimiSoul:
                 default_effort=getattr(
                     self._loop_control, "adaptive_reasoning_default_effort", "medium"
                 ),
+                max_effort=getattr(
+                    self._loop_control, "adaptive_reasoning_max_effort", "high"
+                ),
                 supported_efforts=supported,
                 enabled=True,
             )
@@ -1917,6 +1934,71 @@ class KimiSoul:
             logger.debug("Failed to inject retry recovery message: {err}", err=exc)
             return False
 
+    async def _maybe_inject_convergence_nudges(self) -> bool:
+        """One-shot cost nudges at a clean step boundary (between steps).
+
+        * ``[exploration-budget]`` — after ``loop_control.exploration_nudge_steps``
+          consecutive read-only steps without any edit, tell the model to stop
+          exploring and make the change (T30: 24 exploratory steps / 516K tokens
+          before its first edit).
+        * ``[verify]`` — an edit is in but no verification command ran since;
+          tell the model to run the check instead of piling up more edits or
+          reads (T30 never ran the visible jest at all).
+
+        Both are internal guidance: appended to the context, never sent on the
+        wire.  Enabled only when ``exploration_nudge_steps > 0`` (workers set 8).
+        """
+        outcome = getattr(self, "_last_convergence_outcome", None)
+        if outcome is None:
+            return False
+        injected = False
+        try:
+            threshold = int(
+                getattr(self._loop_control, "exploration_nudge_steps", 0) or 0
+            )
+            streak = int(getattr(outcome, "exploration_streak", 0) or 0)
+            if streak == 0:
+                self._exploration_nudge_fired = False
+            elif (
+                threshold > 0
+                and streak >= threshold
+                and not self._exploration_nudge_fired
+            ):
+                self._exploration_nudge_fired = True
+                await self._context.append_message(
+                    Message(
+                        role="user",
+                        content=[
+                            TextPart(
+                                text=exploration_directive(streak, threshold).strip()
+                            )
+                        ],
+                    )
+                )
+                injected = True
+
+            if getattr(outcome, "edited_here", False):
+                # A fresh edit re-arms the "verify your change" nudge.
+                self._verify_nudged_for_edit = False
+            if not getattr(outcome, "needs_verification", False):
+                self._verify_nudged_for_edit = False
+            elif not self._verify_nudged_for_edit:
+                self._verify_nudged_for_edit = True
+                await self._context.append_message(
+                    Message(
+                        role="user",
+                        content=[
+                            TextPart(
+                                text=verification_nudge_directive().strip()
+                            )
+                        ],
+                    )
+                )
+                injected = True
+        except Exception as exc:  # noqa: BLE001 — a nudge must never break the loop
+            logger.debug("Failed to inject convergence nudge: {err}", err=exc)
+        return injected
+
     def _record_task_outcome(
         self,
         *,
@@ -1989,7 +2071,7 @@ class KimiSoul:
         except Exception as exc:  # noqa: BLE001 — budget check must never break the loop
             logger.debug("Budget check failed: {err}", err=exc)
             return
-        if decision.kind == "soft":
+        if decision.kind in ("soft", "wrap_up"):
             message_text = decision.message or (
                 f"{BUDGET_WARNING_MARKER} Task budget is at "
                 f"{decision.status.ratio * 100:.0f}% of the configured limit; wrap up soon."
@@ -2036,6 +2118,7 @@ class KimiSoul:
             trigger_ratio=self._loop_control.compaction_trigger_ratio,
             reserved_context_size=self._loop_control.reserved_context_size,
             max_tokens=self._effective_max_output_tokens(),
+            soft_token_threshold=self._loop_control.compaction_soft_token_threshold,
         )
 
     def _maybe_warn_output_budget(self) -> None:
@@ -2673,6 +2756,52 @@ class KimiSoul:
         except Exception:  # noqa: BLE001
             return None
         return None
+
+    def _observe_convergence(
+        self, results: Any, assistant_message: Message | None
+    ) -> bool:
+        """Feed one step into the convergence gate; return True when converged.
+
+        The boolean only escalates the directive wording ("stop all tool calls
+        and return a text-only summary"); it must NEVER be turned into a
+        :class:`StepOutcome` by the caller — see the note in ``_step``.
+
+        Mirrors :meth:`_observe_working_state` but runs *before* context growth
+        so the redundant-verification directive is carried by the tool message
+        the model reads in this same turn.  Never raises: a bookkeeping failure
+        must not break the step.
+        """
+        gate = getattr(self, "_convergence_gate", None)
+        if gate is None or not gate.enabled:
+            return False
+        try:
+            configured_commands = self._configured_verification_commands()
+            store = getattr(self, "_working_state_store", None)
+            changed_files = list(store.changed_files.keys()) if store is not None else []
+            for tool_call in getattr(assistant_message, "tool_calls", None) or []:
+                try:
+                    name = tool_call.function.name
+                    args = parse_tool_arguments(tool_call.function.arguments)
+                except Exception:
+                    continue
+                if not isinstance(args, dict):
+                    continue
+                if name in EDIT_TOOLS or name.lower() in ("write", "edit", "apply_patch"):
+                    for path in self._working_state_edit_paths(name, args):
+                        if path not in changed_files:
+                            changed_files.append(path)
+            outcome = gate.observe_step(
+                assistant_message,
+                results,
+                step_no=int(getattr(self, "_current_step_no", 0) or 0),
+                configured_commands=configured_commands,
+                changed_files=changed_files,
+            )
+            self._last_convergence_outcome = outcome
+            return bool(outcome.force_stop)
+        except Exception:  # noqa: BLE001 — convergence bookkeeping must never break a step
+            logger.debug("Convergence gate observation failed", exc_info=True)
+            return False
 
     def _observe_working_state(
         self, results: Any, assistant_message: Message | None
@@ -3889,6 +4018,11 @@ class KimiSoul:
         self._last_tool_calls = []
         self._last_verification_evidence = None
         self._verification_gate.begin_turn(self._current_turn_id)
+        with suppress(Exception):
+            self._convergence_gate.reset()
+        self._last_convergence_outcome = None
+        self._exploration_nudge_fired = False
+        self._verify_nudged_for_edit = False
         try:
             if self._acceptance_criteria_store is not None:
                 self._acceptance_criteria_store.reload()
@@ -4285,10 +4419,25 @@ class KimiSoul:
                             ):
                                 self._reset_compaction_progress()
                         else:
+                            after_tokens = self._context.token_count_with_pending
+                            if after_tokens >= compaction_limit:
+                                # Compaction left the context above the threshold
+                                # (a huge recent tool result survived the summary:
+                                # T30 compacted twice in a row for 29,680 + 65,751
+                                # tokens).  Deterministically shrink the tail to the
+                                # threshold instead of paying for a second LLM
+                                # compaction — the same "drop the largest tail
+                                # message" fallback, no extra request.
+                                with suppress(Exception):
+                                    await self._force_shrink_context(
+                                        reason="post-compaction-over-threshold",
+                                        target_tokens=compaction_limit,
+                                    )
+                                after_tokens = self._context.token_count_with_pending
                             self._record_auto_compaction(
                                 self._global_step_no,
                                 tokens_now,
-                                self._context.token_count_with_pending,
+                                after_tokens,
                                 compaction_limit,
                             )
                 # NOTE: background (async) compaction is deliberately NOT started
@@ -4690,6 +4839,7 @@ class KimiSoul:
             # result messages are already paired in the context).
             if step_outcome is None:
                 await self._maybe_inject_failure_recovery()
+                await self._maybe_inject_convergence_nudges()
 
             # Consume any pending steers between steps before next iteration.
             await self._consume_pending_steers()
@@ -5359,6 +5509,22 @@ class KimiSoul:
                 has_reasoning=_message_has_reasoning(result.message),
             )
 
+        # Convergence gate: flag verification that repeats a clean pass with no
+        # edit in between.  The gate appends its `[converged]` directive to the
+        # redundant tool result (the model reads it on the NEXT step); when the
+        # redundant budget is spent the directive wording escalates to "stop all
+        # tool calls and return a text-only summary".
+        #
+        # NEVER end the turn from here: the assistant message of this step
+        # carries ONLY the tool call — the provider never signaled completion
+        # and there is no text block.  Returning a `no_tool_calls` StepOutcome
+        # here made the session quit immediately after the tool result (a bare
+        # "✓ bash" followed by "Finished, context usage: ..." with no answer)
+        # even though the model had not claimed to quit.  Such premature
+        # termination is a bug and must not be reintroduced: a turn may only
+        # end on a model response that itself contains no tool calls.
+        self._observe_convergence(results, result.message)
+
         # ═══════════════════════════════════════════════════════════════════════
         # 2e.7. CONTEXT GROWTH
         # ═══════════════════════════════════════════════════════════════════════
@@ -5433,6 +5599,10 @@ class KimiSoul:
             return StepOutcome(stop_reason="tool_call_repeat", assistant_message=result.message)
 
         if result.tool_calls:
+            # Any step that issued tool calls continues the loop.  Only a
+            # text-only model response below may end the turn (the convergence
+            # gate's force-stop flag is deliberately NOT consulted here — see
+            # the note in 2e.6).
             return None
         return StepOutcome(stop_reason="no_tool_calls", assistant_message=result.message)
 

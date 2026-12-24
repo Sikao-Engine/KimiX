@@ -653,10 +653,14 @@ def _segment_is_verification(
         return True
 
     if head in _PYTHON_RUNNERS:
-        if ("-c" in rest_norm or has_heredoc) and _contains_any(
-            segment, _PY_INLINE_MARKERS
-        ):
-            return True
+        if "-c" in rest or has_heredoc:
+            # Inline code (`python -c` / `python - <<EOF`): only real
+            # assertion / test-runner evidence counts.  Falling through to
+            # the filename-keyword scan below classified any heredoc that
+            # merely printed something after a comment like "# test ..."
+            # as a verification run (kimix_defection.md K-1: exploration
+            # probes were treated as repeated verification).
+            return _contains_any(segment, _PY_INLINE_MARKERS)
         for idx, tok in enumerate(rest_norm):
             if tok == "-m" and idx + 1 < len(rest_norm):
                 if rest_norm[idx + 1] in _PYTHON_MODULE_VERIFY:
@@ -678,10 +682,10 @@ def _segment_is_verification(
     if head in _NODE_RUNNERS:
         if "--check" in rest_norm or "-c" in rest_norm or "--test" in rest_norm:
             return True
-        if ("-e" in rest_norm or "--eval" in rest_norm or has_heredoc) and _contains_any(
-            segment, _NODE_INLINE_MARKERS
-        ):
-            return True
+        if "-e" in rest or "--eval" in rest_norm or has_heredoc:
+            # Same inline-code rule as Python: markers only.
+            return _contains_any(segment, _NODE_INLINE_MARKERS)
+
         for raw_tok in rest:
             if raw_tok.startswith("-"):
                 continue

@@ -15,6 +15,7 @@ from kimi_agent_sdk import Session
 from kosong.chat_provider import APIStatusError
 from kimi_cli.llm import LoopDetectedError, TextLoopDetector, format_loop_fallback_text
 from kimi_cli.soul import RunCancelled
+from kimi_cli.soul.budget_guard import BudgetExceededError
 from kimi_cli.wire.types import ReasoningBegin
 from kosong.message import ContentPart, TextPart, ThinkPart
 from kimix.ui.printing import Color, MessageType, Style
@@ -1017,6 +1018,13 @@ async def _run_prompt_attempts(
             # 1 s sleep between) and surfaced a confusing doubled
             # "Session is closed" + "prompt failed." spam.  Propagate as-is.
             raise
+        except BudgetExceededError:
+            # The task token budget is a *task* limit: the hard stop already
+            # wrote its checkpoint and ended the turn.  Re-sending the same
+            # prompt here started a fresh turn (with a fresh budget baseline)
+            # and let one runaway task spend several times its allowance
+            # (kimix_defection.md K-4).  Never retry it.
+            raise
         except (asyncio.TimeoutError, TimeoutError) as te:
             base._stream.colorful_print_word(
                 f"Prompt timed out: {te}",
@@ -1098,6 +1106,10 @@ async def _run_single_prompt(
         # Cancelled mid-turn (interrupt_agent / user cancel): not a failure,
         # so no backup-provider failover - mirror the KeyboardInterrupt path.
         return False
+    except BudgetExceededError:
+        # Task budget exhausted: deterministic outcome, not a provider failure —
+        # failover would just start a fresh turn against another account.
+        raise
     except LoopDetectedError as exc:
         # In-soul nudge recovery was already exhausted. A decoding loop is a
         # model/provider bug, so fail over to a *different* backup model if
@@ -1135,6 +1147,8 @@ async def _run_single_prompt(
             return False
         except RunCancelled:
             return False
+        except BudgetExceededError:
+            raise
         except LoopDetectedError as exc:
             primary_exc = exc
             break

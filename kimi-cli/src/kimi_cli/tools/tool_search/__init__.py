@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import orjson
 from pydantic import BaseModel, Field
+from pydantic.json_schema import SkipJsonSchema
 
 from kimi_cli.tools.tool_search.index import ToolSearchEntry, ToolSearchIndex
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
@@ -23,7 +24,7 @@ class ToolSearchParams(BaseModel):
             "server names, descriptions, and parameters."
         ),
     )
-    server: str | None = Field(
+    server: SkipJsonSchema[str | None] = Field(
         default=None,
         description="Optional server or plugin namespace filter (e.g. 'github' or 'mcp__github').",
     )
@@ -31,8 +32,10 @@ class ToolSearchParams(BaseModel):
         default=None,
         description="Optional exact tool name to fetch its complete JSON schema directly.",
     )
-    page: int = Field(default=1, ge=1, description="1-based page number for paginated results.")
-    page_size: int = Field(
+    page: SkipJsonSchema[int] = Field(
+        default=1, ge=1, description="1-based page number for paginated results."
+    )
+    page_size: SkipJsonSchema[int] = Field(
         default=5,
         ge=1,
         le=25,
@@ -240,7 +243,10 @@ def _serialize_capped(payload: dict[str, Any]) -> str:
     return raw
 
 
-_MAX_NAMED_SECOND_CLASS = 12
+# Every second-class tool (builtin demotions + extension deferrals) is named
+# in the description: a tool the model cannot see and cannot find by name is
+# unreachable.  20 names still keep the description under 700 chars.
+_MAX_NAMED_SECOND_CLASS = 20
 
 
 def build_tool_search_description(

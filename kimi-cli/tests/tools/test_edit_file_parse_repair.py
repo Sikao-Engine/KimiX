@@ -12,7 +12,7 @@ from kimi_cli.tools.file.replace import Edit, EditFile, Params
 from kimi_cli.tools.file.write import Params as WriteParams, WriteFile
 
 
-async def test_write_introduced_parse_failure_records_blackbox_and_warns(
+async def test_write_introduced_parse_failure_records_blackbox_and_reverts(
     write_file_tool: WriteFile, temp_work_dir: KaosPath, session: Session
 ) -> None:
     file_path = temp_work_dir / "written.py"
@@ -21,9 +21,12 @@ async def test_write_introduced_parse_failure_records_blackbox_and_warns(
         WriteParams(path=str(file_path), content="x =\n")
     )
 
-    assert not result.is_error
+    # A write that leaves the file unparsable is rolled back and reported as
+    # an error: the new file is removed again.
+    assert result.is_error
     assert "no longer parses" in result.message
-    assert await file_path.read_text() == "x =\n"
+    assert "NOT applied" in result.message
+    assert not await file_path.exists()
 
     log_path = Path(str(temp_work_dir)) / ".kimix_cache" / "edit-blackbox.jsonl"
     assert log_path.exists()
@@ -39,10 +42,11 @@ async def test_edit_introduced_parse_failure_records_blackbox_and_warns(
         Params(path=str(file_path), edit=Edit(old="x = 1", new="x ="))
     )
 
-    assert not result.is_error
-    assert "successfully edited" in result.message
+    # The edit is rolled back to the previous content and reported as a failure.
+    assert result.is_error
+    assert "successfully edited" not in result.message
     assert "no longer parses" in result.message
-    assert await file_path.read_text() == "x =\n"
+    assert await file_path.read_text() == "x = 1\n"
 
     log_path = Path(str(temp_work_dir)) / ".kimix_cache" / "edit-blackbox.jsonl"
     assert log_path.exists()
@@ -88,9 +92,10 @@ async def test_edit_parse_failure_disabled_auto_repair_warns_only(
         Params(path=str(file_path), edit=Edit(old="x = 1", new="x ="))
     )
 
-    assert not result.is_error
+    assert result.is_error
     assert "no longer parses" in result.message
     assert "automatic syntax repair" not in result.message
+    assert await file_path.read_text() == "x = 1\n"
 
 
 async def test_edit_blackbox_disabled_does_not_write_log(

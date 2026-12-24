@@ -49,6 +49,11 @@ from kimi_cli.tools.file.bash.output_enhance import (
     redact_sensitive_output,
     shell_failure_hint,
 )
+from kimi_cli.tools.file.bash.preflight import (
+    preflight_error,
+    suggest_failure_hint,
+    suggest_recovery_hint,
+)
 from kimi_cli.tools.file.bash.safety import (
     foreground_background_guidance,
     neutralize_tool_text,
@@ -987,6 +992,16 @@ class Bash(CallableTool2[BashParams]):
         safe_cmd = self._prepare_command(params.cmd)
         if isinstance(safe_cmd, ToolError):
             return safe_cmd
+        # Pre-flight: reject a literal `cd`/`cat` of a missing path with the
+        # nearest existing candidate instead of spawning a doomed process
+        # (kimix_defection.md K-5).  Anything ambiguous falls through to bash.
+        preflight = preflight_error(safe_cmd, os.getcwd())
+        if preflight is not None:
+            return ToolError(
+                output="",
+                message=preflight,
+                brief="Path does not exist",
+            )
         rtk_cmd, rtk_rewritten = _maybe_rewrite_shell_command_with_rtk(
             safe_cmd, self._rtk_rewrite_enabled, exclude_read=True
         )
@@ -1138,6 +1153,12 @@ class Bash(CallableTool2[BashParams]):
         # redacted text is what gets displayed/exported below).
         meaning = neutralize_tool_text(interpret_exit_code(params.cmd, real_exit_code))
         hint = neutralize_tool_text(shell_failure_hint("bash", params.cmd, real_exit_code, output))
+        suggestion = neutralize_tool_text(suggest_failure_hint(output, params.cmd, os.getcwd()))
+        if suggestion:
+            hint = f"{hint} {suggestion}" if hint else suggestion
+        recovery = neutralize_tool_text(suggest_recovery_hint(output, params.cmd))
+        if recovery:
+            hint = f"{hint} {recovery}" if hint else recovery
         expected = is_expected_exit(params.cmd, real_exit_code)
 
         # Unify success/error path: always pass the real exit code.
@@ -1574,6 +1595,12 @@ class Bash(CallableTool2[BashParams]):
         expected = is_expected_exit(params.cmd, exit_code)
         if not success and not expected:
             hint = neutralize_tool_text(shell_failure_hint("bash", params.cmd, exit_code, output))
+            suggestion = neutralize_tool_text(suggest_failure_hint(output, params.cmd, os.getcwd()))
+            if suggestion:
+                hint = f"{hint} {suggestion}" if hint else suggestion
+            recovery = neutralize_tool_text(suggest_recovery_hint(output, params.cmd))
+            if recovery:
+                hint = f"{hint} {recovery}" if hint else recovery
             msg = "failed" + (f" Hint: {hint}" if hint else "")
             cmd_suffix = _command_saved_message(params.cmd, ".sh", "bash")
             if cmd_suffix:

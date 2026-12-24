@@ -84,37 +84,37 @@ class EditParams(BaseModel):
         default=None,
         description="Approval reason.",
     )
-    allow_conflicts: bool = Field(
+    allow_conflicts: SkipJsonSchema[bool] = Field(
         default=False,
         description="Allow conflict markers.",
     )
-    allow_auto_generated: bool = Field(
+    allow_auto_generated: SkipJsonSchema[bool] = Field(
         default=False,
         description=(
             "Allow auto-generated files."
         ),
     )
 
-    expected_hash: str | None = Field(
+    expected_hash: SkipJsonSchema[str | None] = Field(
         default=None,
         description=(
             "Optional xxh64 hash."
         ),
     )
-    expected_sha256: str | None = Field(
+    expected_sha256: SkipJsonSchema[str | None] = Field(
         default=None,
         description=(
             "Optional sha256 hash."
         ),
     )
-    patch_id: str | None = Field(
+    patch_id: SkipJsonSchema[str | None] = Field(
         default=None,
         description=(
             "Idempotency key."
         ),
     )
 
-    connect: bool = Field(
+    connect: SkipJsonSchema[bool] = Field(
         default=True,
         description=(
             "Query session server."

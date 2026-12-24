@@ -712,6 +712,7 @@ class ApplyPatch(CallableTool2[Params]):
         notes: list[str] = []
         warnings: list[str] = []
         written_paths: list[str] = []
+        reverted_paths: list[str] = []
         for plan in plans:
             try:
                 if plan.new_text is not None:
@@ -780,10 +781,20 @@ class ApplyPatch(CallableTool2[Params]):
                         variant="apply_patch",
                         arg={"patch_id": params.patch_id},
                     )
+                    if not plan.existed:
+                        guard.mark_created(str(plan.logical_path))
                     await guard.observe_applied(
                         str(plan.logical_path), plan.old_text, plan.new_text
                     )
-                    gate_notes = await guard.finish()
+                    gate_notes = await guard.finish(
+                        revert_on_failure=not getattr(params, "allow_conflicts", False)
+                    )
+                    if guard.reverted:
+                        reverted_paths.append(plan.display_path)
+                        notes.append(
+                            f"NOT applied: `{plan.display_path}` would not parse "
+                            "after this patch, so it was reverted to its previous content."
+                        )
                     notes.extend(gate_notes)
             except Exception as exc:
                 logger.debug("apply_patch bookkeeping failed: {error}", error=str(exc))
@@ -828,6 +839,12 @@ class ApplyPatch(CallableTool2[Params]):
         for note in notes:
             lines.append("")
             lines.append(note)
+        if reverted_paths:
+            return ToolError(
+                output="",
+                message="\n".join(lines),
+                brief="Patch reverted (syntax error)",
+            )
         return ToolOk(
             output="",
             message="\n".join(lines),

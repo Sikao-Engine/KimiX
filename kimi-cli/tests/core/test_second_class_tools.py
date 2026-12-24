@@ -549,14 +549,14 @@ def test_tool_search_description_is_absent_without_second_class() -> None:
     )
 
 
-def test_tool_search_description_caps_long_lists() -> None:
-    names = [f"tool_{index:02d}" for index in range(15)]
-    description = build_tool_search_description(names)
-    for name in names[:12]:
-        assert f"`{name}`" in description
-    for name in names[12:]:
-        assert f"`{name}`" not in description
-    assert "and 3 more" in description
+    def test_tool_search_description_caps_long_lists() -> None:
+        names = [f"tool_{index:02d}" for index in range(25)]
+        description = build_tool_search_description(names)
+        for name in names[:20]:
+            assert f"`{name}`" in description
+        for name in names[20:]:
+            assert f"`{name}`" not in description
+        assert "and 5 more" in description
 
 
 def test_tool_search_description_includes_mcp_hint_only_when_needed() -> None:

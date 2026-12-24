@@ -340,9 +340,12 @@ async def test_probe07_parse_repair_introduce_then_rollback(
     res = await edit_file_tool(
         EditParams(path=str(broken), edits=[ReplaceEditItem(old="x = 1", new="x =")])
     )
-    assert not res.is_error
+    # An edit that breaks the parse is reverted and reported as a failure
+    # (never "successfully edited ... Applied anyway").
+    assert res.is_error
     assert "no longer parses" in res.message
-    assert await broken.read_text() == "x =\n"
+    assert "reverted" in res.message
+    assert await broken.read_text() == "x = 1\n"
 
     log = Path(str(temp_work_dir)) / ".kimix_cache" / "edit-blackbox.jsonl"
     assert log.exists()
@@ -352,13 +355,13 @@ async def test_probe07_parse_repair_introduce_then_rollback(
     assert records[0]["prev"] == "x = 1\n"
     assert str(records[0]["path"]).endswith("broken.py")
 
-    # Rollback in a later call: the guard observes a clean transition again.
-    rolled_back = await edit_file_tool(
-        EditParams(path=str(broken), edits=[ReplaceEditItem(old="x =", new="x = 1")])
+    # The file still holds the previous content, so a follow-up exact edit works.
+    retry = await edit_file_tool(
+        EditParams(path=str(broken), edits=[ReplaceEditItem(old="x = 1", new="x = 2")])
     )
-    assert not rolled_back.is_error
-    assert "no longer parses" not in rolled_back.message
-    assert await broken.read_text() == "x = 1\n"
+    assert not retry.is_error
+    assert "no longer parses" not in retry.message
+    assert await broken.read_text() == "x = 2\n"
 
     # Introduce-and-restore inside ONE call never surfaces a regression note.
     churn = temp_work_dir / "churn.py"
