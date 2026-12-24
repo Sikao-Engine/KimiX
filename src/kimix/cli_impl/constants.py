@@ -59,7 +59,8 @@ Available commands:
   {colorful_text('/txt (or /t)', fg=Color.YELLOW)} - Input multiple line text (end with /end or /e, cancel with /cancel or /cl)
   {colorful_text('/init', fg=Color.YELLOW)} - Initialize default LLM config
   {colorful_text('/config:<path.json>', fg=Color.YELLOW)} - Reload config from a JSON file (like --config), re-create default session
-  {colorful_text('/compact (or /cpt)', fg=Color.YELLOW)} - Compact conversation context
+      {colorful_text('/compact (or /cpt)', fg=Color.YELLOW)} - Compact conversation context
+    {colorful_text('/distill[:dry-run|draft|active|base=<rev>|<focus>]', fg=Color.YELLOW)} - Distill context into RepoMem Git-anchored memories (draft by default)
   {colorful_text('/subagent:<on|off>', fg=Color.YELLOW)} - Enable or disable subagent tools in this session
   {colorful_text('/continue', fg=Color.YELLOW)} - Let the agent continue its unfinished work in the current session
   {colorful_text('/export:<path>', fg=Color.YELLOW)}  - Export session messages to file
