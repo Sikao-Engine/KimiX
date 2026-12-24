@@ -579,34 +579,10 @@ class ReplaceModeExecutor:
                     arg=params.model_dump(),
                 )
                 await guard.observe_applied(str(logical_path), original_content, new_content)
-                # A format/schema error already fails the call with its own
-                # brief: keep the legacy warn-only parse note for that path.
-                notes = await guard.finish(
-                    revert_on_failure=(
-                        fmt_error is None
-                        and not getattr(params, "allow_conflicts", False)
-                    )
-                )
-                if guard.reverted:
-                    # The parse guard rolled the file back to its previous content:
-                    # report a failure so the model re-issues the edit with an exact
-                    # old_string instead of assuming success ("successfully edited"
-                    # plus "no longer parses ... Applied anyway" produced T02/T06/T30).
-                    with contextlib.suppress(Exception):
-                        record_tool_file_write(p, original_content)
-                        record_content_snapshot(
-                            tool._session, str(p), original_content, seen_lines=None
-                        )
-                    msg = (
-                        f"{tool._out_prefix(_outside)}Edit NOT applied: "
-                        f"{display_logical_path} would not parse after this edit, so "
-                        "the file was restored to its previous content.\n\n"
-                        + "\n\n".join(notes)
-                    )
-                    return ToolError(
-                        message=merge_message(msg, post_write_info),
-                        brief="Edit reverted (syntax error)",
-                    )
+                # Parse failures are advisory: keep the edit applied and return a
+                # warning note so the model can fix the syntax with a follow-up edit
+                # instead of having the change silently rolled back.
+                notes = await guard.finish(revert_on_failure=False)
 
                 if fmt_error:
                     msg = f"{tool._out_prefix(_outside)}File successfully edited, but {fmt_error}"

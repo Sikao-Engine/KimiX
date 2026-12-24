@@ -102,6 +102,7 @@ class RecallParams(BaseModel):
 class RecallTool(CallableTool2[RecallParams]):
     name: str = "recall"
     first_class: ClassVar[bool] = False
+    brief_description: ClassVar[str] = "Search archived history and restore pruned output."
     description: str = (
         "Search archived/compacted conversation history on demand or restore an "
         "elided tool output by its `prune_ref` (e.g. `prune_3`). Also query durable "
@@ -440,6 +441,7 @@ class MemoryParams(BaseModel):
 class MemoryTool(CallableTool2[MemoryParams]):
     name: str = "memory"
     first_class: ClassVar[bool] = False
+    brief_description: ClassVar[str] = "Read or write durable cross-session memories."
     description: str = (
         "Read or write durable cross-session memories (user preferences, project "
         "conventions, architectural decisions, verified solutions) persisted in "

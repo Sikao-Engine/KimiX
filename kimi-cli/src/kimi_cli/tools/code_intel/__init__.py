@@ -135,6 +135,7 @@ class CodeIntelTool(CallableTool2[CodeIntelParams]):
 
     name: str = "code_intel"
     first_class: ClassVar[bool] = False
+    brief_description: ClassVar[str] = "Query repository map, outlines, definitions and references."
     description: str = (
         "Code intelligence over the workspace — interface-first: inspect signatures, "
         "outlines, definitions and dependency closure BEFORE reading whole files. "

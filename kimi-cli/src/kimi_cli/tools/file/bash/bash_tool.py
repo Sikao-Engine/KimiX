@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import orjson
 import regex as re
@@ -746,6 +746,7 @@ class Bash(CallableTool2[BashParams]):
     """Execute a bash command via the system bash, with background task support."""
 
     name: str = "bash"
+    brief_description: ClassVar[str] = "Execute a bash command with background support."
     description: str = (
         "Execute a bash command, ALWAYS native POSIX syntax. "
         + _interactive_scope_text("mode='send' or mode='interactive'")

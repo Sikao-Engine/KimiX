@@ -369,7 +369,6 @@ class SloppyModeExecutor:
             # Write all files after every op succeeded.
             results: list[str] = []
             post_write_infos: list[str] = []
-            reverted_files: list[str] = []
             for prep, new_content in new_contents.values():
                 if new_content == prep.content:
                     return ToolError(
@@ -443,30 +442,15 @@ class SloppyModeExecutor:
                     arg=params.model_dump(),
                 )
                 await guard.observe_applied(str(prep.p), prep.content, new_content)
-                notes = await guard.finish(
-                    revert_on_failure=not getattr(params, "allow_conflicts", False)
-                )
-                if guard.reverted:
-                    reverted_files.append(prep.display_path)
-                    try:
-                        record_tool_file_write(prep.p, prep.content)
-                    except Exception:
-                        pass
-                    results[-1] = (
-                        f"NOT applied: `{prep.display_path}` would not parse after "
-                        "this edit, so it was reverted to its previous content."
-                    )
+                # Parse failures are advisory: keep the edit applied and return a
+                # warning note so the model can fix the syntax with a follow-up edit.
+                notes = await guard.finish(revert_on_failure=False)
                 if notes:
                     results[-1] += "\n" + "\n".join(notes)
 
             message = "\n".join(results)
             if post_write_infos:
                 message = merge_message(message, "\n".join(post_write_infos))
-            if reverted_files:
-                return ToolError(
-                    message=message,
-                    brief="Edit reverted (syntax error)",
-                )
             return ToolReturnValue(
                 is_error=False,
                 output="",

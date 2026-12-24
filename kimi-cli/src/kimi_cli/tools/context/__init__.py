@@ -1,6 +1,8 @@
 """Tools for introspecting and compacting conversation context."""
 from __future__ import annotations
 
+from typing import ClassVar
+
 from kimi_cli.soul import get_current_soul_or_none
 from kimi_cli.soul.compaction import CompactMode
 from kimi_cli.soul.kimisoul import KimiSoul
@@ -51,6 +53,7 @@ class CompactParams(BaseModel):
 
 class compact(CallableTool2):  # noqa: N801
     name = "compact"
+    brief_description: ClassVar[str] = "Compact the conversation context to free tokens."
     description = (
         "Compact / summarize the conversation context to reduce token usage. "
         "Call when context usage is high to free up context. "

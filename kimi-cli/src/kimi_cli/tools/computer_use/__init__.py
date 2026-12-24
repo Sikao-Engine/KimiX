@@ -256,6 +256,7 @@ class Params(BaseModel):
 class ComputerUse(CallableTool2[Params]):
     name: str = "computer_use"
     first_class: ClassVar[bool] = False
+    brief_description: ClassVar[str] = "Control the Windows desktop via screenshots and input."
     description: str = (
                        "Control the Windows desktop with screenshots, UI Automation elements, "
                        "mouse and keyboard. Start with capture(mode='som') and prefer a fresh "

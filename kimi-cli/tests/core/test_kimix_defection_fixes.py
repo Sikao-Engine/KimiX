@@ -78,16 +78,20 @@ async def test_worker_initial_tool_surface_is_slim(runtime: Runtime) -> None:
     tools = toolset.sorted_tools
     names = {tool.name for tool in tools}
     # Cold tools are deferred: the report measured 5 calls out of 351 across
-    # the whole batch for glob/python/job_output (kimix_defection.md K-4).
-    demoted = {"glob", "python", "job_output", "skill", "compact", "fetch_url", "subagent", "todo_list"}
+    # the whole batch for glob (kimix_defection.md K-4).  job_output and python
+    # are deliberately first class: they pair with the first-class shells.
+    demoted = {"glob", "skill", "compact", "fetch_url", "subagent", "todo_list"}
     assert demoted.isdisjoint(names), f"second-class tools leaked: {demoted & names}"
     assert demoted <= set(toolset.second_class_tools)
     # Core coding tools stay first class.
-    for core in ("read", "edit", "write", "grep", "bash", "tool_search"):
+    for core in ("read", "edit", "write", "grep", "bash", "tool_search", "job_output", "python"):
         assert core in names, f"missing first-class core tool: {core}"
-    assert len({name for name in names if name != "pwsh"}) <= 6
+    assert "job_output" not in toolset.second_class_tools
+    assert "python" not in toolset.second_class_tools
+    assert len({name for name in names if name != "pwsh"}) <= 8
     total_chars = len(orjson.dumps([tool.model_dump() for tool in tools]))
-    assert total_chars <= 9_000, f"initial tool schema too large: {total_chars} chars"
+    # 9_000 + the first-class `job_output` and `python` schemas.
+    assert total_chars <= 10_500, f"initial tool schema too large: {total_chars} chars"
 
 
 def test_tool_search_description_names_every_second_class_tool() -> None:
@@ -102,11 +106,9 @@ def test_tool_search_description_names_every_second_class_tool() -> None:
         "computer_use",
         "fetch_url",
         "glob",
-        "job_output",
         "list_agents",
         "memory",
         "pwsh",
-        "python",
         "read_image",
         "recall",
         "research",

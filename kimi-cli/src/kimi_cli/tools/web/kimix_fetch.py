@@ -1,6 +1,7 @@
 """Fetch web page content as Markdown."""
 import asyncio
 from pathlib import Path
+from typing import ClassVar
 
 from pydantic import BaseModel, Field
 
@@ -26,6 +27,7 @@ class Params(BaseModel):
 class fetch_url(CallableTool2[Params]):  # noqa: N801
     """Fetch a web page and return its content as Markdown."""
     name: str = "fetch_url"
+    brief_description: ClassVar[str] = "Fetch a web page as Markdown."
     description: str = "Fetch a web page as Markdown."
     params: type[Params] = Params
 

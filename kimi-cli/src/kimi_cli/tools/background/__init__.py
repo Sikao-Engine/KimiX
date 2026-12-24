@@ -1,7 +1,7 @@
 """Background task management tools."""
 import asyncio
 import sys
-from typing import Literal
+from typing import ClassVar, Literal
 
 import regex as re
 from pydantic import AliasChoices, BaseModel, Field, model_validator
@@ -156,6 +156,10 @@ class TaskOutputParams(BaseModel):
 class TaskOutput(CallableTool2):
     """Get output from a background task, or list all tasks if no job_id is provided."""
     name: str = "job_output"
+    #: Background jobs are started by first-class tools (``bash`` /
+    #: ``python`` / ``pwsh``), so reading their output must be immediately
+    #: available too — never withheld behind ``tool_search``.
+    first_class: ClassVar[bool] = True
     description: str = (
         "Read a background job. Stream jobs return only output since the "
         "previous read; final-output jobs return their result after settlement. "

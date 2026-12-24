@@ -38,8 +38,6 @@
       "compact",
       "fetch_url",
       "glob",
-      "job_output",
-      "python",
       "read_image",
       "skill",
       "subagent",

@@ -135,6 +135,7 @@ class ResearchParams(BaseModel):
 class Research(CallableTool2):
     name: str = "research"
     first_class: ClassVar[bool] = False
+    brief_description: ClassVar[str] = "Run a deep read-only background research task."
     description: str = "Use for deep research, in-depth investigation, or any other read-only task."
     params: type[ResearchParams] = ResearchParams
 

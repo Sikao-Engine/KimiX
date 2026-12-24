@@ -205,6 +205,7 @@ class _RateLimiter:
 class AgentSwarm(CallableTool2):
     name: str = "workflow"
     first_class: ClassVar[bool] = False
+    brief_description: ClassVar[str] = "Run parallel subagent fan-out or best-of-N sampling."
     description: str = (
         "Dispatch parallel subagents for homogeneous fan-out or isolated best-of-N sampling. "
         "In 'fanout' mode, split the request into independent items, provide a prompt "

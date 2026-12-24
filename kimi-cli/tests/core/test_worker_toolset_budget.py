@@ -28,19 +28,21 @@ async def test_worker_initial_tool_schema_budget(runtime: Runtime) -> None:
         "todo_list",
         # kimix_defection.md K-4: cold tools deferred behind tool_search.
         "glob",
-        "python",
-        "job_output",
     }
     assert demoted.isdisjoint(names), f"second-class tools leaked: {demoted & names}"
     assert demoted <= set(toolset.second_class_tools)
     # Core coding tools stay first class.
-    for core in ("read", "edit", "write", "grep", "bash", "tool_search"):
+    for core in ("read", "edit", "write", "grep", "bash", "tool_search", "job_output", "python"):
         assert core in names, f"missing first-class core tool: {core}"
+    # job_output reads jobs started by first-class background shells, so it must
+    # be callable without a prior tool_search.
+    assert "job_output" not in toolset.second_class_tools
     total_chars = len(orjson.dumps([tool.model_dump() for tool in tools]))
     # Was 18_000 (16.2K body / 17.6K on the wire): the report measured 9 tools /
-    # 17_642 schema chars against the control's 7 tools / 9_236, so the trimmed
-    # surface must land at or below parity.
-    assert total_chars <= 9_000, f"initial tool schema too large: {total_chars} chars"
+    # 17_642 schema chars against the control's 7 tools / 9_236.  `job_output`
+    # and `python` are now deliberately first class (~2.8K extra schema chars),
+    # so the cap is 10_500.
+    assert total_chars <= 10_500, f"initial tool schema too large: {total_chars} chars"
     if sys.platform == "win32" and "bash" in names:
         # Single-primary-shell: pwsh is discoverable but not in the initial list.
         assert "pwsh" not in names
@@ -79,12 +81,9 @@ def test_build_tool_search_description_stays_concise() -> None:
             "todo_list",
             "pwsh",
             "glob",
-            "python",
-            "job_output",
         ]
     )
     assert len(desc) < 700
     assert "skill" in desc and "pwsh" in desc
     # Deferred core tools must still be discoverable by name.
-    for name in ("glob", "python", "job_output"):
-        assert f"`{name}`" in desc
+    assert "`glob`" in desc

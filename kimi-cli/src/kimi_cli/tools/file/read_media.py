@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import contextlib
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, override
+from typing import TYPE_CHECKING, ClassVar, Literal, override
 
 from pydantic import AliasChoices, BaseModel, Field, model_validator
 
@@ -251,6 +251,7 @@ class Params(BaseModel):
 
 class ReadMediaFile(CallableTool2[Params]):
     name: str = "read_image"
+    brief_description: ClassVar[str] = "Read an image or video file."
     params: type[Params] = Params
 
     def __init__(self, runtime: Runtime) -> None:

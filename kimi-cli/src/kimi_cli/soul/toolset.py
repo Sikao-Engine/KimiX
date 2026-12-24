@@ -33,6 +33,7 @@ from kosong.tooling import (
     ToolOk,
     Toolset,
     normalize_tool_name,
+    require_second_class_brief,
     resolve_tool_by_arguments,
     resolve_tool_name,
 )
@@ -1851,6 +1852,7 @@ class KimiToolset:
                 aliases.append(tool.name)
         second_class = not is_first_class_tool(tool)
         if second_class:
+            require_second_class_brief(tool)
             self._second_class_tools.add(tool.name)
         else:
             self._second_class_tools.discard(tool.name)
@@ -1970,6 +1972,7 @@ class KimiToolset:
                 continue
             if name in self._second_class_tools:
                 continue
+            require_second_class_brief(self._tool_dict[name])
             self._second_class_tools.add(name)
             self._activated_tools.discard(name)
             marked.append(name)

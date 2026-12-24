@@ -7,7 +7,7 @@ import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import override
+from typing import ClassVar, override
 
 from pydantic import AliasChoices, BaseModel, Field, model_validator
 
@@ -500,6 +500,7 @@ class Params(BaseModel):
 
 class Glob(CallableTool2[Params]):
     name: str = "glob"
+    brief_description: ClassVar[str] = "Find files by glob pattern."
     description: str = _description_for_os("")
     params: type[Params] = Params
     def __init__(self, runtime: Runtime, vfs: VFS | None = None) -> None:

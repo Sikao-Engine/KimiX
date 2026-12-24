@@ -52,6 +52,29 @@ def _validate_parameters_schema(schema_json: bytes) -> None:
     _META_SCHEMA_VALIDATOR.validate(orjson.loads(schema_json))
 
 
+def tool_brief_description(tool: Any) -> str:
+    """Return the trimmed brief description declared by *tool* (``""`` if none).
+
+    Second-class tools (``first_class = False``) expose only their name and this
+    one-line summary to the model at session start; the full description and
+    parameter schema stay behind ``tool_search``.
+    """
+    value = getattr(tool, "brief_description", "")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def require_second_class_brief(tool: Any) -> None:
+    """Raise ``ValueError`` when a second-class *tool* lacks a brief description."""
+    if getattr(tool, "first_class", True):
+        return
+    if tool_brief_description(tool):
+        return
+    name = getattr(tool, "name", "") or type(tool).__name__
+    raise ValueError(
+        f"Second-class tool `{name}` must declare a non-empty `brief_description`."
+    )
+
+
 class Tool(BaseModel):
     """The definition of a tool that can be recognized by the model."""
 
@@ -62,6 +85,14 @@ class Tool(BaseModel):
     Declared as a ``ClassVar`` on purpose: it is a loader hint, so it must never
     become a pydantic field, appear in ``model_fields``/``model_dump()``, or be
     serialized into the wire/prompt tool schema.
+    """
+
+    brief_description: ClassVar[str] = ""
+    """A one-line summary shown in the deferred catalog when this tool is second class.
+
+    Second-class tools (``first_class = False``) must provide a non-empty value;
+    the full description and schema remain withheld behind ``tool_search``.
+    Declared as a ``ClassVar`` so it never leaks into the serialized schema.
     """
 
     name: str
@@ -75,6 +106,7 @@ class Tool(BaseModel):
 
     @model_validator(mode="after")
     def _validate_parameters(self) -> Self:
+        require_second_class_brief(self)
         try:
             # ``OPT_SORT_KEYS`` makes the digest insensitive to key ordering so
             # semantically identical schemas share a cache entry.
@@ -2557,6 +2589,12 @@ class CallableTool2[Params: BaseModel](ABC):
     is declared here as well to cover every tool family with one switch.  Kept as
     a ``ClassVar`` so it never leaks into the generated schema.
     """
+    brief_description: ClassVar[str] = ""
+    """A one-line summary shown in the deferred catalog when this tool is second class.
+
+    Second-class tools (``first_class = False``) must provide a non-empty value;
+    the full description and schema remain withheld behind ``tool_search``.
+    """
 
     @property
     def is_first_class(self) -> bool:
@@ -2594,6 +2632,8 @@ class CallableTool2[Params: BaseModel](ABC):
             )
         if not isinstance(self.params, type) or not issubclass(self.params, BaseModel):  # type: ignore[reportUnnecessaryIsInstance]
             raise ValueError("Tool params must be a subclass of pydantic.BaseModel")
+
+        require_second_class_brief(self)
 
         self._base = Tool(
             name=self.name,

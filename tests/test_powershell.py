@@ -487,6 +487,16 @@ class TestPowershellRtkRewrite:
         session.custom_config.get.return_value = {}
         return session
 
+    async def test_pwsh_rtk_rewrite_is_disabled_by_default(
+        self, mock_session: MagicMock
+    ) -> None:
+        """rtk command rewriting must be opt-in (``shell.rtk_rewrite``, default false)."""
+        with patch(
+            "kimi_cli.tools.file.bash.pwsh_tool.find_pwsh", return_value=r"C:\pwsh\pwsh.exe"
+        ):
+            pwsh = Powershell(session=mock_session)
+        assert pwsh._rtk_rewrite_enabled is False
+
     async def test_pwsh_rewrites_known_command_to_bare_rtk(
         self, mock_session: MagicMock
     ) -> None:

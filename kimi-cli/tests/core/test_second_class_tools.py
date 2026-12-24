@@ -4,8 +4,9 @@ A tool that declares ``first_class = False`` is *second class*:
 
 * its schema never reaches the initial tool list (independent of the
   ``tool_search_deferral_*`` extension thresholds);
-* it is discoverable through ``tool_search``; the mention that it exists lives in
-  the ``tool_search`` *description*, not in a system-prompt unit;
+  * it is discoverable through ``tool_search``; at session start the model sees its
+    name (in the ``tool_search`` description) and its ``brief_description`` (in
+    ``<deferred-tools-catalog>``), never the full description/schema;
 * calling it directly **before** ``tool_search`` is rejected without running any
   tool logic, and the rejection teaches the caller to search first.
 
@@ -71,6 +72,7 @@ class _SecondClassSpyTool(_SpyTool):
     """The same spy, declared second class (its schema is withheld)."""
 
     first_class: ClassVar[bool] = False
+    brief_description: ClassVar[str] = "Research the workspace."
 
 
 class _RichParams(BaseModel):
@@ -86,6 +88,7 @@ class _RichParams(BaseModel):
 
 class _RichTool(CallableTool2[_RichParams]):
     params: type[_RichParams] = _RichParams
+    brief_description: ClassVar[str] = "Inspect repository resources."
     description: str = (
         "Inspect and mutate repository resources with structured filters, pagination "
         "and a dry-run mode. Use this for auditing, migrations and bulk updates."
@@ -162,11 +165,12 @@ def test_second_class_tool_excluded_from_initial_schemas() -> None:
     assert "read" in _tool_names(toolset.tools)
     assert toolset.is_deferred("read") is False
 
-    # The catalog only counts the builtin group; the names live in the
-    # `tool_search` description (anti-duplication rule).
+    # The catalog names each builtin second-class tool with its brief summary;
+    # the full description + schema stay withheld behind `tool_search`.
     catalog = toolset.render_deferred_catalog()
-    assert "1 second-class tool" in catalog
-    assert "`research`" not in catalog
+    assert "`research`" in catalog
+    assert "Research the workspace." in catalog
+    assert "Deep research over the workspace." not in catalog
 
     entry = toolset.get_tool_search_index().get_exact("research")
     assert entry is not None
@@ -583,16 +587,16 @@ def test_description_channel_survives_a_prompt_without_catalog() -> None:
     assert "research" in search.description
 
 
-def test_catalog_does_not_duplicate_builtin_names(runtime: Any) -> None:
+def test_catalog_lists_builtin_brief_not_full_description(runtime: Any) -> None:
     ws = _workspace()
     toolset = ws.toolset
     _add_mcp_tools(toolset, runtime, 2)
     assert toolset.apply_extension_deferral(force=True) is True
 
     catalog = toolset.render_deferred_catalog(max_tokens=2_000)
-    builtin_line = next(line for line in catalog.splitlines() if "second-class" in line)
-    assert "1 second-class tool" in builtin_line
-    assert "`research`" not in builtin_line
+    assert "`research`" in catalog
+    assert "Research the workspace." in catalog
+    assert "Deep research over the workspace." not in catalog
     # mcp/plugin names are still rendered: that list is what scales.
     assert "mcp__server__tool_0" in catalog
 
@@ -643,14 +647,13 @@ def _soul_with(toolset: KimiToolset, runtime: Any, tmp_path: Path) -> Any:
     return KimiSoul(agent, context=Context(file_backend=tmp_path / "history.jsonl"))
 
 
-async def test_second_class_description_never_reaches_the_model_before_search(
+async def test_second_class_brief_reaches_the_model_but_full_description_does_not(
     runtime: Any, tmp_path: Path
 ) -> None:
-    """Only a `tool_search` result may carry a second-class tool's description.
+    """At session start only the brief summary reaches the model.
 
-    Every other model-visible channel (system prompt incl. the catalog, tool
-    schemas, PTC listing, prefix-freeze notices, rejection hint) must stay clean —
-    while the tool *name* is present, because that is the discovery pointer.
+    The full description/schema stays behind ``tool_search``; the short
+    ``brief_description`` is catalogued so the model knows the tool exists.
     """
     calls: list[str] = []
     toolset = KimiToolset()
@@ -660,16 +663,16 @@ async def test_second_class_description_never_reaches_the_model_before_search(
 
     surface = _llm_surface(soul, toolset)
     # Non-vacuity: the scan really does see tool descriptions (the first-class
-    # tool's one is right there) — only the second-class one is missing.
+    # tool's one is right there) — only the second-class full description is missing.
     assert "FIRST-CLASS-READ-DESCRIPTION" in surface
     assert _MARKER not in surface
-    # The catalog is rendered (it is the pointer index) but carries no names or
-    # descriptions of the builtin second-class group.
+    # The catalog names the tool and carries only its brief summary.
     assert "<deferred-tools-catalog>" in surface
-    assert "second-class tool" in surface
-    # The name is the sanctioned pointer and does appear (in the tool_search
-    # description), which is what makes the tool discoverable at all.
     assert "`research`" in surface
+    assert "Research the workspace." in surface
+    # The name also appears in the tool_search description, which makes the tool
+    # discoverable even in hosts that render no catalog block.
+    assert "`research`" in _search_tool(toolset).base.description
 
     # ... and the description appears exactly where it is allowed to: in the
     # search result that reveals the tool.

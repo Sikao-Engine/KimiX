@@ -14,6 +14,8 @@ prompt.
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 from pydantic import BaseModel, Field
 
 from kimi_cli.skill import (
@@ -56,6 +58,7 @@ class Params(BaseModel):
 
 class SkillTool(CallableTool2[Params]):
     name: str = "skill"
+    brief_description: ClassVar[str] = "Load a skill's full SKILL.md document."
     description: str = (
         "Load a skill's SKILL.md document by name. "
         "The system prompt lists the names and descriptions of available skills; "

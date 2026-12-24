@@ -59,7 +59,10 @@ class TestStudentRoleIdentity:
         assert SystemPromptType.BrowserUse.value == 7
 
     def test_uses_worker_tool_conventions(self, tmp_path: Path):
-        assert "rtk <tool>" in _student_prompt(tmp_path)
+        prompt = _student_prompt(tmp_path)
+        # rtk is opt-in: the default conventions must not advertise it.
+        assert "rtk <tool>" not in prompt
+        assert "`wait_for_pattern`" in prompt
 
     def test_states_the_current_process_id(self, tmp_path: Path):
         import os

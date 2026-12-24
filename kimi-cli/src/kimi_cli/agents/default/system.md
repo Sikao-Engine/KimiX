@@ -64,7 +64,6 @@ Manage long sessions proactively to keep the context window efficient:
 # Tool Conventions
 - **Output folding**: long outputs are collapsed via head+tail fold — first N and last N lines kept, middle replaced by a truncation marker. Set `max_lines=None` for unlimited output.
 - **Output deduplication**: repeated lines from known commands are deduplicated automatically; output is always token-filtered.
-- **`rtk` for subprocesses**: invoke known CLI tools (pytest, ruff, mypy, pip, uv, git, npm, ls, grep, ...) as `rtk <process> <arguments...>` — it deduplicates and truncates the wrapped command's output.
 - **Parameter aliases**: every parameter accepts its documented aliases (e.g. `cmd`/`command`, `todos`/`items`); common misspellings are repaired automatically.
 - **`wait_for_pattern`**: after starting or sending input, the tool blocks up to `timeout` seconds until the pattern appears.
 - **`timeout`**: in seconds; the allowed range and default are shown in each tool's parameter schema.

@@ -42,11 +42,11 @@ async def test_edit_introduced_parse_failure_records_blackbox_and_warns(
         Params(path=str(file_path), edit=Edit(old="x = 1", new="x ="))
     )
 
-    # The edit is rolled back to the previous content and reported as a failure.
-    assert result.is_error
-    assert "successfully edited" not in result.message
+    # The edit stays applied; the parse failure is surfaced as a warning only.
+    assert not result.is_error
     assert "no longer parses" in result.message
-    assert await file_path.read_text() == "x = 1\n"
+    assert "Applied anyway" in result.message
+    assert await file_path.read_text() == "x =\n"
 
     log_path = Path(str(temp_work_dir)) / ".kimix_cache" / "edit-blackbox.jsonl"
     assert log_path.exists()
@@ -92,10 +92,10 @@ async def test_edit_parse_failure_disabled_auto_repair_warns_only(
         Params(path=str(file_path), edit=Edit(old="x = 1", new="x ="))
     )
 
-    assert result.is_error
+    assert not result.is_error
     assert "no longer parses" in result.message
     assert "automatic syntax repair" not in result.message
-    assert await file_path.read_text() == "x = 1\n"
+    assert await file_path.read_text() == "x =\n"
 
 
 async def test_edit_blackbox_disabled_does_not_write_log(

@@ -415,6 +415,7 @@ class ApplyPatch(CallableTool2[Params]):
 
     name: str = "apply_patch"
     first_class: ClassVar[bool] = False
+    brief_description: ClassVar[str] = "Apply a unified-diff patch across files atomically."
     description: str = _DESCRIPTION
     params: type[Params] = Params
 

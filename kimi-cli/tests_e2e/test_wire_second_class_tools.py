@@ -172,9 +172,19 @@ def test_second_class_schemas_are_not_sent_initially(tmp_path) -> None:
     marker = AgentList.description[:60]
     assert marker.strip()
     assert marker not in json.dumps(tools)
-    for payload in _event_payloads(events, "LLMRequest"):
+    requests = _event_payloads(events, "LLMRequest")
+    for payload in requests:
         assert marker not in json.dumps(payload.get("system_prompt") or "")
         assert marker not in json.dumps(payload)
+
+    # The brief summary is the exception: it reaches the model at session start
+    # (in `<deferred-tools-catalog>`) so the model knows the tool exists.
+    brief = AgentList.brief_description
+    assert brief
+    assert any(
+        brief in json.dumps(payload.get("system_prompt") or "")
+        for payload in requests
+    ), "second-class brief description never reached the LLM request"
 
 
 def test_direct_second_class_call_is_rejected_with_tool_search_hint(tmp_path) -> None:

@@ -296,7 +296,6 @@ def test_conventions_block_in_system_prompt() -> None:
     for fragment in (
         "head+tail fold",
         "deduplicated automatically",
-        "`rtk <process> <arguments...>`",
         "Parameter aliases",
         "`wait_for_pattern`",
         "`timeout`",
@@ -307,6 +306,8 @@ def test_conventions_block_in_system_prompt() -> None:
     # Removed params are no longer documented as opt-outs.
     assert "deduplicate_output=False" not in text
     assert "`cwd`/`workdir` sets" not in text
+    # rtk is disabled by default: the prompt must not steer the model to it.
+    assert "`rtk`" not in text and "rtk <" not in text
 
 
 # ── shared validators ─────────────────────────────────────────────────────
@@ -485,6 +486,22 @@ def test_timeout_cap_shared_by_all_long_running_tools() -> None:
         assert model.model_validate({**payload, "timeout": cap}).timeout == cap
         with pytest.raises(ValidationError):
             model.model_validate({**payload, "timeout": cap + 1})
+
+def test_no_rtk_switch_in_shell_tool_params() -> None:
+    """rtk is not a tool parameter; the shell tools expose no rtk toggle.
+
+    Bash/pwsh auto-rewriting is gated by ``shell.rtk_rewrite`` in session config
+    (default false), and the Python tool never rewrites with rtk — so none of
+    the three param models should advertise an rtk field.
+    """
+    from kimi_cli.tools.file.bash.bash_tool import BashParams
+    from kimi_cli.tools.file.bash.pwsh_tool import PowershellParams
+    from kimi_cli.tools.py import Params as PyParams
+
+    for model in (BashParams, PowershellParams, PyParams):
+        assert not any("rtk" in name.lower() for name in model.model_fields), model.__name__
+        prop_names = model.model_json_schema()["properties"]
+        assert not any("rtk" in name.lower() for name in prop_names), model.__name__
 
 
 if __name__ == "__main__":

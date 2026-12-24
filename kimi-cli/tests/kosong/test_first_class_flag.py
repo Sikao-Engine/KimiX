@@ -36,6 +36,7 @@ class _FirstClass(CallableTool2[_Params]):
 class _SecondClass(CallableTool2[_Params]):
     name: str = "second"
     description: str = "A second-class tool."
+    brief_description = "Brief second-class summary."
     params: type[_Params] = _Params
     first_class = False
 
@@ -77,12 +78,40 @@ def test_first_class_is_a_class_var_not_a_schema_field() -> None:
         assert "first_class" not in type(schema).model_fields
         assert "first_class" not in schema.model_dump()
         assert "first_class" not in schema.model_dump_json()
+        # The brief description is prompt metadata, never part of the tool schema.
+        assert "brief_description" not in type(schema).model_fields
+        assert "brief_description" not in schema.model_dump()
+        assert "brief_description" not in schema.model_dump_json()
 
 
 def test_tool_base_class_has_no_such_field() -> None:
     from kosong.tooling import Tool
 
     assert "first_class" not in Tool.model_fields
+    assert "brief_description" not in Tool.model_fields
+
+
+def test_second_class_requires_a_brief_description() -> None:
+    """A second-class derive class must provide a non-empty brief description."""
+
+    class _NoBrief(CallableTool2[_Params]):
+        name: str = "no_brief"
+        description: str = "A second-class tool without a brief."
+        params: type[_Params] = _Params
+        first_class = False
+
+        @override
+        async def __call__(self, params: _Params) -> ToolReturnValue:
+            return ToolOk(output=params.text)
+
+    try:
+        _NoBrief()
+    except ValueError as exc:
+        assert "brief_description" in str(exc)
+    else:  # pragma: no cover - the assertion above explains the failure
+        raise AssertionError("second-class tool without brief_description must be rejected")
+
+    assert _SecondClass().brief_description == "Brief second-class summary."
 
 
 def test_subclass_override_is_readable_through_the_instance() -> None:
@@ -106,6 +135,7 @@ def test_instance_level_override_is_honored() -> None:
 
     class _Toggle(_FirstClass):
         name: str = "toggle"
+        brief_description = "Toggle brief."
 
         def __init__(self) -> None:
             super().__init__()

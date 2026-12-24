@@ -931,6 +931,7 @@ def _parent_show_thinking_stream(session: Any, config: Config | None) -> bool | 
 
 class Agent(CallableTool2):
     name: str = "subagent"
+    brief_description: ClassVar[str] = "Delegate a task to a subagent and get its report."
     description: str = (
         "Delegate a self-contained task to a subagent (own context; blocks until "
         "done). `name` is required (session name/id): unique among working "
@@ -1656,6 +1657,7 @@ class AgentListParams(BaseModel):
 class AgentList(CallableTool2):
     name: str = "list_agents"
     first_class: ClassVar[bool] = False
+    brief_description: ClassVar[str] = "List open subagent sessions for this session."
     description: str = (
         "List the subagents of this session that are still open, by durable id and "
         "label. Lists running subagents and completed ones kept with "

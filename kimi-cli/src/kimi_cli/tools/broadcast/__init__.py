@@ -58,6 +58,7 @@ class Broadcast(CallableTool2):
 
     name: str = "broadcast"
     first_class: ClassVar[bool] = False
+    brief_description: ClassVar[str] = "Publish a message to sibling agent sessions."
     description: str = (
                        "Publish a message to the other agent sessions running in this work "
                        "directory, stored in the shared `.kimix_cache/_broadcast.db` bus. Sibling "

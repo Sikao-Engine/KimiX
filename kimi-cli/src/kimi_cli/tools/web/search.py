@@ -1,5 +1,5 @@
 import inspect
-from typing import Any, override
+from typing import Any, ClassVar, override
 
 from pydantic import BaseModel, Field
 
@@ -56,6 +56,7 @@ class Response(BaseModel):
 
 class SearchWeb(CallableTool2[Params]):
     name: str = "web_search"
+    brief_description: ClassVar[str] = "Search the web for current information."
     description: str = (
         "Search the web for current information. "
         "Returns a summary answer and source URLs."

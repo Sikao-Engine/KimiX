@@ -271,6 +271,7 @@ class Params(BaseModel):
 class BrowserUse(CallableTool2[Params]):
     name: str = "browser_use"
     first_class: ClassVar[bool] = False
+    brief_description: ClassVar[str] = "Automate web pages in named Chromium sessions."
     description: str = (
                        "Automate web pages in persistent named Chromium sessions "
                        "(Playwright/CDP). snapshot returns numbered DOM elements to "

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import regex as re
 
-from kosong.tooling import normalize_tool_name
+from kosong.tooling import normalize_tool_name, tool_brief_description
 
 from kimi_cli.utils.tokens import count_tokens
 
@@ -328,10 +328,9 @@ def render_deferred_catalog(
 
     Two tiers are distinguished:
 
-    * **builtin second-class tools** (``first_class = False``) — rendered as a
-      *count only*.  Their names already live verbatim in the ``tool_search``
-      description, which is the always-present discovery channel; repeating them
-      here would only burn tokens.
+    * **builtin second-class tools** — each is listed with its ``brief_description``
+      (a one-line summary) so the model knows the tool exists at session start while
+      the full description and schema stay behind ``tool_search``.
     * **mcp/plugin extension groups** — rendered with sample names, because that
       list scales to dozens of servers and cannot fit in one tool description.
     """
@@ -340,30 +339,29 @@ def render_deferred_catalog(
 
     second_class_names = set(second_class or ())
     groups: dict[str, list[str]] = {}
-    builtin_second_class = 0
-    has_extension = False
+    builtin_second_class: list[ToolType] = []
     for tool in tools:
         if tool.name in second_class_names:
-            builtin_second_class += 1
+            builtin_second_class.append(tool)
             continue
-        has_extension = True
         group = tool_servers.get(tool.name) or tool_sources.get(tool.name) or "extensions"
         groups.setdefault(group, []).append(tool.name)
 
+    builtin_second_class.sort(key=lambda t: t.name)
     sorted_groups = [
         (group, sorted(names)) for group, names in sorted(groups.items(), key=lambda kv: kv[0])
     ]
+    has_extension = bool(sorted_groups)
 
     header_lines = [
         "<deferred-tools-catalog>",
         "These tools are registered but withheld from the initial tool list to save context.",
     ]
     if builtin_second_class:
-        noun = "tool" if builtin_second_class == 1 else "tools"
         header_lines.append(
-            f"- builtin ({builtin_second_class} second-class {noun}) — names are in the "
-            "`tool_search` description; search for one, then call it directly by name. "
-            "Calling it before `tool_search` is rejected."
+            "- builtin second-class tools (brief summaries below) — call `tool_search` for a "
+            "tool's full description and parameter schema before calling it directly; calling "
+            "it before `tool_search` is rejected:"
         )
     if has_extension:
         header_lines.append(
@@ -373,8 +371,35 @@ def render_deferred_catalog(
     header = "\n".join(header_lines) + "\n"
     footer = "</deferred-tools-catalog>"
 
-    def _format_with_sample(sample_cap: int, max_groups: int | None = None) -> str:
+    def _brief_line(tool: ToolType) -> str:
+        brief = tool_brief_description(tool)
+        if not brief:
+            # Fallback for manifest-demoted tools without a declared brief: the
+            # first sentence of the withheld description, kept short.
+            text = " ".join((getattr(tool, "description", "") or "").split())
+            brief = text.split(". ", 1)[0]
+            if len(brief) > 80:
+                brief = brief[:79].rstrip() + "…"
+        return f"- `{tool.name}`: {brief}" if brief else f"- `{tool.name}`"
+
+    def _format_with_sample(
+        sample_cap: int,
+        max_groups: int | None = None,
+        builtin_cap: int | None = None,
+    ) -> str:
         lines: list[str] = []
+        if builtin_second_class:
+            shown_builtin = (
+                builtin_second_class
+                if builtin_cap is None
+                else builtin_second_class[:builtin_cap]
+            )
+            lines.extend(_brief_line(tool) for tool in shown_builtin)
+            rem_builtin = len(builtin_second_class) - len(shown_builtin)
+            if rem_builtin > 0:
+                lines.append(
+                    f"- ... (+{rem_builtin} more second-class tools; use tool_search)"
+                )
         shown_groups = sorted_groups[:max_groups] if max_groups is not None else sorted_groups
         for group, names in shown_groups:
             total = len(names)
@@ -397,12 +422,22 @@ def render_deferred_catalog(
         if count_tokens(candidate) <= max_tokens:
             return candidate
 
+    # Many builtin second-class briefs: trim the list before trimming servers.
+    remaining_builtin = len(builtin_second_class)
+    while remaining_builtin > 0:
+        remaining_builtin //= 2
+        candidate = _format_with_sample(0, builtin_cap=remaining_builtin)
+        if count_tokens(candidate) <= max_tokens:
+            return candidate
+
     # If even 0-sample server list exceeds budget (hundreds of servers), trim group count.
+    if not sorted_groups:
+        return _format_with_sample(0, builtin_cap=0)
     lo, hi = 1, len(sorted_groups)
-    best = _format_with_sample(0, max_groups=1)
+    best = _format_with_sample(0, max_groups=1, builtin_cap=0)
     while lo <= hi:
         mid = (lo + hi) // 2
-        candidate = _format_with_sample(0, max_groups=mid)
+        candidate = _format_with_sample(0, max_groups=mid, builtin_cap=0)
         if count_tokens(candidate) <= max_tokens:
             best = candidate
             lo = mid + 1

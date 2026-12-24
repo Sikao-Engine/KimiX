@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 import pybase64 as base64
 import regex as re
@@ -273,6 +273,7 @@ class Powershell(CallableTool2[PowershellParams]):
     """Execute a pwsh command via the system pwsh, with background task support."""
 
     name: str = "pwsh"
+    brief_description: ClassVar[str] = "Execute a PowerShell command with background support."
     description: str = ""
     params: type[PowershellParams] = PowershellParams
 

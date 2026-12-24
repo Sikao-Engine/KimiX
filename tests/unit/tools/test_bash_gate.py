@@ -560,6 +560,19 @@ async def test_probe08b_rtk_unavailable_leaves_command_untouched() -> None:
     assert "rtk git status" not in process_task.call_args.args[1][1]
 
 
+async def test_probe08c_rtk_rewrite_is_disabled_by_default() -> None:
+    """rtk command rewriting must be opt-in (``shell.rtk_rewrite``, default false)."""
+    tool = _tool()
+    assert tool._rtk_rewrite_enabled is False
+    task = _process_task()
+    with patch("kimi_cli.tools.common._rtk_available", return_value=True), patch(
+        "kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=task
+    ) as process_task:
+        await tool(BashParams(cmd="git status"))
+    assert process_task.call_args.args[1][1].endswith("git status")
+    assert "rtk git status" not in process_task.call_args.args[1][1]
+
+
 # ---------------------------------------------------------------------------
 # probe 9 — every documented `bash_fix` rewrite
 # ---------------------------------------------------------------------------

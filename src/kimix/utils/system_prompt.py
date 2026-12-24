@@ -16,7 +16,6 @@ _TEMPLATES: dict[str, str] = {
     'sp_tool_conventions': '''\
 # Tools
 - Long outputs fold (first/last N lines kept), deduped and token-filtered.
-- `rtk <tool> <args>` runs a known CLI tool, truncated the same way.
 - `wait_for_pattern` blocks up to `timeout` seconds.
 - `cwd`/`workdir` sets the working directory.
 ''',

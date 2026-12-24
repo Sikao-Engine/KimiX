@@ -922,6 +922,7 @@ class TodoList(CallableTool2[Params]):
     """The single todo-tracking tool: read, write, merge, edit and rename."""
 
     name: str = "todo_list"
+    brief_description: ClassVar[str] = "Read and maintain the session todo list."
     description: str = _TODOLIST_DESCRIPTION
     params: type[Params] = Params
     # Per-tool field aliases: common aliases + the retired batch/lookup synonyms.
