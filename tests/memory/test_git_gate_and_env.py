@@ -170,3 +170,48 @@ def test_run_git_timeout_or_error_does_not_raise(git_repo_factory) -> None:
     repo = git_repo_factory()
     rc, _out, _err = run_git(["rev-parse", "--verify", "does-not-exist-ref-xyz"], repo)
     assert rc != 0
+
+
+def test_kaos_path_and_pathlike_inputs_accepted(git_repo_factory, tmp_path: Path) -> None:
+    """session.work_dir is a KaosPath in the live CLI; Path(KaosPath) raises TypeError."""
+    from kaos.path import KaosPath
+
+    from kimix.memory.paths import coerce_local_path, resolve_inside_repo
+
+    repo = git_repo_factory(name="kaos_paths")
+    kpath = KaosPath(str(repo))
+    # coerce_local_path handles KaosPath, Path, str and plain os.PathLike objects.
+    assert coerce_local_path(kpath) == repo
+    assert coerce_local_path(str(repo)) == repo
+    assert coerce_local_path(repo) == repo
+
+    info = probe_git_repo(kpath)
+    assert info.root == repo.resolve()
+    assert info.work_dir == repo.resolve()
+
+    db = repo / "custom_db" / "memory.db"
+    with open_repomem(kpath, db_path=KaosPath(str(db)), native=False) as svc:
+        assert svc.info.repo_id == info.repo_id
+        svc.add(kind="lesson", title="kaos open", body={"when": "w", "rule": "r"})
+    assert db.exists()
+
+    # resolve_inside_repo also accepts a KAOS root.
+    assert resolve_inside_repo(kpath, "mod.py") == (repo / "mod.py").resolve()
+
+    # run_git accepts a KAOS cwd.
+    rc, out, _err = run_git(["rev-parse", "--is-inside-work-tree"], kpath)
+    assert rc == 0 and out.strip() == b"true"
+
+
+def test_kaos_path_non_git_rejected_with_zero_side_effects(tmp_path: Path) -> None:
+    from kaos.path import KaosPath
+
+    plain = tmp_path / "kaos_plain"
+    plain.mkdir()
+    with pytest.raises(NotAGitRepoError):
+        probe_git_repo(KaosPath(str(plain)))
+    with pytest.raises(NotAGitRepoError):
+        open_repomem(KaosPath(str(plain)), native=False)
+    with pytest.raises(NotAGitRepoError):
+        probe_git_repo(KaosPath(str(tmp_path / "kaos_missing")))
+    assert list(plain.iterdir()) == []

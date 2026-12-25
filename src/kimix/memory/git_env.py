@@ -17,24 +17,27 @@ from .constants import (
 )
 from .errors import NotAGitRepoError, NotFoundError, ValidationError
 from .models import GitRepoInfo
-from .paths import normalize_repo_path
+from .paths import coerce_local_path, normalize_repo_path
 
 
 def run_git(
     args: list[str],
-    cwd: Path | str,
+    cwd: Any,
     *,
     timeout: float = GIT_TIMEOUT_SECONDS,
     input_bytes: bytes | None = None,
 ) -> tuple[int, bytes, bytes]:
-    """Run git with hardened non-interactive env. Never raises on non-zero exit."""
+    """Run git with hardened non-interactive env. Never raises on non-zero exit.
+
+    ``cwd`` accepts str/Path/os.PathLike and KAOS path objects.
+    """
     env = dict(os.environ)
     env.update(GIT_ENV)
     argv = ["git", "-c", "core.quotepath=false", *args]
     try:
         proc = subprocess.run(
             argv,
-            cwd=str(cwd),
+            cwd=str(coerce_local_path(cwd)),
             env=env,
             input=input_bytes,
             stdin=None if input_bytes is not None else subprocess.DEVNULL,
@@ -150,13 +153,16 @@ def head_commit_sha(root: Path) -> str | None:
     return None
 
 
-def probe_git_repo(work_dir: Path | str) -> GitRepoInfo:
+def probe_git_repo(work_dir: Any) -> GitRepoInfo:
     """Hard Git-only gate. Zero disk side effects on rejection.
 
     Rejects non-existent directories, non-git directories, bare repositories,
-    and corrupt .git metadata with NotAGitRepoError.
+    and corrupt .git metadata with NotAGitRepoError.  ``work_dir`` may be a
+    ``str``, ``Path``, ``os.PathLike`` or a KAOS path object (the CLI passes a
+    ``KaosPath`` for ``session.work_dir``).
     """
-    wd = Path(work_dir).resolve()
+    wd = coerce_local_path(work_dir).resolve()
+    work_dir = wd
     if not wd.exists() or not wd.is_dir():
         raise NotAGitRepoError(f"Directory does not exist: {work_dir}")
     args = [

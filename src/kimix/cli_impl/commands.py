@@ -4157,6 +4157,7 @@ def _cmd_distill(task_split: list[str], text_arr: list[str]) -> tuple[None, bool
     )
     from kimix.memory.errors import NotAGitRepoError, RepomemError
     from kimix.memory.git_env import probe_git_repo
+    from kimix.memory.paths import coerce_local_path
     from kimix.memory.service import open_repomem
 
     session = get_default_session()
@@ -4167,7 +4168,9 @@ def _cmd_distill(task_split: list[str], text_arr: list[str]) -> tuple[None, bool
         print_error('Context is empty. /distill requires a non-empty context.')
         return None, False
     cli_session = getattr(getattr(session, '_cli', None), 'session', None)
-    work_dir = getattr(cli_session, 'work_dir', None) or Path.cwd()
+    raw_work_dir = getattr(cli_session, 'work_dir', None) or Path.cwd()
+    # session.work_dir is a KaosPath in the live CLI; RepoMem needs a local Path.
+    work_dir = coerce_local_path(raw_work_dir)
     try:
         probe_git_repo(work_dir)
     except NotAGitRepoError:

@@ -19,6 +19,7 @@ from .errors import (
     PermissionDeniedError,
 )
 from .hashing import canonical_json
+from .paths import coerce_local_path
 from .schema import apply_pragmas, initialize_db
 from .tokenizer import body_text_for_indexing, identifier_tokens
 
@@ -94,8 +95,8 @@ def new_id(prefix: str) -> str:
 class Store:
     """Single-connection SQLite store (WAL + BEGIN IMMEDIATE + explicit close)."""
 
-    def __init__(self, db_path: Path | str) -> None:
-        self.db_path = Path(db_path)
+    def __init__(self, db_path: Any) -> None:
+        self.db_path = coerce_local_path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._closed = False
         try:

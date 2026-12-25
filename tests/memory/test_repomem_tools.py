@@ -98,3 +98,18 @@ async def test_tools_query_mutate_roundtrip_and_policies(git_repo_factory) -> No
     # Archive via tool works.
     arch = await tm(RepomemMutateParams(action="archive", memory_id=mid, base_version=1))
     assert isinstance(arch, ToolOk)
+
+
+def test_work_dir_from_kaos_path(tmp_path: Path) -> None:
+    """Agent session.work_dir is a KaosPath; the tool must open the right repo."""
+    from kaos.path import KaosPath
+
+    from kimix.memory.tools import _work_dir_from
+
+    expected = tmp_path.resolve()
+    assert _work_dir_from(None, SimpleNamespace(work_dir=KaosPath(str(tmp_path)))) == expected
+    assert _work_dir_from(None, SimpleNamespace(work_dir=tmp_path)) == expected
+    assert _work_dir_from(None, SimpleNamespace(work_dir=str(tmp_path))) == expected
+    runtime = SimpleNamespace(builtin_args=SimpleNamespace(KIMI_WORK_DIR=KaosPath(str(tmp_path))))
+    assert _work_dir_from(runtime, None) == expected
+    assert _work_dir_from(SimpleNamespace(session=SimpleNamespace(work_dir=KaosPath(str(tmp_path)))), None) == expected

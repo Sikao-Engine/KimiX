@@ -11,6 +11,7 @@ from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 from pydantic import BaseModel, Field
 
 from .errors import NotAGitRepoError, RepomemError
+from .paths import coerce_local_path
 from .service import RepomemService, open_repomem
 
 _NOT_GIT_MSG = "RepoMem is only supported inside an initialized Git repository."
@@ -21,12 +22,12 @@ def _work_dir_from(runtime: Any, session: Any) -> Path:
     if sess is not None:
         wd = getattr(sess, "work_dir", None)
         if wd is not None:
-            return Path(str(wd)).resolve()
+            return coerce_local_path(wd).resolve()
     if runtime is not None:
         args = getattr(runtime, "builtin_args", None)
         wd = getattr(args, "KIMI_WORK_DIR", None) if args is not None else None
         if wd is not None:
-            return Path(str(wd)).resolve()
+            return coerce_local_path(wd).resolve()
     return Path.cwd().resolve()
 
 

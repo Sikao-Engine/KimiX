@@ -318,3 +318,46 @@ def test_distill_clamps_task_summary_trust_and_preserves_same_start_anchors(git_
         assert svc.get(ts_id)["trust_level"] == "agent_inferred"
         rels = {a["rel"] for a in svc.get("a_tgt")["anchors"]}
         assert {"applies_to", "tested_by"}.issubset(rels)
+
+
+def test_distill_with_kaos_path_work_dir(git_repo_factory, monkeypatch, capsys) -> None:
+    """Live CLI sessions expose session.work_dir as a KaosPath (not os.PathLike)."""
+    from kaos.path import KaosPath
+
+    repo = git_repo_factory()
+    hist: list = [{"role": "user", "content": "fix bug"}]
+    sess = _make_session(repo, hist)
+    # Mirror the real CLI: work_dir is a KaosPath, which Path() cannot consume.
+    sess._cli.session.work_dir = KaosPath(str(repo))
+    monkeypatch.setattr(commands, "get_default_session", lambda: sess)
+    monkeypatch.setattr(commands, "_context_is_non_empty", lambda s: True)
+    monkeypatch.setattr(
+        commands, "prompt",
+        lambda prompt_str, session=None, format_output=False, **kw: hist.append(
+            {"role": "assistant", "content": _fenced(VALID_BUNDLE)}
+        ),
+    )
+
+    assert commands._cmd_distill(["/distill", "dry-run"], []) == (None, False)
+    out = capsys.readouterr().out
+    assert "repomem-distill-v1" in out or "base_rev_id" in out
+
+    assert commands._cmd_distill(["/distill"], []) == (None, False)
+    n, life = _db_counts(repo)
+    assert n == 3
+    assert all(lc == "draft" for lc in life.values())
+
+
+def test_distill_with_kaos_path_non_git_dir_reports_error(tmp_path: Path, monkeypatch, capsys) -> None:
+    from kaos.path import KaosPath
+
+    plain = tmp_path / "kaos_non_git"
+    plain.mkdir()
+    sess = _make_session(plain)
+    sess._cli.session.work_dir = KaosPath(str(plain))
+    monkeypatch.setattr(commands, "get_default_session", lambda: sess)
+    monkeypatch.setattr(commands, "_context_is_non_empty", lambda s: True)
+    assert commands._cmd_distill(["/distill"], []) == (None, False)
+    out = capsys.readouterr()
+    assert "only supported inside an initialized Git repository" in (out.out + out.err)
+    assert list(plain.iterdir()) == []

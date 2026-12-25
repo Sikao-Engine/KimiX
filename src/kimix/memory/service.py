@@ -25,6 +25,7 @@ from .export_import import (
     parse_markdown_records,
 )
 from .git_env import (
+    coerce_local_path,
     probe_git_repo,
     run_git,
     snapshot_for_rev,
@@ -1444,8 +1445,8 @@ class RepomemService:
 
     def __init__(
         self,
-        work_dir: Path | str = ".",
-        db_path: Path | str | None = None,
+        work_dir: Any = ".",
+        db_path: Any = None,
         *,
         actor: str = "agent:repomem",
         actor_role: str = "agent",
@@ -1458,7 +1459,7 @@ class RepomemService:
         if db_path is None:
             env_db = os.environ.get("KIMIX_REPOMEM_DB")
             db_path = env_db if env_db else (info.git_common_dir / "repomem" / "memory.db")
-        db_path_p = Path(db_path)
+        db_path_p = coerce_local_path(db_path)
 
         shim = memory_shim()
         use_native = shim.native_active() if native is None else bool(native) and shim.native_active()
@@ -1671,8 +1672,8 @@ class RepomemService:
 
 
 def open_repomem(
-    work_dir: Path | str = ".",
-    db_path: Path | str | None = None,
+    work_dir: Any = ".",
+    db_path: Any = None,
     **kwargs: Any,
 ) -> RepomemService:
     """Open RepoMem for an initialized Git repository, or raise NotAGitRepoError."""
