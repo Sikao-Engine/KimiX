@@ -30,7 +30,7 @@ _CANCEL_INPUT_TOKENS = ('/cancel', '/cl')
 #: ``/txt`` already consumed its own ``/end`` terminator, so the batch it
 #: queues terminates each of these commands' blocks with a synthetic ``/end``;
 #: this lets several ``/supervisor`` blocks run in one ``/txt`` scope.
-_MULTILINE_COMMANDS = frozenset({'supervisor', 'swarm'})
+_MULTILINE_COMMANDS = frozenset({'supervisor'})
 
 
 def _command_chunk_name(chunk: str) -> str | None:
@@ -1215,42 +1215,6 @@ def _cmd_supervisor(task_split: list[str], text_arr: list[str]) -> tuple[None, b
         return None, False
 
     print_success(f'Supervisor workflow {name!r} completed; temporary workflow state removed.')
-    return None, False
-
-
-def _cmd_swarm(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
-    """Start a swarm session with multi-line input text."""
-    print(
-        f'\n>>>> Start input for swarm, end with {colorful_text("/end", Color.YELLOW)} '
-        f'(or {colorful_text("/e", Color.YELLOW)}), '
-        f'cancel with {colorful_text("/cancel", Color.YELLOW)} '
-        f'(or {colorful_text("/cl", Color.YELLOW)})')
-    text, cancelled = _read_multi_line(text_arr)
-    if cancelled:
-        return None, False
-    swarm_prompt = '\n'.join(text).strip()
-    if not swarm_prompt:
-        print_warning('No input provided for swarm.')
-        return None, False
-
-    print_debug('Creating swarm session...')
-    try:
-        swarm_session = create_session(
-            agent_file=base._default_agent_file_dir / 'agent_worker.json',
-            agent_type=SystemPromptType.SwarmLeader,
-            custom_data={'is_swarm_session': True},
-        )
-    except Exception as e:
-        print_error(f'Failed to create swarm session: {e}')
-        return None, False
-
-    try:
-        prompt(prompt_str=swarm_prompt, session=swarm_session, format_output=True)
-    except Exception as e:
-        print_error(f'Swarm prompt failed: {e}')
-    finally:
-        close_session(swarm_session)
-
     return None, False
 
 
@@ -4295,7 +4259,6 @@ _command_map = {
     'reflection': _cmd_reflection,
     'reflection_bash': _cmd_reflection_bash,
     'supervisor': _cmd_supervisor,
-    'swarm': _cmd_swarm,
     'init': _cmd_init,
     'config': _cmd_config,
     'todo': _cmd_todo,
@@ -4332,7 +4295,6 @@ _command_arg_types: dict[str, str] = {
     "todo": "file",
     "export": "file",
     "plan": "file",
-    "swarm": "swarm",
     "code": "file",
     "reflection_bash": "file",
 }

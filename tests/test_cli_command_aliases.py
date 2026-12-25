@@ -74,7 +74,6 @@ def test_cancel_alias_aborts_txt_input(
     [
         ('plan', ['plan', 'plan.md']),
         ('supervisor', ['supervisor']),
-        ('swarm', ['swarm']),
         ('txt', ['txt']),
     ],
 )

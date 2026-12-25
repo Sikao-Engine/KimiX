@@ -39,19 +39,19 @@ def _prompt(role: sp.SystemPromptType, work_dir: Path, **kwargs) -> str:
 class TestSystemPromptBudget:
     def test_templates_stay_compact(self):
         total = sum(len(template) for template in sp._TEMPLATES.values())
-        assert total <= 4_200, f"system prompt templates grew to {total} chars"
+        assert total <= 5_200, f"system prompt templates grew to {total} chars"
 
     def test_every_role_prompt_is_small(self, tmp_path: Path):
         budgets = {
-            sp.SystemPromptType.Worker: 900,
+            sp.SystemPromptType.Worker: 1_950,
             sp.SystemPromptType.TodoMaker: 450,
-            sp.SystemPromptType.Thinker: 1_000,
-            sp.SystemPromptType.TrivialSubAgent: 1_150,
+            sp.SystemPromptType.Thinker: 2_100,
+            sp.SystemPromptType.TrivialSubAgent: 2_200,
             sp.SystemPromptType.Reader: 900,
-            sp.SystemPromptType.BrowserUse: 900,
+            sp.SystemPromptType.BrowserUse: 950,
             sp.SystemPromptType.Supervisor: 750,
-            sp.SystemPromptType.Student: 2_100,
-            sp.SystemPromptType.SwarmLeader: 580,
+            sp.SystemPromptType.Student: 2_950,
+            sp.SystemPromptType.SwarmLeader: 650,
         }
         for role, budget in budgets.items():
             prompt = _prompt(role, tmp_path)

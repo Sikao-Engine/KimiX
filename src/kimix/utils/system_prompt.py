@@ -143,6 +143,10 @@ class SystemPromptType(Enum):
     TrivialSubAgent = 3
     Supervisor = 4
     Reader = 5
+    # Deprecated: the special /swarm command was removed. The `workflow` tool
+    # is now an ordinary second-class tool available to any non-subagent
+    # session; keep the enum value only to preserve numbering (BrowserUse=7,
+    # Student=8) for existing callers and tests.
     SwarmLeader = 6
     BrowserUse = 7
     #: The supervisor workflow's implementation session (see

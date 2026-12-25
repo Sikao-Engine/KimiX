@@ -26,9 +26,9 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
         "aliases": {"path": "file_path", "line_offset": "offset", "n_lines": "limit"},
         "desc_lead": "Read a UTF-8 text file and return line-numbered content.",
         "param_desc": {
-            "file_path": "Path to read, resolved by the filesystem backend.",
-            "offset": "1-based first line to return. Defaults to 1.",
-            "limit": "Maximum number of lines to return. Defaults to 2000.",
+            "file_path": "Path(s) to read (string or list).",
+            "offset": "First line (1-based; negative = end).",
+            "limit": "Max lines.",
         },
     },
     "write": {
@@ -37,8 +37,8 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
         "aliases": {"path": "file_path", "text": "content"},
         "desc_lead": "Create or fully replace a UTF-8 text file.",
         "param_desc": {
-            "file_path": "Path to write, resolved by the filesystem backend.",
-            "content": "Full UTF-8 text content to write.",
+            "file_path": "File path.",
+            "content": "UTF-8 content.",
         },
     },
     "edit": {
@@ -47,10 +47,10 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
         "aliases": {"path": "file_path"},
         "desc_lead": "Edit an existing UTF-8 text file by replacing literal text.",
         "param_desc": {
-            "file_path": "Path to edit. Accepts `file_path` or `path`.",
-            "old_string": "Literal text to replace. Single-edit shorthand for `edit`.",
-            "new_string": "Literal replacement text. Single-edit shorthand for `edit`.",
-            "replace_all": "Replace all matches. Only used with the single-edit shorthand.",
+            "file_path": "File path. Accepts `file_path` or `path`.",
+            "old_string": "Shorthand old text.",
+            "new_string": "Shorthand new text.",
+            "replace_all": "Shorthand flag.",
         },
     },
     "glob": {
@@ -59,8 +59,8 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
         "aliases": {"directory": "path"},
         "desc_lead": "Find files by glob.",
         "param_desc": {
-            "pattern": "Glob pattern to match file paths against",
-            "path": "Directory to search in.",
+            "pattern": "Glob pattern (e.g. `**/*.ts`).",
+            "path": "Directory (default workspace).",
         },
     },
     "grep": {
@@ -69,8 +69,8 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
         "aliases": {"glob": "include"},
         "desc_lead": "Search file contents with a ripgrep regular expression.",
         "param_desc": {
-            "pattern": "Regular expression to search for (ripgrep syntax).",
-            "include": "One glob filter for which files to search",
+            "pattern": "Regex pattern (ripgrep syntax).",
+            "include": "Glob filter (e.g. `*.ts`).",
         },
     },
     "read_image": {
@@ -132,8 +132,8 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
         "aliases": {"task_id": "job_id", "block": "wait", "timeout_ms": "timeout"},
         "desc_lead": "Read a background job.",
         "param_desc": {
-            "job_id": "Job id returned by the tool that started the background work.",
-            "wait": "Block until the job reaches a terminal status",
+            "job_id": "Job id returned by the background tool; None lists all tasks.",
+            "wait": "Block until done or timeout; false returns immediately.",
             "timeout": "Max wait in seconds",
         },
     },
@@ -229,7 +229,6 @@ def _build_tools() -> dict[str, Any]:
 
     from kimi_cli.tools.swarm import AgentSwarm
     s2 = _FakeSession()
-    s2.custom_data["is_swarm_session"] = True
     tools["workflow"] = AgentSwarm(session=s2)
 
     return tools

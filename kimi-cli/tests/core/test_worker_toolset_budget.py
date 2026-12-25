@@ -26,6 +26,8 @@ async def test_worker_initial_tool_schema_budget(runtime: Runtime) -> None:
         "fetch_url",
         "subagent",
         "todo_list",
+        # `workflow` is a second-class tool (discover via tool_search).
+        "workflow",
         # kimix_defection.md K-4: cold tools deferred behind tool_search.
         "glob",
     }

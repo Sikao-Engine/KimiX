@@ -422,7 +422,7 @@ async def test_swarm_enforces_policy_max_subagents_default_16(tmp_path: Path) ->
     class _SwarmSession:
         def __init__(self, work_dir: Path) -> None:
             self.work_dir = work_dir
-            self.custom_data = {"is_swarm_session": True}
+            self.custom_data: dict[str, Any] = {}
             self.custom_config: dict[str, Any] = {}
 
     work = tmp_path / "repo"

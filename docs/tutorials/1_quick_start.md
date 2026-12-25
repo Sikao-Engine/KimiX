@@ -282,7 +282,6 @@ printf '/context\nSummarize the current task\n' | kimix --connect=12345
 | `/reflection` | 反思当前对话上下文，找出由当前 Agent 设计导致的误解，并修改源代码以改进项目（需要非空上下文；完成后将变更报告写入 `docs/reflection_report_*.md`） |
 | `/supervisor`（或 `/super`） | 进入多行输入模式，以 Supervisor 角色创建会话并执行一次任务（以 `/end` 或 `/e` 结束，`/cancel` 或 `/cl` 取消） |
 | `/plan` / `/plan:<file>` | 使用 TodoMaker Agent 生成任务计划。任务需求通过多行输入提供（以 `/end` 或 `/e` 结束）；`<file>` 用于指定计划输出文件路径，若该文件已存在会被覆盖。生成后支持用户审阅、修改，确认后再执行，执行后会追加一次 review 提示 |
-| `/swarm` | 进入多行输入模式，创建 Swarm 会话（SwarmLeader 角色）将请求并行分发给多个同质子 Agent（以 `/end` 或 `/e` 结束，`/cancel` 或 `/cl` 取消） |
 | `/cmd:<command>` | 执行系统命令 |
 | `/code:<path> [args...]` | 运行脚本文件（支持 `.py` 和其他可执行文件），可附带参数 |
 

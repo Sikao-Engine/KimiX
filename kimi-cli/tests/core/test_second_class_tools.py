@@ -440,8 +440,6 @@ def test_worker_manifest_entries_are_second_class(runtime: Any) -> None:
     from kimi_cli.subagents.registry import LaborMarket
     from kimi_cli.utils.environment import Environment
 
-    # `workflow` is only registered in a swarm session; the flag still governs it.
-    runtime.session.custom_data["is_swarm_session"] = True
     deps = {
         KimiToolset: KimiToolset(),
         Runtime: runtime,
@@ -784,18 +782,22 @@ def test_all_eight_builtin_tools_are_second_class(
     assert tool_cls.name == tool_name
 
 
-def test_workflow_still_skipped_without_swarm_session(runtime: Any) -> None:
+def test_workflow_loads_for_any_non_subagent_session(runtime: Any) -> None:
     from kimi_cli.tools import SkipThisTool
     from kimi_cli.tools.swarm import AgentSwarm
 
     session = SimpleNamespace(custom_data={}, custom_config={})
-    with pytest.raises(SkipThisTool):
-        AgentSwarm(session)
-
-    swarm_session = SimpleNamespace(custom_data={"is_swarm_session": True}, custom_config={})
-    tool = AgentSwarm(swarm_session)
+    tool = AgentSwarm(session)
+    assert tool.name == "workflow"
     assert tool.first_class is False
     assert tool.is_first_class is False
+
+    disabled = SimpleNamespace(
+        custom_data={},
+        custom_config={"config_json": {"subagent": False}},
+    )
+    with pytest.raises(SkipThisTool):
+        AgentSwarm(disabled)
 
 
 def test_platform_specific_tools_keep_the_flag_when_they_load() -> None:

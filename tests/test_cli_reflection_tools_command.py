@@ -167,7 +167,7 @@ def test_registration_does_not_shadow_existing_commands():
     existing = {
         'help', 'clear', 'exit', 'context', 'cmd', 'fix', 'txt', 'file', 'plan',
         'compact', 'continue', 'export', 'resume', 'store', 'load', 'sessions',
-        'reflection', 'reflection_bash', 'supervisor', 'swarm', 'init', 'todo', 'code',
+                  'reflection', 'reflection_bash', 'supervisor', 'init', 'todo', 'code',
     }
     assert set(commands._REFLECTION_COMMANDS).isdisjoint(existing)
     assert commands._command_map['reflection_bash'] is commands._cmd_reflection_bash

@@ -532,7 +532,12 @@ def _write_subagent_output(session: Any, session_id: str, content: str) -> str:
 
 
 def _persist_subagent_report_artifact(
-    session: Any, session_id: str, output_text: str, output_file: str
+    session: Any,
+    session_id: str,
+    output_text: str,
+    output_file: str,
+    *,
+    tool_name: str = "subagent",
 ) -> str | None:
     """Guarded: persist the sub-agent report in the ArtifactStore.
 
@@ -552,7 +557,7 @@ def _persist_subagent_report_artifact(
             meta={
                 "source_path": output_file,
                 "session_id": session_id,
-                "tool_name": "subagent",
+                "tool_name": tool_name,
             },
         )
     except Exception:  # noqa: BLE001 — artifact archival never breaks subagent runs
@@ -929,6 +934,47 @@ def _parent_show_thinking_stream(session: Any, config: Config | None) -> bool | 
     return None
 
 
+def _inject_constraint_ledger(
+    prompt: str, session: Any, config: Config | None
+) -> str:
+    """Prepend active working-state constraints as plain Markdown text.
+
+    Never uses ``<system-reminder>`` so user directives survive delegation
+    verbatim.  Failure-isolated: any error returns *prompt* unchanged.
+    """
+    if session is None:
+        return prompt
+    try:
+        from kimi_cli.soul.constraint_ledger import (
+            CONSTRAINT_BLOCK_HEADER,
+            ConstraintLedger,
+        )
+
+        if CONSTRAINT_BLOCK_HEADER in prompt:
+            return prompt
+        ledger = getattr(session, "constraint_ledger", None)
+        if ledger is None:
+            session_dir = getattr(session, "dir", None)
+            if session_dir is not None:
+                ledger_path = (
+                    Path(str(session_dir)) / ".kimix_cache" / "constraint_ledger.jsonl"
+                )
+                if ledger_path.exists():
+                    ledger = ConstraintLedger(ledger_path)
+        if ledger is not None:
+            max_tokens = (
+                getattr(config.loop_control, "constraint_ledger_max_tokens", 500)
+                if config is not None
+                else 500
+            )
+            rendered = ledger.render_for_prompt(max_tokens=max_tokens)
+            if isinstance(rendered, str) and rendered:
+                return f"{rendered}\n\n{prompt}"
+    except Exception:  # noqa: BLE001 — failure-isolated
+        pass
+    return prompt
+
+
 class Agent(CallableTool2):
     name: str = "subagent"
     brief_description: ClassVar[str] = "Delegate a task to a subagent and get its report."
@@ -1060,37 +1106,10 @@ class Agent(CallableTool2):
         else:
             task_prompt = task_text
 
-        prompt = task_prompt
-
         # Inject active working-state constraints into dispatched subagent prompts
         # as plain Markdown text (never <system-reminder>) so user directives survive
         # delegation verbatim.
-        if self._session is not None:
-            try:
-                from kimi_cli.soul.constraint_ledger import (
-                    CONSTRAINT_BLOCK_HEADER,
-                    ConstraintLedger,
-                )
-
-                if CONSTRAINT_BLOCK_HEADER not in prompt:
-                    ledger = getattr(self._session, "constraint_ledger", None)
-                    if ledger is None:
-                        session_dir = getattr(self._session, "dir", None)
-                        if session_dir is not None:
-                            ledger_path = Path(str(session_dir)) / ".kimix_cache" / "constraint_ledger.jsonl"
-                            if ledger_path.exists():
-                                ledger = ConstraintLedger(ledger_path)
-                    if ledger is not None:
-                        max_tokens = (
-                            getattr(self._config.loop_control, "constraint_ledger_max_tokens", 500)
-                            if self._config is not None
-                            else 500
-                        )
-                        rendered = ledger.render_for_prompt(max_tokens=max_tokens)
-                        if isinstance(rendered, str) and rendered:
-                            prompt = f"{rendered}\n\n{prompt}"
-            except Exception:  # noqa: BLE001 — failure-isolated
-                pass
+        prompt = _inject_constraint_ledger(task_prompt, self._session, self._config)
 
         # Reserve the sub-agent name *before* creating or resuming any session:
         # two racing calls with the same name would otherwise both materialize a

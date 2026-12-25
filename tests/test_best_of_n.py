@@ -476,7 +476,7 @@ async def test_parallel_sample_readonly_selector_and_isolated_worker_dirs(
     from kimi_cli.tools.swarm import AgentSwarm, AgentSwarmParams
 
     parent = MagicMock()
-    parent.custom_data = {"is_swarm_session": True}
+    parent.custom_data = {}
     parent.custom_config = {"provider_dict": {"name": "mock"}}
     parent.work_dir = KaosPath(str(tmp_path))
 
@@ -496,7 +496,10 @@ async def test_parallel_sample_readonly_selector_and_isolated_worker_dirs(
         sessions.append(session)
         return session
 
+    prompt_calls: list[dict] = []
+
     async def fake_prompt_async(*, prompt_str, session, output_function, **kwargs):
+        prompt_calls.append(kwargs)
         if "reviewing multiple candidate solutions" in prompt_str:
             output_function("1", MessageType.Text)
         else:
@@ -522,6 +525,11 @@ async def test_parallel_sample_readonly_selector_and_isolated_worker_dirs(
     selector_kwargs = [c for c in created if Path(c["agent_file"]).name == "agent_readonly.json"]
     assert len(sample_kwargs) == 2
     assert len(selector_kwargs) == 1
+    assert all(c.get("anonymous") is True for c in sample_kwargs)
+    assert selector_kwargs[0].get("anonymous") is True
+    assert len(prompt_calls) == 3
+    assert all(call.get("ensure_todo_finished") is False for call in prompt_calls)
+    assert all("show_thinking_stream" in call for call in prompt_calls)
     sample_dirs = [Path(str(c["work_dir"])) for c in sample_kwargs]
     assert all(d != tmp_path and d.name.startswith("best_of_n_") for d in sample_dirs)
     assert len(set(sample_dirs)) == 2

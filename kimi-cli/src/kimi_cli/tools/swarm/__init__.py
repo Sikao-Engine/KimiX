@@ -16,12 +16,14 @@ from typing import Any, ClassVar, Literal
 import orjson
 import regex as re
 
+from kimi_cli.config import Config
 from kimi_cli.session import Session
-from kimi_cli.tools import SkipThisTool
-from kimi_cli.utils.io import atomic_write_bytes_async
+from kimi_cli.soul.agent import Runtime
+from kimi_cli.tools.common import _create_script_file, _display_temp_path
+from kimi_cli.tools.file.output_utils import fold_text_preview
 from pydantic import BaseModel, Field, model_validator
 
-from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
+from kosong.tooling import CallableTool2, Tool, ToolError, ToolOk, ToolReturnValue
 
 # NOTE: ``kimi_cli`` must not import ``kimix`` at module load (``kimix`` depends
 # on ``kimi_cli``).  The SDK ``kimi_agent_sdk`` package imports ``kimi_cli.app``,
@@ -77,6 +79,7 @@ class SwarmSubagentResult:
         success: bool,
         error: str | None = None,
         elapsed: float | None = None,
+        output_file: str = "",
     ):
         self.index = index
         self.agent_id = agent_id
@@ -84,6 +87,7 @@ class SwarmSubagentResult:
         self.success = success
         self.error = error
         self.elapsed = elapsed
+        self.output_file = output_file
 
 
 class AgentSwarmParams(BaseModel):
@@ -217,15 +221,46 @@ class AgentSwarm(CallableTool2):
     )
     params: type[BaseModel] = AgentSwarmParams
 
-    def __init__(self, session: Session):
+    def __init__(
+        self,
+        session: Session,
+        config: Config | None = None,
+        runtime: Runtime | None = None,
+    ):
         super().__init__()
+        from kimi_cli.tools.subagent import _skip_if_subagent_disabled
+
+        _skip_if_subagent_disabled(session, config)
         self._session = session
-        if not session.custom_data.get("is_swarm_session"):
-            raise SkipThisTool()
+        # The parent runtime's Config (``Config: runtime.config`` tool dep),
+        # carrying the main agent's display preferences for worker prompts.
+        self._config = config
+        # Owning parent runtime, used for the BudgetGuard hook and token ledger.
+        self._runtime = runtime
+        # Pristine definition plus, once the config says workers run on a weaker
+        # provider, a cached copy carrying the warning. See :meth:`base`.
+        self._plain_base: Tool = self._base
+        self._weaker_base: Tool | None = None
+
+    @property
+    def base(self) -> Tool:
+        """Tool definition, warning the parent when workers run a weaker model."""
+        from kimi_cli.tools.subagent import _WEAKER_PROVIDER_NOTE, _weaker_provider
+
+        if not _weaker_provider(self._session):
+            return self._plain_base
+        if self._weaker_base is None:
+            self._weaker_base = self._plain_base.model_copy(
+                update={
+                    "description": self._plain_base.description + _WEAKER_PROVIDER_NOTE
+                }
+            )
+        return self._weaker_base
 
     async def __call__(self, params: AgentSwarmParams) -> ToolReturnValue:
         # Recursive guard: sub-agents must not spawn further swarms.
-        if self._session.custom_config.get("is_sub_agent"):
+        session_config = getattr(self._session, "custom_config", None) or {}
+        if isinstance(session_config, dict) and session_config.get("is_sub_agent"):
             return ToolError(
                 output="",
                 message="Recursive sub-agent swarm call detected.",
@@ -289,7 +324,7 @@ class AgentSwarm(CallableTool2):
             return policy_error
         # Budget guard: refuse to spawn a swarm batch once the hard task budget
         # is exhausted.
-        reason = _budget_block_reason(self._session)
+        reason = _budget_block_reason(self._session, self._runtime)
         if reason:
             return ToolError(output="", message=reason, brief="budget exhausted")
         if params.mode == "parallel_sample":
@@ -313,7 +348,13 @@ class AgentSwarm(CallableTool2):
                     SwarmTask(prompt=prompt, agent_id=agent_id, index=offset + rel_index)
                 )
 
-        results = await _run_swarm(tasks, params.subagent_type, self._session)
+        results = await _run_swarm(
+            tasks,
+            params.subagent_type,
+            self._session,
+            config=self._config,
+            runtime=self._runtime,
+        )
         results.sort(key=lambda r: r.index)
         return ToolOk(output=_render_results(results, params.description))
 
@@ -323,7 +364,6 @@ class AgentSwarm(CallableTool2):
 
         import kimix.utils as utils
         from kimi_cli.tools.swarm import best_of_n as bon
-        from kimi_cli.tools.subagent import _AgentConversationCollector
 
         if params.prompt_template is not None:
             task_prompt = params.prompt_template.replace("{{item}}", "").strip()
@@ -354,7 +394,7 @@ class AgentSwarm(CallableTool2):
 
         async def _sample_runner(prompt: str, worker_dir: Path) -> tuple[str, int, int]:
             """Run one sample as a sub-agent rooted in the worker workspace."""
-            budget_reason = _budget_block_reason(parent)
+            budget_reason = _budget_block_reason(parent, self._runtime)
             if budget_reason:
                 raise RuntimeError(budget_reason)
             task = SwarmTask(prompt=prompt, agent_id=None, index=0)
@@ -363,23 +403,26 @@ class AgentSwarm(CallableTool2):
                 subagent_type,
                 parent,
                 work_dir_override=worker_dir,
+                config=self._config,
+                runtime=self._runtime,
             )
-            collector = _AgentConversationCollector()
-            collector.finalize_user_turn(resolved_prompt)
             from kimi_cli.soul.token_ledger import ledger_from_session
 
-            ledger = ledger_from_session(session) or ledger_from_session(parent)
+            ledger = (
+                getattr(self._runtime, "token_ledger", None)
+                if self._runtime is not None
+                else None
+            )
+            if ledger is None:
+                ledger = ledger_from_session(session) or ledger_from_session(parent)
             start_ts = time.time()
             try:
-                await utils.prompt_async(
-                    prompt_str=resolved_prompt,
-                    session=session,
-                    output_function=lambda text, msg_type: collector.consume(text, msg_type) if text else None,
-                    info_print=False,
-                    merge_wire_messages=True,
-                    format_output=True,
+                report = (
+                    await _run_prompt_on_session(
+                        session, resolved_prompt, parent, config=self._config
+                    )
+                    or "(no text output)"
                 )
-                report = collector.finalize_assistant_turn() or "(no text output)"
                 steps = 0
                 output_tokens = 0
                 if ledger is not None:
@@ -417,20 +460,15 @@ class AgentSwarm(CallableTool2):
                 work_dir_override=work_dir,
                 agent_file_override=base._default_agent_file_dir / "agent_readonly.json",
                 agent_type_override=SystemPromptType.Reader,
+                config=self._config,
+                runtime=self._runtime,
+                inject_constraints=False,
             )
-            collector = _AgentConversationCollector()
-            collector.finalize_user_turn(resolved_prompt)
             try:
                 _mark_session_read_only(session)
-                await utils.prompt_async(
-                    prompt_str=resolved_prompt,
-                    session=session,
-                    output_function=lambda text, msg_type: collector.consume(text, msg_type) if text else None,
-                    info_print=False,
-                    merge_wire_messages=True,
-                    format_output=True,
+                report = await _run_prompt_on_session(
+                    session, resolved_prompt, parent, config=self._config
                 )
-                report = collector.finalize_assistant_turn() or ""
             finally:
                 with contextlib.suppress(Exception):
                     await utils.close_session_async(session)
@@ -513,16 +551,22 @@ def _render_results(results: list[SwarmSubagentResult], description: str) -> str
     lines.append(f"  <failed>{failed_count}</failed>")
     if failed_count > 0:
         lines.append(
-            "  <resume_hint>Re-run with resume_agent_ids mapping failed agent IDs "
-            "to adjusted prompts.</resume_hint>"
+            "  <resume_hint>Re-run failed items with resume_agent_ids (mapping agent "
+            "IDs to adjusted prompts; scratch sessions close after each run, so "
+            "include full context in the adjusted prompt).</resume_hint>"
         )
     lines.append("  <subagents>")
     for result in results:
         success_str = "true" if result.success else "false"
         elapsed_str = f'{result.elapsed:.1f}s' if result.elapsed else '-'
+        output_file_attr = (
+            f' output_file="{_xml_escape(result.output_file)}"'
+            if result.output_file
+            else ""
+        )
         lines.append(
             f'    <subagent id="{_xml_escape(result.agent_id)}" index="{result.index}" '
-            f'success="{success_str}" elapsed="{elapsed_str}">'
+            f'success="{success_str}" elapsed="{elapsed_str}"{output_file_attr}>'
         )
         lines.append(f"      <output>{_xml_escape(result.output)}</output>")
         if result.error:
@@ -534,7 +578,12 @@ def _render_results(results: list[SwarmSubagentResult], description: str) -> str
 
 
 async def _run_swarm(
-    tasks: list[SwarmTask], subagent_type: str, parent_session: Session
+    tasks: list[SwarmTask],
+    subagent_type: str,
+    parent_session: Session,
+    *,
+    config: Config | None = None,
+    runtime: Runtime | None = None,
 ) -> list[SwarmSubagentResult]:
     raw_max = os.environ.get("KIMI_CODE_AGENT_SWARM_MAX_CONCURRENCY")
     if raw_max is not None:
@@ -556,7 +605,7 @@ async def _run_swarm(
         async with semaphore:
             # BudgetGuard: refuse to launch a new worker once the task
             # budget is exhausted (mid-batch workers included).
-            budget_reason = _budget_block_reason(parent_session)
+            budget_reason = _budget_block_reason(parent_session, runtime)
             if budget_reason:
                 return SwarmSubagentResult(
                     index=task.index,
@@ -565,10 +614,30 @@ async def _run_swarm(
                     success=False,
                     error=budget_reason,
                 )
-            return await _run_subagent_task(task, subagent_type, parent_session)
+            if config is None and runtime is None:
+                return await _run_subagent_task(task, subagent_type, parent_session)
+            return await _run_subagent_task(
+                task,
+                subagent_type,
+                parent_session,
+                config=config,
+                runtime=runtime,
+            )
 
-    coroutines = [_run_one(task) for task in tasks]
-    return await asyncio.gather(*coroutines)
+    worker_tasks = [asyncio.create_task(_run_one(task)) for task in tasks]
+    try:
+        results = await asyncio.gather(*worker_tasks)
+    except BaseException:
+        # Cancel unfinished siblings before leaving so no orphan task keeps a
+        # worker session alive past the cancelled swarm call.
+        for worker_task in worker_tasks:
+            if not worker_task.done():
+                worker_task.cancel()
+        with contextlib.suppress(BaseException):
+            await asyncio.gather(*worker_tasks, return_exceptions=True)
+        raise
+    results.sort(key=lambda r: r.index)
+    return results
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
@@ -588,55 +657,215 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     )
 
 
+async def _run_prompt_on_session(
+    session: Any,
+    prompt_str: str,
+    parent_session: Any,
+    *,
+    config: Config | None = None,
+) -> str:
+    """Run one prompt on *session*, collecting assistant text as Agent does."""
+    import kimix.utils as utils
+    from kimi_cli.tools.subagent import (
+        _AgentConversationCollector,
+        _parent_show_thinking_stream,
+    )
+
+    collector = _AgentConversationCollector()
+    collector.finalize_user_turn(prompt_str)
+
+    def output_function(text: str, msg_type: Any) -> None:
+        if text:
+            collector.consume(text, msg_type)
+
+    await utils.prompt_async(
+        prompt_str=prompt_str,
+        session=session,
+        output_function=output_function,
+        info_print=False,
+        merge_wire_messages=True,
+        format_output=True,
+        # Let prompt failures surface as real errors instead of a silent
+        # "(no text output)" success.
+        ensure_todo_finished=False,
+        # Workers print on the parent session's console, so follow the main
+        # agent's reasoning-display setting rather than their fresh default.
+        show_thinking_stream=_parent_show_thinking_stream(parent_session, config),
+    )
+    return collector.finalize_assistant_turn()
+
+
 async def _run_subagent_task(
-    task: SwarmTask, subagent_type: str, parent_session: Session
+    task: SwarmTask,
+    subagent_type: str,
+    parent_session: Session,
+    *,
+    config: Config | None = None,
+    runtime: Runtime | None = None,
 ) -> SwarmSubagentResult:
     import kimix.utils as utils
-    from kimi_cli.tools.subagent import _AgentConversationCollector
+    from kimi_cli.tools.subagent import (
+        _REPORT_INLINE_MAX_CHARS,
+        _REPORT_PREVIEW_MAX_CHARS,
+        _claim_session_run,
+        _forget_child_session,
+        _parent_scope,
+        _persist_subagent_report_artifact,
+        _register_agent_session,
+        _register_child_session,
+        _release_session_run,
+        _session_is_closed,
+        _unregister_agent_session,
+        _write_subagent_output,
+    )
 
     session: Session | None = None
     session_id: str | None = task.agent_id
     last_error: Exception | None = None
     start_time = time.monotonic()
+    scope = _parent_scope(parent_session)
+    claim: object | None = None
+    claim_key: str | None = None
+    claim_owned = False
+    registered = False
+    registered_parent_id = ""
+    close_on_exit = True
     try:
+        # For resumed ids, claim the run *before* opening/resuming the session
+        # so a collision fails fast without disturbing the running owner.
+        if task.agent_id is not None:
+            try:
+                claim = _claim_session_run(task.agent_id, scope)
+                claim_key = task.agent_id
+                claim_owned = True
+            except RuntimeError as exc:
+                return SwarmSubagentResult(
+                    index=task.index,
+                    agent_id=task.agent_id,
+                    output=str(exc),
+                    success=False,
+                    error=str(exc),
+                    elapsed=time.monotonic() - start_time,
+                )
+
         session, session_id, task_prompt = await _resolve_subagent_session(
-            task, subagent_type, parent_session
+            task,
+            subagent_type,
+            parent_session,
+            config=config,
+            runtime=runtime,
         )
 
-        for attempt in range(_MAX_RETRIES + 1):
-            collector = _AgentConversationCollector()
-            collector.finalize_user_turn(task_prompt)
+        is_running_elsewhere = isinstance(
+            getattr(session, "_cancel_event", None), asyncio.Event
+        )
+        if _session_is_closed(session) or is_running_elsewhere:
+            if is_running_elsewhere:
+                # Never close a session whose cancel event belongs to an active
+                # owner (matches subagent's _abandon_unlaunched behavior).
+                close_on_exit = False
+            reason = (
+                f"Sub-agent '{session_id}' is currently running or was closed; "
+                "wait for it to finish before resuming it with more work."
+            )
+            return SwarmSubagentResult(
+                index=task.index,
+                agent_id=session_id,
+                output="",
+                success=False,
+                error=reason,
+                elapsed=time.monotonic() - start_time,
+            )
 
-            def output_function(text: str, msg_type: MessageType) -> None:
-                if text:
-                    collector.consume(text, msg_type)
-
+        if claim is None:
             try:
-                await utils.prompt_async(
-                    prompt_str=task_prompt,
-                    session=session,
-                    output_function=output_function,
-                    info_print=False,
-                    merge_wire_messages=True,
-                    format_output=True,
-                )
-                output_text = collector.finalize_assistant_turn()
-                if not output_text:
-                    output_text = "(no text output)"
-                elapsed = time.monotonic() - start_time
+                claim = _claim_session_run(session_id, scope)
+                claim_key = session_id
+                claim_owned = True
+            except RuntimeError as exc:
                 return SwarmSubagentResult(
                     index=task.index,
                     agent_id=session_id,
-                    output=output_text,
-                    success=True,
-                    elapsed=elapsed,
+                    output=str(exc),
+                    success=False,
+                    error=str(exc),
+                    elapsed=time.monotonic() - start_time,
                 )
+
+        # Register the child under the parent so closing the parent cascades
+        # teardown. Only real string session ids are recorded (never test
+        # doubles such as MagicMock ids).
+        parent_id = _real_session_id(parent_session)
+        if parent_id and isinstance(session_id, str) and session_id:
+            _register_agent_session(session_id, session, scope)
+            _register_child_session(parent_id, session_id)
+            registered_parent_id = parent_id
+            registered = True
+
+        for attempt in range(_MAX_RETRIES + 1):
+            try:
+                output_text = await _run_prompt_on_session(
+                    session, task_prompt, parent_session, config=config
+                )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 last_error = exc
                 if attempt < _MAX_RETRIES and _is_rate_limit_error(exc):
                     await asyncio.sleep(_RETRY_BASE_SECONDS * (2**attempt))
                     continue
                 raise
+
+            if not output_text:
+                output_text = "(no text output)"
+            elapsed = time.monotonic() - start_time
+            output_file = ""
+            artifact_id: str | None = None
+            try:
+                output_file = _write_subagent_output(
+                    parent_session, session_id, output_text
+                )
+                artifact_id = _persist_subagent_report_artifact(
+                    parent_session,
+                    session_id,
+                    output_text,
+                    output_file,
+                    tool_name="workflow",
+                )
+            except Exception:
+                output_file = ""
+                artifact_id = None
+
+            inline_output = output_text
+            if len(output_text) > _REPORT_INLINE_MAX_CHARS:
+                preview = fold_text_preview(output_text, _REPORT_PREVIEW_MAX_CHARS)
+                preview_lines = [
+                    (
+                        f"[report preview: {preview.original_chars} chars / "
+                        f"{preview.original_lines} lines; showing first "
+                        f"{preview.head_chars} + last {preview.tail_chars} chars]"
+                    ),
+                    preview.text,
+                ]
+                if output_file:
+                    preview_lines.append(f"Output saved to: {output_file}")
+                if artifact_id:
+                    preview_lines.append(
+                        f"Full report also archived as artifact: {artifact_id}"
+                    )
+                preview_lines.append(
+                    "Read the saved file only if you need details beyond this preview."
+                )
+                inline_output = "\n".join(preview_lines)
+
+            return SwarmSubagentResult(
+                index=task.index,
+                agent_id=session_id,
+                output=inline_output,
+                success=True,
+                elapsed=elapsed,
+                output_file=output_file,
+            )
 
         # Unreachable; satisfies type checker.
         raise last_error or RuntimeError("sub-agent task failed")
@@ -651,9 +880,14 @@ async def _run_subagent_task(
             elapsed=elapsed,
         )
     finally:
-        if session is not None:
+        if session is not None and close_on_exit:
             with contextlib.suppress(Exception):
                 await utils.close_session_async(session)
+        if registered and session_id:
+            _unregister_agent_session(session_id, scope)
+            _forget_child_session(session_id, registered_parent_id or scope)
+        if claim is not None and claim_owned and claim_key is not None:
+            _release_session_run(claim_key, claim, scope)
 
 
 async def _resolve_subagent_session(
@@ -664,13 +898,23 @@ async def _resolve_subagent_session(
     work_dir_override: Path | None = None,
     agent_file_override: Path | None = None,
     agent_type_override: Any | None = None,
+    config: Config | None = None,
+    runtime: Runtime | None = None,
+    inject_constraints: bool = True,
 ) -> tuple[Session, str, str]:
     import kimix.base as base
     import kimix.utils as utils
     from kimi_cli.soul.token_ledger import ledger_from_session
+    from kimi_cli.tools.subagent import (
+        _inject_constraint_ledger,
+        _session_dir,
+        _weaker_provider,
+    )
     from kimix.utils.system_prompt import SystemPromptType
 
-    custom_config = parent_session.custom_config
+    custom_config = getattr(parent_session, "custom_config", None) or {}
+    if not isinstance(custom_config, dict):
+        custom_config = {}
     chat_provider = custom_config.get("chat_provider")
     default_sub_provider = (
         base.get_default_sub_provider("sub_agent")
@@ -689,16 +933,29 @@ async def _resolve_subagent_session(
         else base._default_agent_file_dir / "agent_subagent.json"
     )
 
-    # Offload very long prompts to a temp file, matching the Agent tool pattern.
+    # Offload very long prompts to the shared temp folder, matching Agent.
     prompt_bytes = task.prompt.encode("utf-8")
     if len(prompt_bytes) > 100 * 1024:
-        cache_dir = Path(".kimix_cache")
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        temp_path = cache_dir / f"prompt_{uuid.uuid4().hex}.md"
-        await atomic_write_bytes_async(temp_path, prompt_bytes)
-        task_prompt = f"Please read the task from `{temp_path}` and execute it."
+        temp_path = _create_script_file(task.prompt, ext=".md")
+        task_prompt = (
+            f"Please read the task from `{_display_temp_path(temp_path)}` and execute it."
+        )
     else:
         task_prompt = task.prompt
+
+    if inject_constraints:
+        task_prompt = _inject_constraint_ledger(task_prompt, parent_session, config)
+
+    # Fresh swarm workers are scratch sessions and must be anonymous so closing
+    # them deletes their .kimix_cache/<id> directory; a resumed id whose
+    # directory already exists is a durable session and stays non-anonymous.
+    if task.agent_id is None:
+        anonymous = True
+    else:
+        try:
+            anonymous = not _session_dir(parent_session, session_id).exists()
+        except Exception:
+            anonymous = False
 
     if work_dir_override is not None:
         from kaos.path import KaosPath
@@ -707,7 +964,16 @@ async def _resolve_subagent_session(
     else:
         session_work_dir = parent_session.work_dir
 
-    parent_ledger = ledger_from_session(parent_session)
+    parent_ledger = None
+    if runtime is not None:
+        parent_ledger = getattr(runtime, "token_ledger", None)
+    if parent_ledger is None:
+        parent_ledger = ledger_from_session(parent_session)
+
+    weaker_provider = (
+        _weaker_provider(parent_session) if agent_file_override is None else False
+    )
+
     session = await utils._create_session_async(
         session_id=session_id,
         work_dir=session_work_dir,
@@ -716,7 +982,8 @@ async def _resolve_subagent_session(
         provider_dict=default_sub_provider,
         chat_provider=chat_provider,
         resume=task.agent_id is not None,
-        anonymous=False,
+        anonymous=anonymous,
+        weaker_provider=weaker_provider,
         token_ledger=parent_ledger,
         token_ledger_agent_id=session_id,
         token_ledger_call_kind="subagent",
@@ -729,6 +996,26 @@ async def _resolve_subagent_session(
     return session, session_id, task_prompt
 
 
+def _real_session_id(session: Any) -> str:
+    """Return a real string CLI session id, or "" for doubles/unknown."""
+    if session is None:
+        return ""
+    try:
+        if type(session).__module__.startswith("unittest.mock"):
+            return ""
+        raw = getattr(session, "id", None)
+        if isinstance(raw, str) and raw:
+            return raw
+        cli = getattr(session, "_cli", None)
+        cli_session = getattr(cli, "session", None) if cli is not None else None
+        nested = getattr(cli_session, "id", None)
+        if isinstance(nested, str) and nested:
+            return nested
+    except Exception:
+        return ""
+    return ""
+
+
 def _soul_from_session(session: Any) -> Any:
     """Best-effort lookup of the KimiSoul owning a kimix SDK session."""
     try:
@@ -738,15 +1025,18 @@ def _soul_from_session(session: Any) -> Any:
         return None
 
 
-def _budget_block_reason(session: Any) -> str | None:
+def _budget_block_reason(session: Any, runtime: Any | None = None) -> str | None:
     """Return a block message when the BudgetGuard is exhausted.
 
-    Checks the owning soul's ``budget_dispatch_block_reason`` hook first and
-    falls back to the raw ``_budget_guard.check()`` decision so swarm workers
-    cannot blow past ``task_token_budget``.
+    Checks the owning runtime/soul's ``budget_dispatch_block_reason`` hook first
+    (matching the subagent tool) and falls back to the raw
+    ``_budget_guard.check()`` decision so swarm workers cannot blow past
+    ``task_token_budget``.
     """
     try:
-        soul = _soul_from_session(session)
+        soul = getattr(runtime, "soul", None) if runtime is not None else None
+        if soul is None:
+            soul = _soul_from_session(session)
         if soul is None:
             return None
         hook = getattr(soul, "budget_dispatch_block_reason", None)

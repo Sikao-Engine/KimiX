@@ -1334,7 +1334,7 @@ class TestSpecialistReview:
 class _SwarmSession:
     def __init__(self, work_dir: Path, *, budget_reason: str | None = None) -> None:
         self.work_dir = work_dir
-        self.custom_data: dict[str, Any] = {"is_swarm_session": True}
+        self.custom_data: dict[str, Any] = {}
         self.custom_config: dict[str, Any] = {}
         if budget_reason is not None:
             self._cli = SimpleNamespace(
@@ -1426,6 +1426,14 @@ class TestSwarmSafeguards:
             tmp_path, budget_reason="[budget-exhausted] Task budget exhausted test"
         )
         assert "[budget-exhausted]" in (_budget_block_reason(hook_session) or "")
+
+        runtime = SimpleNamespace(
+            soul=SimpleNamespace(
+                budget_dispatch_block_reason=lambda: "[budget-exhausted] runtime soul"
+            )
+        )
+        reason = _budget_block_reason(SimpleNamespace(), runtime)
+        assert reason is not None and "runtime soul" in reason
 
         ledger = TaskTokenLedger.restore(
             tmp_path / "token_ledger.jsonl", root_session_id="r1"

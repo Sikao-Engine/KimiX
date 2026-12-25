@@ -72,7 +72,6 @@ Available commands:
   {colorful_text('/reflection_bash:<path>', fg=Color.YELLOW)} - Write a prompt reviewing the bash IR parser against this session's bash calls
   {colorful_text('/reflection_<tool>:<path>', fg=Color.YELLOW)} - Write a review prompt for one builtin tool (pwsh, python, job_output, todo_list, read, read_image, write, edit, subagent, list_agents, glob, grep, fetch_url, web_search)
   {colorful_text('/supervisor[:<name>] (or /super[:<name>])', fg=Color.YELLOW)} - Plan, implement, and review a task; a named run resumes after failure
-  {colorful_text('/swarm', fg=Color.YELLOW)} - Start a swarm session with multi-line input text
   {colorful_text('/plan', fg=Color.YELLOW)} - Plan a long-term task, step-by-step, then execute
   {colorful_text('/cmd:<command>', fg=Color.YELLOW)}  - Execute system command
   {colorful_text('/code:<path> [args...]', fg=Color.YELLOW)}  - Run a script file with optional arguments

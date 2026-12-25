@@ -294,5 +294,6 @@ async def test_run_closed_mid_prompt_is_reported_as_an_interruption(
     assert result.brief == "sub-agent task failed"
     assert "was closed while it was running" in result.message
     assert "Session is closed" not in result.message
-    assert "(no text output)" not in result.output
+    assert "(no text output)" not in result.message
+    assert "Session ID: closed-mid-id" in result.output
     assert "closed-mid-id" not in _active_runs

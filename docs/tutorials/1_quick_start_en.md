@@ -199,7 +199,6 @@ Discovery accepts only live Python/Kimix processes registered for the current pr
 | `/reflection` | Reflect on the current conversation context, find misunderstandings caused by the current agent design, and change the source code to improve the project (requires a non-empty context; writes a change report to `docs/reflection_report_*.md`) |
 | `/supervisor` (or `/super`) | Enter multi-line input mode to create a session with the Supervisor role and execute one task (end with `/end` or `/e`, cancel with `/cancel` or `/cl`) |
 | `/plan` / `/plan:<file>` | Use the TodoMaker Agent to generate a task plan. Task requirements are provided via multi-line input (end with `/end` or `/e`); `<file>` specifies the plan output file path, and will be overwritten if it already exists. After generation, you can review and modify the plan, then confirm to execute; a review prompt is appended after execution |
-| `/swarm` | Enter multi-line input mode to create a Swarm session (SwarmLeader role) and fan the request out to multiple peer sub-agents (end with `/end` or `/e`, cancel with `/cancel` or `/cl`) |
 | `/cmd:<command>` | Execute system command |
 | `/code:<path> [args...]` | Run a script file (`.py` or other executables) with optional arguments |
 

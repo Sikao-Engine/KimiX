@@ -45,6 +45,7 @@
       "subagent",
       "todo_list",
       "web_search",
+      "workflow",
       "repomem_query",
       "repomem_mutate"
     ]
