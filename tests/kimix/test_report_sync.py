@@ -57,7 +57,7 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
         "class": "Glob",
         "canonical": ["pattern", "path"],
         "aliases": {"directory": "path"},
-        "desc_lead": "Find files by glob.",
+        "desc_lead": "Find files by glob",
         "param_desc": {
             "pattern": "Glob pattern (e.g. `**/*.ts`).",
             "path": "Directory (default workspace).",
