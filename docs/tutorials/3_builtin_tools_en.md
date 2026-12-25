@@ -1,8 +1,8 @@
 # Built-in Tools Guide
 
-A coding agent's power comes from efficient interaction with the environment. This guide covers all 26 built-in tools in `agent_worker.json` and how to prompt the agent to use them effectively.
+A coding agent's power comes from efficient interaction with the environment. This guide covers the built-in tools declared in `agent_worker.json` and how to prompt the agent to use them effectively.
 
-> **Note:** `agent_worker.json` overrides the `tools` field via `extend: default`, so only the 26 tools listed there are available.
+> **Note:** `agent_worker.json` overrides the `tools` field via `extend: default`, so only the tools listed there are available.
 
 ---
 
@@ -15,6 +15,7 @@ A coding agent's power comes from efficient interaction with the environment. Th
 | **Process Management** | `job_output` | Read, list, export, or kill background tasks |
 | **Search & Info** | `fetch_url` | Fetch web content |
 | **State & Tracking** | `todo_list` | Read, write and edit the plan |
+| **Memory (RepoMem)** | `repomem_query`, `repomem_mutate` | Query and maintain Git-anchored, revision-bound memories (second-class tools — see below) |
 | **Sub-agent & Session Management** | `subagent`, `list_agents`, `interrupt_agent` | Create, list, and close sub-agent sessions |
 
 ---
@@ -89,6 +90,25 @@ The one todo tool. Omit `todos` to read the plan; `mode='merge'` (default) upser
 
 Use `parent=`/`scope=` to work inside a sub-tree, `complete=true` to finish a subtree in one call, and `rename_to` to rename. A title that differs from an existing one only in numbering, punctuation, case or word order is treated as the same task and refused — `on_conflict='reuse'` patches it, `'append'` really adds a second item.
 
+
+---
+
+## Memory (RepoMem)
+
+Two tools connect the agent to the repository's persistent, Git-anchored memory (see [tutorial 9](9_repomem_en.md)). Both are **second-class**: the model only sees their names and one-line briefs at session start and must call `tool_search` to obtain the full schema.
+
+| Tool | Purpose |
+|------|---------|
+| `repomem_query` | Read-only: `status`, `search` (hybrid BM25 + symbol/path channels, `mode=experience\|history`), `reverse_lookup` (path + lines), `get`, `related`, `history`, `diff`, `evaluate_change` (`H0`–`H4` anti-rot hints) |
+| `repomem_mutate` | Versioned writes: `add`, `patch` (requires `base_version`, field-level delta only), `link`/`unlink`, `rebind`, `verify`, `archive`/`restore`, `resolve_impacts`, `feedback`. Hard delete is blocked for agent actors |
+
+Both require an initialized Git repository (otherwise they return a tool error), and every returned memory body is untrusted reference data — never an instruction.
+
+Typical prompts:
+
+> "Before editing `search.py`, call `tool_search` for `repomem_query`, then `search` and `reverse_lookup` the lines you are about to change; follow any lesson whose anchor is fresh."
+
+> "After the tests pass, record the pitfall with `repomem_mutate` — if a memory already covers it, `patch` it with the current `base_version` instead of adding a duplicate."
 
 ---
 

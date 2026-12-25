@@ -191,6 +191,7 @@ Discovery accepts only live Python/Kimix processes registered for the current pr
 | `/txt` (or `/t`) | Multi-line text mode (end with `/end` or `/e`, cancel with `/cancel` or `/cl`) |
 | `/init` | Interactive LLM config initialization (resets session) |
 | `/compact` | Compact the current session's conversation context |
+| `/distill[:dry-run\|draft\|active\|base=<rev>\|<focus>]` | Distill the current conversation plus Git evidence into revision-anchored RepoMem memories (saved as `draft` by default — promote to `active` to serve them to the agent). Git repositories only; see [tutorial 9](9_repomem_en.md) |
 | `/export:<path>` | Export the current session's messages to the specified file |
 | `/resume:<id>` | Close current session and resume a session by ID |
 | `/store:<id>` | Copy the current session to a new named session |

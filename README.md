@@ -55,6 +55,7 @@ Kimi-CLI-X is a deep optimization of the original Kimi-CLI, focusing on **prompt
 | **Enhanced web fetch (fetch_url)** | Headless-browser-based Markdown output (not plain text), supports `output_path` and auto-truncation for超长 content; zero external service dependency. |
 | **Best-of-N sampling (`AgentSwarm` `parallel_sample`)** | Run the SAME task N times in isolated workspaces (git worktree / temp copy), pick the winner via `self_eval` or `majority` selection, then apply and verify the winning diff — never a silent accept. |
 | **Middle-end multi-provider relay** | Run `kimix --middle --config=middle.json` as a standalone OpenAI Chat Completions endpoint in front of N `openai_legacy` upstreams, with ring rotation, session pinning, cooldowns, streaming hot-switch, and persistent auto state. Independent from multi-API-key rotation. See [tutorial 8](docs/tutorials/8_middle_en.md). |
+| **Git-based memory (RepoMem)** | `/distill` turns the current conversation plus Git evidence into revision-anchored, anti-rot memories stored in `.git/repomem/memory.db`; the agent reads and maintains them through the second-class `repomem_query` / `repomem_mutate` tools, and Git hooks keep anchors fresh. See [tutorial 9](docs/tutorials/9_repomem_en.md). |
 
 ### Scriptable Workflows (Core Advantage)
 
@@ -97,6 +98,9 @@ Triggered when context token ratio hits `compaction_trigger_ratio` or free space
 - **Cascade handling**: When already-compacted content is compressed again (depth ≥3), switches to `COMPACT_CASCADE` prompt to prevent information degradation.
 - Post-compaction, all rounds marked `is_compacted` in HistoryIndex for future retrieval.
 
+#### 3. Persistent Git-Anchored Memory (RepoMem)
+
+Context memory keeps one session coherent; RepoMem makes knowledge survive across sessions and clones. It lives in the repository's Git metadata (`.git/repomem/memory.db`, shared by every worktree, never committed) and requires an initialized Git repository. `/distill[:dry-run|draft|active|base=<rev>|<focus>]` builds a secret-redacted TaskEvidencePackage from the Git diff and the session's tool outputs, has the model answer with a `repomem-distill-v1` bundle of Curator deltas (SKIP / ADD / PATCH_DELTA / SUPERSEDE / LINK_ONLY) plus feedback signals, then applies the whole bundle in one transaction. New memories stay `draft` by default; `active` promotes only `test_verified` items that carry an `applies_to`/`tested_by` anchor, and trust levels are clamped so distillation can never mint human trust. Anchors record the verified revision and content hashes, so memory freshness is computed (`fresh` / `drifted` / `broken`) and code changes yield `H0`–`H4` impact hints instead of silently stale advice. The agent reaches memory through two second-class tools — `repomem_query` (search, reverse_lookup, get, related, history, diff, evaluate_change, status) and `repomem_mutate` (add, patch with `base_version`, link/unlink, rebind, verify, archive/restore, resolve_impacts, feedback; hard delete is blocked for agents) — which it discovers via `tool_search`. Git hooks (`python -m kimix.memory hooks install`) record LLM-free reproject markers on commit/merge/checkout/rewrite. See [tutorial 9](docs/tutorials/9_repomem_en.md).
 
 ---
 
@@ -137,6 +141,7 @@ The `todo_list` tool tracks multi-step plans — one tool, one item shape:
 | [`docs/tutorials/6_multi_provider_en.md`](docs/tutorials/6_multi_provider_en.md) | Multi-provider configuration: route sub-agents and planner to different LLM providers with role-tagged `sub_providers`. |
 | [`docs/tutorials/7_builtin_tool_injection_en.md`](docs/tutorials/7_builtin_tool_injection_en.md) | Built-in tool injection: extend read/write/edit via per-session JSON-RPC servers declared in `.kimix/config.json`, with `tools/kimix_lsp.py` as the reference implementation. |
 | [`docs/tutorials/8_middle_en.md`](docs/tutorials/8_middle_en.md) | Middle-end multi-provider relay: run `kimix --middle` as an OpenAI-compatible gateway over N `openai_legacy` providers, covering config, routing, streaming hot-switch, persistence, admin endpoints, and remote security. |
+| [`docs/tutorials/9_repomem_en.md`](docs/tutorials/9_repomem_en.md) | Git-based memory (RepoMem): distill conversation context with `/distill`, the memory model (kinds, lifecycles, trust, anchors, freshness, `H0`–`H4` impact hints), the human CLI, and how to let the agent use and maintain memories with `repomem_query` / `repomem_mutate`. |
 
 ### Config Reference
 

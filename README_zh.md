@@ -48,6 +48,7 @@ Kimi-CLI-X 在原版 Kimi-CLI 基础上，围绕**提示词效率**、**工具�
 | **增强网页抓取 (fetch_url)** | 基于无头浏览器输出 Markdown（而非纯文本），支持 `output_path` 直接落盘与超长内容自动截断；零外部服务依赖，更稳更轻。 |
 | **Best-of-N 采样（`AgentSwarm` `parallel_sample` 模式）** | 将同一任务在隔离工作区（git worktree / 临时拷贝）中并行跑 N 次，通过 `self_eval` 或 `majority` 策略选出最佳结果，应用胜出 diff 并执行验证——绝不静默接受失败。 |
 | **Middle-End 多 Provider 中转** | 通过 `kimix --middle --config=middle.json` 启动独立的 OpenAI Chat Completions 端点，聚合 N 个 `openai_legacy` 上游 provider，支持环队列轮换、会话 pin、冷却、流式热切换和持久化 auto 状态；与多 API Key 轮换完全独立。详见 [教程 8](docs/tutorials/8_middle.md)。 |
+| **基于 Git 的记忆（RepoMem）** | `/distill` 把当前对话与 Git 证据蒸馏为按版本锚定、抗腐的记忆，存入 `.git/repomem/memory.db`；Agent 通过二类工具 `repomem_query` / `repomem_mutate` 读写维护，Git hooks 负责保持锚点新鲜。详见 [教程 9](docs/tutorials/9_repomem.md)。 |
 
 
 ### 脚本化工作流（核心优势）
@@ -94,6 +95,9 @@ Kimi-CLI-X 在 `KimiSoul` 核心循环中内建了一套**自动上下文记忆�
 - **级联处理**：当已压缩内容再次被压缩（深度 ≥3），自动切换为 `COMPACT_CASCADE` 提示词防止信息退化。
 - 压缩后，所有轮次在 HistoryIndex 中标记为 `is_compacted`，供后续检索。
 
+#### 3. 持久化 Git 锚定记忆（RepoMem）
+
+上下文记忆让单次会话保持连贯；RepoMem 则让知识跨会话、跨克隆留存。它存放在仓库的 Git 元数据内（`.git/repomem/memory.db`，同一仓库的所有 worktree 共享，从不纳入版本控制），并要求工作目录是已初始化的 Git 仓库。`/distill[:dry-run|draft|active|base=<rev>|<focus>]` 会基于 Git diff 与会话工具输出构建经过密钥脱敏的 TaskEvidencePackage，让模型以 `repomem-distill-v1` 代码块返回 Curator 增量（SKIP / ADD / PATCH_DELTA / SUPERSEDE / LINK_ONLY）与 feedback 信号，再在单个事务中整批应用。新记忆默认保持 `draft`；`active` 只会提升 `trust_level = test_verified` 且带有 `applies_to`/`tested_by` 锚点的条目，可信度另做收敛——蒸馏永远不会凭空生成人类可信度。锚点记录验证版本与内容哈希，因此新鲜度是计算得出的（`fresh` / `drifted` / `broken`），代码变动会产生 `H0`–`H4` 影响提示，而不是默默留下过期建议。Agent 通过两个二类工具使用记忆：`repomem_query`（search、reverse_lookup、get、related、history、diff、evaluate_change、status）与 `repomem_mutate`（add、需 `base_version` 的 patch、link/unlink、rebind、verify、archive/restore、resolve_impacts、feedback；对 Agent 禁用硬删除），并通过 `tool_search` 发现它们的完整 schema。`python -m kimix.memory hooks install` 安装的 Git hooks 会在 commit/merge/checkout/rewrite 时写入不调用 LLM 的 reproject 标记。详见 [教程 9](docs/tutorials/9_repomem.md)。
 
 ---
 
@@ -135,6 +139,7 @@ Kimi-CLI-X 在 `KimiSoul` 核心循环中内建了一套**自动上下文记忆�
 | [`docs/tutorials/6_multi_provider.md`](docs/tutorials/6_multi_provider.md) | **多 Provider 配置**。通过带 `role` 标签的 `sub_providers` 将子代理和 Planner 路由到不同 LLM Provider。 |
 | [`docs/tutorials/7_builtin_tool_injection.md`](docs/tutorials/7_builtin_tool_injection.md) | **内置工具注入**。通过 `.kimix/config.json` 声明的 per-session JSON-RPC 服务器扩展 `read`/`write`/`edit`，附 `tools/kimix_lsp.py` 参考实现详解。 |
 | [`docs/tutorials/8_middle.md`](docs/tutorials/8_middle.md) | **Middle-End 多 Provider 中转**。介绍如何用 `kimix --middle` 把 N 个 `openai_legacy` Provider 聚合为一个 OpenAI 兼容端点，涵盖配置、轮换、流式热切换、状态持久化、管理接口与远程安全。 |
+| [`docs/tutorials/9_repomem.md`](docs/tutorials/9_repomem.md) | **基于 Git 的记忆系统（RepoMem）**。用 `/distill` 蒸馏对话上下文，说明记忆模型（kind、lifecycle、trust、锚点、新鲜度、`H0`–`H4` 影响提示）、人工 CLI，以及如何让 Agent 通过 `repomem_query` / `repomem_mutate` 使用与维护记忆。 |
 
 ### 配置参考
 

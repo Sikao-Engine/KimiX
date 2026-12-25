@@ -274,6 +274,7 @@ printf '/context\nSummarize the current task\n' | kimix --connect=12345
 | `/txt`（或 `/t`） | 进入多行文本输入模式（以 `/end` 或 `/e` 结束，`/cancel` 或 `/cl` 取消），内容加入输入队列，可随后批量发送 |
 | `/init` | 交互式初始化默认 LLM 配置文件（执行后会重置当前会话） |
 | `/compact` | 压缩当前会话的对话上下文 |
+| `/distill[:dry-run\|draft\|active\|base=<rev>\|<focus>]` | 把当前对话与 Git 证据蒸馏为 RepoMem 中按版本锚定的记忆（默认以 `draft` 保存，需手动提升为 `active`）。仅在 Git 仓库中可用，详见 [教程 9](9_repomem.md) |
 | `/export:<path>` | 将当前会话的消息导出到指定文件 |
 | `/resume:<id>` | 关闭当前会话并按 ID 恢复已有会话 |
 | `/store:<id>` | 将当前会话复制为一个新的命名会话 |

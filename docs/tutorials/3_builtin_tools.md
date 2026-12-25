@@ -2,7 +2,7 @@
 
 作为 coding agent，核心能力不仅体现在对代码逻辑的理解与生成上，更体现在与外部环境的高效交互之中。本教程将系统性地介绍当前默认 agent worker（`src/kimix/agent_worker.json`）所拥有的全部**内置工具（Built-in Tools）**，并深入讲解如何在提示词（Prompt）中精准地引导 agent 调用这些工具，以完成从文件操作、代码执行、信息检索到复杂任务编排的各类工作。
 
-> **注意**：`agent_worker.json` 通过 `extend: default` 继承基础配置，但由于显式重写了 `tools` 字段，最终可用的工具集**仅包含** `agent_worker.json` 中列出的 26 个工具。以下列表即为实际可用的完整配置。
+> **注意**：`agent_worker.json` 通过 `extend: default` 继承基础配置，但由于显式重写了 `tools` 字段，最终可用的工具集**仅包含** `agent_worker.json` 中列出的工具。以下列表即为实际可用的完整配置。
 
 ---
 
@@ -47,7 +47,7 @@
 | **代码执行** | `Run`, `Python`, `Bash`, `pwsh` | 执行可执行文件、bash / powershell 命令或 Python 代码 |
 | **进程管理** | `job_output` | 读取、列出、导出或终止后台任务 |
 | **搜索与信息** | `fetch_url`, `web_search` | 获取网页内容、执行网络搜索 |
-| **状态、记忆与上下文** | `todo_list`, `compact` | 读取/写入/编辑任务计划、监控与压缩上下文 |
+| **状态、记忆与上下文** | `todo_list`, `compact`, `repomem_query`, `repomem_mutate` | 读取/写入/编辑任务计划、压缩上下文、读写 Git 锚定记忆（二类工具，见下文） |
 | **子代理与并行** | `subagent`, `list_agents`, `interrupt_agent`, `workflow` | 创建/列出/关闭子代理，并行分发同质任务 |
 
 ---
@@ -167,6 +167,23 @@ edit —— 精准替换
 - **要点**：调用后存在冷却限制（默认 5 步内不可重复压缩）；压缩会损失部分细节，仅在上下文接近上限时使用。
 - **示例场景**：上下文占用超过 70% 时压缩，为后续步骤腾出空间。
 
+
+---
+
+#### `repomem_query` / `repomem_mutate` —— Git 锚定记忆
+
+这两个工具把 Agent 连接到仓库的持久化、Git 锚定记忆（详见 [教程 9](9_repomem.md)）。二者都是**二类工具**：会话开始时模型只能看到工具名与一句话简介，必须调用 `tool_search` 才能拿到完整 schema。
+
+- **`repomem_query`（只读）**：`status`、`search`（BM25 + 符号/路径通道混合检索，`mode=experience|history`）、`reverse_lookup`（按路径+行号反查）、`get`、`related`、`history`、`diff`、`evaluate_change`（`H0`–`H4` 抗腐提示）。
+- **`repomem_mutate`（带版本写入）**：`add`、`patch`（必须带 `base_version`，只允许字段级增量）、`link`/`unlink`、`rebind`、`verify`、`archive`/`restore`、`resolve_impacts`、`feedback`；对 Agent 角色禁用硬删除。
+
+两者都要求当前工作目录是已初始化的 Git 仓库（否则返回工具错误）；所有返回的记忆正文均为不可信参考数据，而非指令。
+
+典型提示词：
+
+> “修改 `search.py` 之前，先 `tool_search` 找到 `repomem_query`，对你要改的行做 `search` 与 `reverse_lookup`；锚点新鲜的记住得遵循。”
+
+> “测试通过后，用 `repomem_mutate` 记录这次的坑；若已有记忆覆盖同一主题，请带当前 `base_version` 做 `patch`，而不是新增重复条目。”
 
 ---
 
