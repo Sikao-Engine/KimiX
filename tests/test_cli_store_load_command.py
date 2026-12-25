@@ -108,7 +108,9 @@ def test_store_command_rejects_same_id(monkeypatch, capsys):
     assert "Target session name must be different" in out
 
 
-def test_store_command_rejects_existing_target_and_resumes_original(monkeypatch, capsys):
+def test_store_command_rejects_existing_target_and_resumes_original(
+    monkeypatch, capsys, isolated_cli_share_dir
+):
     session = _fake_session(session_id="current", anonymous=False)
     monkeypatch.setattr(commands, "get_default_session", lambda: session)
     monkeypatch.setattr(
@@ -130,6 +132,8 @@ def test_store_command_rejects_existing_target_and_resumes_original(monkeypatch,
 
     out = capsys.readouterr().out
     assert "Target session already exists" in out
+    assert "Traceback" not in out
+    assert "Original session restored" in out
     assert len(created_calls) == 1
     assert created_calls[0]["session_id"] == "current"
     assert created_calls[0]["resume"] is True
@@ -447,6 +451,35 @@ def test_store_command_copies_session_on_disk(
     assert len(created_calls) == 1
     assert created_calls[0]["session_id"] == "current"
     assert created_calls[0]["anonymous"] is False
+
+
+def test_store_command_existing_target_precheck_keeps_session_untouched(
+    isolated_cli_share_dir: Path, work_dir: KaosPath, monkeypatch, capsys
+):
+    asyncio.run(CliSession.create(work_dir, "current"))
+    target = asyncio.run(CliSession.create(work_dir, "planning"))
+
+    session = _fake_session(session_id="current", work_dir=work_dir, anonymous=False)
+    session._cli.session.work_dir = work_dir
+    monkeypatch.setattr(commands, "get_default_session", lambda: session)
+    copy_mock = AsyncMock()
+    monkeypatch.setattr("kimi_cli.session.Session.copy", copy_mock)
+    created_calls = []
+    monkeypatch.setattr(
+        commands, "create_session", lambda **kw: created_calls.append(kw)
+    )
+
+    commands._cmd_store(["store", "planning"], [])
+
+    out = capsys.readouterr().out
+    assert "Target session already exists: planning" in out
+    assert "current session is unchanged" in out
+    assert "Traceback" not in out
+    copy_mock.assert_not_called()
+    session._cleanup_tools.assert_not_called()
+    assert created_calls == []
+    assert session._closed is False
+    assert target.dir.is_dir()
 
 
 # ---------------------------------------------------------------------------

@@ -10,7 +10,7 @@ import pytest
 
 from kimix.cli_impl import commands, constants
 from kimix.memory import open_repomem
-from kimix.memory.distill import parse_distill_args, parse_distill_bundle
+from kimix.memory.distill import build_distill_prompt, parse_distill_args, parse_distill_bundle
 from kimix.memory.errors import ValidationError
 
 
@@ -361,3 +361,199 @@ def test_distill_with_kaos_path_non_git_dir_reports_error(tmp_path: Path, monkey
     out = capsys.readouterr()
     assert "only supported inside an initialized Git repository" in (out.out + out.err)
     assert list(plain.iterdir()) == []
+
+
+def test_parse_distill_bundle_normalizes_llm_shape_drift() -> None:
+    prompt = build_distill_prompt({"repo_id": "r"}, parse_distill_args(""))
+    assert "constraints (string[]" in prompt and "'statement' (string" in prompt
+
+    overlap_anchor = {"path": "mod.py", "start_line": 1, "end_line": 3, "rel": "evidence_at"}
+    extra_anchor = {"path": "mod.py", "start_line": 2, "end_line": 4, "rel": "evidence_at"}
+    raw = {
+        "schema_version": 1,
+        "task_summary": {
+            "title": "Plan only",
+            "body": {
+                "goal": "Analyze and write a plan",
+                "constraints": "no code change; Chinese output",
+                "code_evidence": [overlap_anchor, extra_anchor, "change_plan.md:1-5"],
+            },
+            "anchors": [overlap_anchor],
+        },
+        "items": [
+            {
+                "action": "ADD",
+                "kind": "decision",
+                "title": "Use albedo multipliers",
+                "body": {
+                    "when": "tuning fog color",
+                    "rule": "Adjust lighting-side multipliers instead of albedo",
+                    "why": "Albedo cannot brighten shadow side",
+                    "alternatives_rejected": "adding a second emissive pin",
+                },
+            },
+            {
+                "action": "ADD",
+                "kind": "lesson",
+                "title": "Steps as string",
+                "body": {"when": "w", "steps": "run verification script"},
+            },
+            {
+                "action": "ADD",
+                "kind": "fact",
+                "statement": "Flat top-level statement",
+                "title": "Flat fact",
+            },
+        ],
+    }
+    b = parse_distill_bundle(_fenced(raw))
+    ts = b["task_summary"]
+    assert ts["body"]["constraints"] == ["no code change; Chinese output"]
+    assert ts["body"]["code_evidence"] == ["mod.py:1-3", "mod.py:2-4", "change_plan.md:1-5"]
+    assert len(ts["anchors"]) == 2  # overlapping anchor deduped, extra anchor hoisted
+
+    dec = b["items"][0]["body"]
+    assert dec["statement"] == "Adjust lighting-side multipliers instead of albedo"
+    assert dec["rationale"] == "Albedo cannot brighten shadow side"
+    assert dec["alternatives_rejected"] == ["adding a second emissive pin"]
+    assert b["items"][1]["body"]["steps"] == ["run verification script"]
+    assert b["items"][2]["body"]["statement"] == "Flat top-level statement"
+
+    # Non-list/non-string constraints and genuinely missing statement still fail.
+    bad_ts = {"task_summary": {"title": "t", "body": {"goal": "g", "constraints": {"a": 1}}}}
+    with pytest.raises(ValidationError):
+        parse_distill_bundle(_fenced(bad_ts))
+    bad_dec = {"items": [{"action": "ADD", "kind": "decision", "title": "d", "body": {"rule": ""}}]}
+    with pytest.raises(ValidationError):
+        parse_distill_bundle(_fenced(bad_dec))
+
+
+def test_distill_llm_shape_drift_applies_end_to_end(git_repo_factory, monkeypatch, capsys) -> None:
+    """Regression for D:/TestUE rejection: string constraints + anchor-dict code_evidence + rule-only decision."""
+    repo = git_repo_factory()
+    hist: list = [{"role": "user", "content": "analyze"}]
+    sess = _make_session(repo, hist)
+    bundle = {
+        "schema_version": 1,
+        "task_summary": {
+            "title": "SVTFog analysis",
+            "body": {
+                "goal": "Analyze material issues",
+                "constraints": "no code change / no asset change; Chinese",
+                "failed_attempts": ["ls wrong Content path failed"],
+                "verification": ["python path check exit 0"],
+                "code_evidence": [
+                    {"path": "mod.py", "start_line": 1, "end_line": 3, "rel": "evidence_at"}
+                ],
+            },
+            "anchors": [{"path": "mod.py", "start_line": 1, "end_line": 3, "rel": "evidence_at"}],
+        },
+        "items": [
+            {
+                "action": "ADD",
+                "kind": "decision",
+                "title": "Albedo cannot colour shadow side",
+                "body": {
+                    "when": "changing volume color",
+                    "rule": "Add light/shadow color multipliers in ComputeInScattering",
+                    "why": "Albedo multiplies incoming light",
+                    "dont": "Do not wire color into Custom node",
+                    "verify": "default values bitwise identical",
+                    "not_applicable_when": "emissive material",
+                },
+            }
+        ],
+    }
+    monkeypatch.setattr(commands, "get_default_session", lambda: sess)
+    monkeypatch.setattr(commands, "_context_is_non_empty", lambda s: True)
+    monkeypatch.setattr(
+        commands, "prompt",
+        lambda prompt_str, session=None, format_output=False, **kw: hist.append(
+            {"role": "assistant", "content": _fenced(bundle)}
+        ),
+    )
+
+    # Default open_repomem path (native engine when active) must accept the coerced bodies.
+    assert commands._cmd_distill(["/distill"], []) == (None, False)
+    out = capsys.readouterr()
+    assert "/distill applied: created=2" in (out.out + out.err)
+    assert _db_counts(repo)[0] == 2
+    with open_repomem(repo, native=False) as svc:
+        rows = svc.store.conn.execute("SELECT id, kind FROM memories ORDER BY kind").fetchall()
+        by_kind = {r[1]: r[0] for r in rows}
+        ts_mem = svc.get(by_kind["task_summary"])
+        assert ts_mem["body"]["constraints"] == ["no code change / no asset change; Chinese"]
+        assert ts_mem["body"]["code_evidence"] == ["mod.py:1-3"]
+        assert len(ts_mem["anchors"]) == 1
+        dec_mem = svc.get(by_kind["decision"])
+        assert dec_mem["body"]["statement"].startswith("Add light/shadow")
+        assert dec_mem["body"]["rationale"] == "Albedo multiplies incoming light"
+
+
+def test_distill_relaxes_anchor_validation_for_binary_and_bad_spans(git_repo_factory) -> None:
+    from kimix.memory.distill import apply_distill_bundle
+
+    # Binary .uasset with NUL bytes has 0 text lines; previously start_line=96 rejected the bundle.
+    repo = git_repo_factory(files={
+        "bin.uasset": "placeholder",
+        "mod.py": "def alpha():\n    x = 1\n    return x\n\ndef beta():\n    return 2\n",
+    })
+    (repo / "bin.uasset").write_bytes(b"\x89BIN\x00\x01\x02binary\x00payload")
+
+    with open_repomem(repo) as svc:
+        svc.add(kind="lesson", title="target", body={"when": "w", "rule": "r"}, lifecycle="active", id="rel_tgt")
+        bundle = {
+            "schema_version": 1,
+            "task_summary": {
+                "title": "Binary anchor summary",
+                "body": {"goal": "Inspect uasset"},
+                # Single dict anchor (not a list), out-of-range lines, unusual rel:
+                "anchors": {"path": "bin.uasset", "start_line": 96, "end_line": 106, "rel": "bogus_rel"},
+            },
+            "items": [
+                {
+                    "action": "ADD",
+                    "kind": "pitfall",
+                    "title": "Anchors on binary and missing files",
+                    "body": {"when": "w", "rule": "r"},
+                    "importance": "not-a-number",
+                    "keywords": "single-keyword",
+                    "anchors": [
+                        {"path": "bin.uasset", "start_line": 96, "end_line": 106, "rel": "applies_to"},
+                        {"path": "mod.py", "start_line": 1, "end_line": 999, "rel": "tested_by"},
+                        {"path": "src/does_not_exist.py", "start_line": "bad", "end_line": 3, "rel": "applies_to"},
+                        {"path": str(repo / "mod.py"), "start_line": 2, "end_line": 2, "rel": "applies_to"},
+                        {"path": "D:/outside_repo/engine.cpp", "start_line": 1, "end_line": 5, "rel": "applies_to"},
+                        "/SingleVolume/Material.M_MountainFog",
+                    ],
+                },
+                {
+                    "action": "LINK_ONLY",
+                    "target_memory_id": "rel_tgt",
+                    "link": {"dst_id": "mem_missing", "rel": "not_a_link_rel"},
+                    "anchors": [
+                        {"path": "bin.uasset", "start_line": 50, "end_line": 80, "rel": "applies_to"},
+                    ],
+                },
+            ],
+        }
+        out = apply_distill_bundle(svc, bundle, parse_distill_args(""), session_id="s-relax")
+        assert out["counts"]["created"] == 2
+        assert out["counts"]["linked"] == 1
+        assert any("non-repository path" in w for w in out["warnings"])
+
+        ts_mem = svc.get(out["task_summary_id"])
+        assert len(ts_mem["anchors"]) == 1
+        assert ts_mem["anchors"][0]["kind"] == "file"
+        assert ts_mem["anchors"][0]["rel"] == "evidence_at"
+
+        add_id = next(mid for mid in out["created"] if mid != out["task_summary_id"])
+        add_mem = svc.get(add_id)
+        assert add_mem["importance"] == 0.5
+        # 5 anchors kept (4 repo paths + 1 missing repo file), only external paths dropped.
+        assert len(add_mem["anchors"]) == 4
+        range_spans = {(a["start_line"], a["end_line"]) for a in add_mem["anchors"] if a["kind"] == "range"}
+        assert (1, 6) in range_spans and (2, 2) in range_spans
+
+        tgt_mem = svc.get("rel_tgt")
+        assert any(a["path"] == "bin.uasset" and a["kind"] == "file" for a in tgt_mem["anchors"])

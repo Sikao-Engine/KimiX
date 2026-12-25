@@ -19,6 +19,8 @@ from .git_env import (
 )
 from .hashing import canonical_json
 from .models import DistillOptions, normalize_body
+from .native_bridge import memory_compat
+from .paths import normalize_repo_path
 from .redact import redact_secrets
 from .service import RepomemService, open_repomem
 
@@ -201,14 +203,19 @@ def build_distill_prompt(evidence: dict[str, Any], opts: DistillOptions) -> str:
         "existing similar memories). Do NOT modify source files during distillation.\n"
         f"{focus_line}\n"
         "Produce durable RepoMem memories as incremental deltas (never rewrite an existing memory wholesale):\n"
-        "1. At most ONE task_summary: historical record with goal, constraints, root_cause, approach, "
-        "final_change_summary, failed_attempts[], verification[], and code_evidence anchors pinned at the result "
-        "revision. Ground failed_attempts and verification strictly in real tool outputs, never LLM self-praise.\n"
+        "1. At most ONE task_summary: historical record with body fields goal (string), constraints (string[] — "
+        "an array of strings, never one joined string), root_cause (string), approach (string), final_change_summary "
+        "(string), failed_attempts (string[]), verification (string[]), and code_evidence (string[] of file:line "
+        "references — put structured code anchor objects in task_summary.anchors, NOT in body.code_evidence), "
+        "pinned at the result revision. Ground failed_attempts and verification strictly in real tool outputs, "
+        "never LLM self-praise.\n"
         "2. Zero to N reusable lesson / experience / pitfall / decision / fact items. ZERO items is ideal when the "
         "task was trivial, obvious, or already fully expressed by the code itself — do not invent noise.\n"
         "3. Every lesson/experience/pitfall body MUST include: when, symptom, rule (or steps[]), why, dont, verify, "
-        "not_applicable_when. Bind verifiable code_links via anchors with rel='applies_to' or 'tested_by' "
-        "(and optional 'counterexample' for rejected approaches).\n"
+        "not_applicable_when. Every decision/fact body MUST use a different schema: non-empty 'statement' (string, "
+        "required), 'rationale' (string), 'alternatives_rejected' (string[]), 'not_applicable_when' (string) — do NOT "
+        "use lesson fields without 'statement'. Bind verifiable code_links via anchors with rel='applies_to' or "
+        "'tested_by' (and optional 'counterexample' for rejected approaches).\n"
         "4. Compare each candidate against similar_memories in the evidence and choose a Curator action:\n"
         "   - SKIP: already covered or low value\n"
         "   - ADD: genuinely new topic\n"
@@ -224,7 +231,7 @@ def build_distill_prompt(evidence: dict[str, Any], opts: DistillOptions) -> str:
         "JSON of this exact shape (you may add a short summary sentence after the block):\n"
         "```repomem-distill-v1\n"
         '{"schema_version": 1, '
-        '"task_summary": {"title": "...", "body": {"goal": "..."}, "trust_level": "agent_inferred", '
+        '"task_summary": {"title": "...", "body": {"goal": "...", "constraints": ["..."]}, "trust_level": "agent_inferred", '
         '"anchors": [{"path": "src/x.py", "start_line": 1, "end_line": 20, "rel": "evidence_at"}]}, '
         '"items": [{"action": "ADD", "kind": "pitfall", "title": "...", "body": {"when": "...", "rule": "..."}, '
         '"trust_level": "agent_inferred", "anchors": [{"path": "src/x.py", "start_line": 5, "end_line": 12, "rel": "applies_to"}]}], '
@@ -234,6 +241,100 @@ def build_distill_prompt(evidence: dict[str, Any], opts: DistillOptions) -> str:
         "TaskEvidencePackage JSON:\n```json\n"
         f"{ev_json}\n```\n"
     )
+
+
+_ITEM_BODY_FIELDS = (
+    "when",
+    "symptom",
+    "rule",
+    "steps",
+    "why",
+    "dont",
+    "verify",
+    "not_applicable_when",
+    "statement",
+    "rationale",
+    "alternatives_rejected",
+)
+_ANCHOR_SPEC_KEYS = ("path", "start_line", "end_line", "rel")
+
+
+def _coerce_str_list(value: Any) -> Any:
+    """Accept a single string where a string[] field was expected; leave bad types for validation."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        stripped = value.strip()
+        return [stripped] if stripped else []
+    if isinstance(value, list):
+        return [x if isinstance(x, str) else str(x) for x in value]
+    return value
+
+
+def _normalize_task_summary(ts: dict[str, Any]) -> dict[str, Any]:
+    body = ts["body"]
+    anchors = ts.get("anchors")
+    if anchors is not None and not isinstance(anchors, list):
+        anchors = [anchors] if isinstance(anchors, (dict, str)) else []
+        ts = dict(ts)
+        ts["anchors"] = anchors
+    if not isinstance(body, dict):
+        return normalize_body("task_summary", body)
+
+    ts = dict(ts)
+    body = dict(body)
+    body["constraints"] = _coerce_str_list(body.get("constraints"))
+
+    anchor_list = list(anchors or [])
+    seen = {
+        (a.get("path"), a.get("start_line"), a.get("end_line"), a.get("rel"))
+        for a in anchor_list
+        if isinstance(a, dict)
+    }
+    ce = body.get("code_evidence")
+    if isinstance(ce, dict):
+        ce = [ce]
+    if isinstance(ce, list):
+        ce_strings: list[str] = []
+        for item in ce:
+            if isinstance(item, dict) and item.get("path"):
+                path = str(item["path"])
+                start, end = item.get("start_line"), item.get("end_line")
+                label = f"{path}:{start}-{end}" if start is not None and end is not None else path
+                ce_strings.append(label)
+                key = (item.get("path"), start, end, item.get("rel"))
+                if key not in seen:
+                    anchor_list.append({k: item[k] for k in _ANCHOR_SPEC_KEYS if k in item})
+                    seen.add(key)
+            else:
+                ce_strings.append(str(item))
+        body["code_evidence"] = ce_strings
+    ts["anchors"] = anchor_list
+    ts["body"] = normalize_body("task_summary", body)
+    return ts
+
+
+def _normalize_item_body(kind: str, it: dict[str, Any]) -> dict[str, Any]:
+    raw_body = it.get("body")
+    if raw_body is not None and not isinstance(raw_body, dict):
+        return normalize_body(kind, raw_body)
+    # Merge any flat body fields placed on the item itself; explicit body keys win.
+    body = {k: it[k] for k in _ITEM_BODY_FIELDS if k in it}
+    body.update(raw_body or {})
+    if kind in ("decision", "fact"):
+        # LLMs often apply the lesson template (rule/why) to decisions/facts.
+        if not str(body.get("statement") or "").strip():
+            rule = body.get("rule")
+            if isinstance(rule, str) and rule.strip():
+                body["statement"] = rule
+        if kind == "decision" and not str(body.get("rationale") or "").strip():
+            why = body.get("why")
+            if isinstance(why, str) and why.strip():
+                body["rationale"] = why
+        body["alternatives_rejected"] = _coerce_str_list(body.get("alternatives_rejected"))
+    elif kind in ("lesson", "experience", "pitfall"):
+        body["steps"] = _coerce_str_list(body.get("steps"))
+    return normalize_body(kind, body)
 
 
 def parse_distill_bundle(text: str) -> dict[str, Any]:
@@ -274,11 +375,10 @@ def parse_distill_bundle(text: str) -> dict[str, Any]:
             # Allow flat summary object -> wrap summary fields into body.
             body_keys = {k: ts.pop(k) for k in list(ts.keys()) if k not in ("title", "anchors", "trust_level", "trigger_text", "lifecycle")}
             ts["body"] = body_keys
-        ts["body"] = normalize_body("task_summary", ts["body"])
+        ts = _normalize_task_summary(ts)
         if "title" not in ts or not str(ts["title"]).strip():
             ts["title"] = f"Task summary: {str(ts['body']['goal'])[:80]}"
-        if ts.get("anchors") is not None and not isinstance(ts["anchors"], list):
-            raise ValidationError("task_summary.anchors must be a list")
+        bundle["task_summary"] = ts
 
     items = bundle.get("items", [])
     if items is None:
@@ -305,18 +405,15 @@ def parse_distill_bundle(text: str) -> dict[str, Any]:
                 raise ValidationError(f"items[{idx}] PATCH_DELTA requires non-empty changes")
         elif action in ("ADD", "SUPERSEDE"):
             kind = str(it.get("kind") or "lesson")
-            body = it.get("body")
-            if body is None and kind in ("lesson", "experience", "pitfall"):
-                body = {k: it[k] for k in ("when", "symptom", "rule", "steps", "why", "dont", "verify", "not_applicable_when") if k in it}
-            it["body"] = normalize_body(kind, body or {})
             if kind not in ("task_summary", "lesson", "experience", "pitfall", "decision", "fact"):
                 raise ValidationError(f"items[{idx}] invalid kind {kind!r}")
             it["kind"] = kind
+            it["body"] = _normalize_item_body(kind, it)
             if not str(it.get("title") or "").strip():
                 raise ValidationError(f"items[{idx}] requires non-empty title")
         anchors = it.get("anchors")
         if anchors is not None and not isinstance(anchors, list):
-            raise ValidationError(f"items[{idx}].anchors must be a list")
+            it["anchors"] = [anchors] if isinstance(anchors, (dict, str)) else []
         norm_items.append(it)
     bundle["items"] = norm_items
 
@@ -364,6 +461,86 @@ def _native_service_tx(service: RepomemService) -> _NativeServiceTx:
     return _NativeServiceTx(service)
 
 
+def _safe_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_float(value: Any, default: float = 0.5) -> float:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0.0, min(1.0, f))
+
+
+def _worktree_line_count(root: Any, norm_path: str) -> int | None:
+    """Best-effort worktree line count: None if missing/unreadable, 0 for binary files."""
+    try:
+        root_p = Path(str(root)).resolve()
+        fp = (root_p / Path(*norm_path.split("/"))).resolve()
+        fp.relative_to(root_p)
+        if not fp.is_file():
+            return None
+        data = fp.read_bytes()
+    except Exception:
+        return None
+    if b"\x00" in data[:8192]:
+        return 0
+    return len(memory_compat().split_lines(data.decode("utf-8", errors="replace")))
+
+
+def _distill_anchors(
+    service: RepomemService,
+    raw_anchors: Any,
+    *,
+    default_rel: str,
+    warnings: list[str],
+) -> list[dict[str, Any]]:
+    """Relax anchor specs for /distill: only drop non-repo paths, degrade bad spans to file anchors."""
+    mc = memory_compat()
+    out: list[dict[str, Any]] = []
+    for raw in raw_anchors or []:
+        if isinstance(raw, str):
+            raw = {"path": raw}
+        if not isinstance(raw, dict):
+            continue
+        raw_path = str(raw.get("path") or "").strip()
+        if not raw_path:
+            continue
+        p = raw_path.replace("\\", "/")
+        try:
+            root_str = str(service.info.root).replace("\\", "/").rstrip("/")
+            if p.lower().startswith(root_str.lower() + "/"):
+                p = p[len(root_str) + 1:]
+            norm_p = normalize_repo_path(p)
+        except Exception:
+            warnings.append(f"Skipped anchor with non-repository path: {raw_path}")
+            continue
+
+        rel = str(raw.get("rel") or default_rel)
+        if rel not in mc.ANCHOR_RELS:
+            rel = default_rel
+        clean: dict[str, Any] = {"path": norm_p, "rel": rel}
+
+        s_l = _safe_int(raw.get("start_line"))
+        e_l = _safe_int(raw.get("end_line"))
+        if s_l is not None and e_l is not None and 1 <= s_l <= e_l:
+            n_lines = _worktree_line_count(service.info.root, norm_p)
+            if n_lines is not None and s_l <= n_lines:
+                clean["start_line"] = s_l
+                clean["end_line"] = min(e_l, n_lines)
+        if "start_line" not in clean:
+            # Binary files (.uasset), missing files, and out-of-range spans -> whole-file anchor.
+            clean["kind"] = "file"
+        out.append(clean)
+    return out
+
+
 def apply_distill_bundle(
     service: RepomemService,
     bundle: dict[str, Any],
@@ -403,7 +580,14 @@ def apply_distill_bundle(
 
     with tx_cm:
         if ts is not None:
-            ts_life = "active" if (opts.lifecycle_mode == "active" and _item_promotable(ts)) else "draft"
+            ts_anchors = _distill_anchors(
+                service, ts.get("anchors"), default_rel="evidence_at", warnings=warnings
+            )
+            ts_life = (
+                "active"
+                if (opts.lifecycle_mode == "active" and _item_promotable({**ts, "anchors": ts_anchors}))
+                else "draft"
+            )
             ts_trust = str(ts.get("trust_level") or "agent_inferred")
             if ts_trust not in ("test_verified", "agent_inferred", "untrusted_import"):
                 ts_trust = "agent_inferred"
@@ -413,7 +597,7 @@ def apply_distill_bundle(
                 body=ts["body"],
                 trust_level=ts_trust,
                 lifecycle=ts_life,
-                anchors=ts.get("anchors") or [],
+                anchors=ts_anchors,
                 idempotency_key=f"{idem_root}:task_summary",
                 actor="agent:distill",
                 reason="distill task_summary",
@@ -429,9 +613,12 @@ def apply_distill_bundle(
                 skipped.append({"index": idx, "title": it.get("title"), "reason": it.get("reason") or "Curator SKIP"})
                 continue
 
+            item_anchors = _distill_anchors(
+                service, it.get("anchors"), default_rel="applies_to", warnings=warnings
+            )
             life = (
                 "active"
-                if (opts.lifecycle_mode == "active" and _item_promotable(it))
+                if (opts.lifecycle_mode == "active" and _item_promotable({**it, "anchors": item_anchors}))
                 else "draft"
             )
             trust = str(it.get("trust_level") or "agent_inferred")
@@ -446,13 +633,13 @@ def apply_distill_bundle(
                     title=str(it["title"]),
                     trigger_text=str(it.get("trigger_text") or ""),
                     body=it["body"],
-                    keywords=[str(k) for k in (it.get("keywords") or [])],
+                    keywords=_coerce_str_list(it.get("keywords")),
                     scope=it.get("scope") if isinstance(it.get("scope"), dict) else {},
                     lifecycle=life,
                     trust_level=trust,
-                    importance=float(it.get("importance", 0.5)),
+                    importance=_safe_float(it.get("importance", 0.5)),
                     branch_scope=str(it.get("branch_scope") or "*"),
-                    anchors=it.get("anchors") or [],
+                    anchors=item_anchors,
                     idempotency_key=ikey,
                     actor="agent:distill",
                     reason="distill ADD",
@@ -477,18 +664,21 @@ def apply_distill_bundle(
                 )
                 patched.append(tgt)
                 cur_v = int(res["version"])
-                for ai, a in enumerate(it.get("anchors") or []):
-                    a_spec = dict(a)
-                    rel = str(a_spec.pop("rel", "applies_to"))
-                    lres = service.link(
-                        tgt,
-                        anchor=a_spec,
-                        rel=rel,
-                        base_version=cur_v,
-                        actor="agent:distill",
-                        idempotency_key=f"{ikey}:anchor:{ai}:{rel}:{a_spec.get('path')}:{a_spec.get('start_line')}",
-                    )
-                    cur_v = int(lres["memory"]["version"])
+                for ai, a in enumerate(item_anchors):
+                    a_spec = {k: v for k, v in a.items() if k != "rel"}
+                    rel = a["rel"]
+                    try:
+                        lres = service.link(
+                            tgt,
+                            anchor=a_spec,
+                            rel=rel,
+                            base_version=cur_v,
+                            actor="agent:distill",
+                            idempotency_key=f"{ikey}:anchor:{ai}:{rel}:{a_spec.get('path')}:{a_spec.get('start_line')}",
+                        )
+                        cur_v = int(lres["memory"]["version"])
+                    except Exception as link_exc:
+                        warnings.append(f"Skipped anchor link on {tgt} ({a_spec.get('path')}): {link_exc}")
             elif action == "SUPERSEDE":
                 tgt = str(it["target_memory_id"])
                 nm = {
@@ -497,10 +687,10 @@ def apply_distill_bundle(
                     "body": it.get("body") or {},
                     "trust_level": trust,
                     "lifecycle": life,
-                    "anchors": it.get("anchors"),
+                    "anchors": item_anchors,
                 }
                 if it.get("keywords") is not None:
-                    nm["keywords"] = it["keywords"]
+                    nm["keywords"] = _coerce_str_list(it.get("keywords"))
                 res = service.supersede(
                     tgt,
                     base_version=int(it["base_version"]),
@@ -515,24 +705,32 @@ def apply_distill_bundle(
                 tgt = str(it["target_memory_id"])
                 lk = it.get("link") if isinstance(it.get("link"), dict) else {}
                 if lk.get("dst_id"):
-                    lres = service.link(
-                        tgt,
-                        dst_id=str(lk["dst_id"]),
-                        rel=str(lk.get("rel") or "related"),
-                        actor="agent:distill",
-                        idempotency_key=f"{ikey}:mmlink",
-                    )
-                    _ = lres
-                for ai, a in enumerate(it.get("anchors") or []):
-                    a_spec = dict(a)
-                    rel = str(a_spec.pop("rel", "applies_to"))
-                    service.link(
-                        tgt,
-                        anchor=a_spec,
-                        rel=rel,
-                        actor="agent:distill",
-                        idempotency_key=f"{ikey}:anchor:{ai}:{rel}:{a_spec.get('path')}:{a_spec.get('start_line')}",
-                    )
+                    link_rel = str(lk.get("rel") or "related")
+                    if link_rel not in memory_compat().LINK_RELS:
+                        link_rel = "related"
+                    try:
+                        service.link(
+                            tgt,
+                            dst_id=str(lk["dst_id"]),
+                            rel=link_rel,
+                            actor="agent:distill",
+                            idempotency_key=f"{ikey}:mmlink",
+                        )
+                    except Exception as link_exc:
+                        warnings.append(f"Skipped memory link {tgt} -> {lk['dst_id']}: {link_exc}")
+                for ai, a in enumerate(item_anchors):
+                    a_spec = {k: v for k, v in a.items() if k != "rel"}
+                    rel = a["rel"]
+                    try:
+                        service.link(
+                            tgt,
+                            anchor=a_spec,
+                            rel=rel,
+                            actor="agent:distill",
+                            idempotency_key=f"{ikey}:anchor:{ai}:{rel}:{a_spec.get('path')}:{a_spec.get('start_line')}",
+                        )
+                    except Exception as link_exc:
+                        warnings.append(f"Skipped anchor link on {tgt} ({a_spec.get('path')}): {link_exc}")
                 linked.append(tgt)
 
         for f in validated.get("feedback") or []:

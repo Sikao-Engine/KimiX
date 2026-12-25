@@ -328,17 +328,34 @@ def _cmd_store(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
     work_dir = session._cli.session.work_dir
     old_anonymous = session._anonymous
 
+    # Reject an existing target before releasing resources on the live session.
+    target_exists = False
+    try:
+        from kimi_cli.metadata import load_metadata
+
+        wd_meta = load_metadata().get_work_dir_meta(work_dir.canonical())
+        target_exists = wd_meta is not None and (wd_meta.sessions_dir / target_id).exists()
+    except Exception:
+        target_exists = False
+    if target_exists:
+        print_error(
+            f'Target session already exists: {target_id}. '
+            f'Use a different name (e.g. /store:{target_id}_2); current session is unchanged.'
+        )
+        return None, False
+
     async def _do_copy() -> Any:
         from kimi_cli.session import Session as CliSession
         await _release_session_resources(session)
         return await CliSession.copy(work_dir, source_id, target_id)
 
     try:
-                    target = run_on_event_loop(_do_copy())
+        target = run_on_event_loop(_do_copy())
     except Exception as e:
-        import traceback
         print_error(f'Store failed: {e}')
-        print_error(traceback.format_exc())
+        if not isinstance(e, ValueError):
+            import traceback
+            print_error(traceback.format_exc())
         # Attempt to recover the original session so the CLI is not left broken.
         try:
             new_session = create_session(
@@ -359,6 +376,8 @@ def _cmd_store(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
                 context_usage=-1.0,
                 context_tokens=0,
             )
+            if isinstance(e, ValueError):
+                print_info('Original session restored. Choose a different target name and try again.')
         except Exception as resume_err:
             print_error(f'Failed to resume original session: {resume_err}')
         return None, False
