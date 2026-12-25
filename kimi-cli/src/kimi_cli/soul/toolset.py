@@ -11,6 +11,7 @@ import regex as re
 import sys
 import threading
 import time
+import types
 import typing
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -148,6 +149,65 @@ _READ_ONLY_ALLOWED_WRITES: frozenset[str] = frozenset(
 # Only matches at or above this cutoff will be automatically redirected
 # to the real tool (with a warning appended to the output).
 _AUTO_CORRECT_CUTOFF = 0.75
+
+# Sentinel: a dependency may legitimately be registered with a falsy value
+# (e.g. ``{VFS: None}``), so ``dict.get`` cannot express "not registered".
+_MISSING_DEPENDENCY = object()
+
+
+def _lookup_dependency(annotation: Any, dependencies: dict[type[Any], Any]) -> Any:
+    """Return the registered dependency for *annotation* or ``_MISSING_DEPENDENCY``.
+
+    ``in`` / ``[]`` can raise ``TypeError`` for unhashable annotations (e.g. a
+    weird typing construct or an evaluated annotation returning a list); those can
+    never be dependency keys, so they simply count as "not registered".
+    """
+    try:
+        return dependencies[annotation]
+    except (KeyError, TypeError):
+        return _MISSING_DEPENDENCY
+
+
+def _resolve_string_annotation(
+    annotation: str,
+    module_globals: dict[str, Any],
+    dep_localns: dict[str, type[Any]],
+) -> Any:
+    """Best-effort evaluation of one stringified ``__init__`` annotation.
+
+    ``typing.get_type_hints`` resolves the whole signature at once and gives up
+    entirely when a *single* parameter references an unresolvable name (e.g. a
+    ``TYPE_CHECKING``-only type). Resolving per parameter keeps the injectable
+    ones (``"Runtime | None"``, ``"Optional[Runtime]"``) working, and lets an
+    ``"Any"`` parameter be recognized as non-injectable instead of raising
+    ``NameError``-driven fallbacks.
+    """
+    namespace: dict[str, Any] = {
+        **vars(typing),
+        **module_globals,
+        **dep_localns,
+    }
+    namespace.setdefault("None", None)
+    try:
+        return eval(annotation, namespace)  # noqa: S307 - annotations are source code, not user input
+    except Exception:
+        return annotation
+
+
+def _unwrap_optional(annotation: Any) -> Any:
+    """Return ``X`` for ``Optional[X]`` / ``X | None`` annotations, else *annotation*."""
+    origin = typing.get_origin(annotation)
+    # ``Annotated[X, ...]`` carries the dependency in its first argument.
+    if origin is typing.Annotated:
+        annotated_args = typing.get_args(annotation)
+        if annotated_args:
+            annotation = annotated_args[0]
+            origin = typing.get_origin(annotation)
+    if origin is typing.Union or origin is types.UnionType:
+        args = [a for a in typing.get_args(annotation) if a is not type(None)]
+        if len(args) == 1:
+            return args[0]
+    return annotation
 
 
 @dataclass(slots=True)
@@ -3370,9 +3430,17 @@ class KimiToolset:
                 type_hints = typing.get_type_hints(tool_cls.__init__, localns=dep_localns)
             except Exception:
                 type_hints = {}
+            init_globals = getattr(tool_cls.__init__, "__globals__", {})
             for param in inspect.signature(tool_cls).parameters.values():
-                if param.kind == inspect.Parameter.KEYWORD_ONLY:
-                    # once we encounter a keyword-only parameter, we stop injecting dependencies
+                if param.kind not in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                ):
+                    # Only positional parameters are injected. Once we hit a
+                    # keyword-only parameter, `*args` or `**kwargs`, stop: a
+                    # `**kwargs: Any` catch-all is never a dependency and must
+                    # not abort tool loading with
+                    # `ValueError: Tool dependency not found: Any`.
                     break
                 # all positional parameters should be dependencies to be injected
                 annotation = type_hints.get(param.name, param.annotation)
@@ -3380,24 +3448,26 @@ class KimiToolset:
                     # Resolve stringified annotations (e.g. "KimiToolset | None")
                     # individually so an unrelated missing TYPE_CHECKING type
                     # on another parameter never prevents resolving this one.
-                    parts = [p.strip() for p in annotation.split("|")]
-                    non_none_parts = [p for p in parts if p and p != "None"]
-                    if len(non_none_parts) == 1 and non_none_parts[0] in dep_localns:
-                        annotation = dep_localns[non_none_parts[0]]
-                if annotation not in dependencies:
-                    # Handle Optional[X] / X | None
-                    origin = typing.get_origin(annotation)
-                    args_ = typing.get_args(annotation)
-                    if origin is not None and type(None) in args_:
-                        non_none = [a for a in args_ if a is not type(None)]
-                        if len(non_none) == 1:
-                            annotation = non_none[0]
-                if annotation not in dependencies:
+                    annotation = _resolve_string_annotation(
+                        annotation, init_globals, dep_localns
+                    )
+                # Handle Optional[X] / X | None
+                annotation = _unwrap_optional(annotation)
+                value = _lookup_dependency(annotation, dependencies)
+                if value is _MISSING_DEPENDENCY:
                     if param.default is not inspect.Parameter.empty:
                         args.append(param.default)
                         continue
-                    raise ValueError(f"Tool dependency not found: {param.annotation}")
-                args.append(dependencies[annotation])
+                    missing = (
+                        "<missing annotation>"
+                        if param.annotation is inspect.Parameter.empty
+                        else param.annotation
+                    )
+                    raise ValueError(
+                        f"Tool dependency not found: {missing} "
+                        f"({tool_cls.__name__}.__init__ parameter {param.name!r})"
+                    )
+                args.append(value)
         return tool_cls(*args)
 
     @staticmethod

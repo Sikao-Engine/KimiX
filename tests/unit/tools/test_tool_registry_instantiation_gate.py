@@ -24,6 +24,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import sys
+import types
 import typing
 from pathlib import Path
 
@@ -34,7 +35,7 @@ sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 from review_tool_registry import ModuleIndex, manifest_refs  # noqa: E402
 
-_SOURCES = ["kimi-cli/src/kimi_cli/tools"]
+_SOURCES = ["kimi-cli/src/kimi_cli/tools", "src/kimix"]
 _INDEX = ModuleIndex(
     [p for root in _SOURCES for p in (REPO_ROOT / root).rglob("*.py") if "__pycache__" not in p.parts]
 )
@@ -81,18 +82,44 @@ def test_registered_tool_init_hints_resolve(ref: str, fq: str) -> None:
 
 
 @pytest.mark.parametrize("ref,fq", REGISTERED, ids=[r for r, _ in REGISTERED])
-def test_registered_tool_init_has_no_any_parameter(ref: str, fq: str) -> None:
-    """`Any` can never be injected, so it must not appear as a bare parameter."""
+def test_registered_tool_init_has_no_uninjectable_required_parameter(ref: str, fq: str) -> None:
+    """Every *injected* parameter must resolve to a dependency class or have a default.
+
+    The toolset only injects positional parameters (``POSITIONAL_ONLY`` /
+    ``POSITIONAL_OR_KEYWORD``) and resolves their annotations, so a required
+    positional parameter annotated ``Any`` (or with an annotation that cannot be
+    resolved at runtime, e.g. a ``TYPE_CHECKING``-only type) aborts session
+    creation with ``ValueError: Tool dependency not found: Any`` — exactly what
+    happened with the RepoMem tools' ``**kwargs: Any``.
+    """
     module_name, _, cls_name = fq.partition(":")
     cls = getattr(importlib.import_module(module_name), cls_name)
     init = cls.__dict__.get("__init__")
     if init is None:
         pytest.skip("uses the base __init__")
-    bad = [
-        name
-        for name, param in inspect.signature(init).parameters.items()
-        if name != "self" and param.annotation is typing.Any
-    ]
-    assert bad == [], (
-        f"{fq}.__init__ annotates {bad} as `Any`, which the toolset cannot inject"
-    )
+    hints = typing.get_type_hints(init)
+    bad: list[str] = []
+    for param in inspect.signature(init).parameters.values():
+        if param.name == "self":
+            continue
+        if param.kind not in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            # Keyword-only parameters, *args and **kwargs are never injected.
+            break
+        annotation = hints.get(param.name, param.annotation)
+        if isinstance(annotation, str):
+            bad.append(f"{param.name} (unresolved annotation {annotation!r})")
+            continue
+        origin = typing.get_origin(annotation)
+        if origin is typing.Annotated:
+            annotation = typing.get_args(annotation)[0]
+            origin = typing.get_origin(annotation)
+        if origin is typing.Union or origin is types.UnionType:
+            non_none = [a for a in typing.get_args(annotation) if a is not type(None)]
+            if len(non_none) == 1:
+                annotation = non_none[0]
+        if annotation is typing.Any and param.default is inspect.Parameter.empty:
+            bad.append(f"{param.name} (annotated `Any` with no default)")
+    assert bad == [], f"{fq}.__init__ has non-injectable required parameter(s): {bad}"

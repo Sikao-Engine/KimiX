@@ -75,7 +75,7 @@ class RepomemQueryTool(CallableTool2[RepomemQueryParams]):
     )
     params: type[RepomemQueryParams] = RepomemQueryParams
 
-    def __init__(self, runtime: Any = None, session: Any = None, **kwargs: Any) -> None:
+    def __init__(self, runtime: Runtime | None = None, session: Session | None = None) -> None:
         super().__init__()
         self._runtime = runtime
         self._session = session
@@ -182,7 +182,7 @@ class RepomemMutateTool(CallableTool2[RepomemMutateParams]):
     )
     params: type[RepomemMutateParams] = RepomemMutateParams
 
-    def __init__(self, runtime: Any = None, session: Any = None, **kwargs: Any) -> None:
+    def __init__(self, runtime: Runtime | None = None, session: Session | None = None) -> None:
         super().__init__()
         self._runtime = runtime
         self._session = session
@@ -271,3 +271,8 @@ _TOOL_CLASS_BY_NAME = {
 }
 
 __all__ = ["RepomemQueryTool", "RepomemMutateTool", "repomem_query", "repomem_mutate"]
+
+# Module-scope imports so ``typing.get_type_hints`` can resolve the injected
+# ``Runtime`` / ``Session`` annotations on the tool constructors.
+from kimi_cli.session import Session  # noqa: E402,F811
+from kimi_cli.soul.agent import Runtime  # noqa: E402,F811
