@@ -8,7 +8,12 @@ import orjson
 
 from .constants import HINT_LEVELS, IMPACT_ACTIONS
 from .errors import RepomemError, ValidationError
-from .git_env import changed_files_between, file_text_at_snapshot, snapshot_for_rev
+from .git_env import (
+    changed_files_at_snapshots,
+    changed_files_between,
+    file_text_at_snapshot,
+    snapshot_for_rev,
+)
 from .models import GitRepoInfo
 from .native_bridge import memory_shim
 from .paths import path_glob_match
@@ -73,9 +78,12 @@ def evaluate_code_change(
     if include_indirect and "counterexample" not in relations:
         relations.append("counterexample")
 
-    files = changed_files_between(info, base, target)
     base_snap = snapshot_for_rev(info, base, store)
     target_snap = snapshot_for_rev(info, target, store)
+    if base_snap["kind"] == "worktree" or target.strip().startswith("ws:"):
+        files = changed_files_at_snapshots(info, base_snap, target_snap, store)
+    else:
+        files = changed_files_between(info, base_snap["snapshot_id"], target_snap.get("commit_sha") or "worktree")
 
     changed_paths = {str(f["path"]) for f in files}
     for f in files:
@@ -318,6 +326,7 @@ def resolve_impacts(
     """Apply upper-layer dispositions per item (each item its own atomic transaction)."""
     results: list[dict[str, Any]] = []
     counts = {"ok": 0, "conflict": 0, "not_found": 0, "denied": 0, "error": 0, "deferred": 0}
+    kept_versions: dict[tuple[str, int, str], int] = {}
     for d in decisions:
         action = str(d.get("action") or "")
         mid = str(d.get("memory_id") or "")
@@ -331,18 +340,23 @@ def resolve_impacts(
                 entry["status"] = "deferred"
                 counts["deferred"] += 1
             else:
-                if "base_version" not in d and action in ("keep", "rebind", "patch", "supersede", "archive"):
-                    # Let caller omit base_version on non-versioned resolutions; methods handle optional.
-                    pass
                 if action == "keep":
+                    rev = str(d.get("rev") or d.get("target_rev") or "worktree")
+                    base_version = d.get("base_version")
+                    # Several anchors may share a single reviewed memory version.
+                    # Only a successful keep in this batch can advance that version.
+                    key = (mid, base_version, rev) if batch_id and d.get("anchor_id") and base_version else None
                     res = ops.keep(
                         mid,
-                        base_version=d.get("base_version"),
-                        rev=str(d.get("rev") or d.get("target_rev") or "worktree"),
+                        base_version=kept_versions.get(key, base_version) if key else base_version,
+                        rev=rev,
                         anchor_id=d.get("anchor_id"),
                         actor=actor,
+                        actor_role=actor_role,
                         reason=reason,
                     )
+                    if key:
+                        kept_versions[key] = res["version"]
                 elif action == "rebind":
                     res = ops.rebind(
                         mid,
@@ -351,6 +365,7 @@ def resolve_impacts(
                         anchor_id=d.get("anchor_id"),
                         updates=d.get("updates"),
                         actor=actor,
+                        actor_role=actor_role,
                         reason=reason,
                     )
                 elif action == "patch":
@@ -359,6 +374,7 @@ def resolve_impacts(
                         base_version=d.get("base_version"),
                         changes=d.get("changes") or {},
                         actor=actor,
+                        actor_role=actor_role,
                         reason=reason,
                         rebind_to_rev=d.get("rebind_to_rev"),
                     )
@@ -368,6 +384,7 @@ def resolve_impacts(
                         base_version=d.get("base_version"),
                         new_memory=d.get("new_memory") or {},
                         actor=actor,
+                        actor_role=actor_role,
                         reason=reason,
                     )
                 elif action == "archive":
@@ -375,6 +392,7 @@ def resolve_impacts(
                         mid,
                         base_version=d.get("base_version"),
                         actor=actor,
+                        actor_role=actor_role,
                         reason=reason,
                     )
                 else:  # delete inside resolve_impacts defaults to safe soft delete unless explicitly confirmed.
@@ -391,6 +409,7 @@ def resolve_impacts(
                             mid,
                             base_version=d.get("base_version"),
                             actor=actor,
+                            actor_role=actor_role,
                             reason=reason,
                         )
                 entry["result"] = res
@@ -424,13 +443,15 @@ def resolve_impacts(
             with store.tx() as c:
                 c.execute(
                     "UPDATE impact_items SET status = ?, resolution_json = ?, updated_at = ? "
-                    "WHERE batch_id = ? AND memory_id = ?",
+                    "WHERE batch_id = ? AND memory_id = ? AND (? IS NULL OR anchor_id = ?)",
                     (
                         st,
                         orjson.dumps({"action": action, "status": entry["status"]}).decode("utf-8"),
                         now_iso(),
                         batch_id,
                         mid,
+                        d.get("anchor_id"),
+                        d.get("anchor_id"),
                     ),
                 )
         results.append(entry)

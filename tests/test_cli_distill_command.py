@@ -10,7 +10,13 @@ import pytest
 
 from kimix.cli_impl import commands, constants
 from kimix.memory import open_repomem
-from kimix.memory.distill import build_distill_prompt, parse_distill_args, parse_distill_bundle
+from kimix.memory.distill import (
+    apply_distill_bundle,
+    build_distill_prompt,
+    build_evidence_package,
+    parse_distill_args,
+    parse_distill_bundle,
+)
 from kimix.memory.errors import ValidationError
 
 
@@ -93,6 +99,54 @@ def _fenced(obj) -> str:
     return "```repomem-distill-v1\n" + orjson.dumps(obj).decode("utf-8") + "\n```"
 
 
+def test_evidence_redacts_commands_and_focus(git_repo_factory, monkeypatch) -> None:
+    from kimix import utils
+
+    repo = git_repo_factory()
+    inv = SimpleNamespace(
+        arguments={}, tool_name="shell", command="API_KEY=secret123456 pytest",
+        output="exit 1", message="", is_error=True,
+    )
+    monkeypatch.setattr(utils, "collect_tool_invocations", lambda session: [inv])
+    opts = parse_distill_args("focus PASSWORD=secret123456")
+    with open_repomem(repo) as svc:
+        ev = build_evidence_package(svc, session=_make_session(repo), focus=opts.focus)
+        assert "pytest" in ev["verification"][0]["command"]
+        assert "pytest" in ev["failed_attempts"][0]["attempt"]
+        assert "secret123456" not in orjson.dumps(ev).decode()
+        assert "secret123456" not in build_distill_prompt(ev, opts)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_retry_distill_does_not_repeat_feedback_or_break_anchor_links(git_repo_factory, native) -> None:
+    repo = git_repo_factory()
+    with open_repomem(repo, native=native) as svc:
+        svc.add(id="m", title="example", kind="fact", body={"statement": "example"})
+        bundle = {
+            "items": [{"action": "PATCH_DELTA", "target_memory_id": "m", "base_version": 1,
+                       "changes": {"title": "patched"}, "anchors": [{"path": "mod.py"}]}],
+            "feedback": [{"memory_id": "m", "signal": "helpful"}],
+        }
+        for _ in range(2):
+            result = apply_distill_bundle(svc, bundle, parse_distill_args(""))
+            assert result["warnings"] == []
+        assert svc.get("m")["version"] == 3
+    with open_repomem(repo, native=False) as svc:
+        assert svc.store.conn.execute("SELECT COUNT(*) FROM memory_feedback").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("payload", [
+    {"schema_version": True}, {"schema_version": 1.5}, {"schema_version": None},
+    {"items": [{"action": "PATCH_DELTA", "target_memory_id": "m",
+                "base_version": True, "changes": {"title": "changed"}}]},
+    {"items": [{"action": "PATCH_DELTA", "target_memory_id": "m", "base_version": 1,
+                "changes": {"body": {"_replace": True, "statement": "replacement"}}}]},
+])
+def test_distill_rejects_invalid_versions_and_replacement(payload) -> None:
+    with pytest.raises(ValidationError):
+        parse_distill_bundle(orjson.dumps(payload).decode())
+
+
 def test_distill_registered_and_help_and_args() -> None:
     assert "distill" in commands._command_map
     assert "distill" in commands._command_map_keys
@@ -148,6 +202,43 @@ def test_guards_no_session_empty_context_non_git(tmp_path: Path, monkeypatch, gi
     assert commands._cmd_distill(["/distill"], []) == (None, False)
     assert list(plain.iterdir()) == []
     assert called["n"] == 0
+
+
+def test_preview_uses_existing_memories_without_saving_worktree(git_repo_factory) -> None:
+    repo = git_repo_factory()
+    with open_repomem(repo, native=False) as svc:
+        svc.add(id="a", title="bootstrap", body={"statement": "example"}, kind="fact")
+    (repo / "private.txt").write_bytes(b"private")
+    with open_repomem(repo, preview=True) as svc:
+        ev = build_evidence_package(svc, focus="bootstrap")
+        assert ev["similar_memories"][0]["id"] == "a"
+    with open_repomem(repo, native=False) as svc:
+        assert svc.store.get_snapshot_row(ev["result_rev_id"]) is None
+
+
+def test_distill_accepts_canonical_commit_base_and_staged_unborn(git_repo_factory) -> None:
+    import subprocess
+
+    repo = git_repo_factory(commit=False)
+    subprocess.run(["git", "add", "mod.py"], cwd=repo, check=True)
+    with open_repomem(repo, native=False) as svc:
+        ev = build_evidence_package(svc)
+        assert ev["changed_files"] == [{"path": "mod.py", "status": "A"}]
+        assert ev["repo_id"] == svc.status()["repo_id"]
+    subprocess.run(["git", "commit", "-qm", "first"], cwd=repo, check=True)
+    (repo / "mod.py").write_bytes(b"# modified\n")
+    with open_repomem(repo, native=False) as svc:
+        ev = build_evidence_package(svc, base_rev="commit:" + svc.info.head_sha)
+        assert "+# modified" in ev["diff_summary"]
+
+
+def test_dry_run_does_not_persist_worktree_contents(git_repo_factory, monkeypatch) -> None:
+    repo = git_repo_factory()
+    (repo / "private.txt").write_bytes(b"private")
+    monkeypatch.setattr(commands, "get_default_session", lambda: _make_session(repo))
+    monkeypatch.setattr(commands, "_context_is_non_empty", lambda s: True)
+    commands._cmd_distill(["/distill", "dry-run"], [])
+    assert not (repo / ".git" / "repomem").exists()
 
 
 def test_dry_run_collects_evidence_without_llm_or_writes(git_repo_factory, monkeypatch, capsys) -> None:
@@ -275,7 +366,6 @@ def test_distill_patch_delta_link_only_and_secret_redaction(git_repo_factory, mo
         ],
         "feedback": [{"memory_id": "tgt1", "signal": "helpful"}],
     }
-    from kimix.memory.distill import apply_distill_bundle
 
     with open_repomem(repo, native=False) as svc:
         out = apply_distill_bundle(svc, bundle, parse_distill_args("active"), session_id="s")
@@ -289,7 +379,6 @@ def test_distill_patch_delta_link_only_and_secret_redaction(git_repo_factory, mo
 
 def test_distill_clamps_task_summary_trust_and_preserves_same_start_anchors(git_repo_factory) -> None:
     repo = git_repo_factory()
-    from kimix.memory.distill import apply_distill_bundle
 
     with open_repomem(repo, native=False) as svc:
         svc.add(kind="lesson", title="target", body={"when": "w", "rule": "r"}, lifecycle="active", id="a_tgt")
@@ -491,7 +580,6 @@ def test_distill_llm_shape_drift_applies_end_to_end(git_repo_factory, monkeypatc
 
 
 def test_distill_relaxes_anchor_validation_for_binary_and_bad_spans(git_repo_factory) -> None:
-    from kimix.memory.distill import apply_distill_bundle
 
     # Binary .uasset with NUL bytes has 0 text lines; previously start_line=96 rejected the bundle.
     repo = git_repo_factory(files={

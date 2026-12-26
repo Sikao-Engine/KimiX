@@ -5,11 +5,77 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import orjson
 import pytest
 
 from kimix.memory import open_repomem
 from kimix.memory.errors import ValidationError
 from kimix.memory.hooks import BEGIN_MARK, END_MARK, HOOK_NAMES
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_import_roundtrips_links_and_updates_in_place(git_repo_factory, tmp_path, native) -> None:
+    repo = git_repo_factory()
+    with open_repomem(repo, native=native) as src:
+        for mid in ("a", "b"):
+            src.add(kind="fact", id=mid, title=mid, body={"statement": mid})
+        src.link("a", dst_id="b", rel="supports", weight=0.75)
+        text = src.export_jsonl()
+        src.patch("a", base_version=2, changes={"title": "new"})
+        updated = src.export_jsonl()
+    with open_repomem(repo, db_path=tmp_path / "copy.db", native=native) as dst:
+        dst.import_jsonl(text)
+        links = dst.get("a")["links"]
+        assert [(link["src_id"], link["dst_id"], link["rel"], link["weight"]) for link in links] == [
+            ("a", "b", "supports", 0.75)
+        ]
+        assert dst.import_jsonl(updated, allow_update=True)["count"] == 2
+        assert dst.get("a")["title"] == "new"
+        assert len(dst.get("a")["links"]) == 1
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_import_invalid_later_record_rolls_back(git_repo_factory, native) -> None:
+    with open_repomem(git_repo_factory(), native=native) as svc:
+        text = (
+            '{"id":"a","kind":"fact","title":"good","body":{"statement":"ok"}}\n'
+            '{"id":"b","kind":"fact","title":"bad","body":{"statement":"ok"},"lifecycle":"invalid"}\n'
+        )
+        with pytest.raises(ValidationError):
+            svc.import_jsonl(text)
+        assert svc.export_jsonl() == ""
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_update_import_preserves_history_and_moves_anchor(git_repo_factory, tmp_path, native) -> None:
+    repo = git_repo_factory()
+    with open_repomem(repo, native=native) as src:
+        src.add(id="a", title="old", kind="fact", body={"statement": "a"},
+                anchors=[{"id": "location", "path": "mod.py", "start_line": 1, "end_line": 3}])
+        first = src.export_jsonl()
+        src.rebind("a", updates={"start_line": 5, "end_line": 7})
+        src.patch("a", base_version=2, changes={"title": "updated"})
+        second = src.export_jsonl()
+    with open_repomem(repo, db_path=tmp_path / "copy.db", native=native) as dst:
+        dst.import_jsonl(first)
+        dst.import_jsonl(second, allow_update=True)
+        updated = dst.get("a")
+        assert updated["anchors"][0]["start_line"] == 5
+        assert updated["title"] == "updated"
+        assert updated["version"] == 2
+        assert dst.diff("a", 1, 2)["changes"]["title"]["before"] == "old"
+        collision = orjson.loads(first)
+        collision["memory"]["id"] = "other"
+        with pytest.raises(ValidationError):
+            dst.import_jsonl(orjson.dumps(collision).decode())
+        assert dst.get("a")["anchors"][0]["start_line"] == 5
+        assert dst.batch_get(["other"])["missing"] == ["other"]
+        broken = orjson.loads(second)
+        broken["anchors"][0]["rel"] = "not_a_relation"
+        with pytest.raises(ValidationError):
+            dst.import_jsonl(orjson.dumps(broken).decode(), allow_update=True)
+        assert dst.get("a")["version"] == 2
+        assert dst.get("a")["anchors"][0]["start_line"] == 5
 
 
 def test_jsonl_export_import_roundtrip_and_conflicts(git_repo_factory, tmp_path: Path) -> None:

@@ -100,6 +100,38 @@ async def test_tools_query_mutate_roundtrip_and_policies(git_repo_factory) -> No
     assert isinstance(arch, ToolOk)
 
 
+@pytest.mark.asyncio
+async def test_mutate_rebind_targets_selected_anchor(git_repo_factory) -> None:
+    tool = RepomemMutateTool(session=SimpleNamespace(work_dir=git_repo_factory()))
+    added = await tool(RepomemMutateParams(
+        action="add", kind="fact", title="example", body={"statement": "example"},
+        anchors=[{"id": "a", "path": "mod.py", "start_line": 1, "end_line": 3},
+                 {"id": "b", "path": "mod.py", "start_line": 5, "end_line": 7}],
+    ))
+    mid = orjson.loads(added.output)["memory"]["id"]
+    rebound = await tool(RepomemMutateParams(
+        action="rebind", memory_id=mid, base_version=1, anchor={"id": "a"},
+        updates={"start_line": 2, "end_line": 3},
+    ))
+    starts = {a["id"]: a["start_line"] for a in orjson.loads(rebound.output)["memory"]["anchors"]}
+    assert starts == {"a": 2, "b": 5}
+
+
+@pytest.mark.asyncio
+async def test_mutate_patch_cannot_replace_entire_body(git_repo_factory) -> None:
+    tool = RepomemMutateTool(session=SimpleNamespace(work_dir=git_repo_factory()))
+    result = await tool(RepomemMutateParams(
+        action="add", kind="fact", title="example",
+        body={"statement": "example", "rationale": "keep this field"},
+    ))
+    mid = orjson.loads(result.output)["memory"]["id"]
+    patch = await tool(RepomemMutateParams(
+        action="patch", memory_id=mid, base_version=1,
+        changes={"body": {"_replace": True, "statement": "changed"}},
+    ))
+    assert patch.is_error
+
+
 def test_work_dir_from_kaos_path(tmp_path: Path) -> None:
     """Agent session.work_dir is a KaosPath; the tool must open the right repo."""
     from kaos.path import KaosPath

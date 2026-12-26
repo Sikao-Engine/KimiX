@@ -12,10 +12,9 @@ from typing import Any
 from .constants import MAX_EXCERPT_CHARS
 from .errors import ValidationError
 from .git_env import (
+    changed_files_at_snapshots,
     changed_files_between,
     file_text_at_snapshot,
-    file_text_from_bytes,
-    read_worktree_file_bytes,
     run_git,
     snapshot_for_rev,
 )
@@ -77,10 +76,6 @@ def make_anchor_row(
     full_text: str | None = None
     if norm and kind != "path_glob":
         full_text = file_text_at_snapshot(info, snap, norm, store)
-        if full_text is None:
-            data = read_worktree_file_bytes(info.root, norm)
-            if data is not None:
-                full_text = file_text_from_bytes(data)
 
     s_l: int | None = int(start_line) if start_line is not None else None
     e_l: int | None = int(end_line) if end_line is not None else None
@@ -173,7 +168,7 @@ def _base_snapshot_for_anchor(anchor: dict[str, Any], info: GitRepoInfo, store: 
         "snapshot_id": vid,
         "kind": "worktree",
         "commit_sha": None,
-        "base_commit_sha": info.head_sha,
+        "base_commit_sha": None,
         "branch": info.branch,
         "worktree_id": info.worktree_id,
         "tree_hash": vid.removeprefix("ws:"),
@@ -220,9 +215,10 @@ def _find_moved_block(
     if not bound_nh or not s_l or not e_l:
         return None
     span_len = max(1, int(e_l) - int(s_l) + 1)
-    base_spec = base_vid.removeprefix("commit:") if base_vid.startswith("commit:") else base_vid
-    target_spec = "worktree" if target_snap["kind"] == "worktree" else target_vid.removeprefix("commit:")
-    changes = changed_files_between(info, base_spec, target_spec)
+    if base_vid.startswith("ws:") or target_vid.startswith("ws:"):
+        changes = changed_files_at_snapshots(info, _base_snapshot_for_anchor(anchor, info, store), target_snap, store)
+    else:
+        changes = changed_files_between(info, base_vid, target_vid)
     cand_paths = sorted({str(c["path"]) for c in changes if c["status"] != "D" and c["path"] != anchor["path"]})
     budget = 0
     best_dice: tuple[str, int, int, float] | None = None

@@ -10,6 +10,7 @@ from typing import Any
 import orjson
 import regex as re
 
+from .constants import ANCHOR_RELS
 from .errors import NotAGitRepoError, RepomemError
 from .hooks import HOOK_NAMES, run_hooks_event_cli
 from .service import open_repomem
@@ -25,15 +26,11 @@ def _parse_loc(spec: str) -> tuple[str, int, int]:
 
 
 def _parse_anchor_loc(spec: str) -> dict[str, Any]:
-    parts = spec.split(":")
-    # path:s-e or path:s-e:rel
-    last = parts[-1] if parts[-1].isalpha() and "-" not in parts[-1] else None
-    base = ":".join(parts[:-1]) if last else spec
+    base, _, rel = spec.rpartition(":")
+    if rel not in ANCHOR_RELS:
+        base, rel = spec, "applies_to"
     p, s, e = _parse_loc(base)
-    out: dict[str, Any] = {"path": p, "start_line": s, "end_line": e, "rel": "applies_to"}
-    if last:
-        out["rel"] = last
-    return out
+    return {"path": p, "start_line": s, "end_line": e, "rel": rel}
 
 
 def _emit(data: Any, as_json: bool) -> None:
@@ -275,11 +272,20 @@ def _run(args: argparse.Namespace) -> int:
             rep = svc.evaluate_change(base, "worktree", persist_inbox=True)
             decisions = []
             if args.auto_keep_h0:
+                seen = set()
                 for cand in rep["candidates"]:
-                    if cand["hint_level"] == "H0_RELOCATED":
-                        decisions.append({"action": "keep", "memory_id": cand["memory_id"], "base_version": cand["memory_version"], "reason": "Batch keep H0_RELOCATED"})
+                    mid = cand["memory_id"]
+                    key = (mid, cand["anchor_id"])
+                    if cand["hint_level"] != "H0_RELOCATED" or key in seen:
+                        continue
+                    seen.add(key)
+                    decisions.append({
+                        "action": "keep", "memory_id": mid, "anchor_id": cand["anchor_id"],
+                        "base_version": cand["memory_version"], "rev": rep["target_snapshot_id"],
+                        "reason": "Batch keep H0_RELOCATED",
+                    })
             if decisions:
-                _emit(svc.resolve_impacts(decisions), args.json)
+                _emit(svc.resolve_impacts(decisions, batch_id=rep["batch_id"]), args.json)
             else:
                 _emit({"batch_id": rep["batch_id"], "hint_counts": rep["hint_counts"], "candidates": rep["candidates"]}, args.json)
         elif c == "export":

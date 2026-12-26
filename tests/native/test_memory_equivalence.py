@@ -549,6 +549,10 @@ def test_seeded_fuzz_240_ops_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setenv("KIMIX_NATIVE", "1")
     monkeypatch.setenv("KIMIX_NATIVE_MEMORY", "1")
+    # Repo IDs and verified revisions include the initial commit hash. The two
+    # fixtures can be created on opposite sides of a wall-clock second.
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2024-03-04T05:06:07Z")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2024-03-04T05:06:07Z")
 
     words = ["cursor", "paging", "缓存", "重试", "token", "alpha", "超时", "边界"]
     kinds = ["lesson", "experience", "pitfall", "decision", "fact"]
@@ -623,6 +627,9 @@ def test_seeded_fuzz_240_ops_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     for seed in (7, 2026):
         r1 = _init_small_repo(tmp_path / f"fpy_{seed}")
         r2 = _init_small_repo(tmp_path / f"fcpp_{seed}")
+        assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=r1) == subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=r2
+        )
         py_out, py_db = run_side(r1, False, seed)
         cpp_out, cpp_db = run_side(r2, True, seed)
         assert py_out[0] == cpp_out[0], f"trace error-code sequence diverged for seed {seed}"

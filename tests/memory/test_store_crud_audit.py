@@ -10,8 +10,87 @@ from kimix.memory.errors import (
     LockedMemoryError,
     NotFoundError,
     PermissionDeniedError,
+    RepomemError,
     ValidationError,
 )
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_agents_cannot_create_human_verified_memory(git_repo_factory, native) -> None:
+    with open_repomem(git_repo_factory(), native=native) as svc:
+        fact = {"kind": "fact", "title": "fact", "body": {"statement": "example"}}
+        with pytest.raises(PermissionDeniedError):
+            svc.add(**fact, trust_level="human_verified")
+        svc.add(id="old", **fact)
+        with pytest.raises(PermissionDeniedError):
+            svc.supersede("old", base_version=1, new_memory={**fact, "trust_level": "human_verified"})
+        assert svc.get("old")["version"] == 1
+        human = svc.add(**fact, trust_level="human_verified", actor_role="human")
+        assert human["memory"]["trust_level"] == "human_verified"
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_unknown_anchor_does_not_verify_memory(git_repo_factory, native) -> None:
+    with open_repomem(git_repo_factory(), native=native) as svc:
+        svc.add(id="m", kind="fact", title="example", body={"statement": "example"},
+                anchors=[{"kind": "file", "path": "mod.py"}])
+        for operation in (svc.verify, svc.rebind):
+            with pytest.raises(NotFoundError):
+                operation("m", base_version=1, anchor_id="missing")
+        assert svc.get("m")["version"] == 1
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_merge_rejects_unavailable_base_and_overlapping_fields(git_repo_factory, native) -> None:
+    with open_repomem(git_repo_factory(), native=native) as svc:
+        svc.add(id="m", kind="fact", title="example", body={"statement": "example"})
+        svc.patch("m", base_version=1, changes={"keywords": ["new"], "body": {"rationale": "new"}})
+        with pytest.raises(ConflictError):
+            svc.patch("m", base_version=1, changes={"keywords": ["old"]}, merge_non_overlapping=True)
+        with pytest.raises(ConflictError):
+            svc.patch("m", base_version=1, unset=["rationale"], merge_non_overlapping=True)
+        with pytest.raises(ConflictError):
+            svc.patch("m", base_version=5, changes={"title": "future"}, merge_non_overlapping=True)
+        assert svc.get("m")["version"] == 2
+        with pytest.raises(NotFoundError):
+            svc.diff("m", 1, 3)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_rebind_isolates_shared_anchor(git_repo_factory, native) -> None:
+    with open_repomem(git_repo_factory(), native=native) as svc:
+        fact = {"kind": "fact", "title": "fact", "body": {"statement": "example"}}
+        svc.add(id="locked", **fact, actor_role="human", locked_by_human=True,
+                anchors=[{"id": "shared", "path": "mod.py", "start_line": 1, "end_line": 3}])
+        svc.add(id="mine", **fact)
+        svc.link("mine", anchor_id="shared", rel="applies_to")
+        svc.rebind("mine", base_version=2, updates={"start_line": 5, "end_line": 7})
+        assert svc.get("locked")["anchors"][0]["start_line"] == 1
+        assert svc.get("mine")["anchors"][0]["start_line"] == 5
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_purge_keeps_auditable_baseline_for_later_patches(git_repo_factory, native) -> None:
+    with open_repomem(git_repo_factory(), native=native) as svc:
+        svc.add(id="a", title="old", kind="fact", body={"statement": "example"})
+        svc.patch("a", base_version=1, changes={"title": "new"})
+        svc.purge_history("a")
+        assert svc.get("a")["version"] == 3
+        svc.patch("a", base_version=3, changes={"title": "after"})
+        assert svc.diff("a", 3, 4)["changes"]["title"] == {"before": "new", "after": "after"}
+        with pytest.raises(NotFoundError):
+            svc.diff("a", 1, 4)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_closed_service_cannot_reopen_for_anchor_writes(git_repo_factory, native) -> None:
+    repo = git_repo_factory()
+    with open_repomem(repo, native=native) as svc:
+        svc.add(id="a", title="old", kind="fact", body={"statement": "example"})
+    with pytest.raises(RepomemError):
+        svc.verify("a")
+    with open_repomem(repo, native=native) as fresh:
+        assert fresh.get("a")["version"] == 1
 
 
 def test_add_get_and_body_schemas(git_repo_factory) -> None:

@@ -79,17 +79,18 @@ def _extract_session_signals(session: Any) -> tuple[list[str], list[dict[str, An
                 if isinstance(v, str) and v.strip():
                     ref_paths.add(v.replace("\\", "/")[:300])
             cmd = inv.command
-            out_text = str(inv.output or inv.message or "")[:400]
+            out_text = redact_secrets(str(inv.output or inv.message or ""))[:400]
+            safe_cmd = redact_secrets(cmd)[:300] if cmd else ""
             if cmd and any(k in cmd.lower() for k in ("pytest", " test", "tsc", "mypy", "ruff", "cargo test", "go test", "npm test")):
                 verification.append({
-                    "command": cmd[:300],
+                    "command": safe_cmd,
                     "exit_code": 1 if inv.is_error else 0,
-                    "summary": redact_secrets(out_text),
+                    "summary": out_text,
                 })
             if inv.is_error and cmd:
                 failed.append({
-                    "attempt": cmd[:300],
-                    "signal": redact_secrets(out_text or "non-zero exit"),
+                    "attempt": safe_cmd,
+                    "signal": out_text or "non-zero exit",
                     "why_rejected": "Command exited with an error in session tool output",
                 })
             if tname in ("memory_search", "repomem_query") and out_text:
@@ -124,25 +125,25 @@ def build_evidence_package(
 ) -> dict[str, Any]:
     """Collect deterministic redacted TaskEvidencePackage from git + session context."""
     info = probe_git_repo(service.info.root)
+    if info.repo_id == "repo_unborn_pending":
+        info.repo_id = service.info.repo_id
     eff_base = base_rev or default_base_rev(info)
     target_snap = snapshot_for_rev(info, "worktree", service.store)
     if eff_base == "UNBORN":
         base_rev_id = f"ws:unborn:{info.repo_id}"
+        changed = [
+            {"path": path, "status": "A"}
+            for path, data in target_snap.get("file_blobs", []) if data is not None
+        ]
+        diff_text = ""
     else:
         from .git_env import resolve_commit_sha
 
         sha = resolve_commit_sha(info.root, eff_base)
         base_rev_id = f"commit:{sha}"
-
-    changed = changed_files_between(info, eff_base, "worktree")
-    diff_text = ""
-    if eff_base != "UNBORN":
-        rc, out, _ = run_git(["diff", "-M", "--unified=3", eff_base], info.root)
-        if rc == 0:
-            diff_text = out.decode("utf-8", errors="replace")[:max_diff_chars]
-    if len(diff_text) > max_diff_chars:
-        diff_text = diff_text[:max_diff_chars]
-    diff_text = redact_secrets(diff_text)
+        changed = changed_files_between(info, sha, "worktree")
+        rc, out, _ = run_git(["diff", "-M", "--unified=3", sha, "--"], info.root)
+        diff_text = redact_secrets(out.decode("utf-8", errors="replace"))[:max_diff_chars] if rc == 0 else ""
 
     ref_paths, verification, failed, used_ids, completion = _extract_session_signals(session)
 
@@ -184,7 +185,7 @@ def build_evidence_package(
         "completion_report": redact_secrets(completion),
         "similar_memories": similar_cards,
         "used_memory_ids": used_ids,
-        "focus": focus,
+        "focus": redact_secrets(focus),
     }
 
 
@@ -196,7 +197,7 @@ def build_distill_prompt(evidence: dict[str, Any], opts: DistillOptions) -> str:
            if opts.lifecycle_mode == "active"
            else "save all new entries as draft for review.")
     )
-    focus_line = f"\nUser focus hint: {opts.focus}\n" if opts.focus else ""
+    focus_line = f"\nUser focus hint: {redact_secrets(opts.focus)}\n" if opts.focus else ""
     return (
         "You are running RepoMem /distill. Inspect your FULL current conversation context above together with "
         "the embedded TaskEvidencePackage (git diff, changed files, verification commands, failed attempts, and "
@@ -363,7 +364,7 @@ def parse_distill_bundle(text: str) -> dict[str, Any]:
         raise ValidationError("Distill bundle must be a JSON object")
 
     sv = bundle.get("schema_version", 1)
-    if int(sv) != 1:
+    if type(sv) is not int or sv != 1:
         raise ValidationError(f"Unsupported distill bundle schema_version: {sv}")
     bundle["schema_version"] = 1
 
@@ -398,11 +399,14 @@ def parse_distill_bundle(text: str) -> dict[str, Any]:
             if not it.get("target_memory_id"):
                 raise ValidationError(f"items[{idx}] action {action} requires target_memory_id")
         if action in ("PATCH_DELTA", "SUPERSEDE"):
-            if not isinstance(it.get("base_version"), int):
+            if type(it.get("base_version")) is not int or it["base_version"] < 1:
                 raise ValidationError(f"items[{idx}] {action} requires integer base_version")
         if action == "PATCH_DELTA":
             if not isinstance(it.get("changes") or it.get("body_patch"), dict) or not (it.get("changes") or it.get("body_patch")):
                 raise ValidationError(f"items[{idx}] PATCH_DELTA requires non-empty changes")
+            for patch in ((it.get("changes") or {}).get("body"), it.get("body_patch")):
+                if patch is not None and (not isinstance(patch, dict) or "_replace" in patch):
+                    raise ValidationError(f"items[{idx}] PATCH_DELTA requires a body field delta")
         elif action in ("ADD", "SUPERSEDE"):
             kind = str(it.get("kind") or "lesson")
             if kind not in ("task_summary", "lesson", "experience", "pitfall", "decision", "fact"):
@@ -676,8 +680,10 @@ def apply_distill_bundle(
                             actor="agent:distill",
                             idempotency_key=f"{ikey}:anchor:{ai}:{rel}:{a_spec.get('path')}:{a_spec.get('start_line')}",
                         )
-                        cur_v = int(lres["memory"]["version"])
-                    except Exception as link_exc:
+                        # The audit result on replay is a compact link receipt.
+                        if lres.get("linked"):
+                            cur_v += 1
+                    except (NotFoundError, ValidationError) as link_exc:
                         warnings.append(f"Skipped anchor link on {tgt} ({a_spec.get('path')}): {link_exc}")
             elif action == "SUPERSEDE":
                 tgt = str(it["target_memory_id"])
@@ -716,7 +722,7 @@ def apply_distill_bundle(
                             actor="agent:distill",
                             idempotency_key=f"{ikey}:mmlink",
                         )
-                    except Exception as link_exc:
+                    except (NotFoundError, ValidationError) as link_exc:
                         warnings.append(f"Skipped memory link {tgt} -> {lk['dst_id']}: {link_exc}")
                 for ai, a in enumerate(item_anchors):
                     a_spec = {k: v for k, v in a.items() if k != "rel"}
@@ -729,18 +735,18 @@ def apply_distill_bundle(
                             actor="agent:distill",
                             idempotency_key=f"{ikey}:anchor:{ai}:{rel}:{a_spec.get('path')}:{a_spec.get('start_line')}",
                         )
-                    except Exception as link_exc:
+                    except (NotFoundError, ValidationError) as link_exc:
                         warnings.append(f"Skipped anchor link on {tgt} ({a_spec.get('path')}): {link_exc}")
                 linked.append(tgt)
 
-        for f in validated.get("feedback") or []:
+        for f in validated["feedback"]:
             if not isinstance(f, dict):
                 continue
             mid_f = str(f.get("memory_id") or "")
             sig = str(f.get("signal") or "")
             if mid_f and sig in ("helpful", "misleading", "irrelevant", "test_failed"):
                 with contextlib.suppress(NotFoundError):
-                    service.feedback(mid_f, sig, actor="agent:distill")
+                    service.feedback(mid_f, sig, task_id=idem_root, actor="agent:distill")
 
     return {
         "dry_run": False,

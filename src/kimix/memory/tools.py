@@ -198,6 +198,7 @@ class RepomemMutateTool(CallableTool2[RepomemMutateParams]):
                 act = p.action
                 out: Any = None
                 ikey = p.idempotency_key or None
+                anchor_id = str(p.anchor.get("id") or p.anchor.get("anchor_id") or "") or None
                 if act == "add":
                     out = svc.add(
                         kind=p.kind, title=p.title, body=p.body, trigger_text=p.trigger_text,
@@ -218,19 +219,18 @@ class RepomemMutateTool(CallableTool2[RepomemMutateParams]):
                         base_version=p.base_version, actor="agent:tool", reason=p.reason, idempotency_key=ikey,
                     )
                 elif act == "unlink":
-                    anchor_id = str(p.anchor.get("id") or p.anchor.get("anchor_id") or "") or None
                     out = svc.unlink(
                         p.memory_id, dst_id=p.dst_id or None, anchor_id=anchor_id, rel=p.rel or None,
-                        base_version=p.base_version, actor="agent:tool", reason=p.reason,
+                        base_version=p.base_version, actor="agent:tool", reason=p.reason, idempotency_key=ikey,
                     )
                 elif act == "rebind":
                     out = svc.rebind(
-                        p.memory_id, base_version=p.base_version, rev=p.rev, updates=p.updates or None,
+                        p.memory_id, base_version=p.base_version, anchor_id=anchor_id, rev=p.rev, updates=p.updates or None,
                         actor="agent:tool", reason=p.reason, idempotency_key=ikey,
                     )
                 elif act in ("verify", "keep"):
                     out = svc.verify(
-                        p.memory_id, base_version=p.base_version, rev=p.rev,
+                        p.memory_id, base_version=p.base_version, anchor_id=anchor_id, rev=p.rev,
                         actor="agent:tool", reason=p.reason, idempotency_key=ikey,
                     )
                 elif act == "archive":
@@ -238,7 +238,8 @@ class RepomemMutateTool(CallableTool2[RepomemMutateParams]):
                         p.memory_id, base_version=p.base_version, actor="agent:tool", reason=p.reason, idempotency_key=ikey
                     )
                 elif act == "restore":
-                    out = svc.restore(p.memory_id, base_version=p.base_version, actor="agent:tool", reason=p.reason)
+                    out = svc.restore(p.memory_id, base_version=p.base_version, actor="agent:tool",
+                                      reason=p.reason, idempotency_key=ikey)
                 elif act == "resolve_impacts":
                     out = svc.resolve_impacts(p.decisions, actor="agent:tool")
                 elif act == "feedback":

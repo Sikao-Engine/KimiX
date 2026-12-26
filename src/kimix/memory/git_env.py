@@ -61,7 +61,7 @@ def _decode(b: bytes) -> str:
 def _parse_git_path(raw: str, work_dir: Path) -> Path:
     s = raw.strip()
     # MSYS-style '/d/foo/bar' defense (native git normally prints 'D:/foo/bar').
-    if len(s) >= 3 and s[0] == "/" and s[2] == "/" and s[1].isalpha():
+    if os.name == "nt" and len(s) >= 3 and s[0] == "/" and s[2] == "/" and s[1].isalpha():
         s = f"{s[1].upper()}:/{s[3:]}"
     p = Path(s)
     if not p.is_absolute():
@@ -180,7 +180,7 @@ def probe_git_repo(work_dir: Any) -> GitRepoInfo:
     lines: list[str] = []
     if rc == 0:
         lines = [ln.strip() for ln in _decode(out).splitlines() if ln.strip()]
-    if rc != 0 or len(lines) < 6:
+    if rc != 0 or len(lines) != 5:
         # Compatibility fallback for Git < 2.31 without --path-format=absolute.
         rc2, out2, err2 = run_git(
             [
@@ -280,12 +280,13 @@ def tree_hash_for_commit(root: Path, sha: str) -> str:
 
 def worktree_porcelain_paths(root: Path) -> list[tuple[str, str]]:
     """Return sorted [(posix_path, status_flag)] from git status --porcelain=v1 -z -uall."""
-    rc, out, _ = run_git(
-        ["status", "--porcelain=v1", "-z", "-uall", "--untracked-files=all"],
+    # Store renames as a deletion and an addition so the overlay masks the old path.
+    rc, out, err = run_git(
+        ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"],
         root,
     )
     if rc != 0:
-        return []
+        raise ValidationError(f"Cannot snapshot Git worktree: {_decode(err).strip()[:300]}")
     tokens = out.split(b"\x00")
     items: list[tuple[str, str]] = []
     i = 0
@@ -300,10 +301,6 @@ def worktree_porcelain_paths(root: Path) -> list[tuple[str, str]]:
             continue
         xy = raw[:2]
         path = raw[3:].replace("\\", "/")
-        if xy.startswith("R") or xy.startswith("C"):
-            # Rename entry: next token is the original path in -z format.
-            if i + 1 < len(tokens) and tokens[i + 1]:
-                i += 1
         items.append((path, xy))
         i += 1
     items.sort(key=lambda kv: kv[0])
@@ -354,12 +351,13 @@ def snapshot_worktree(
         }
     entries: list[tuple[str, str, str]] = []
     file_blobs: list[tuple[str, bytes | None]] = []
-    capped = porcelain[:MAX_SNAPSHOT_FILES]
-    for rel_path, flag in capped:
+    if len(porcelain) > MAX_SNAPSHOT_FILES:
+        raise ValidationError(f"Worktree snapshot exceeds {MAX_SNAPSHOT_FILES} changed files")
+    for rel_path, flag in porcelain:
         data = read_worktree_file_bytes(root, rel_path)
         fh = xxhash.xxh128_hexdigest(data) if data is not None else "deleted"
         entries.append((rel_path, flag, fh))
-        file_blobs.append((rel_path, data if flag != "D" and not flag.endswith("D") else None))
+        file_blobs.append((rel_path, data))
     canon = "\n".join(f"{p}\t{st}\t{h}" for p, st, h in entries)
     payload = f"base={head_sha or 'UNBORN'}|branch={branch or ''}\n{canon}"
     th = xxhash.xxh128_hexdigest(payload.encode("utf-8", errors="replace"))
@@ -398,7 +396,7 @@ def single_file_worktree_snapshot(info: GitRepoInfo, rel_path: str) -> dict[str,
 
 def resolve_commit_sha(root: Path, rev: str) -> str:
     sha_in = rev.removeprefix("commit:")
-    rc, out, _ = run_git(["rev-parse", "--verify", f"{sha_in}^{{commit}}"], root)
+    rc, out, _ = run_git(["rev-parse", "--verify", "--end-of-options", f"{sha_in}^{{commit}}"], root)
     if rc != 0 or not out.strip():
         raise NotFoundError(f"Git revision not found or unreachable: {rev}")
     return _decode(out).strip()
@@ -430,31 +428,72 @@ def snapshot_for_rev(info: GitRepoInfo, rev: str, store_any: Any = None) -> dict
     return snap
 
 
+def _snapshot_bytes(
+    info: GitRepoInfo,
+    snapshot: dict[str, Any],
+    norm: str,
+    store: Any,
+) -> bytes | None:
+    """Resolve a frozen overlay against its original base, never the live checkout."""
+    if snapshot["kind"] == "worktree":
+        if store is not None:
+            entry = store.snapshot_file_entry(snapshot["snapshot_id"], norm)
+            if entry is not None:
+                return entry[0]
+        for path, data in snapshot.get("file_blobs", ()):
+            if path == norm:
+                return data
+    sha = snapshot.get("commit_sha") or snapshot.get("base_commit_sha")
+    if not sha:
+        return None
+    rc, out, _ = run_git(["cat-file", "blob", f"{sha}:{norm}"], info.root)
+    return out if rc == 0 else None
+
+
 def file_text_at_snapshot(
     info: GitRepoInfo,
     snapshot: dict[str, Any],
     rel_path: str,
     store_any: Any = None,
 ) -> str | None:
-    """Return decoded text content of rel_path at snapshot, or None if absent/binary."""
-    norm = normalize_repo_path(rel_path)
-    sid = snapshot["snapshot_id"]
-    if snapshot["kind"] == "worktree" and store_any is not None:
-        cached = store_any.get_snapshot_file_blob(sid, norm)
-        if cached is not None:
-            return file_text_from_bytes(cached)
-    if snapshot["kind"] == "commit" and snapshot.get("commit_sha"):
-        sha = snapshot["commit_sha"]
-        rc, out, _ = run_git(["show", f"{sha}:{norm}"], info.root)
-        if rc != 0:
-            return None
-        return file_text_from_bytes(out)
-    # Worktree snapshot without cached blob: read live worktree only if base_head matches
-    # or fallback to current worktree content.
-    data = read_worktree_file_bytes(info.root, norm)
-    if data is None:
-        return None
-    return file_text_from_bytes(data)
+    data = _snapshot_bytes(info, snapshot, normalize_repo_path(rel_path), store_any)
+    return file_text_from_bytes(data) if data is not None else None
+
+
+def changed_files_at_snapshots(
+    info: GitRepoInfo, base: dict[str, Any], target: dict[str, Any], store: Any,
+) -> list[dict[str, Any]]:
+    """Compare saved worktrees by applying both overlays to the Git tree diff."""
+    if base["snapshot_id"] == target["snapshot_id"]:
+        return []
+    paths = {
+        path for (path,) in store.conn.execute(
+            "SELECT path FROM snapshot_files WHERE snapshot_id IN (?, ?)",
+            (base["snapshot_id"], target["snapshot_id"]),
+        )
+    }
+    a, b = base.get("base_commit_sha"), target.get("base_commit_sha")
+    changes = []
+    if a and b and a != b:
+        for change in changed_files_between(info, a, b):
+            if change["path"] in paths or change.get("old_path") in paths:
+                paths.add(change["path"])
+                if change.get("old_path"):
+                    paths.add(change["old_path"])
+            else:
+                changes.append(change)
+    elif bool(a) != bool(b):
+        rc, out, _ = run_git(["ls-tree", "-rz", "--name-only", a or b], info.root)
+        if rc:
+            raise NotFoundError("Cannot read snapshot base tree")
+        paths.update(_decode(p) for p in out.split(b"\0") if p)
+    for path in paths:
+        before = _snapshot_bytes(info, base, path, store)
+        after = _snapshot_bytes(info, target, path, store)
+        if before != after:
+            status = "A" if before is None else ("D" if after is None else "M")
+            changes.append({"path": path, "status": status})
+    return sorted(changes, key=lambda change: change["path"])
 
 
 def changed_files_between(

@@ -4163,7 +4163,7 @@ def _cmd_distill(task_split: list[str], text_arr: list[str]) -> tuple[None, bool
     raw_args = ':'.join(task_split[1:]).strip() if len(task_split) >= 2 else ''
     opts = parse_distill_args(raw_args)
     try:
-        with open_repomem(work_dir) as svc:
+        with open_repomem(work_dir, preview=opts.dry_run) as svc:
             evidence = build_evidence_package(
                 svc, session=session, base_rev=opts.base_rev, focus=opts.focus
             )

@@ -165,17 +165,6 @@ def reverse_lookup(
     if rev in ("worktree", "WORKTREE"):
         target_snap = single_file_worktree_snapshot(info, norm_path)
         store.upsert_snapshot(target_snap, info.repo_id, file_blobs=target_snap.get("file_blobs"))
-        # Cache the single file content for file_text_at_snapshot.
-        from .git_env import read_worktree_file_bytes
-
-        blob = read_worktree_file_bytes(info.root, norm_path)
-        if blob is not None:
-            with store.tx() as c:
-                store._upsert_snapshot_in_tx(c, target_snap, info.repo_id)
-                c.execute(
-                    "INSERT OR REPLACE INTO snapshot_files (snapshot_id, path, content) VALUES (?, ?, ?)",
-                    (target_snap["snapshot_id"], norm_path, blob),
-                )
     else:
         target_snap = snapshot_for_rev(info, rev, store)
     sid = str(target_snap["snapshot_id"])

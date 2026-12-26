@@ -12,8 +12,10 @@ from kimix.memory.errors import NotAGitRepoError
 from kimix.memory.git_env import (
     canonical_remote_url,
     default_base_rev,
+    file_text_at_snapshot,
     probe_git_repo,
     run_git,
+    snapshot_for_rev,
 )
 
 
@@ -26,6 +28,69 @@ def _git(cwd: Path, *args: str) -> str:
         text=True,
         encoding="utf-8",
     ).stdout.strip()
+
+
+@pytest.mark.parametrize("change", ["deleted", "unmodified", "renamed", "untracked"])
+def test_worktree_snapshot_read_is_immutable(git_repo_factory, change) -> None:
+    repo = git_repo_factory(files={"tracked": "original\n", "other": "old\n"})
+    with open_repomem(repo, native=False) as svc:
+        (repo / "other").write_bytes(b"dirty\n")
+        path = repo / "tracked"
+        if change == "deleted":
+            path.unlink()
+        elif change == "renamed":
+            _git(repo, "mv", "tracked", "new")
+        elif change == "untracked":
+            path = repo / "later"
+        snap = snapshot_for_rev(svc.info, "worktree", svc.store)
+        path.write_bytes(b"future\n")
+        saved = snapshot_for_rev(svc.info, snap["snapshot_id"], svc.store)
+        expected = "original\n" if change == "unmodified" else None
+        assert file_text_at_snapshot(svc.info, saved, path.name, svc.store) == expected
+        assert file_text_at_snapshot(svc.info, snap, path.name) == expected
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_anchor_must_exist_at_requested_commit(git_repo_factory, native) -> None:
+    from kimix.memory.errors import ValidationError
+
+    repo = git_repo_factory()
+    (repo / "new.py").write_bytes(b"future\n")
+    with open_repomem(repo, native=native) as svc, pytest.raises(ValidationError):
+        svc.add(kind="fact", title="new file", body={"statement": "example"},
+                anchors=[{"path": "new.py", "start_line": 1, "end_line": 1, "rev": "HEAD"}])
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_saved_snapshots_compare_their_own_contents(git_repo_factory, native) -> None:
+    repo = git_repo_factory(files={"base": "base\n", "other": "unchanged\n"})
+    with open_repomem(repo, native=native) as svc:
+        svc.add(id="m", title="example", kind="fact", body={"statement": "example"},
+                anchors=[{"kind": "file", "path": "base"}], lifecycle="active")
+        (repo / "new").write_bytes(b"new\n")
+        first = svc.get("m")["snapshot_id"]
+        (repo / "base").unlink()
+        second = svc.get("m")["snapshot_id"]
+        (repo / "base").write_bytes(b"later\n")
+        (repo / "other").write_bytes(b"unrelated\n")
+        result = svc.evaluate_change(first, second)
+        assert result["files"] == [{"status": "D", "path": "base"}]
+        assert result["candidates"][0]["hint_level"] == "H3_MISSING"
+        assert svc.get("m", rev=first)["freshness"] == "fresh"
+        assert svc.get("m", rev=second)["freshness"] == "broken"
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_first_commit_keeps_unborn_memories_searchable(git_repo_factory, native) -> None:
+    repo = git_repo_factory(commit=False)
+    with open_repomem(repo, native=native) as svc:
+        svc.add(id="m", kind="fact", title="bootstrap", body={"statement": "bootstrap"},
+                lifecycle="active", anchors=[{"path": "mod.py", "start_line": 1, "end_line": 3}])
+    _git(repo, "add", "mod.py")
+    _git(repo, "commit", "-qm", "first")
+    with open_repomem(repo, native=native) as svc:
+        assert [c["id"] for c in svc.search("bootstrap")["cards"]] == ["m"]
+        assert svc.reverse_lookup("mod.py", 1, 2)["direct"][0]["memory_id"] == "m"
 
 
 def test_non_git_directory_rejected_with_zero_side_effects(tmp_path: Path) -> None:

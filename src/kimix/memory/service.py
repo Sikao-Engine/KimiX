@@ -15,6 +15,7 @@ from .errors import (
     ConflictError,
     NotFoundError,
     PermissionDeniedError,
+    RepomemError,
     ValidationError,
 )
 from .export_import import (
@@ -37,12 +38,19 @@ from .paths import normalize_repo_path, resolve_inside_repo
 from .projection import (
     compute_memory_freshness,
     make_anchor_row,
+    new_anchor_id,
     project_anchor,
 )
-from .store import ANCHOR_COLS, MEMORY_COLS, Store, new_id, now_iso
+from .store import MEMORY_COLS, Store, new_id, now_iso
 from .structure import NullStructureAdapter, StructureAdapter
 
 MAX_CODE_PREVIEW = 4096
+
+
+def _check_agent_delta(changes: dict[str, Any] | None, body_patch: dict[str, Any] | None) -> None:
+    for body in ((changes or {}).get("body"), body_patch):
+        if isinstance(body, dict) and "_replace" in body:
+            raise ValidationError("Agent patches must only change individual body fields")
 
 
 def _redact(s: str) -> str:
@@ -68,9 +76,10 @@ class _PythonBackend:
         allow_agent_hard_delete: bool = False,
         adapter: StructureAdapter | None = None,
         vector_index: _search.VectorIndex | None = None,
+        preview: bool = False,
     ) -> None:
         self.info = info
-        self.store = Store(db_path)
+        self.store = Store(db_path, preview=preview)
         self.actor = actor
         self.actor_role = actor_role
         self.allow_agent_hard_delete = allow_agent_hard_delete
@@ -148,6 +157,8 @@ class _PythonBackend:
             raise ValidationError(f"Invalid trust_level: {trust_level!r}")
         if eff_role == "agent" and locked_by_human:
             raise PermissionDeniedError("Agents cannot set locked_by_human=True")
+        if eff_role == "agent" and trust_level == "human_verified":
+            raise PermissionDeniedError("Agents cannot create human_verified memories")
         if not isinstance(title, str) or not title.strip():
             raise ValidationError("Memory title must be a non-empty string")
         title_c = _redact(title)
@@ -456,6 +467,8 @@ class _PythonBackend:
     ) -> dict[str, Any]:
         if base_version is None:
             raise ValidationError("patch requires base_version")
+        if self._effective_role(actor_role) == "agent":
+            _check_agent_delta(changes, body_patch)
         changes = dict(changes or {})
         if body_patch:
             merged_bp = dict(changes.get("body") or {})
@@ -473,10 +486,11 @@ class _PythonBackend:
             self.store.check_write_access(cur_row, eff_role)
 
             if int(cur_row["version"]) != int(base_version):
-                if not merge_non_overlapping:
+                if not merge_non_overlapping or not 1 <= int(base_version) < int(cur_row["version"]):
                     self.store.check_base_version(cur_row, base_version)
                 else:
-                    changes, merged_flag = self._three_way_merge_changes(id, int(base_version), changes, cur_row)
+                    self._check_merge(id, int(base_version), changes, unset, cur_row, eff_role)
+                    merged_flag = True
 
             col_changes, before_fields = self._compute_column_changes(id, cur_row, changes, unset, eff_role)
             new_ver = int(cur_row["version"]) + 1
@@ -498,44 +512,35 @@ class _PythonBackend:
             )
             return out
 
-    def _three_way_merge_changes(
-        self, mid: str, base_version: int, changes: dict[str, Any], cur_row: dict[str, Any]
-    ) -> tuple[dict[str, Any], bool]:
+    def _check_merge(
+        self, mid: str, base_version: int, changes: dict[str, Any], unset: list[str] | None,
+        cur_row: dict[str, Any], eff_role: str,
+    ) -> None:
+        """Check every requested field against its base, including explicit resets."""
         base_state = self.store.state_at_version(mid, base_version)
-        base_body = orjson.loads(base_state.get("body_json", "{}")) if "body_json" in base_state else {}
-        cur_body = orjson.loads(str(cur_row["body_json"]))
-        out = dict(changes)
-        merged_any = True
-        # Top-level scalar fields.
-        for f in ("title", "trigger_text", "lifecycle", "importance", "branch_scope"):
-            if f in changes:
-                cur_v = cur_row[f]
-                base_v = base_state.get(f)
-                new_v = changes[f]
-                if cur_v != base_v and cur_v != new_v:
-                    raise ConflictError(
-                        f"Overlapping concurrent edit on field {f}",
-                        memory_id=mid,
-                        expected_version=base_version,
-                        current_version=int(cur_row["version"]),
-                        current_item=self.store._enrich_memory(cur_row),
-                    )
-        if "body" in changes:
-            patch_b = dict(changes["body"] or {})
-            merged_b = dict(cur_body)
-            for bk, bv in patch_b.items():
-                cb = cur_body.get(bk)
-                bb = base_body.get(bk)
-                if cb != bb and cb != bv:
-                    raise ConflictError(
-                        f"Overlapping concurrent body edit on {bk}",
-                        memory_id=mid,
-                        expected_version=base_version,
-                        current_version=int(cur_row["version"]),
-                    )
-                merged_b[bk] = bv
-            out["body"] = merged_b
-        return out, merged_any
+        delta, _ = self._compute_column_changes(mid, base_state, changes, unset, eff_role)
+
+        def check(field: str, before: Any, current: Any, proposed: Any) -> None:
+            if current != before and current != proposed:
+                raise ConflictError(
+                    f"Overlapping concurrent edit on field {field}", memory_id=mid,
+                    expected_version=base_version, current_version=int(cur_row["version"]),
+                    current_item=self.store._enrich_memory(cur_row),
+                )
+
+        for field in changes.keys() - {"body"}:
+            col = field + "_json" if field in ("keywords", "scope") else field
+            check(field, base_state[col], cur_row[col], delta.get(col, base_state[col]))
+        if "body" in changes or unset:
+            before = orjson.loads(base_state["body_json"])
+            current = orjson.loads(cur_row["body_json"])
+            proposed = orjson.loads(delta.get("body_json", base_state["body_json"]))
+            body = changes.get("body", {})
+            keys = set(body) | set(unset or [])
+            if body.get("_replace") is True:
+                keys |= current.keys()
+            for key in keys:
+                check(f"body.{key}", before.get(key), current.get(key), proposed.get(key))
 
     def _compute_column_changes(
         self, mid: str, row: dict[str, Any], changes: dict[str, Any], unset: list[str] | None, eff_role: str
@@ -641,15 +646,14 @@ class _PythonBackend:
     ) -> int:
         target_snap = snapshot_for_rev(self.info, rev, self.store)
         links = self.store.memory_anchors_rows(mid, conn=conn)
+        if anchor_id is not None and not any(a["id"] == anchor_id for a in links):
+            raise NotFoundError(f"Anchor {anchor_id} is not linked to memory {mid}")
         count = 0
-        for a in links:
+        # An anchor can carry several relations. Advance it only once.
+        for a in {link["id"]: link for link in links}.values():
             if anchor_id is not None and str(a["id"]) != str(anchor_id):
                 continue
             a_link = dict(a)
-            rel = str(a_link["rel"])
-            role = str(a_link["role"])
-            strength = str(a_link["strength"])
-            weight = float(a_link["weight"])
             for k in ("rel", "role", "strength", "weight"):
                 a_link.pop(k, None)
 
@@ -687,14 +691,22 @@ class _PythonBackend:
             )
             new_row.pop("_warning", None)
             new_row["version"] = int(a_link["version"]) + 1
-            # Preserve memory_anchors link row: re-link after updating anchor fields.
-            sets = [f"{k} = ?" for k in ANCHOR_COLS if k != "id"]
-            vals = [new_row[k] for k in ANCHOR_COLS if k != "id"]
-            vals.append(str(a_link["id"]))
-            conn.execute(f"UPDATE anchors SET {', '.join(sets)} WHERE id = ?", vals)
-            # Invalidate old observations so cached stale mappings cannot survive rebind.
-            conn.execute("DELETE FROM anchor_observations WHERE anchor_id = ?", (str(a_link["id"]),))
-            self.store.link_anchor_row(mid, str(a_link["id"]), rel, role, strength, weight, conn=conn)
+            aid = a_link["id"]
+            shared = conn.execute(
+                "SELECT 1 FROM memory_anchors WHERE anchor_id = ? AND memory_id <> ? LIMIT 1",
+                (aid, mid),
+            ).fetchone()
+            if shared:
+                # Only this memory has passed ownership and version checks.
+                new_row["id"] = new_anchor_id()
+                self.store.insert_anchor(new_row, conn=conn)
+                conn.execute(
+                    "UPDATE memory_anchors SET anchor_id = ? WHERE memory_id = ? AND anchor_id = ?",
+                    (new_row["id"], mid, aid),
+                )
+            else:
+                self.store.update_anchor(aid, new_row, bump_version=False, conn=conn)
+                conn.execute("DELETE FROM anchor_observations WHERE anchor_id = ?", (aid,))
             _ = (upsert_fresh_obs,)
             count += 1
         return count
@@ -958,8 +970,12 @@ class _PythonBackend:
         with self.store.tx() as conn:
             row = self.store.require_memory(id, conn=conn)
             self.store.check_write_access(row, eff_role)
-            conn.execute("UPDATE memory_events SET patch_json = '{\"purged\": true}' WHERE memory_id = ?", (id,))
+            conn.execute(
+                "UPDATE memory_events SET patch_json = '{\"purged\": true}', reason = NULL, "
+                "idempotency_key = NULL WHERE memory_id = ?", (id,),
+            )
             new_ver = int(row["version"]) + 1
+            self.store.update_memory_columns(id, {}, int(row["version"]), conn=conn, now=now_iso())
             out = {"purged": True, "id": id}
             self.store.insert_event(id, new_ver, "purge", eff_actor, reason, None, {"version": new_ver}, out, None, conn=conn)
             return out
@@ -1135,7 +1151,9 @@ class _PythonBackend:
                 keywords=nm.get("keywords") if nm.get("keywords") is not None else list(orjson.loads(str(old_row["keywords_json"]))),
                 scope=nm.get("scope") or orjson.loads(str(old_row["scope_json"])),
                 lifecycle=str(nm.get("lifecycle") or "active"),
-                trust_level=str(nm.get("trust_level") or old_row["trust_level"]),
+                trust_level=str(nm.get("trust_level") or (
+                    "agent_inferred" if eff_role == "agent" else old_row["trust_level"]
+                )),
                 importance=float(nm["importance"] if "importance" in nm and nm["importance"] is not None else old_row["importance"]),
                 branch_scope=str(nm.get("branch_scope") or old_row["branch_scope"]),
                 repo_scope=str(nm.get("repo_scope") or old_row["repo_scope"]),
@@ -1179,6 +1197,14 @@ class _PythonBackend:
             raise ValidationError(f"Invalid feedback signal: {signal!r}")
         with self.store.tx() as conn:
             self.store.require_memory(memory_id, conn=conn)
+            if task_id and self._effective_actor(actor) == "agent:distill":
+                prior = conn.execute(
+                    "SELECT id FROM memory_feedback WHERE memory_id = ? AND task_id = ? "
+                    "AND signal = ? AND actor = 'agent:distill'",
+                    (memory_id, task_id, signal),
+                ).fetchone()
+                if prior:
+                    return {"id": prior[0], "memory_id": memory_id, "signal": signal}
             conn.execute(
                 "INSERT INTO memory_feedback (memory_id, task_id, signal, note, actor, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (memory_id, task_id, signal, str(memory_shim().redact_secrets(note or "")), self._effective_actor(actor), now_iso()),
@@ -1454,6 +1480,7 @@ class RepomemService:
         adapter: StructureAdapter | None = None,
         vector_index: _search.VectorIndex | None = None,
         allow_agent_hard_delete: bool = False,
+        preview: bool = False,
     ) -> None:
         info = probe_git_repo(work_dir)
         if db_path is None:
@@ -1462,11 +1489,13 @@ class RepomemService:
         db_path_p = coerce_local_path(db_path)
 
         shim = memory_shim()
-        use_native = shim.native_active() if native is None else bool(native) and shim.native_active()
+        use_native = not preview and (native is None or bool(native)) and shim.native_active()
+        self._closed = False
         self._native_enabled = bool(use_native)
         self._py: _PythonBackend | None = None
         self._cpp: Any | None = None
         self.info = info
+        self.info.db_path = db_path_p
         self.store: Store | None = None
 
         if use_native:
@@ -1480,20 +1509,22 @@ class RepomemService:
             }, option=orjson.OPT_SORT_KEYS).decode("utf-8")
             self._cpp = shim.CppMemoryService(str(info.root), str(db_path_p), opts)
             self._cpp.call("init", {})
+            if info.repo_id == "repo_unborn_pending":
+                info.repo_id = self.status()["repo_id"]
         else:
             self._py = _PythonBackend(
-                info,
-                db_path_p,
-                actor=actor,
-                actor_role=actor_role,
-                allow_agent_hard_delete=allow_agent_hard_delete,
-                adapter=adapter,
-                vector_index=vector_index,
+                info, db_path_p, actor=actor, actor_role=actor_role,
+                allow_agent_hard_delete=allow_agent_hard_delete, adapter=adapter,
+                vector_index=vector_index, preview=preview,
             )
             self.store = self._py.store
-            self.info.repo_id = self._py.info.repo_id
+            # Only the clone-local DB is guaranteed to belong to this Git repository.
+            if info.head_sha and db_path_p == info.git_common_dir / "repomem" / "memory.db":
+                Store.adopt_unborn_memories(self.store.conn, info.repo_id)
 
     def _call_raw(self, method: str, params: dict[str, Any]) -> Any:
+        if self._closed:
+            raise RepomemError("Memory service is closed")
         if self._cpp is not None:
             return self._cpp.call(method, params)
         assert self._py is not None
@@ -1509,9 +1540,10 @@ class RepomemService:
         return "cpp" if self._cpp is not None else "python"
 
     def close(self) -> None:
+        self._closed = True
         if self._cpp is not None:
             self._cpp.close()
-        elif self._py is not None:
+        if self._py is not None:
             self._py.close()
 
     def __enter__(self) -> "RepomemService":
@@ -1645,13 +1677,15 @@ class RepomemService:
     def import_jsonl(self, text: str, **params: Any) -> dict[str, Any]:
         records = parse_jsonl_records(text)
         if self.store is not None:
-            return import_records(self, records, **params)
+            assert self._py is not None
+            return import_records(self._py, records, **params)
         return self._call("import_records", {"records": records, **params})
 
     def import_markdown(self, text: str, **params: Any) -> dict[str, Any]:
         records = parse_markdown_records(text)
         if self.store is not None:
-            return import_records(self, records, **params)
+            assert self._py is not None
+            return import_records(self._py, records, **params)
         return self._call("import_records", {"records": records, **params})
 
     # Convenience wrappers used by CLI review / distill.

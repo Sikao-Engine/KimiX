@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import uuid
-from pathlib import Path
 from typing import Any, Iterator
 
 import apsw
@@ -95,12 +94,19 @@ def new_id(prefix: str) -> str:
 class Store:
     """Single-connection SQLite store (WAL + BEGIN IMMEDIATE + explicit close)."""
 
-    def __init__(self, db_path: Any) -> None:
+    def __init__(self, db_path: Any, *, preview: bool = False) -> None:
         self.db_path = coerce_local_path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not preview:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._closed = False
         try:
-            self.conn: Any = apsw.Connection(str(self.db_path))
+            self.conn: Any = apsw.Connection(":memory:" if preview else str(self.db_path))
+            if preview and self.db_path.is_file():
+                # Dry runs need existing memories for similarity search, but even
+                # a read query normally writes snapshots and observations.
+                source = apsw.Connection(str(self.db_path), flags=apsw.SQLITE_OPEN_READONLY)
+                with contextlib.closing(source), self.conn.backup("main", source, "main") as backup:
+                    backup.step()
             apply_pragmas(self.conn)
             initialize_db(self.conn)
         except apsw.Error as exc:
@@ -129,7 +135,7 @@ class Store:
         try:
             yield self.conn
             self.conn.execute("COMMIT")
-        except Exception:
+        except BaseException:
             with contextlib.suppress(Exception):
                 self.conn.execute("ROLLBACK")
             raise
@@ -144,6 +150,21 @@ class Store:
         self.conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value)
         )
+
+    @staticmethod
+    def adopt_unborn_memories(conn: Any, repo_id: str) -> None:
+        """Move provisional scopes to the clone's stable ID after its first commit."""
+        if repo_id.startswith("repo_unborn_"):
+            return
+        old_ids = list(conn.execute(
+            "SELECT DISTINCT repo_scope FROM memories WHERE repo_scope GLOB 'repo_unborn_*'"
+        ))
+        if old_ids:
+            with conn:
+                for (previous,) in old_ids:
+                    conn.execute("UPDATE memories SET repo_scope = ? WHERE repo_scope = ?", (repo_id, previous))
+                    for table in ("anchors", "snapshots", "impact_batches", "task_runs"):
+                        conn.execute(f"UPDATE {table} SET repo_id = ? WHERE repo_id = ?", (repo_id, previous))
 
     def upsert_snapshot(
         self,
@@ -202,15 +223,16 @@ class Store:
             "tree_hash": row[6],
         }
 
-    def get_snapshot_file_blob(self, snapshot_id: str, path: str) -> bytes | None:
-        row = self.conn.execute(
+    def snapshot_file_entry(self, snapshot_id: str, path: str) -> tuple[bytes | None] | None:
+        """No row inherits the base commit. A row with NULL content records deletion."""
+        return self.conn.execute(
             "SELECT content FROM snapshot_files WHERE snapshot_id = ? AND path = ?",
             (snapshot_id, path),
         ).fetchone()
-        if row is None or row[0] is None:
-            return None
-        val = row[0]
-        return bytes(val) if not isinstance(val, bytes) else val
+
+    def get_snapshot_file_blob(self, snapshot_id: str, path: str) -> bytes | None:
+        row = self.snapshot_file_entry(snapshot_id, path)
+        return row[0] if row else None
 
     # -- row serialization -------------------------------------------------
 
@@ -446,10 +468,21 @@ class Store:
         events = list(
             self.conn.execute(
                 "SELECT version, op, patch_json FROM memory_events WHERE memory_id = ? "
-                "ORDER BY seq ASC",
-                (memory_id,),
+                "AND seq >= (SELECT MAX(seq) FROM memory_events WHERE memory_id = ? "
+                "AND op IN ('create', 'purge')) ORDER BY seq ASC",
+                (memory_id, memory_id),
             )
         )
+        if events and events[0][1] == "purge":
+            # A purge must not persist another copy of the body. Undo subsequent
+            # deltas in memory to recover only versions at or after the purge.
+            current = self.require_memory(memory_id)
+            for ver, _op, pj in reversed(events):
+                if ver == version:
+                    current["version"] = version
+                    return current
+                current.update(orjson.loads(pj).get("before") or {})
+            raise NotFoundError(f"No auditable state at version {version} for {memory_id}")
         state: dict[str, Any] | None = None
         for ver, op, pj in events:
             payload = orjson.loads(pj)
@@ -463,7 +496,7 @@ class Store:
                 state["version"] = int(ver)
             if int(ver) >= int(version):
                 break
-        if state is None:
+        if state is None or state["version"] != version:
             raise NotFoundError(f"No auditable state at version {version} for {memory_id}")
         return state
 

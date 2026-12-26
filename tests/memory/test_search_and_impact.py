@@ -5,11 +5,103 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import orjson
+import pytest
+
 from kimix.memory import open_repomem
+from kimix.memory.cli import main
 
 
 def _git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, check=True, text=True).stdout.strip()
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_review_keeps_only_relocated_anchors(git_repo_factory, capsys, native) -> None:
+    repo = git_repo_factory(files={"a.py": "one\ntwo\nthree\n", "b.py": "before\n"})
+    with open_repomem(repo, native=native) as svc:
+        svc.add(
+            id="mixed", kind="fact", title="mixed", body={"statement": "example"},
+            lifecycle="active", anchors=[
+                {"id": "one", "path": "a.py", "start_line": 1, "end_line": 1},
+                {"id": "two", "path": "a.py", "start_line": 2, "end_line": 2},
+                {"id": "other", "path": "b.py", "kind": "file"},
+            ],
+        )
+        original = svc.get("mixed")["snapshot_id"]
+    (repo / "a.py").write_bytes(b"intro\none\ntwo\nthree\n")
+    (repo / "b.py").write_bytes(b"after\n")
+    assert main(["--work-dir", str(repo), "--native", str(int(native)), "--json",
+                 "review", "--auto-keep-h0"]) == 0
+    report = orjson.loads(capsys.readouterr().out)
+    with open_repomem(repo, native=False) as svc:
+        m = svc.get("mixed")
+        anchors = {a["id"]: a for a in m["anchors"]}
+        assert anchors["other"]["verified_rev_id"] == original
+        assert m["freshness"] == "drifted"
+        assert [anchors[key]["start_line"] for key in ("one", "two")] == [2, 3]
+        assert report["counts"]["ok"] == 2
+        states = dict(svc.store.conn.execute(
+            "SELECT anchor_id, status FROM impact_items WHERE batch_id = ?", (report["batch_id"],)
+        ))
+        assert states == {"one": "resolved", "two": "resolved", "other": "pending"}
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_anchor_decision_scopes_batch_status(git_repo_factory, native) -> None:
+    repo = git_repo_factory()
+    with open_repomem(repo, native=native) as svc:
+        svc.add(id="m", kind="fact", title="example", body={"statement": "example"},
+                lifecycle="active", anchors=[
+                    {"id": "first", "path": "mod.py", "start_line": 1, "end_line": 3},
+                    {"id": "last", "path": "mod.py", "start_line": 5, "end_line": 7},
+                ])
+        path = repo / "mod.py"
+        path.write_bytes(b"# start\n" + path.read_bytes())
+        batch = svc.evaluate_change("HEAD", persist_inbox=True)
+        res = svc.resolve_impacts(
+            [{"action": "keep", "memory_id": "m", "anchor_id": "first", "base_version": 1,
+              "rev": batch["target_snapshot_id"]}], batch_id=batch["batch_id"],
+        )
+        assert res["counts"]["ok"] == 1, res
+        starts = {a["id"]: a["start_line"] for a in svc.get("m")["anchors"]}
+        assert starts == {"first": 2, "last": 5}
+    with open_repomem(repo, native=False) as svc:
+        assert dict(svc.store.conn.execute("SELECT anchor_id, status FROM impact_items")) == {
+            "first": "resolved", "last": "pending"
+        }
+
+
+def test_review_never_advances_past_a_concurrent_edit(git_repo_factory, monkeypatch, capsys) -> None:
+    from kimix.memory.service import RepomemService
+
+    repo = git_repo_factory()
+    with open_repomem(repo, native=False) as svc:
+        svc.add(id="m", kind="fact", title="review", lifecycle="active", body={"statement": "x"},
+                anchors=[{"path": "mod.py", "start_line": n, "end_line": n} for n in (1, 2)])
+    path = repo / "mod.py"
+    path.write_bytes(b"# shift\n" + path.read_bytes())
+    evaluate = RepomemService.evaluate_change
+
+    def concurrent_edit(service, *args, **kwargs):
+        report = evaluate(service, *args, **kwargs)
+        service.patch("m", 1, {"title": "concurrent"})
+        return report
+
+    monkeypatch.setattr(RepomemService, "evaluate_change", concurrent_edit)
+    assert main(["--work-dir", str(repo), "--json", "review", "--auto-keep-h0"]) == 0
+    report = orjson.loads(capsys.readouterr().out)
+    assert report["counts"]["conflict"] == 2
+    with open_repomem(repo) as svc:
+        assert svc.get("m")["version"] == 2
+
+
+def test_cli_anchor_accepts_underscored_relation(git_repo_factory, capsys) -> None:
+    repo = git_repo_factory()
+    assert main(["--work-dir", str(repo), "--json", "add", "--kind", "fact",
+                 "--title", "example", "--body", '{"statement":"example"}',
+                 "--anchor", "mod.py:1-3:tested_by"]) == 0
+    assert orjson.loads(capsys.readouterr().out)["memory"]["anchors"][0]["rel"] == "tested_by"
 
 
 def test_cjk_search_and_freshness_penalty_and_warnings(git_repo_factory) -> None:
