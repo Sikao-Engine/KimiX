@@ -14,7 +14,7 @@ process loop. Observable damage before the fix:
 - the abandoned turn resumed streaming whenever the loop was next driven.
 
 These tests pin the fixed contract: the KeyboardInterrupt propagates to the
-caller (the CLI loop prints "Keyboard Interrupt."), the turn is cancelled and
+caller (the interactive CLI exits), the turn is cancelled and
 fully unwound, and the session is immediately reusable.
 """
 

@@ -331,49 +331,45 @@ def init(initialize: bool = True) -> None:
             for sub_key, sub_value in value.items():
                 if sub_key not in config[key]:
                     config[key][sub_key] = sub_value
-    try:
-        if initialize:
-            model = _ask_model_name(config.get("model", "kimi-for-coding"))
-            config["model"] = model
+    if initialize:
+        model = _ask_model_name(config.get("model", "kimi-for-coding"))
+        config["model"] = model
 
-            model_type = _ask_model_type(config.get("type", "kimi"))
-            config["type"] = model_type
+        model_type = _ask_model_type(config.get("type", "kimi"))
+        config["type"] = model_type
 
-            api_key = _ask_api_key()
-            config["api_key"] = api_key
+        api_key = _ask_api_key()
+        config["api_key"] = api_key
 
-            context_size = _ask_context_size(config)
-            config["max_context_size"] = context_size
+        context_size = _ask_context_size(config)
+        config["max_context_size"] = context_size
 
-            reserved = config.get("loop_control", {}).get("reserved_context_size", 50000)
-            max_tokens = _ask_max_token(context_size, reserved, config.get('max_tokens', 128000))
-            config["max_tokens"] = max_tokens
+        reserved = config.get("loop_control", {}).get("reserved_context_size", 50000)
+        max_tokens = _ask_max_token(context_size, reserved, config.get('max_tokens', 128000))
+        config["max_tokens"] = max_tokens
 
-            thinking = _ask_thinking_effort(config.get("thinking_effort", "low"))
-            config["thinking_effort"] = thinking
+        thinking = _ask_thinking_effort(config.get("thinking_effort", "low"))
+        config["thinking_effort"] = thinking
 
-            caps = config.get("capabilities", ["thinking", "image_in"])
-            if isinstance(caps, str):
-                caps = (caps,)
-            capabilities = _ask_capabilities(tuple(caps))
-            if "always_thinking" in capabilities and "thinking" in capabilities:
-                capabilities.remove("thinking")
-            config["capabilities"] = capabilities
+        caps = config.get("capabilities", ["thinking", "image_in"])
+        if isinstance(caps, str):
+            caps = (caps,)
+        capabilities = _ask_capabilities(tuple(caps))
+        if "always_thinking" in capabilities and "thinking" in capabilities:
+            capabilities.remove("thinking")
+        config["capabilities"] = capabilities
 
-            url = _ask_url(config.get("url", "https://api.kimi.com/coding/v1"))
-            config["url"] = url
+        url = _ask_url(config.get("url", "https://api.kimi.com/coding/v1"))
+        config["url"] = url
 
-            sub_defaults = _first_sub_provider(config)
-            sub_provider = _ask_sub_provider(sub_defaults)
-            if sub_provider is not None:
-                config["sub_providers"] = [sub_provider]
-                config.pop("sub_provider", None)
-            else:
-                config.pop("sub_providers", None)
-                config.pop("sub_provider", None)
-    except KeyboardInterrupt:
-        print_warning('keyboard interruped.')
-        return
+        sub_defaults = _first_sub_provider(config)
+        sub_provider = _ask_sub_provider(sub_defaults)
+        if sub_provider is not None:
+            config["sub_providers"] = [sub_provider]
+            config.pop("sub_provider", None)
+        else:
+            config.pop("sub_providers", None)
+            config.pop("sub_provider", None)
     _save_config(config)
     if initialize:
         print_success(f"Configuration saved successfully to {_DEFAULT_CONFIG_PATH}.")

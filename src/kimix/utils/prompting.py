@@ -26,6 +26,7 @@ from kimix.ui.stream import (
     print_agent_json_flush_text,
     print_transition_usage,
 )
+from kimix.utils._globals import _cli_exit_on_interrupt
 from kimix.utils.event_loop import run_in_daemon_thread, run_on_event_loop
 from kimix.utils.session import (
     _create_default_session,
@@ -1080,7 +1081,8 @@ async def _run_single_prompt(
     the backup-provider ones), so one prompt invocation prints reasoning
     consistently.
 
-    Returns True on success, False on KeyboardInterrupt/cancel.
+    Returns True on success, False on cancellation. In the interactive CLI,
+    KeyboardInterrupt propagates to the dispatcher and stops queued prompts.
     Raises on unrecoverable failure (all providers exhausted).
     """
     if info_print:
@@ -1106,6 +1108,8 @@ async def _run_single_prompt(
         )
         return True  # success on active provider
     except KeyboardInterrupt:
+        if _cli_exit_on_interrupt.get():
+            raise
         return False
     except RunCancelled:
         # Cancelled mid-turn (interrupt_agent / user cancel): not a failure,
@@ -1149,6 +1153,8 @@ async def _run_single_prompt(
             )
             return True  # new account works — the session stays on it
         except KeyboardInterrupt:
+            if _cli_exit_on_interrupt.get():
+                raise
             return False
         except RunCancelled:
             return False
@@ -1218,6 +1224,8 @@ async def _run_single_prompt(
             )
             return True  # backup succeeded — session stays on this provider
         except KeyboardInterrupt:
+            if _cli_exit_on_interrupt.get():
+                raise
             return False
         except RunCancelled:
             return False
@@ -1565,8 +1573,8 @@ async def _ask_user(question: str) -> str | None:
     *and* ``kimix connect`` input), so the answer actually arrives. Outside the
     CLI (embedded use, tests) ``_input`` falls back to ``input()``.
 
-    ``None`` means the answer can never arrive (EOF or Ctrl+C): the caller has
-    to abort instead of looping on an empty channel. The question goes through
+    ``None`` means the answer can never arrive (EOF or an embedded caller's
+    interrupt). CLI interrupts propagate to the dispatcher. The question goes through
     the same stream as every other CLI prompt (and is flushed before blocking),
     so it is always visible before the terminal waits for input.
 
@@ -1593,7 +1601,9 @@ async def _ask_user(question: str) -> str | None:
     )
     try:
         return await run_in_daemon_thread(_input)
-    except (EOFError, KeyboardInterrupt):
+    except (EOFError, KeyboardInterrupt) as exc:
+        if isinstance(exc, KeyboardInterrupt) and _cli_exit_on_interrupt.get():
+            raise
         base._stream.colorful_print_word(
             "\nNo answer received, plan mode ended without implementing the plan.\n",
             fg=Color.BRIGHT_RED,
@@ -1851,6 +1861,8 @@ async def prompt_plan_async(
             except KeyboardInterrupt:
                 if planner_session:
                     planner_session.cancel()
+                if _cli_exit_on_interrupt.get():
+                    raise
             except Exception:
                 if planner_session:
                     planner_session.cancel()
@@ -1947,6 +1959,8 @@ async def prompt_plan_async(
             except KeyboardInterrupt:
                 if planner_session:
                     planner_session.cancel()
+                if _cli_exit_on_interrupt.get():
+                    raise
                 return
             except Exception as exc:
                 base._stream.colorful_print_word(

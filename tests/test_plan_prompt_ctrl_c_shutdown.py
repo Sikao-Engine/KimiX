@@ -39,7 +39,7 @@ The fixed contract pinned here:
   leaves nothing for the interpreter to join;
 * the pipe sweep identifies transports by exact ``type()`` and never runs
   foreign code (that half lives in ``tests/test_subprocess_cleanup.py``);
-* "bye." is printed and the process really exits, quietly.
+* The CLI prints "bye!" once and exits quietly.
 """
 
 from __future__ import annotations
@@ -61,7 +61,6 @@ import kimix.base as base
 import kimix.utils.prompting as prompt_mod
 from kimix.cli_impl import utils as cli_utils
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 QUESTION = "Do you want to implement the plan? (y/n): "
 
 
@@ -151,33 +150,38 @@ async def test_cancelled_ask_user_leaves_no_thread_to_join(
     assert not blocking.threads[0].is_alive()
 
 
-#: Child process: ask the plan question, get "Ctrl+C"-ed, print "bye." and exit.
+# Exercise the real CLI exit path with a plan question blocked in the reader.
 _CTRL_C_SCRIPT = textwrap.dedent(
     """
     import _thread
     import threading
-    import time
-    from unittest.mock import MagicMock
+    from unittest.mock import MagicMock, Mock
 
     import kimix.base as base
-    import kimix.cli_impl.utils as cli_utils
+    from kimix.cli_impl import core, commands, utils
     import kimix.utils.prompting as prompt_mod
-    from kimix.utils.event_loop import run_on_event_loop
+    from kimix.utils.event_loop import get_process_event_loop, run_on_event_loop
 
     base._stream = MagicMock()
-    # The plan question blocks in the CLI input funnel until the user answers.
-    blocker = threading.Event()
-    cli_utils._input = lambda *a, **k: blocker.wait()
+    core._create_default_session = Mock()
+    core.get_default_session = Mock()
+    core._input = Mock(side_effect=["/plan:demo.md", EOFError()])
+    commands._input = Mock(side_effect=["make a plan", "/end"])
+    loop = get_process_event_loop()
 
-    def _ctrl_c() -> None:
-        time.sleep(0.3)
-        _thread.interrupt_main()
+    def wait_for_answer():
+        # Deliver Ctrl+C only once the reader has started. Also wake the
+        # event loop on platforms where interrupt_main alone won't wake it.
+        loop.call_soon_threadsafe(_thread.interrupt_main)
+        threading.Event().wait()
 
-    threading.Thread(target=_ctrl_c, daemon=True).start()
-    try:
+    def plan(*args):
         run_on_event_loop(prompt_mod._ask_user(%r))
-    except KeyboardInterrupt:
-        print("\\nbye.", flush=True)
+
+    utils._input = wait_for_answer
+    commands.prompt_plan = plan
+    core._client_cli_loop(Mock())
+    core._input.assert_called_once()
     """
     % QUESTION
 )
@@ -185,20 +189,18 @@ _CTRL_C_SCRIPT = textwrap.dedent(
 
 def test_ctrl_c_at_the_plan_question_prints_bye_and_exits(tmp_path: Path) -> None:
     """End-to-end: an interrupted confirmation must not hang interpreter exit."""
-    script = tmp_path / "plan_ctrl_c.py"
-    script.write_text(_CTRL_C_SCRIPT, encoding="utf-8")
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     completed = subprocess.run(
-        [sys.executable, str(script)],
-        cwd=REPO_ROOT,
+        [sys.executable, "-c", _CTRL_C_SCRIPT],
+        cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,
-        timeout=90,
+        timeout=30,
     )
     assert completed.returncode == 0, completed.stderr
-    assert "bye." in completed.stdout
+    assert completed.stdout.count("bye!") == 1
     # No "Exception ignored on threading shutdown" / "... in atexit callback".
     assert "Exception ignored" not in completed.stderr
     assert "KeyboardInterrupt" not in completed.stderr

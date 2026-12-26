@@ -587,10 +587,27 @@ def _cmd_sessions(task_split: list[str], text_arr: list[str]) -> tuple[None, boo
     return None, False
 
 
-def _cmd_exit(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
+def _exit_cli() -> None:
+    """Close the interactive session on /exit, EOF or Ctrl+C."""
     session = get_default_session()
-    if session:
-        close_session(session)
+    if session is not None:
+        try:
+            cli_sess = session._cli.session
+            status = session.status
+            _globals._add_cli_session(
+                cli_sess.id,
+                cli_sess.title,
+                cli_sess.updated_at,
+                context_usage=status.context_usage,
+                context_tokens=status.context_tokens,
+            )
+        except Exception:
+            # Startup may have been interrupted before status was available.
+            pass
+        try:
+            close_session(session)
+        except Exception as exc:
+            print_warning(f'Failed to close session: {exc}')
     _globals._default_session = None
     _globals._default_role = None
     # The process is about to finish: remove the shared tool temp folder
@@ -603,6 +620,10 @@ def _cmd_exit(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
     except Exception:
         pass
     print_success('bye!')
+
+
+def _cmd_exit(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
+    _exit_cli()
     return None, True
 
 
@@ -1185,8 +1206,6 @@ def _cmd_goal(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
         server.set_busy(True)
     try:
         prompt(prompt_str=goal, session=get_default_session(), format_output=True, goal=True)
-    except KeyboardInterrupt:
-        print_warning('Goal interrupted.')
     except Exception as exc:
         print_error(f'Goal failed: {exc}')
     finally:
@@ -1380,8 +1399,6 @@ def _cmd_code(task_split: list[str], text_arr: list[str]) -> tuple[str | None, b
             exec_ctx["__file__"] = str(script_path)
             exec(s, exec_ctx)
             print_success(f"Done.")
-        except KeyboardInterrupt:
-            print_warning("Keyboard Interrupt.")
         except Exception as e:
             import traceback
             print_error(str(e))

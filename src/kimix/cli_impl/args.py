@@ -167,10 +167,7 @@ def _maybe_run_default_config_init(args: argparse.Namespace) -> None:
     from .init import init as run_init
 
     if sys.stdin.isatty():
-        try:
-            run_init(initialize=False)
-        except KeyboardInterrupt:
-            return
+        run_init(initialize=False)
     else:
         # Non-interactive environment: write a minimal template so the CLI can
         # start. The user must set KIMI_API_KEY/KIMIX_API_KEY or edit the file.

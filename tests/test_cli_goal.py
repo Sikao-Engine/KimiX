@@ -72,7 +72,8 @@ def test_interrupted_goal_releases_terminal(monkeypatch: pytest.MonkeyPatch, sub
     server = Mock()
     monkeypatch.setattr(utils, "_active_ipc_server", server)
     submit.side_effect = KeyboardInterrupt
-    assert commands._cmd_goal(["goal"], ["try it", "/end"]) == (None, False)
+    with pytest.raises(KeyboardInterrupt):
+        commands._cmd_goal(["goal"], ["try it", "/end"])
     assert server.set_busy.call_args_list == [call(True), call(False)]
 
 

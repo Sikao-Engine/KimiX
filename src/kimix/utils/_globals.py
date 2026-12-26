@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,10 @@ lazy from kimi_cli.metadata import load_metadata
 
 _default_session: Session | None = None
 _default_role: Any = None
+
+# The interactive dispatcher owns Ctrl+C. Embedded callers can still cancel
+# an individual provider attempt or planner question without leaving their app.
+_cli_exit_on_interrupt = ContextVar("kimix_cli_exit_on_interrupt", default=False)
 
 _live_sessions: list[Session] = []
 """Sessions created through kimix.utils.session that are still open.

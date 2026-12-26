@@ -33,14 +33,13 @@ lazy from kimix.ui.printing import (
 )
 lazy from kimix.utils import (
     _create_default_session,
-    close_session,
     get_default_session,
     prompt,
 )
 
 from . import constants
 from .args import set_arg
-lazy from .commands import _cmd_unknown, _command_map
+lazy from .commands import _cmd_unknown, _command_map, _exit_cli
 lazy from .ipc import CLIIPCServer, discover_servers, send_messages
 lazy from .utils import _input, _set_active_ipc_server, _split_command_input
 
@@ -134,6 +133,17 @@ def _prewarm_provider_sdk() -> None:
 
 
 def _client_cli_loop(ipc_server: CLIIPCServer) -> None:
+    try:
+        with _globals._cli_exit_on_interrupt.set(True):
+            _dispatch_commands(ipc_server)
+    except (KeyboardInterrupt, EOFError):
+        # Interrupts from input, commands and active turns all end the CLI.
+        # Unwind busy/echo guards before closing the session, as for /exit.
+        print()
+        _exit_cli()
+
+
+def _dispatch_commands(ipc_server: CLIIPCServer) -> None:
     global exec_ctx
     _enable_line_editing()
     input_str = None
@@ -146,18 +156,11 @@ def _client_cli_loop(ipc_server: CLIIPCServer) -> None:
     text_arr: list[str] = []
 
     while True:
-        try:
-            input_str = _input(
-                "\n>>>>>>>>> Enter your prompt or command:\n",
-                text_arr,
-                ipc_server,
-            )
-        except KeyboardInterrupt:
-            print_success("\nbye.")
-            break
-        except EOFError:
-            print_success("\nbye.")
-            break
+        input_str = _input(
+            "\n>>>>>>>>> Enter your prompt or command:\n",
+            text_arr,
+            ipc_server,
+        )
         try:
             if len(input_str) == 0:
                 continue
@@ -187,8 +190,6 @@ def _client_cli_loop(ipc_server: CLIIPCServer) -> None:
                                 ipc_server.set_busy(True)
                                 exec_ctx["__file__"] = str(path)
                                 exec(s, exec_ctx)
-                            except KeyboardInterrupt as e:
-                                raise e
                             except Exception as e:
                                 import traceback
 
@@ -201,9 +202,6 @@ def _client_cli_loop(ipc_server: CLIIPCServer) -> None:
                         else:
                             print_debug("File not executable, consider as prompt.")
                             input_str = s
-                    except KeyboardInterrupt:
-                        print_warning("Keyboard Interrupt.")
-                        input_str = None
                     except Exception as e:
                         print_error(str(e))
                         input_str = None
@@ -223,32 +221,13 @@ def _client_cli_loop(ipc_server: CLIIPCServer) -> None:
                                 session=get_default_session(),
                                 format_output=True,
                             )
-                    except KeyboardInterrupt:
-                        print_warning("Keyboard Interrupt.")
                     finally:
                         ipc_server.set_busy(False)
-        except KeyboardInterrupt:
-            print_success("\nbye.")
-            break
         except Exception as e:
             import traceback
 
             traceback.print_exc()
             print_error(str(e))
-
-    # Release retained JSONL handles and other session resources at exit.
-    session = get_default_session()
-    if session is not None:
-        # Save final session state to _cli_sessions before closing
-        cli_sess = session._cli.session
-        _globals._add_cli_session(
-            cli_sess.id,
-            cli_sess.title,
-            cli_sess.updated_at,
-            context_usage=session.status.context_usage,
-            context_tokens=session.status.context_tokens,
-        )
-        close_session(session)
 
 
 def _connect_cli(connect: str) -> None:
@@ -285,11 +264,7 @@ def _connect_cli(connect: str) -> None:
             # flood the transcript, so subsequent reads stay prompt-free.
             print(_CONNECT_BANNER, flush=True)
             while True:
-                try:
-                    message = _input()
-                except (EOFError, KeyboardInterrupt):
-                    print_success("\nbye.")
-                    break
+                message = _input()
                 send_messages(endpoint, [message])
         else:
             content = sys.stdin.read()
@@ -297,6 +272,8 @@ def _connect_cli(connect: str) -> None:
                 # One request carries the complete input as a list; the server
                 # splits LF and CRLF into individual sentences for its main loop.
                 send_messages(endpoint, [content])
+    except (EOFError, KeyboardInterrupt):
+        print_success("\nbye!")
     except (OSError, ConnectionError, ValueError) as error:
         print_error(f"Failed to send input to CLI server {endpoint.pid}: {error}")
 
@@ -310,8 +287,13 @@ def _run_cli() -> None:
     # (``runtime_py`` ~6 ms) and ``kimix.ui.printing`` (~11 ms) out of the
     # ``kimix --help`` path entirely. Nothing in ``set_arg()`` depends on the
     # native probe; it only logs availability before a real run starts.
-    with startup_profile.span("set_arg"):
-        subcmd, args = set_arg()
+    try:
+        with startup_profile.span("set_arg"):
+            subcmd, args = set_arg()
+    except KeyboardInterrupt:
+        # First-run setup can ask for input before a session exists.
+        print_success("\nbye!")
+        return
 
     if subcmd == "middle":
         from kimix.middle.serve import middle_cli
