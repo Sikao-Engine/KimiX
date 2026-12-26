@@ -38,7 +38,7 @@ from kimi_cli.wire.types import (
 if TYPE_CHECKING:
     from kimi_cli.soul.agent import Runtime
 
-SUMMARY_MIN_LENGTH = 1
+SUMMARY_MIN_LENGTH = 0
 """Default minimum non-whitespace summary length (characters).
 
 A value of 1 means only a structurally empty/whitespace-only final response
@@ -150,15 +150,18 @@ async def _finalize_subagent_memories(soul: KimiSoul, agent_id: str) -> None:
 
 
 def _summary_min_length(soul: KimiSoul) -> int:
-    """Return the configured minimum summary length for *soul* (default 1)."""
+    """Request a follow-up only in goal mode or for an explicit SDK minimum."""
+    from kimi_cli.config import goal_limit
+
     runtime = getattr(soul, "runtime", None)
     config = getattr(runtime, "config", None)
     loop_control = getattr(config, "loop_control", None)
     value = getattr(loop_control, "subagent_min_summary_chars", SUMMARY_MIN_LENGTH)
     try:
-        return max(0, int(value))
+        minimum = max(0, int(value))
     except (TypeError, ValueError):
-        return SUMMARY_MIN_LENGTH
+        minimum = SUMMARY_MIN_LENGTH
+    return goal_limit(minimum, goal_default=1)
 
 
 # ---------------------------------------------------------------------------
@@ -270,11 +273,8 @@ async def run_with_summary_continuation(
 ) -> tuple[str | None, SoulRunFailure | None]:
     """Run soul, then optionally request a summary if the response is empty.
 
-    The continuation is driven by structural emptiness (whitespace-only final
-    response with the default ``subagent_min_summary_chars == 1``), never by a
-    brittle character-count threshold: a concise, complete answer is returned
-    without an extra LLM round-trip.  ``LoopControl.subagent_min_summary_chars``
-    can raise the minimum length when a project wants longer summaries.
+    By default, even an empty final response ends the turn. A positive
+    ``subagent_min_summary_chars`` opts into a single follow-up.
 
     Returns ``(final_response, failure)``.  On success ``failure`` is
     ``None`` and ``final_response`` contains the agent's output text.

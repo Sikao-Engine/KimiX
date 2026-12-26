@@ -62,6 +62,41 @@ def test_empty_feed_does_not_trigger() -> None:
     assert not detector.feed("foo")
 
 
+@pytest.mark.parametrize("value, configured, expected", [
+    (" off ", True, False),
+    ("YES", False, True),
+    ("", True, True),
+    ("unknown", False, False),
+])
+def test_stream_loop_environment_override(monkeypatch, value, configured, expected):
+    from kimi_cli.llm import stream_loop_guard
+
+    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", value)
+    with stream_loop_guard.set(configured):
+        assert TextLoopDetector.enabled() is expected
+        assert (TextLoopDetector.from_env() is not None) is expected
+
+
+@pytest.mark.asyncio
+async def test_reused_provider_only_checks_loops_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kimi_cli.llm import stream_loop_guard
+
+    monkeypatch.delenv("KIMIX_LOOP_DETECTION_ENABLED", raising=False)
+    assert TextLoopDetector.enabled()
+    monkeypatch.setenv("KIMIX_LOOP_CHAR_THRESHOLD", "10")
+    provider = MockChatProvider([TextPart(text="X" * 50)])
+    _wrap_generate_with_loop_detection(provider)
+    for enabled in (False, True, False):
+        with stream_loop_guard.set(enabled):
+            stream = await provider.generate("system", [], [])
+            if enabled:
+                with pytest.raises(LoopDetectedError):
+                    async for _ in stream:
+                        pass
+            else:
+                assert [part.text async for part in stream] == ["X" * 50]
+
+
 @pytest.mark.asyncio
 async def test_wrapper_raises_loop_detected_error_text(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
@@ -224,7 +259,10 @@ def test_runaway_single_unpunctuated_chunk_detected(unit: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_wrapper_stops_after_1000_reasoning_sentence_repeats_and_closes_stream() -> None:
+async def test_wrapper_stops_after_1000_reasoning_sentence_repeats_and_closes_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
     from kosong.contrib.chat_provider.common import BaseStreamedMessage
 
     closed = False
@@ -385,6 +423,7 @@ def test_runon_overflow_does_not_record_tail_fragment_sentence() -> None:
 def test_from_env_reads_sentence_window_and_zero_window_is_safe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
     monkeypatch.setenv("KIMIX_LOOP_SENTENCE_WINDOW", "77")
     detector = TextLoopDetector.from_env()
     assert detector is not None
@@ -402,7 +441,9 @@ async def test_custom_sentence_window_survives_clone_and_thinking_effort(
 ) -> None:
     from kimi_cli.llm import clone_provider_with_generation_kwargs, with_thinking_effort
 
+    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
     monkeypatch.setenv("KIMIX_LOOP_SENTENCE_WINDOW", "33")
+    monkeypatch.setenv("KIMIX_LOOP_MAX_PHRASE_CHARS", "42")
 
     class _ClonableProvider(MockChatProvider):
         def with_generation_kwargs(self, **kwargs):
@@ -426,10 +467,12 @@ async def test_custom_sentence_window_survives_clone_and_thinking_effort(
     cloned = clone_provider_with_generation_kwargs(provider, max_tokens=64)
     stream = await cloned.generate("system", [], [])
     assert stream._detector_factory().sentence_window == 33  # type: ignore[attr-defined]
+    assert stream._detector_factory().max_phrase_chars == 42  # type: ignore[attr-defined]
 
     effort_cloned = with_thinking_effort(provider, "high")
     stream2 = await effort_cloned.generate("system", [], [])
     assert stream2._detector_factory().sentence_window == 33  # type: ignore[attr-defined]
+    assert stream2._detector_factory().max_phrase_chars == 42  # type: ignore[attr-defined]
 
 # ---------------------------------------------------------------------------
 # Regression: the reported "sentence repeated 1000 times in stream: '.'" false

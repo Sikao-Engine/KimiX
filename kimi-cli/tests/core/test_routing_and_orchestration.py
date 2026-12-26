@@ -443,6 +443,7 @@ class TestModelRouting:
     async def test_kimisoul_single_provider_passes_through(
         self, runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        runtime.config.loop_control.routing_enabled = True
         runtime.session.custom_config["provider_dict"] = {
             "type": "openai_legacy",
             "model": "main-model",
@@ -878,7 +879,7 @@ class TestAdaptiveReasoning:
 
     def test_disabled_by_default_and_toggle_config(self) -> None:
         lc = LoopControl()
-        assert lc.routing_enabled is True
+        assert lc.routing_enabled is False
         assert lc.capability_escalation_enabled is False
         assert lc.capability_escalation_max_per_turn == 1
         assert lc.adaptive_reasoning_enabled is False

@@ -70,6 +70,21 @@ async def _step(
 
 
 @pytest.mark.asyncio
+async def test_explicit_opt_out_leaves_identical_tool_errors_alone(runtime) -> None:
+    runtime.config.loop_control.tool_loop_guard_enabled = False
+    toolset = KimiToolset(runtime=runtime)
+    tool = _MutableTool()
+    toolset.add(tool)
+    for i in range(6):
+        results = await _step(toolset, tool, i)
+        toolset.record_step_outcomes(results, has_reasoning=True)
+        assert results[0].return_value.is_error
+        assert results[0].return_value.output == ""
+        assert results[0].return_value.message == tool.message
+        assert not toolset.force_stop_turn
+
+
+@pytest.mark.asyncio
 async def test_reasoning_never_resets_identical_failure_counts_warn3_stop5() -> None:
     toolset = KimiToolset()
     tool = _MutableTool()

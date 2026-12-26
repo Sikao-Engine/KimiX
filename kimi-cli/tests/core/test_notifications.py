@@ -137,7 +137,12 @@ def _write_completed_task(runtime: Runtime, task_id: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_kimisoul_appends_notification_message(runtime: Runtime, tmp_path: Path) -> None:
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_kimisoul_appends_notification_message(
+    runtime: Runtime, tmp_path: Path, enabled: bool
+) -> None:
+    if enabled:
+        runtime.config.loop_control.llm_notifications_enabled = True
     _write_completed_task(runtime, "b3333333")
     runtime.background_tasks.publish_terminal_notifications()
 
@@ -158,6 +163,9 @@ async def test_kimisoul_appends_notification_message(runtime: Runtime, tmp_path:
         for message in context.history
         if "<notification " in message.extract_text("\n")
     ]
+    if not enabled:
+        assert notification_texts == []
+        return
     assert len(notification_texts) == 1
     assert "Task ID: b3333333" in notification_texts[0]
     assert "line 2" in notification_texts[0]
@@ -170,6 +178,7 @@ async def test_kimisoul_skips_notification_delivery_when_read_only(
     """Read-only sessions (e.g. plan-mode planners) must not receive
     pending notifications as user messages, so they aren't confused by
     extra "environment hints" to act."""
+    runtime.config.loop_control.llm_notifications_enabled = True
     runtime.read_only = True
     _write_completed_task(runtime, "b3333333")
     runtime.background_tasks.publish_terminal_notifications()
@@ -593,7 +602,11 @@ async def test_run_soul_flushes_wire_notifications_published_right_before_turn_e
 
 
 @pytest.mark.asyncio
-async def test_compaction_appends_active_task_snapshot(runtime: Runtime, tmp_path: Path) -> None:
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_compaction_appends_active_task_snapshot(
+    runtime: Runtime, tmp_path: Path, enabled: bool
+) -> None:
+    runtime.config.loop_control.llm_notifications_enabled = enabled
     _write_completed_task(runtime, "b3333344")
     running_spec = TaskSpec(
         id="b3333345",
@@ -631,5 +644,5 @@ async def test_compaction_appends_active_task_snapshot(runtime: Runtime, tmp_pat
         _current_wire.reset(token)
 
     texts = [message.extract_text("\n") for message in context.history]
-    assert any("<active-background-tasks>" in text for text in texts)
-    assert any("task_id: b3333345" in text for text in texts)
+    assert any("<active-background-tasks>" in text for text in texts) is enabled
+    assert any("task_id: b3333345" in text for text in texts) is enabled

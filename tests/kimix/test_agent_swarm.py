@@ -516,9 +516,11 @@ async def test_prompt_async_receives_subagent_flags(
     assert all(call.get("show_thinking_stream") is True for call in seen)
 
 
+@pytest.mark.parametrize("enabled", [False, True])
 async def test_constraint_ledger_injected_into_swarm_prompts(
-    mock_session: MagicMock, monkeypatch
+    mock_session: MagicMock, monkeypatch, enabled: bool
 ):
+    from kimi_cli.config import Config
     from kimi_cli.soul.constraint_ledger import CONSTRAINT_BLOCK_HEADER
 
     class _FakeLedger:
@@ -547,7 +549,10 @@ async def test_constraint_ledger_injected_into_swarm_prompts(
         "kimix.utils._create_session_async", fake_create_session_async
     )
 
-    tool = AgentSwarm(mock_session)
+    config = Config()
+    if not enabled:
+        config.loop_control.constraint_ledger_enabled = False
+    tool = AgentSwarm(mock_session, config=config)
     result = await tool(AgentSwarmParams(
         description="ledger",
         prompt_template="do {{item}}",
@@ -556,8 +561,10 @@ async def test_constraint_ledger_injected_into_swarm_prompts(
     assert result.is_error is False
     assert len(prompts) == 2
     for prompt, item in zip(prompts, ["a", "b"]):
-        assert prompt.startswith(f"{CONSTRAINT_BLOCK_HEADER}\n- must keep X")
+        assert prompt.startswith(f"{CONSTRAINT_BLOCK_HEADER}\n- must keep X") is enabled
         assert prompt.endswith(f"do {item}")
+    if not enabled:
+        assert not ledger.calls
     calls_before = len(ledger.calls)
 
     prompts.clear()
@@ -799,6 +806,9 @@ def test_inject_constraint_ledger_reads_disk_and_isolates_errors(tmp_path: Path)
     from kimi_cli.tools.subagent import _inject_constraint_ledger
 
     assert _inject_constraint_ledger("hello", None, None) == "hello"
+    active = SimpleNamespace(render_for_prompt=lambda max_tokens: "keep X")
+    session = SimpleNamespace(constraint_ledger=active)
+    assert _inject_constraint_ledger("hello", session, None) == "keep X\n\nhello"
 
     broken_ledger = SimpleNamespace(
         render_for_prompt=lambda max_tokens=500: (_ for _ in ()).throw(

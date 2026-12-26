@@ -83,7 +83,7 @@ def _suppress_output(monkeypatch: Any) -> list[str]:
 async def test_run_prompt_iter_handles_word_loop_without_retries(monkeypatch: Any) -> None:
     """A high-level word loop discards the output and ends gracefully without
     transient retries or cancelling/closing the session."""
-    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
+    monkeypatch.delenv("KIMIX_LOOP_DETECTION_ENABLED", raising=False)
     monkeypatch.setenv("KIMIX_LOOP_WORD_THRESHOLD", "5")
     printed = _suppress_output(monkeypatch)
     sleeps = _record_sleeps(monkeypatch)
@@ -101,6 +101,26 @@ async def test_run_prompt_iter_handles_word_loop_without_retries(monkeypatch: An
     assert any("Loop detected" in text for text in printed)
     assert any("session and prior progress are intact" in text for text in printed)
     assert _prompt_sleeps(sleeps) == []
+
+
+@pytest.mark.asyncio
+async def test_cli_respects_session_stream_guard_opt_out(monkeypatch: Any) -> None:
+    from types import SimpleNamespace
+
+    from kimi_cli.config import LoopControl
+    from kimi_cli.llm import TextLoopDetector
+
+    monkeypatch.delenv("KIMIX_LOOP_DETECTION_ENABLED", raising=False)
+    _suppress_output(monkeypatch)
+    session = FakeSession(parts=[TextPart(text="x" * 600)])
+    control = LoopControl(stream_loop_guard_enabled=False)
+    session._cli = SimpleNamespace(soul=SimpleNamespace(_loop_control=control))
+    result = await prompt_mod._run_single_prompt(
+        session, "hi", output_function=None, cancel_callable=None,
+        merge_wire_messages=False, info_print=False,
+    )
+    assert result is True
+    assert TextLoopDetector.enabled()
 
 
 @pytest.mark.asyncio

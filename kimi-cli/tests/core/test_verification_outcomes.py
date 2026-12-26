@@ -146,6 +146,9 @@ def test_turn_verification_is_independent_of_stopping_and_previous_turns(soul):
         ("cmd /c mvn test", "[INFO] BUILD SUCCESS"),
         ("cmd /c mvn test", "[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 2"),
         ("cmd /c gradle test", "> Task :test NO-SOURCE"),
+        ("ctest", "No test configuration file found!"),
+        ("ctest", "No tests were found!!!"),
+        ("ctest -N", "Total Tests: 3"),
         ("pytest -q", "no tests ran"),
         ("pytest -q", "2 skipped in 0.01s"),
     ],
@@ -155,6 +158,13 @@ def test_empty_run_does_not_verify_or_create_failing_blocker(soul, cmd, text):
     assert outcome(soul)["verification_status"] == "insufficient_evidence"
     assert not soul._working_state_store.blockers
     assert not soul._working_state_store.facts_confirmed
+
+
+def test_ctest_requires_a_passing_summary(soul):
+    observe(soul, "ctest", 0, "50% tests passed, 1 tests failed out of 2")
+    assert outcome(soul)["verification_status"] == "failed"
+    observe(soul, "ctest", 0, "100% tests passed, 0 tests failed out of 2")
+    assert outcome(soul)["verified_success"]
 
 
 def test_maven_scope_and_count_preserved(soul):
@@ -228,6 +238,33 @@ def test_unknown_or_masked_result_is_not_success(soul):
     assert outcome(soul)["verification_status"] == "insufficient_evidence"
     observe(soul, "pytest", 1, "1 failed", is_error=True)
     observe(soul, "pytest", 0, "no tests ran")
+    assert outcome(soul)["verification_status"] == "failed"
+
+
+@pytest.mark.parametrize("cmd", [
+    "pytest\ntrue", "pytest\r\necho finished", "pytest\n# done\ntrue",
+    "pytest <<< input\ntrue",
+])
+def test_multiline_script_cannot_hide_a_failed_check(soul, cmd):
+    observe(soul, cmd, 0, "finished")
+    assert outcome(soul)["verification_status"] == "insufficient_evidence"
+
+
+@pytest.mark.parametrize("cmd", [
+    'PY=python\n"$PY" -m pytest\n', "pytest\n# finished", "pytest # example: foo | bar",
+])
+def test_setup_and_comments_do_not_mask_a_passing_check(soul, cmd):
+    observe(soul, cmd, 0, "2 passed in 0.1s")
+    assert outcome(soul)["verification_status"] == "passed"
+
+
+@pytest.mark.parametrize(("cmd", "summary"), [
+    ("pytest", "1 failed, 2 passed in 0.13s"),
+    ("pytest", "== 2 passed, 1 error in 0.13s =="),
+    ("python -m unittest", "Ran 3 tests in 0.1s\n\nFAILED (failures=1)"),
+])
+def test_failed_summary_overrides_wrapper_exit_zero(soul, cmd, summary):
+    observe(soul, cmd, 0, summary)
     assert outcome(soul)["verification_status"] == "failed"
 
 

@@ -140,8 +140,9 @@ def test_worker_cost_defaults_disable_turn_end_compaction(tmp_path: Path) -> Non
     _apply_worker_cost_defaults(lc, {})
     assert lc.async_compaction_enabled is False
     assert lc.tool_output_max_bytes == 32_768
-    assert lc.adaptive_reasoning_max_effort == "medium"
-    assert lc.exploration_nudge_steps == 8
+    assert not lc.adaptive_reasoning_enabled
+    assert lc.adaptive_reasoning_max_effort == "high"
+    assert lc.exploration_nudge_steps == 0
 
 
 def test_soft_warning_escalates_to_wrap_up_after_two_steps(tmp_path: Path) -> None:

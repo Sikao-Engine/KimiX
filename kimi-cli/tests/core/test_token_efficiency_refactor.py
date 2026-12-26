@@ -650,6 +650,11 @@ def test_btw_context_uses_frozen_prefix_and_window_notices():
     assert any("NOTICE_TEXT" in t for t in texts)
     assert history[-1].extract_text(" ").endswith("why?")
 
+    soul = _Soul()
+    soul._loop_control = SimpleNamespace(prefix_change_notices_enabled=False)
+    _, history, _ = _build_btw_context(soul, "why?")
+    assert not any("NOTICE_TEXT" in m.extract_text(" ") for m in history)
+
 
 # ---------------------------------------------------------------------------
 # D-15 — weighted-token metric

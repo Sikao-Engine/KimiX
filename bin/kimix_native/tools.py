@@ -44,9 +44,10 @@ Security / shell-safety kernels (plan: commit 0582e09 "Study from hermes"):
       file/bash/safety.py)
   - base_command_name(command) -> str                 (exit attribution)
   - classify_exit(command, exit_code) -> (expected_reason, meaning)
-  - interpret_exit_code(command, exit_code) -> str|None (pure Python; WIRED
+  - is_simple_search(command) -> bool
+  - interpret_exit_code(command, exit_code) -> str|None (WIRED
       in file/bash/output_enhance.py)
-  - is_expected_exit(command, exit_code) -> bool      (pure Python; WIRED
+  - is_expected_exit(command, exit_code) -> bool      (WIRED
       in file/bash/output_enhance.py)
     - annotate_failure(output, command, exit_code) -> str|None (WIRED in
         file/bash/output_enhance.py)
@@ -950,7 +951,7 @@ def _compat_base_command_name(command: str) -> str:
     return _exit_source(command)[0]
 
 
-def is_simple_search(command: str) -> bool:
+def _compat_is_simple_search(command: str) -> bool:
     return _exit_source(command, simple_only=True)[0].lower() in _SEARCH_COMMANDS
 
 
@@ -987,7 +988,7 @@ def _compat_double_slash_flag_hint(command: str, name: str) -> str | None:
     )
 
 
-def classify_exit(command: str, code: int | None) -> tuple[str | None, str | None]:
+def _compat_classify_exit(command: str, code: int | None) -> tuple[str | None, str | None]:
     """Return (expected reason, explanation) from the same parsed command."""
     if code is None or code == 0:
         return None, None
@@ -1017,11 +1018,11 @@ def classify_exit(command: str, code: int | None) -> tuple[str | None, str | Non
 
 
 def _compat_interpret_exit_code(command: str, exit_code: int | None) -> str | None:
-    return classify_exit(command, exit_code)[1]
+    return _compat_classify_exit(command, exit_code)[1]
 
 
 def _compat_is_expected_exit(command: str, exit_code: int | None) -> bool:
-    return classify_exit(command, exit_code)[0] is not None
+    return _compat_classify_exit(command, exit_code)[0] is not None
 
 
 def _compat_annotate_failure(output: str, command: str, exit_code: int | None) -> str | None:
@@ -1313,21 +1314,49 @@ def foreground_background_guidance(command: str) -> str | None:
     return _compat_foreground_background_guidance(command)
 
 
+def _exit_shell(command: str):
+    # Older binaries take the last text segment even when the shell skipped
+    # it. Require the attribution API before using any native exit kernels.
+    if _native is not None and command.isascii() and use_native("TOOLS"):
+        shell = _get_builtin_shell()
+        if hasattr(shell, "classify_exit") and hasattr(shell, "is_simple_search"):
+            return shell
+    return None
+
+
 def base_command_name(command: str) -> str:
-    """First non-assignment command word, directory-stripped, .exe removed."""
+    """Program responsible for the exit, or an empty string if ambiguous."""
+    if _exit_shell(command) is not None:
+        return _native.tools.base_command_name(command)
     return _compat_base_command_name(command)
+
+
+def classify_exit(command: str, code: int | None) -> tuple[str | None, str | None]:
+    """Return the expected reason and explanation from one command parse."""
+    if not code:
+        return None, None
+    shell = _exit_shell(command)
+    if shell is not None and -(1 << 63) <= code < (1 << 63):
+        return shell.classify_exit(command, code)
+    return _compat_classify_exit(command, code)
+
+
+def is_simple_search(command: str) -> bool:
+    """True for a standalone search whose 0/1 status can be asserted."""
+    shell = _exit_shell(command)
+    if shell is not None:
+        return shell.is_simple_search(command)
+    return _compat_is_simple_search(command)
 
 
 def interpret_exit_code(command: str, exit_code: int | None) -> str | None:
     """Explain a non-zero exit code for well-known commands, else None."""
-    # The compiled shell predates command attribution and takes the last
-    # text segment even when the shell skipped it. Keep both paths in sync.
-    return _compat_interpret_exit_code(command, exit_code)
+    return classify_exit(command, exit_code)[1]
 
 
 def is_expected_exit(command: str, exit_code: int | None) -> bool:
     """True when *exit_code* is a normal, expected outcome for *command*."""
-    return _compat_is_expected_exit(command, exit_code)
+    return classify_exit(command, exit_code)[0] is not None
 
 
 def annotate_failure(output: str, command: str, exit_code: int | None) -> str | None:
@@ -1857,6 +1886,19 @@ def _get_builtin_shell():
         except AttributeError:
             _builtin_shell = False
     return _builtin_shell
+
+
+def try_rewrite_with_rtk(
+    command: str, binary_path: str, exclude_read: bool, pwsh: bool,
+) -> tuple[str, bool] | None:
+    """Use the compiled scanner after the caller confirms RTK is enabled and available."""
+    if not command.isascii() or not binary_path.isascii() or not use_native("TOOLS"):
+        return None
+    rewrite = getattr(_get_builtin_shell(), "maybe_rewrite_shell_command_with_rtk", None)
+    if rewrite is None:
+        return None
+    return rewrite(command, True, True, binary_path, exclude_read, pwsh)
+
 
 # The 36 diagnostic keywords of kimi_cli/tools/common.py::_ERROR_KEYWORDS, in
 # the reference order (the kernel asserts the same table).

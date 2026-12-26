@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any, override
 
+import pytest
+
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 from kosong.tooling.error import ToolNotFoundError as KosongToolNotFoundError
 from pydantic import BaseModel
@@ -905,8 +907,11 @@ async def test_loop_counts_reset_on_retried_step():
     assert ts._turn_call_history == [_canonical_key("ToolA", "x")]
 
 
-async def test_turn_total_calls_soft_reminder():
-    """A very long turn receives a soft reminder instead of being force-stopped."""
+@pytest.mark.parametrize("goal", [False, True])
+async def test_turn_total_calls_soft_reminder(goal):
+    """A long turn alone is only a reason to nudge in goal mode."""
+    from kimi_cli.config import cli_goal_mode
+
     ts = _make_extended_toolset()
     ts.begin_step([], turn_id="turn-total")
 
@@ -915,15 +920,16 @@ async def test_turn_total_calls_soft_reminder():
     for i in range(_TURN_TOTAL_REMINDER_START):
         # rotate over three tools so no per-tool ladder (70 calls) can fire,
         # and use distinct arguments so no repeat is ever implied
-        result = ts.handle(_make_call(names[i % len(names)], _call_args(str(i)), f"t{i}"))
-        assert isinstance(result, asyncio.Task)
-        tr = await result
+        with cli_goal_mode.set(goal):
+            result = ts.handle(_make_call(names[i % len(names)], _call_args(str(i)), f"t{i}"))
+            assert isinstance(result, asyncio.Task)
+            tr = await result
         last_output = str(tr.return_value.output)
 
     assert ts.force_stop_turn is False
     assert ts._turn_total_calls == _TURN_TOTAL_REMINDER_START
     assert max(ts._tool_call_counts.values()) < _DIFF_ARGS_FORCE_STOP
-    assert f"This turn has made {_TURN_TOTAL_REMINDER_START} tool calls" in last_output
+    assert (f"This turn has made {_TURN_TOTAL_REMINDER_START} tool calls" in last_output) is goal
 
 
 async def test_cross_step_duplicate_is_tracked_without_punishment():

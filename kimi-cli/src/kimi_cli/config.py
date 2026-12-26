@@ -269,6 +269,14 @@ def verification_enabled(configured: bool) -> bool:
     return configured if goal is None else goal
 
 
+def goal_limit(configured: int, *, goal_default: int) -> int:
+    """Use bounded follow-ups only for /goal or explicit SDK configuration."""
+    goal = cli_goal_mode.get()
+    if goal is None:
+        return configured
+    return (configured or goal_default) if goal else 0
+
+
 class LoopControl(BaseModel):
     """Agent loop control configuration."""
 
@@ -284,10 +292,10 @@ class LoopControl(BaseModel):
     """Maximum number of automatic session restarts when step retries are
 expected. Set to 0 to disable auto-restart entirely.
 Default is 3."""
-    subagent_min_summary_chars: int = Field(default=1, ge=0, le=10_000)
+    subagent_min_summary_chars: int = Field(default=0, ge=0, le=10_000)
     """Minimum non-whitespace summary length (characters) a subagent must
-return before a summary-continuation turn is requested. Default 1 means only
-an empty/whitespace-only final response triggers the continuation turn."""
+return before a summary-continuation turn is requested. Default 0 disables
+follow-ups. /goal requests a summary for an empty response."""
     reserved_context_size: int = Field(default=75_000, ge=1000)
     """Policy floor for free context space, used by the compaction trigger.
 
@@ -372,7 +380,7 @@ an empty/whitespace-only final response triggers the continuation turn."""
     todo_compact_injection_enabled: bool = Field(default=True)
     """When true, the active (unfinished) todo plan is deterministically
     appended to the context-compaction output under a stable header, so the
-    plan survives summarization. Default is true."""
+    plan survives summarization. Enabled by default in both prompt modes."""
     todo_compact_injection_max_items: int = Field(default=20, ge=1, le=100)
     """Maximum unfinished items re-injected into the compaction output.
     Default is 20."""
@@ -385,6 +393,9 @@ an empty/whitespace-only final response triggers the continuation turn."""
     edits is nudged to continue instead of finishing. Applies at the soul
     layer, so it covers CLI, server, subagent, and DAG/flow sessions.
     Default is false. The CLI enables this for /goal."""
+    worker_guidance_enabled: bool = Field(default=False)
+    """Include the optional workflow, retry and stopping instructions in
+    the KimiX system prompt. This setting is fixed for the session."""
     verification_gate_max_nudges: int = Field(default=2, ge=0, le=10)
     """Maximum number of verification-gate nudges per turn before the gate
     lets the turn finish anyway (deadlock prevention). Default is 2."""
@@ -403,8 +414,7 @@ an empty/whitespace-only final response triggers the continuation turn."""
     exploration_nudge_steps: int = Field(default=0, ge=0, le=100)
     """Step budget for pre-edit exploration: after this many consecutive
     read-only steps without a single edit, a one-shot directive tells the model
-    to stop exploring and make the change (then verify). 0 disables. Default 0
-    (opt-in; workers set it via the non-interactive cost defaults)."""
+    to stop exploring and make the change (then verify). 0 disables. Default 0."""
     non_interactive: bool = Field(default=False)
     """When true the run has no human at the terminal. Verification nudges
     and closing reminders are suppressed unless explicitly running /goal.
@@ -423,12 +433,12 @@ an empty/whitespace-only final response triggers the continuation turn."""
     Default is 3."""
 
     # ── Trace-driven orchestration ────────────────────────────────
-    routing_enabled: bool = Field(default=True)
-    """When true (default), root turns classify the request profile and record
+    routing_enabled: bool = Field(default=False)
+    """When true, root turns classify the request profile and record
     a model-role routing decision (trivial/exploration -> fast role, standard
     -> primary, complex/high-risk -> strong role when configured). Always
     pass-through when only one provider is configured (zero regressions for
-    single-model setups). Default true."""
+    single-model setups). Disabled by default to keep the selected provider."""
     capability_escalation_enabled: bool = Field(default=False)
     """When true, repeated distinct implementation_bug/verification
     failures (or a high-risk failure) escalate at most once per turn to a
@@ -450,9 +460,7 @@ an empty/whitespace-only final response triggers the continuation turn."""
         default="high", pattern="^(low|medium|high)$"
     )
     """Ceiling for the per-step thinking effort chosen by adaptive reasoning.
-    ``high`` keeps the full range; workers pin it to ``medium`` so a complex
-    task label or a failing test cannot push every step to ``high`` output.
-    Default high."""
+    Default high. Piped input uses the same settings as interactive input."""
     specialist_review_enabled: bool = Field(default=False)
     """When true, risk-triggered specialist review (security, concurrency,
     schema, test coverage) runs pre-completion over changed files/diffs and
@@ -466,12 +474,18 @@ an empty/whitespace-only final response triggers the continuation turn."""
     successful prompt. The soul-layer verification gate is the primary
     mechanism. Regular prompts run zero rounds. /goal runs one round
     unless a higher limit is configured."""
+    tool_loop_guard_enabled: bool = Field(default=True)
+    """Detect repeated tool calls, cycles and identical failures in every mode.
+    A repetition limit triggers bounded recovery. Enabled by default."""
+    stream_loop_guard_enabled: bool = Field(default=True)
+    """Detect runaway reasoning and output streams in every mode. The
+    KIMIX_LOOP_DETECTION_ENABLED environment variable overrides this setting."""
     stream_loop_recovery_rounds: int = Field(default=2, ge=0, le=5)
     """Maximum in-turn recovery nudges after the LLM output (reasoning or text)
     enters an infinite repetition loop. The looping stream is aborted and its
     partial output discarded before each nudge; if the model still loops after
     this budget, the error propagates so callers can fail over to a backup
-    provider. 0 disables in-turn recovery. Default is 2."""
+    provider. Defaults to two. Zero keeps detection active and fails fast."""
     identical_failure_warn_at: int = Field(default=3, ge=1, le=100)
     """Consecutive identical failing tool results (same call + error signature)
     before a targeted loop warning is appended to the tool result. A reasoning
@@ -509,7 +523,7 @@ an empty/whitespace-only final response triggers the continuation turn."""
     git_context_enabled: bool = Field(default=True)
     """When true, inject a compact <= 250-token git orientation block
     (branch, dirty files, recent commits, diff stat) at the start of a new
-    main-agent session when inside a git repository. Default true."""
+    main-agent or explore session when inside a git repository. Default true."""
     read_cache_enabled: bool = Field(default=True)
     """When true, deduplicate cross-turn reads of unchanged files with a
     compact pointer instead of resending identical content. Cleared on
@@ -666,7 +680,12 @@ an empty/whitespace-only final response triggers the continuation turn."""
     # Feature 3: Prefix-Cache Freeze & Skill Catalog Budgeting
     prefix_freeze_enabled: bool = Field(default=True)
     """When true, freeze `(system_prompt, tool_schemas)` within each cache
-    window and deliver mid-window tool/skill mutations as trailing notices."""
+    window."""
+    prefix_change_notices_enabled: bool = Field(default=True)
+    """Send mid-window tool/skill changes as trailing messages to the model."""
+    llm_notifications_enabled: bool = Field(default=False)
+    """Append pending background notifications to model requests. Operator
+    notifications and direct access to job output remain available separately."""
     skill_catalog_max_tokens: int = Field(default=1_200, ge=128)
     """Hard token cap for the rendered skill catalog in the system prompt."""
     skill_catalog_max_ratio: float = Field(default=0.02, ge=0.005, le=0.2)
@@ -711,6 +730,9 @@ an empty/whitespace-only final response triggers the continuation turn."""
     compaction and is injected into dispatched subagents."""
     constraint_ledger_max_tokens: int = Field(default=500, ge=64, le=2_000)
     """Token cap for the injected active constraints block."""
+    working_state_injection_enabled: bool = Field(default=True)
+    """Append missing working-state evidence to a compaction summary.
+    Evidence recording is independent of this setting. Enabled by default."""
 
     # Feature 4b: Durable content-addressed artifact store
     artifact_retention_days: int = Field(default=14, ge=1)
@@ -725,7 +747,7 @@ an empty/whitespace-only final response triggers the continuation turn."""
     # Feature 5: Cross-Session Memory Extraction
     memory_extraction_enabled: bool = Field(default=True)
     """When true, extract durable cross-session notes during PostCompact and SessionEnd."""
-    auto_memory_retrieval_enabled: bool = Field(default=True)
+    auto_memory_retrieval_enabled: bool = Field(default=False)
     """When true, relevant project memories / archived turns are automatically
     re-surfaced as a trailing ``<system-reminder>`` on the user turn at turn
     start and after compaction (never mutating the frozen system prompt)."""

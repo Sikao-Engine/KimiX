@@ -349,6 +349,7 @@ def _build_long_param_retry_msg(
 # Resolved once at import time: the runtime environment is stable, so
 # ``_native_get_module("stream")`` can never change while the process lives.
 _NATIVE_STREAM = _native_get_module("stream")
+_NATIVE_TOOLS = _native_get_module("tools")
 # Pure-Python reference implementations (canonical copies live in the shim);
 # resolved lazily to avoid an import-time dependency on the shim package.
 _COMPAT_STREAM = None
@@ -2143,6 +2144,13 @@ def _maybe_rewrite_shell_command_with_rtk(
     if not command or command.isspace():
         return command, False
 
+    rtk_path = _rtk_binary_path()
+    native_rewrite = getattr(_NATIVE_TOOLS, "try_rewrite_with_rtk", None)
+    if native_rewrite is not None and _native_use_native("TOOLS"):
+        result = native_rewrite(command, str(rtk_path) if rtk_path else "", exclude_read, pwsh)
+        if result is not None:
+            return result
+
     stripped = command.lstrip()
     if (
         stripped.startswith("rtk ")
@@ -2156,7 +2164,6 @@ def _maybe_rewrite_shell_command_with_rtk(
 
     # Also leave commands already starting with the absolute rtk path
     # (quoted or not, with or without the pwsh `&` call operator) untouched.
-    rtk_path = _rtk_binary_path()
     if rtk_path is not None:
         rtk_str = str(rtk_path)
         head = stripped[2:].lstrip() if stripped.startswith("& ") else stripped

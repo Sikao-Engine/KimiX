@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import orjson
 import pytest
@@ -22,6 +23,7 @@ from kosong.message import Message
 from kosong.tooling import CallableTool2, ToolOk, ToolReturnValue
 from pydantic import BaseModel
 
+from kimi_cli.config import cli_goal_mode
 from kimi_cli.llm import LLM
 from kimi_cli.memory.store import MemoryStore
 from kimi_cli.soul import kimisoul as kimisoul_module
@@ -135,12 +137,16 @@ def _build_soul(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("notices", [False, True])
 async def test_interaction_1_tool_search_deferral_plus_prefix_freeze(
+    notices: bool,
     runtime: Runtime,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Deferral activates before step 1, freezes compact prefix, and queues mid-window mutations."""
+    if not notices:
+        runtime.config.loop_control.prefix_change_notices_enabled = False
     monkeypatch.setattr(kimisoul_module, "wire_send", lambda _msg: None)
     toolset = KimiToolset()
     toolset.add(_FakeExtTool("read_file", "Read local file"), source="builtin")
@@ -180,7 +186,7 @@ async def test_interaction_1_tool_search_deferral_plus_prefix_freeze(
         assert soul.prefix_freeze.prefix_hash == hash_after_turn1
         # Mid-window mutation was surfaced as a compact trailing notice in history
         tail_texts = "\n".join(m.extract_text(" ") for m in call2["history"])
-        assert "late_tool" in tail_texts
+        assert ("late_tool" in tail_texts) is notices
     finally:
         await soul.close()
 
@@ -264,6 +270,45 @@ async def test_interaction_2_and_3_async_compaction_resets_prefix_and_preserves_
         assert "loopback TCP" in joined
         assert "Tail produced while compacting" in joined
     finally:
+        await soul.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("goal", [False, True])
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_context_settings_are_independent_of_goal_mode(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, goal: bool, enabled: bool
+) -> None:
+    if not enabled:
+        control = runtime.config.loop_control
+        control.git_context_enabled = False
+        control.todo_compact_injection_enabled = False
+        control.working_state_injection_enabled = False
+    monkeypatch.setattr(kimisoul_module, "wire_send", lambda _msg: None)
+    monkeypatch.setattr(kimisoul_module, "_looks_like_git_repo", lambda _path: True)
+    git_context = AsyncMock(return_value="<git-context>branch</git-context>")
+    monkeypatch.setattr("kimi_cli.utils.git_context.collect_git_context", git_context)
+    soul = _build_soul(runtime, tmp_path, _RecordingChatProvider([]), KimiToolset())
+    token = cli_goal_mode.set(goal)
+    try:
+        message = Message(role="user", content="Hello")
+        first = await soul._maybe_prepend_startup_context(message)
+        assert ("<git-context>" in first.extract_text(" ")) is enabled
+        assert await soul._maybe_prepend_startup_context(message) is message
+        assert git_context.await_count == int(enabled)
+
+        background = Mock(return_value=True)
+        monkeypatch.setattr(soul.async_compaction, "should_start", lambda *a, **kw: True)
+        monkeypatch.setattr(soul.async_compaction, "maybe_start", background)
+        assert soul._maybe_start_async_compaction()
+        foreground = AsyncMock(return_value=CompactionResult(messages=[], usage=None))
+        monkeypatch.setattr(soul._compaction, "compact", foreground)
+        await soul.compact_context()
+        for call in (background.call_args, foreground.await_args):
+            assert callable(call.kwargs["todos_loader"]) is enabled
+            assert (call.kwargs["working_state_loader"]() is not None) is enabled
+    finally:
+        cli_goal_mode.reset(token)
         await soul.close()
 
 

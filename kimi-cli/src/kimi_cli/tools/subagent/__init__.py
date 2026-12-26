@@ -942,7 +942,8 @@ def _inject_constraint_ledger(
     Never uses ``<system-reminder>`` so user directives survive delegation
     verbatim.  Failure-isolated: any error returns *prompt* unchanged.
     """
-    if session is None:
+    control = getattr(config, "loop_control", None)
+    if session is None or getattr(control, "constraint_ledger_enabled", True) is not True:
         return prompt
     try:
         from kimi_cli.soul.constraint_ledger import (
@@ -962,11 +963,7 @@ def _inject_constraint_ledger(
                 if ledger_path.exists():
                     ledger = ConstraintLedger(ledger_path)
         if ledger is not None:
-            max_tokens = (
-                getattr(config.loop_control, "constraint_ledger_max_tokens", 500)
-                if config is not None
-                else 500
-            )
+            max_tokens = getattr(control, "constraint_ledger_max_tokens", 500)
             rendered = ledger.render_for_prompt(max_tokens=max_tokens)
             if isinstance(rendered, str) and rendered:
                 return f"{rendered}\n\n{prompt}"

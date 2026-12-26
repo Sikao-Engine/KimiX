@@ -71,7 +71,8 @@ async def prepare_soul(
 
     # 4. For new (non-resumed) explore agents, prepend git context to the prompt
     prompt = spec.prompt
-    if spec.type_def.name == "explore" and not spec.resumed:
+    control = runtime.config.loop_control
+    if spec.type_def.name == "explore" and not spec.resumed and control.git_context_enabled:
         from kimi_cli.subagents.git_context import collect_git_context
 
         git_ctx = await collect_git_context(runtime.builtin_args.KIMI_WORK_DIR)
@@ -80,7 +81,7 @@ async def prepare_soul(
 
     # 4b. Inject active session constraints into dispatched subagents verbatim
     # as plain text (never <system-reminder>) so working constraints survive delegation.
-    if not spec.resumed:
+    if not spec.resumed and control.constraint_ledger_enabled:
         constraint_ledger = getattr(runtime, "constraint_ledger", None)
         if constraint_ledger is not None:
             try:

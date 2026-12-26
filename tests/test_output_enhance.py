@@ -25,6 +25,59 @@ def test_missing_or_older_shim_cannot_exempt_ambiguous_failures(monkeypatch):
         assert not output_enhance.is_simple_search("grep x f")
 
 
+def test_exit_apis_prefer_native_when_attribution_is_available(monkeypatch):
+    from types import SimpleNamespace
+
+    from kimi_cli.native_loader import get_compat
+    from kimi_cli.tools.file.bash import output_enhance
+
+    shim = get_compat("tools")
+    native = SimpleNamespace(
+        tools=SimpleNamespace(base_command_name=lambda cmd: "native"),
+        builtin_tools=SimpleNamespace(
+            shell=SimpleNamespace(
+                classify_exit=lambda cmd, code: ("native_reason", "native meaning"),
+                is_simple_search=lambda cmd: True,
+            )
+        ),
+    )
+    monkeypatch.setattr(shim, "_native", native)
+    monkeypatch.setattr(shim, "_builtin_shell", None)
+    monkeypatch.setattr(shim, "use_native", lambda _: True)
+    assert shim.base_command_name("cmd") == "native"
+    assert output_enhance.classify_exit("cmd", 1) == ("native_reason", "native meaning")
+    assert is_expected_exit("cmd", 1)
+    assert interpret_exit_code("cmd", 1) == "native meaning"
+    assert output_enhance.is_simple_search("cmd")
+    assert output_enhance.classify_exit("grep café", 1)[0] == "no_match"
+    assert not output_enhance.is_simple_search("echo café")
+    assert shim.classify_exit("cmd", 2**65) == (None, None)
+    monkeypatch.setattr(shim, "use_native", lambda _: False)
+    assert shim.classify_exit("cmd", 1) == (None, None)
+    assert not shim.is_simple_search("cmd")
+
+
+def test_legacy_shell_kernel_keeps_python_attribution(monkeypatch):
+    from types import SimpleNamespace
+
+    from kimi_cli.native_loader import get_compat
+
+    shim = get_compat("tools")
+    legacy = SimpleNamespace(
+        is_expected_exit=lambda cmd, code: True,
+        interpret_exit_code=lambda cmd, code: "No matches found",
+    )
+    monkeypatch.setattr(shim, "_native", SimpleNamespace(tools=legacy))
+    monkeypatch.setattr(shim, "_builtin_shell", legacy)
+    monkeypatch.setattr(shim, "use_native", lambda _: True)
+    command = "false && grep x"
+    assert shim.base_command_name(command) == ""
+    assert shim.classify_exit(command, 1) == (None, None)
+    assert not shim.is_expected_exit(command, 1)
+    assert not shim.is_simple_search(command)
+    assert shim.classify_exit("grep x", 1)[0] == "no_match"
+
+
 class TestInterpretExitCode:
     @pytest.mark.parametrize(
         ("command", "code", "expected"),

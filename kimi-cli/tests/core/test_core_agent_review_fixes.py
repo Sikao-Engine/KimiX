@@ -783,4 +783,4 @@ def test_error_log_parses_and_redacts_json_string_body() -> None:
 
 def test_native_version_file_has_no_trailing_newline() -> None:
     version_file = Path(__file__).resolve().parents[3] / "KIMIX_NATIVE_VERSION"
-    assert version_file.read_bytes() == b"1.12.1"
+    assert version_file.read_bytes() == b"1.12.2"

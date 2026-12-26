@@ -203,8 +203,8 @@ def test_non_interactive_applies_worker_cost_defaults() -> None:
     # budget (a budget hard-stops the turn while the provider is still fine).
     assert lc.task_token_budget is None
     assert _WORKER_TASK_TOKEN_BUDGET > 610_806  # legacy reference value only
-    # K-6: routine steps drop from `thinking_effort: high` to the adaptive default.
-    assert lc.adaptive_reasoning_enabled is True
+    # A pipe doesn't opt into changing the provider's reasoning effort.
+    assert lc.adaptive_reasoning_enabled is False
 
     # Explicit config values win (they are already on the model; the helper
     # must not touch a field the config pinned).
@@ -247,11 +247,11 @@ def test_apply_cli_env_overrides_populates_worker_defaults(monkeypatch: pytest.M
     assert lc.compaction_soft_token_threshold == 50_000
     # Unlimited task budget: the model quits the session, not a hard stop.
     assert lc.task_token_budget is None
-    assert lc.adaptive_reasoning_enabled is True
+    assert lc.adaptive_reasoning_enabled is False
     assert lc.async_compaction_enabled is False
     assert lc.tool_output_max_bytes == 32_768
-    assert lc.adaptive_reasoning_max_effort == "medium"
-    assert lc.exploration_nudge_steps == 8
+    assert lc.adaptive_reasoning_max_effort == "high"
+    assert lc.exploration_nudge_steps == 0
 
     # An explicit env choice still wins over the worker default.
     monkeypatch.setattr(base, "_default_non_interactive", True)
@@ -731,6 +731,7 @@ def test_worker_prompt_carries_defection_guidance() -> None:
     prompt_fn = get_system_prompt(yolo=True, work_dir="C:/ws", agent_role=SystemPromptType.Worker)
     prompt = prompt_fn(
         SimpleNamespace(
+            config=SimpleNamespace(loop_control=SimpleNamespace(worker_guidance_enabled=True)),
             builtin_args=SimpleNamespace(KIMI_OS="Windows", KIMI_WORK_DIR="C:/ws", KIMI_SKILLS="")
         )
     )

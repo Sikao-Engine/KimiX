@@ -801,14 +801,15 @@ class _LoopThenRecoverProvider:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("goal", [False, True])
 async def test_step_reasoning_loop_recovers_in_turn_and_continues(
-    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, goal: bool
 ) -> None:
     """A >1000x reasoning loop aborts the bad stream, discards the garbage, and
     nudges the model so the same session turn completes normally."""
     from kimi_cli.llm import _wrap_generate_with_loop_detection
 
-    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
+    monkeypatch.delenv("KIMIX_LOOP_DETECTION_ENABLED", raising=False)
     runtime.config.loop_control.max_retries_per_step = 5
     provider = _LoopThenRecoverProvider(loop_times=1)
     _wrap_generate_with_loop_detection(provider)  # type: ignore[arg-type]
@@ -820,12 +821,15 @@ async def test_step_reasoning_loop_recovers_in_turn_and_continues(
     soul, context = _make_soul(runtime, llm, tmp_path)
     seen: list[object] = []
 
-    await run_soul(
-        soul,
-        "trigger reasoning loop",
-        lambda wire: _collect_ui_messages(wire, seen),
-        asyncio.Event(),
-    )
+    from kimi_cli.config import cli_goal_mode
+
+    with cli_goal_mode.set(goal):
+        await run_soul(
+            soul,
+            "trigger reasoning loop",
+            lambda wire: _collect_ui_messages(wire, seen),
+            asyncio.Event(),
+        )
 
     assert provider.generate_attempts == 2
     assert context.history[-1].role == "assistant"
@@ -854,7 +858,8 @@ async def test_step_reasoning_loop_exhausts_nudges_without_step_retries(
     outer layers can fail over to a backup model."""
     from kimi_cli.llm import LoopDetectedError, _wrap_generate_with_loop_detection
 
-    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
+    monkeypatch.delenv("KIMIX_LOOP_DETECTION_ENABLED", raising=False)
+    runtime.config.loop_control.stream_loop_recovery_rounds = 2
     runtime.config.loop_control.max_retries_per_step = 5
     provider = _LoopThenRecoverProvider(loop_times=99)
     _wrap_generate_with_loop_detection(provider)  # type: ignore[arg-type]
@@ -893,7 +898,7 @@ async def test_step_reasoning_loop_recovery_disabled(
     """``stream_loop_recovery_rounds = 0`` restores immediate fail-fast."""
     from kimi_cli.llm import LoopDetectedError, _wrap_generate_with_loop_detection
 
-    monkeypatch.setenv("KIMIX_LOOP_DETECTION_ENABLED", "1")
+    monkeypatch.delenv("KIMIX_LOOP_DETECTION_ENABLED", raising=False)
     runtime.config.loop_control.stream_loop_recovery_rounds = 0
     provider = _LoopThenRecoverProvider(loop_times=99)
     _wrap_generate_with_loop_detection(provider)  # type: ignore[arg-type]

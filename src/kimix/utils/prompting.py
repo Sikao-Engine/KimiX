@@ -14,7 +14,7 @@ from kaos.path import KaosPath
 from kimi_agent_sdk import Session
 from kimi_cli.config import cli_goal_mode
 from kosong.chat_provider import APIStatusError
-from kimi_cli.llm import LoopDetectedError, TextLoopDetector, format_loop_fallback_text
+from kimi_cli.llm import LoopDetectedError, TextLoopDetector, format_loop_fallback_text, stream_loop_guard
 from kimi_cli.soul import RunCancelled
 from kimi_cli.soul.budget_guard import BudgetExceededError
 from kimi_cli.wire.types import ReasoningBegin
@@ -26,7 +26,6 @@ from kimix.ui.stream import (
     print_agent_json_flush_text,
     print_transition_usage,
 )
-from kimi_cli.tools.common import _export_to_temp_file
 from kimix.utils.event_loop import run_in_daemon_thread, run_on_event_loop
 from kimix.utils.session import (
     _create_default_session,
@@ -904,6 +903,15 @@ async def _run_prompt_attempts(
     )
 
     async def _run_prompt_iter():
+        # The CLI consumes the wire in its own task, outside the soul's
+        # per-request context. Honor the same session-level opt-out here.
+        soul = getattr(getattr(session, "_cli", None), "soul", None)
+        control = getattr(soul, "_loop_control", None)
+        enabled = getattr(control, "stream_loop_guard_enabled", stream_loop_guard.get())
+        with stream_loop_guard.set(enabled):
+            await _consume_stream()
+
+    async def _consume_stream():
         # Separate detectors per channel (reasoning vs text), reset at every
         # non-content wire boundary (step begin, reasoning begin, tool calls,
         # interruptions, etc.). One shared detector across the whole prompt
@@ -911,6 +919,7 @@ async def _run_prompt_attempts(
         # across tool calls and steps — and kept partial repeats from loops
         # already aborted and nudge-recovered in-soul, causing false positives.
         active_detector: TextLoopDetector | None = None
+        detect_loops = TextLoopDetector.enabled()
         active_channel = ""
         indicator = _ThinkingIndicator(
             session,
@@ -940,7 +949,7 @@ async def _run_prompt_attempts(
                     # partial runs/buffers from one segment into another.
                     active_detector = None
                     active_channel = loop_channel if loop_text is not None else ""
-                if loop_text is not None:
+                if detect_loops and loop_text is not None:
                     if active_detector is None:
                         active_detector = TextLoopDetector.from_env()
                     if active_detector is not None and active_detector.feed(loop_text):
@@ -1301,9 +1310,6 @@ async def prompt_async(
         session = await _create_default_session_async()
         close_session_after_prompt = False
     prompt_str = prepare_prompt_text(prompt_str, sanitize=sanitize)
-    if len(prompt_str) > 65536:  # too long, save to file
-        name, new_id = _export_to_temp_file(key=None, content=prompt_str)
-        prompt_str = f"read and execute: `{name}`"
     if merge_wire_messages is None:
         merge_wire_messages = output_function is not None
 
@@ -1376,9 +1382,6 @@ async def prompt_async(
                 todo_reminder = await _maybe_build_todo_reminder(session, strong=(attempt > 0))
                 if todo_reminder is None:
                     break
-                if len(todo_reminder) > 65536:  # too long, save to file
-                    name, new_id = _export_to_temp_file(key=None, content=todo_reminder)
-                    todo_reminder = f"read and execute: `{name}`"
                 label = "Todo review..." if attempt == 0 else "Final todo review..."
                 try:
                     await _run_single_prompt(

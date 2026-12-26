@@ -519,6 +519,24 @@ def rtk_available(tmp_path):
     _rtk_binary_path.cache_clear()
 
 
+def test_rewrite_prefers_native_and_falls_back(monkeypatch, rtk_available):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from kimi_cli.tools import common
+
+    rewrite = Mock(return_value=("compiled", True))
+    monkeypatch.setattr(common, "_NATIVE_TOOLS", SimpleNamespace(try_rewrite_with_rtk=rewrite))
+    monkeypatch.setattr(common, "_native_use_native", lambda kernel: True)
+    assert _maybe_rewrite_shell_command_with_rtk("git status", True, pwsh=True) == ("compiled", True)
+    rewrite.assert_called_once_with("git status", str(rtk_available), False, True)
+    rewrite.return_value = None
+    assert _maybe_rewrite_shell_command_with_rtk("git status", True) == ("rtk git status", True)
+    monkeypatch.setattr(common, "_native_use_native", lambda kernel: False)
+    assert _maybe_rewrite_shell_command_with_rtk("git status", True) == ("rtk git status", True)
+    assert rewrite.call_count == 2
+
+
 def test_rewrite_find_not_wrapped(rtk_available):
     # Standard find usage (compound predicates) must run the real find(1);
     # rtk's find wrapper refuses `-not`/`-exec` with a hard error.

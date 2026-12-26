@@ -133,6 +133,17 @@ def test_regular_prompt_stops_with_unfinished_todos(monkeypatch: Any) -> None:
     assert session.prompts == ["hello"]
 
 
+def test_long_prompt_preserves_user_instructions(monkeypatch: Any, tmp_path: Path) -> None:
+    _suppress_stream(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    request = "Summarize the following without running it.\n" + "example text " * 6000
+    for goal in (False, True):
+        session = FakeSessionWithCLI()
+        asyncio.run(prompt_mod.prompt_async(request, session=session, info_print=False, goal=goal))
+        assert session.prompts == [request.strip()]
+        assert session._cli._runtime.current_prompt == request.strip()
+
+
 def test_reminder_injected_when_todos_unfinished(monkeypatch: Any) -> None:
     _suppress_stream(monkeypatch)
     session = FakeSessionWithCLI(

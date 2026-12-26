@@ -201,6 +201,7 @@ async def test_agent_tool_rejects_resume_when_instance_is_already_running(agent_
 async def test_agent_tool_marks_instance_failed_when_summary_continuation_hits_max_steps(
     agent_tool, runtime, monkeypatch
 ):
+    runtime.config.loop_control.subagent_min_summary_chars = 1
     runtime.labor_market.add_builtin_type(
         AgentTypeDefinition(
             name="coder",
@@ -256,6 +257,7 @@ async def test_agent_tool_marks_instance_failed_when_summary_continuation_hits_m
 async def test_agent_tool_marks_instance_killed_when_summary_continuation_is_cancelled(
     agent_tool, runtime, monkeypatch
 ):
+    runtime.config.loop_control.subagent_min_summary_chars = 1
     runtime.labor_market.add_builtin_type(
         AgentTypeDefinition(
             name="coder",

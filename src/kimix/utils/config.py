@@ -1371,12 +1371,7 @@ def _get_config_recognized_keys() -> set[str]:
 #     model had not finished.  An operator who wants a limit pins
 #     ``loop_control.task_token_budget`` (and ``budget_hard_stop_enabled``)
 #     explicitly in the config; the soft warning / wrap-up directives still
-#     fire for that explicit budget;
-#   * adapt per-step reasoning effort (medium for routine steps, high only
-#     when needed) but cap it at medium in worker runs: the reasoning stream
-#     was the entire output gap vs the comparator (15 runs sat at ``high``);
-#   * nudge the model to stop exploring after 8 read-only steps without an
-#     edit (the worst runs spent 23-24 exploratory requests before editing).
+#     fire for that explicit budget.
 # Any explicit value in the config's ``loop_control`` block wins.
 _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD = 24_000
 _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD = 50_000
@@ -1384,35 +1379,28 @@ _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD = 50_000
 #: applied: auto-pinning a task budget makes the guard hard-stop a normal run.
 _WORKER_TASK_TOKEN_BUDGET = 1_000_000
 _WORKER_TOOL_OUTPUT_MAX_BYTES = 32_768
-_WORKER_EXPLORATION_NUDGE_STEPS = 8
 
 _WORKER_COST_DEFAULTS: dict[str, Any] = {
     "prune_soft_token_threshold": _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD,
     "compaction_soft_token_threshold": _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD,
     "tool_output_max_bytes": _WORKER_TOOL_OUTPUT_MAX_BYTES,
     "async_compaction_enabled": False,
-    "adaptive_reasoning_enabled": True,
-    "adaptive_reasoning_max_effort": "medium",
-    "exploration_nudge_steps": _WORKER_EXPLORATION_NUDGE_STEPS,
 }
 
 
 def _apply_worker_cost_defaults(
     lc_cfg: Any,
     config_lc: dict[str, Any],
-    explicit: frozenset[str] = frozenset(),
 ) -> None:
     """Bound context replay and total cost for a non-interactive run.
 
     Only fills fields the config did not set explicitly: an operator or a
-    benchmark harness that pins ``loop_control`` keeps full control.  Fields
-    already decided by a CLI flag / environment variable are listed in
-    *explicit* and are left untouched too.
+    benchmark harness that pins ``loop_control`` keeps full control.
     """
     if lc_cfg is None or getattr(lc_cfg, "non_interactive", False) is not True:
         return
     for field, value in _WORKER_COST_DEFAULTS.items():
-        if field in config_lc or field in explicit:
+        if field in config_lc:
             continue
         try:
             setattr(lc_cfg, field, value)
@@ -1423,12 +1411,8 @@ def _apply_worker_cost_defaults(
 def _apply_cli_env_overrides(cfg: Config, provider_dict: dict[str, Any] | None) -> None:
     """Apply CLI / env overrides: non_interactive, thinking_effort, adaptive reasoning."""
     lc_cfg = getattr(cfg, "loop_control", None)
-    config_lc = (
-        provider_dict.get("loop_control")
-        if isinstance(provider_dict, dict)
-        and isinstance(provider_dict.get("loop_control"), dict)
-        else {}
-    )
+    raw_control = provider_dict.get("loop_control") if isinstance(provider_dict, dict) else None
+    config_lc = raw_control if isinstance(raw_control, dict) else {}
 
     # non_interactive: explicit config field wins; else CLI/env computed value.
     if lc_cfg is not None and "non_interactive" not in config_lc:
@@ -1462,28 +1446,18 @@ def _apply_cli_env_overrides(cfg: Config, provider_dict: dict[str, Any] | None) 
             cfg.default_thinking = chosen_effort != "off"
 
     # adaptive_reasoning_enabled: CLI flag > KIMIX_ADAPTIVE_REASONING.
-    adaptive_explicit = False
     if lc_cfg is not None:
         cli_adaptive = getattr(base, "_default_adaptive_reasoning", None)
         env_adaptive = os.environ.get("KIMIX_ADAPTIVE_REASONING", "").strip().lower()
         if cli_adaptive is not None:
             lc_cfg.adaptive_reasoning_enabled = bool(cli_adaptive)
-            adaptive_explicit = True
         elif env_adaptive in ("1", "true", "yes"):
             lc_cfg.adaptive_reasoning_enabled = True
-            adaptive_explicit = True
         elif env_adaptive in ("0", "false", "no"):
             lc_cfg.adaptive_reasoning_enabled = False
-            adaptive_explicit = True
 
-    # Non-interactive (worker) runs bound their own tail: prune/compact
-    # thresholds, a task token budget and adaptive reasoning effort (explicit
-    # config / CLI / env values win).
-    _apply_worker_cost_defaults(
-        lc_cfg,
-        config_lc,
-        frozenset({"adaptive_reasoning_enabled"}) if adaptive_explicit else frozenset(),
-    )
+    # Limit replay cost without overriding reasoning or adding workflow nudges.
+    _apply_worker_cost_defaults(lc_cfg, config_lc)
 
 
 def _create_config(provider_dict: dict[str, Any] | None = None) -> tuple[Config, dict[str, Any] | None]:

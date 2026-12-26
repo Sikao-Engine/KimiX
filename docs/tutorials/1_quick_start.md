@@ -303,6 +303,22 @@ printf '/context\nSummarize the current task\n' | kimix --connect=12345
 
 各目标在同一会话中依次执行。接下来直接输入自然语言提示词即可恢复普通模式。
 
+普通模式下，由所选模型决定工具调用、推理强度和结束时机。管道输入不会自动开启自适应推理。`/goal` 只为当前请求开启有限次数的验证和任务提醒。
+
+两种模式默认都检测工具调用循环和推理或文本的异常重复。在 `loop_control` 中可分别将 `tool_loop_guard_enabled` 和 `stream_loop_guard_enabled` 设为 `false` 来关闭对应检测。`KIMIX_LOOP_DETECTION_ENABLED=0` 或 `1` 可覆盖流式检测设置。Python 客户端检测到流式循环后默认最多尝试恢复两次。将 `stream_loop_recovery_rounds` 设为 `0` 时仍会检测循环，检测到后立即停止。
+
+两种模式均默认开启以下五项上下文设置。在 `loop_control` 中将任意一项设为 `false` 即可关闭，`/goal` 也会遵守这一设置。
+
+| 设置 | 作用 |
+| --- | --- |
+| `git_context_enabled` | 在 Git 仓库中新建主会话或探索会话时提供 Git 状态。 |
+| `prefix_change_notices_enabled` | 在提示词前缀缓存期间提示工具和技能的变化。 |
+| `constraint_ledger_enabled` | 在上下文压缩时保留用户约束，并将其传递给子代理。 |
+| `todo_compact_injection_enabled` | 在压缩摘要中保留未完成的待办事项。 |
+| `working_state_injection_enabled` | 在压缩摘要中补充遗漏的工作状态证据。 |
+
+自动检索记忆（`auto_memory_retrieval_enabled`）、向模型发送后台任务通知（`llm_notifications_enabled`）和添加额外工作流程指令（`worker_guidance_enabled`）仍默认关闭。更改缓存的系统提示词需要新建会话。
+
 ---
 
 ## 四、MCP（Model Context Protocol）

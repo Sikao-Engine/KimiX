@@ -5,7 +5,8 @@ import os
 import types
 import uuid
 from collections import Counter, deque
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast, get_args
@@ -246,18 +247,20 @@ def with_raised_output_budget(
 
 def _unpack_loop_detection_state(
     state: object,
-) -> tuple[int, int, int, int, int | None] | None:
-    if not isinstance(state, tuple) or len(state) not in (5, 6, 7):
+) -> tuple[int, int, int, int, int | None, int] | None:
+    if not isinstance(state, tuple) or len(state) not in (5, 6, 7, 8):
         return None
     _, _, char_threshold, word_threshold, word_window = state[:5]
     phrase_threshold = state[5] if len(state) >= 6 else _DEFAULT_PHRASE_THRESHOLD
     sentence_window = state[6] if len(state) >= 7 else None
+    max_phrase_chars = state[7] if len(state) >= 8 else _DEFAULT_MAX_PHRASE_CHARS
     return (
         char_threshold,
         word_threshold,
         word_window,
         phrase_threshold,
         sentence_window,
+        max_phrase_chars,
     )
 
 
@@ -279,7 +282,9 @@ def clone_provider_with_generation_kwargs(
     unpacked = _unpack_loop_detection_state(state)
     if unpacked is not None:
         original_func, original_bound = state[:2]
-        char_threshold, word_threshold, word_window, phrase_threshold, sentence_window = unpacked
+        char_threshold, word_threshold, word_window, phrase_threshold, sentence_window, limit = (
+            unpacked
+        )
         if original_func is not None:
             bound = types.MethodType(original_func, cloned)
         else:
@@ -297,6 +302,7 @@ def clone_provider_with_generation_kwargs(
             word_window=word_window,
             phrase_threshold=phrase_threshold,
             sentence_window=sentence_window,
+            max_phrase_chars=limit,
         )
     return cloned
 
@@ -334,7 +340,7 @@ def with_thinking_effort(
         unpacked = _unpack_loop_detection_state(state)
         if unpacked is not None:
             original_func, original_bound = state[:2]
-            char_threshold, word_threshold, word_window, phrase_threshold, sentence_window = (
+            char_threshold, word_threshold, word_window, phrase_threshold, sentence_window, limit = (
                 unpacked
             )
             if original_func is not None:
@@ -354,6 +360,7 @@ def with_thinking_effort(
                 word_window=word_window,
                 phrase_threshold=phrase_threshold,
                 sentence_window=sentence_window,
+                max_phrase_chars=limit,
             )
         if guard is not None:
             try:
@@ -426,6 +433,10 @@ def format_loop_fallback_text(user_requirement: str = "") -> str:
         "or switch to another model/provider, and I can continue."
     )
     return "\n".join(lines)
+
+
+# Providers can be shared by sessions with different loop controls.
+stream_loop_guard: ContextVar[bool] = ContextVar("stream_loop_guard", default=True)
 
 
 class TextLoopDetector:
@@ -509,12 +520,25 @@ class TextLoopDetector:
             return default
         return value if value > 0 else default
 
+    @staticmethod
+    def enabled() -> bool:
+        enabled = os.getenv("KIMIX_LOOP_DETECTION_ENABLED")
+        if enabled is not None:
+            value = enabled.strip().lower()
+            if value in {"1", "true", "yes", "on"}:
+                return True
+            if value in {"0", "false", "no", "off"}:
+                return False
+        return stream_loop_guard.get()
+
     @classmethod
     def from_env(cls) -> TextLoopDetector | None:
-        """Create a detector from environment variables, or ``None`` if disabled."""
-        enabled = os.getenv("KIMIX_LOOP_DETECTION_ENABLED", "1").strip().lower()
-        if enabled not in {"1", "true", "yes", "on"}:
-            return None
+        """Create a detector only when enabled for this request."""
+        return cls._from_thresholds() if cls.enabled() else None
+
+    @classmethod
+    def _from_thresholds(cls) -> TextLoopDetector:
+        """Load thresholds independently of which turn will use this provider."""
         char_threshold = cls._env_int("KIMIX_LOOP_CHAR_THRESHOLD", 500)
         word_threshold = cls._env_int("KIMIX_LOOP_WORD_THRESHOLD", 500)
         word_window = cls._env_int("KIMIX_LOOP_WORD_WINDOW", 10)
@@ -949,13 +973,16 @@ class _LoopDetectedStreamedMessage:
 
 def _install_loop_detection_wrapper(
     chat_provider: ChatProvider,
-    original_generate: object,
+    original_generate: Callable[
+        [str, Sequence[Tool], Sequence[Message]], Awaitable[StreamedMessage]
+    ],
     *,
     char_threshold: int,
     word_threshold: int,
     word_window: int,
     phrase_threshold: int = _DEFAULT_PHRASE_THRESHOLD,
     sentence_window: int | None = None,
+    max_phrase_chars: int = _DEFAULT_MAX_PHRASE_CHARS,
 ) -> None:
     def _make_detector() -> TextLoopDetector:
         return TextLoopDetector(
@@ -964,14 +991,17 @@ def _install_loop_detection_wrapper(
             word_window=word_window,
             phrase_threshold=phrase_threshold,
             sentence_window=sentence_window,
+            max_phrase_chars=max_phrase_chars,
         )
 
     async def generate_wrapper(
         system_prompt: str,
         tools: Sequence[Tool],
         history: Sequence[Message],
-    ) -> _LoopDetectedStreamedMessage:
-        stream = await original_generate(system_prompt, tools, history)  # type: ignore[operator]
+    ) -> StreamedMessage:
+        stream = await original_generate(system_prompt, tools, history)
+        if not TextLoopDetector.enabled():
+            return stream
         return _LoopDetectedStreamedMessage(stream, _make_detector)
 
     chat_provider.generate = generate_wrapper  # type: ignore[method-assign]
@@ -1002,9 +1032,7 @@ def _wrap_generate_with_api_key_rotation(
 
 def _wrap_generate_with_loop_detection(chat_provider: ChatProvider) -> None:
     """Wrap a provider instance so its generated stream is monitored for loops."""
-    detector = TextLoopDetector.from_env()
-    if detector is None:
-        return
+    detector = TextLoopDetector._from_thresholds()
     original_generate = chat_provider.generate
     original_func = getattr(original_generate, "__func__", None)
     chat_provider._loop_detection_state = (  # type: ignore[attr-defined]
@@ -1015,6 +1043,7 @@ def _wrap_generate_with_loop_detection(chat_provider: ChatProvider) -> None:
         detector.word_window,
         detector.phrase_threshold,
         detector.sentence_window,
+        detector.max_phrase_chars,
     )
     _install_loop_detection_wrapper(
         chat_provider,
@@ -1024,6 +1053,7 @@ def _wrap_generate_with_loop_detection(chat_provider: ChatProvider) -> None:
         word_window=detector.word_window,
         phrase_threshold=detector.phrase_threshold,
         sentence_window=detector.sentence_window,
+        max_phrase_chars=detector.max_phrase_chars,
     )
 
 

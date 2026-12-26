@@ -169,6 +169,19 @@ def test_verification_controls_are_off_by_default() -> None:
     assert not control.capability_escalation_enabled
     assert not control.specialist_review_enabled
     assert control.cli_closing_reminder_rounds == 0
+    assert control.stream_loop_recovery_rounds == 2
+    assert control.stream_loop_guard_enabled
+    assert control.tool_loop_guard_enabled
+    assert control.git_context_enabled
+    assert not control.auto_memory_retrieval_enabled
+    assert control.constraint_ledger_enabled
+    assert control.todo_compact_injection_enabled
+    assert not control.routing_enabled
+    assert control.prefix_change_notices_enabled
+    assert not control.llm_notifications_enabled
+    assert control.working_state_injection_enabled
+    assert not control.worker_guidance_enabled
+    assert control.subagent_min_summary_chars == 0
 
 
 @pytest.mark.asyncio
@@ -298,6 +311,23 @@ async def test_read_only_session_gets_no_extra_turn_after_answer(
 
 
 @pytest.mark.asyncio
+async def test_regular_turn_does_not_invent_a_user_request(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(kimisoul_module, "wire_send", lambda _msg: None)
+    provider = _ScriptedProvider()
+    soul = _make_soul(runtime, provider, ["write"], tmp_path)
+    history = [Message(role="assistant", content="done")]
+    assert await soul._repair_model_tail(history) == history
+    assert soul.context.history == []
+    request = "<system-reminder>literal user text</system-reminder>"
+    await soul._turn(Message(role="user", content=request))
+    assert provider.histories[0][-1].extract_text(" ") == request
+    assert soul._working_state_for_compaction() is soul._working_state_store
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("goal_mode")
 async def test_repair_model_tail_appends_continuation(
     runtime: Runtime,
     tmp_path: Path,

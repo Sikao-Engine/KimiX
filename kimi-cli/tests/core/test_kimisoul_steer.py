@@ -329,9 +329,8 @@ async def test_step_keeps_steer_separate_from_system_reminder_in_model_history(
             content=[system_reminder("Internal reminder")],
         )
     )
-    # The reminder is fresh for this step: prevent the stale-reminder strip at
-    # _step entry from removing it, so it reaches the model history.
-    monkeypatch.setattr(kimisoul_module, "strip_system_reminders", lambda _history: 0)
+    # A fresh request resembling a reminder must reach the model separately.
+    soul._current_turn_user_message = soul.context.history[-1]
 
     async def fake_kosong_step(chat_provider, system_prompt, toolset, history, **kwargs):
         captured_history[:] = list(history)

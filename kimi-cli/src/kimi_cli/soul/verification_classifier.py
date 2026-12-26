@@ -381,8 +381,18 @@ def _split_shell_segments_safe(command: str, *, operators: list[str] | None = No
     i, n = 0, len(command)
     quote: str | None = None
     pending_heredocs: list[tuple[str, bool]] = []
+    pending_newline = False
     while i < n:
         ch = command[i]
+        if quote is None and ch == "#" and (not buf or command[i - 1].isspace()):
+            # A comment can contain apparent operators or runner names.
+            end = command.find("\n", i)
+            i = n if end == -1 else end
+            continue
+        if pending_newline and not ch.isspace():
+            if operators is not None:
+                operators.append("\n")
+            pending_newline = False
         # PowerShell here-string start (@' / @")
         if quote is None and ch == "@" and i + 1 < n and command[i + 1] in ("'", '"'):
             q = command[i + 1]
@@ -401,6 +411,7 @@ def _split_shell_segments_safe(command: str, *, operators: list[str] | None = No
             quote is None
             and command.startswith("<<", i)
             and not command.startswith("<<<", i)
+            and (i == 0 or command[i - 1] != "<")
         ):
             j = i + 2
             strip_tabs = False
@@ -470,6 +481,16 @@ def _split_shell_segments_safe(command: str, *, operators: list[str] | None = No
                         if candidate.rstrip("\r") == delim:
                             break
                 pending_heredocs = []
+            # Newlines separate commands just like semicolons. A simple
+            # variable assignment before the runner is setup, and a newline
+            # immediately following && or | only continues that expression.
+            line = "".join(buf).strip()
+            if line:
+                pending_newline = operators is not None and not (
+                    _POSIX_VAR_ASSIGN_RE.fullmatch(line) or _PS_VAR_ASSIGN_RE.fullmatch(line)
+                )
+                segments.append(line)
+            buf = []
             continue
         if ch == ";":
             if operators is not None:
@@ -991,9 +1012,22 @@ def evaluate_check(
     # A pipeline or fallback may mask an earlier failure. A fresh process
     # exit alone cannot establish success for the individual test in it.
     operators: list[str] = []
-    segments = _split_shell_segments_safe(command, operators=operators)
+    segments = _split_shell_segments_safe(command, operators=operators) if require_exit_code else []
     if operators and len(segments) > 1:
         return CheckResult(False, inconclusive=True)
+    # CTest can exit zero after printing usage, listing tests or finding no
+    # configuration. Require a real result summary before crediting a run.
+    tokens = _invocation_tokens(segments[0]) if segments else []
+    if tokens and _norm_token(tokens[0]) == "ctest":
+        summary = re.search(r"(\d+)% tests passed, (\d+) tests failed out of (\d+)", text)
+        if not summary:
+            return CheckResult(False, inconclusive=True)
+        percentage, failures, total = map(int, summary.groups())
+        return CheckResult(
+            total > 0 and percentage == 100 and failures == 0,
+            inconclusive=total == 0,
+            test_count=total,
+        )
     # Surefire prints per-class counts followed by a combined summary.
     summaries = re.findall(
         r"Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),\s*Skipped:\s*(\d+)",
@@ -1007,9 +1041,15 @@ def evaluate_check(
     ran = re.search(r"\bRan (\d+) tests?\b", text)
     if ran:
         count = int(ran[1])
+        if re.search(r"(?m)^\s*FAILED\s*\(", text):
+            return CheckResult(False, test_count=count)
         skipped = re.search(r"OK \(skipped=(\d+)\)", text)
         empty = count == 0 or (skipped is not None and int(skipped[1]) >= count)
         return CheckResult(not empty, inconclusive=empty, test_count=count)
+    # Some wrappers exit zero even when pytest reports both passes and
+    # failures. A passing count alone cannot override the failure summary.
+    if re.search(r"(?m)^\s*=*\s*(?:\d+ \w+, )*[1-9]\d* (?:failed|errors?)\b", text):
+        return CheckResult(False)
     passed = re.search(r"\b(\d+) passed\b", text)
     if passed:
         count = int(passed[1])
@@ -1020,10 +1060,8 @@ def evaluate_check(
         text,
     ):
         return CheckResult(False, inconclusive=True, test_count=0)
-    for seg in segments:
-        tokens = _invocation_tokens(seg)
-        if tokens and _norm_token(tokens[0]) in ("mvn", "mvnw"):
-            return CheckResult(False, inconclusive=True)
+    if tokens and _norm_token(tokens[0]) in ("mvn", "mvnw"):
+        return CheckResult(False, inconclusive=True)
     return CheckResult(True)
 
 

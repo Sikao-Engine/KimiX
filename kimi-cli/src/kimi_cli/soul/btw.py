@@ -108,7 +108,12 @@ def _build_btw_context(soul: KimiSoul, question: str) -> tuple[str, list[Message
     stripped = list(soul.context.history)
     strip_system_reminders(stripped)
     effective_history = normalize_history(stripped)
-    notice = prefix_freeze.render_window_notices() if prefix_freeze is not None else None
+    control = getattr(soul, "_loop_control", None)
+    notice = (
+        prefix_freeze.render_window_notices()
+        if prefix_freeze is not None and getattr(control, "prefix_change_notices_enabled", True)
+        else None
+    )
     if notice:
         effective_history = [
             *effective_history,

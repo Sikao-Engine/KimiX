@@ -220,6 +220,22 @@ Check its exit code.
 
 The goals run in order in the same conversation. The next ordinary prompt uses regular mode.
 
+In regular mode, the chosen provider controls tool use, reasoning effort and when to finish. Piping input does not enable adaptive reasoning. `/goal` turns on bounded verification and task reminders for that request.
+
+Both modes detect tool loops and runaway reasoning or text by default. In `loop_control`, set `tool_loop_guard_enabled` or `stream_loop_guard_enabled` to `false` to disable the corresponding detector. `KIMIX_LOOP_DETECTION_ENABLED=0` or `1` overrides the stream setting. The Python client attempts recovery up to twice after a stream loop. Set `stream_loop_recovery_rounds` to `0` to stop immediately on detection.
+
+Both modes enable five context settings by default. Set any of these to `false` in `loop_control` to turn it off, including during `/goal`.
+
+| Setting | What it does |
+| --- | --- |
+| `git_context_enabled` | Adds Git status at the start of a new main or explore session in a repository. |
+| `prefix_change_notices_enabled` | Reports tool and skill changes while the prompt prefix is cached. |
+| `constraint_ledger_enabled` | Carries user constraints through compaction and into subagent prompts. |
+| `todo_compact_injection_enabled` | Preserves unfinished todos in compaction summaries. |
+| `working_state_injection_enabled` | Adds missing working-state evidence to compaction summaries. |
+
+Automatic memory retrieval (`auto_memory_retrieval_enabled`), background notifications to the model (`llm_notifications_enabled`) and extra workflow instructions (`worker_guidance_enabled`) remain off by default. Start a new session to change the cached system prompt.
+
 ---
 
 ## MCP (Model Context Protocol)

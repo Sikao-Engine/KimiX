@@ -22,6 +22,7 @@ from pydantic import BaseModel
 
 import kimi_cli.soul.kimisoul as kimisoul_module
 import kimi_cli.soul.toolset as toolset_module
+from kimi_cli.config import cli_goal_mode
 from kimi_cli.llm import LLM
 from kimi_cli.soul.agent import Agent, Runtime
 from kimi_cli.soul.context import Context
@@ -185,10 +186,37 @@ def _recovery_messages(soul: KimiSoul) -> list[str]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [None, False, True])
+async def test_explicit_loop_guard_opt_out_respects_provider_until_it_finishes(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: bool | None
+) -> None:
+    """No automatic directives or fallback, even past the old stop thresholds."""
+    monkeypatch.setattr(kimisoul_module, "wire_send", lambda _msg: None)
+    monkeypatch.setattr(toolset_module, "_TURN_TOTAL_REMINDER_START", 3)
+    monkeypatch.setattr(toolset_module, "_STREAK_FORCE_STOP", 6)
+    monkeypatch.setattr(toolset_module, "_DIFF_ARGS_FORCE_STOP", 8)
+    runtime.config.loop_control.tool_loop_guard_enabled = False
+    toolset = KimiToolset(runtime=runtime)
+    toolset.add(_DummyTool())
+    provider = _RepeatChatProvider(finish_after=12)
+    soul = _make_soul(runtime, _make_llm(provider), toolset, tmp_path)
+    with cli_goal_mode.set(mode):
+        outcome = await soul._turn(Message(role="user", content="poll the build"))
+    assert len(provider._histories) == 13
+    assert outcome.final_message.extract_text(" ") == "finished"
+    history = provider._histories[-1]
+    assert [m.extract_text(" ") for m in history if m.role == "user"] == ["poll the build"]
+    assert not any("<system-reminder>" in m.extract_text(" ") for m in history)
+    assert not toolset.force_stop_turn
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [None, False, True])
 async def test_turn_force_stops_on_adjacent_identical_calls(
     runtime: Runtime,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    mode: bool | None,
 ) -> None:
     """An exact adjacent cycle must NOT end the turn silently.
 
@@ -204,7 +232,8 @@ async def test_turn_force_stops_on_adjacent_identical_calls(
 
     monkeypatch.setattr(kimisoul_module, "wire_send", lambda _msg: None)
 
-    outcome = await soul._turn(Message(role="user", content="go"))
+    with cli_goal_mode.set(mode):
+        outcome = await soul._turn(Message(role="user", content="go"))
 
     # The turn must end on a plain-text answer, never with an empty stop.
     assert outcome.stop_reason == "no_tool_calls"

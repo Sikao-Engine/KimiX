@@ -38,6 +38,7 @@ from kimi_cli.llm import (
     LoopDetectedError,
     ModelCapability,
     effective_max_output_tokens,
+    stream_loop_guard,
     with_output_budget_cap,
     with_raised_output_budget,
     with_thinking_effort,
@@ -151,7 +152,6 @@ from kimi_cli.soul.message import (
     check_message,
     is_system_reminder_message,
     normalize_history,
-    strip_system_reminders,
     system,
     tool_result_to_message,
 )
@@ -203,19 +203,6 @@ if TYPE_CHECKING:
     def type_check(soul: KimiSoul):
         _: Soul = soul
 
-
-
-_MAX_TEXT_BLOCK_CONTINUATION_ROUNDS = 2
-"""Maximum number of continuation steps used to force a turn to end on a
-plain text block.
-
-When the agent's last step finishes with an empty or non-text message (e.g.
-a reasoning-only block, or an empty response caused by a truncated stream
-after tool execution), the soul appends a short continuation user message
-and forces another step. This protects against the session "quitting" right
-after a tool call and makes the prompt-level ``Resume to finish`` gate
-rarely needed.
-"""
 
 # Bounded recovery budget for repeated-tool-call force-stops.  When the
 # toolset's identical-call cycle / streak detectors fire, we do NOT
@@ -1409,7 +1396,7 @@ class KimiSoul:
         try:
             if not self.is_root:
                 return
-            if not getattr(self._loop_control, "routing_enabled", True):
+            if not getattr(self._loop_control, "routing_enabled", False):
                 return
             # Only route when a configured provider context exists; embedded
             # runtimes / tests without session provider config pass through.
@@ -2698,6 +2685,8 @@ class KimiSoul:
 
     def _working_state_for_compaction(self) -> Any | None:
         """Loader handed to compaction so the summary validator sees fresh state."""
+        if not self._loop_control.working_state_injection_enabled:
+            return None
         store = getattr(self, "_working_state_store", None)
         if store is None:
             return None
@@ -3031,7 +3020,7 @@ class KimiSoul:
     # ── Automatic memory / archive retrieval ────────────
 
     def _auto_memory_retrieval_enabled(self) -> bool:
-        return bool(getattr(self._loop_control, "auto_memory_retrieval_enabled", True))
+        return bool(getattr(self._loop_control, "auto_memory_retrieval_enabled", False))
 
     @staticmethod
     def _trim_to_token_budget(text: str, max_tokens: int, model: str | None) -> str:
@@ -4088,6 +4077,7 @@ class KimiSoul:
         if self._working_state_store is not None:
             with suppress(Exception):
                 ws_token = set_active_working_state(self._working_state_store)
+        loop_token = stream_loop_guard.set(self._loop_control.stream_loop_guard_enabled)
         try:
             outcome = await self._agent_loop()
         except BudgetExceededError as exc:
@@ -4101,6 +4091,7 @@ class KimiSoul:
             )
             raise
         finally:
+            stream_loop_guard.reset(loop_token)
             if ws_token is not None:
                 with suppress(Exception):
                     reset_active_working_state(ws_token)
@@ -4286,7 +4277,6 @@ class KimiSoul:
         # ═══════════════════════════════════════════════════════════════════════
         step_no = 0
         self._current_step_no = 0
-        continuation_rounds = 0
         loop_recovery_rounds = 0
         stream_loop_recovery_rounds = 0
         while True:
@@ -4751,72 +4741,6 @@ class KimiSoul:
                     else None
                 )
 
-                # ── Text-block gate (LLM-service protection), disabled ───────────────────
-                # Do not let the turn end on an empty message, a reasoning-only
-                # block, or a tool call. When this happens (often caused by a
-                # truncated stream after tool execution), force another step
-                # with a concise continuation prompt. This keeps the protection
-                # inside the LLM service and makes the prompt-level resume gate
-                # rarely needed.
-                #
-                # NOTE: the continuation must be a REAL user message (plain
-                # TextPart), NOT a ``<system-reminder>``. ``strip_system_reminders``
-                # runs at the start of every ``_step`` (2e.2a) and would remove a
-                # reminder before the LLM ever sees it, silently defeating this
-                # gate and letting the turn end on an empty message.
-                # if (
-                #     step_outcome.stop_reason == "no_tool_calls"
-                #     and not _is_final_text_block(final_message)
-                # ):
-                #     if continuation_rounds < _MAX_TEXT_BLOCK_CONTINUATION_ROUNDS:
-                #         continuation_rounds += 1
-                #         logger.info(
-                #             "Turn would end without a plain text block "
-                #             "(continuation {round}/{max_rounds}); forcing another step",
-                #             round=continuation_rounds,
-                #             max_rounds=_MAX_TEXT_BLOCK_CONTINUATION_ROUNDS,
-                #         )
-                #         wire_send(
-                #             TextPart(
-                #                 text="\n[Continue] The previous response did not end with a plain text block. Continuing...\n"
-                #             )
-                #         )
-                #         await self._context.append_message(
-                #             Message(
-                #                 role="user",
-                #                 content=[
-                #                     TextPart(
-                #                         text=(
-                #                             "The previous response did not end with a plain text block. "
-                #                             "Continue and finish with a plain text block summarizing what was done. "
-                #                             "No trailing tool calls or reasoning."
-                #                         )
-                #                     )
-                #                 ],
-                #             )
-                #         )
-                #         continue
-                #     logger.warning(
-                #         "Turn still ends without a plain text block after "
-                #         "{max_rounds} continuation attempts; giving up",
-                #         max_rounds=_MAX_TEXT_BLOCK_CONTINUATION_ROUNDS,
-                #     )
-                #     # Never end the turn without a plain text answer.  If the
-                #     # model keeps refusing to emit text even after the
-                #     # continuation rounds, synthesize a fallback that names the
-                #     # original user requirement.
-                #     fallback_text = _synthesize_loop_recovery_text(
-                #         self._current_turn_user_text
-                #         or "<original user request is not available in this context>"
-                #     )
-                #     fallback_message = Message(
-                #         role="assistant",
-                #         content=[TextPart(text=fallback_text)],
-                #     )
-                #     await self._context.append_message(fallback_message)
-                #     wire_send(TextPart(text=fallback_text))
-                #     final_message = fallback_message
-
                 outcome = TurnOutcome(
                     stop_reason=(
                         "no_tool_calls"
@@ -4907,7 +4831,11 @@ class KimiSoul:
         # Read-only sessions (e.g. plan-mode TodoMaker) should not receive
         # actionable notifications; the planner's sole input is the planning
         # requirement, and pending notifications look like extra user requests.
-        if self.is_root and not self._runtime.read_only:
+        if (
+            self.is_root
+            and not self._runtime.read_only
+            and self._loop_control.llm_notifications_enabled
+        ):
 
             async def _append_notification(view: NotificationView) -> None:
                 await self._context.append_message(build_notification_message(view, self._runtime))
@@ -4941,8 +4869,13 @@ class KimiSoul:
         # Reminders (verification gate, side questions) are ephemeral: one fresh
         # copy per step, never accumulated. Build the LLM-visible list from a
         # copy so stored history/index/pending token estimates stay consistent.
-        history_for_llm = list(self._context.history)
-        strip_system_reminders(history_for_llm)
+        # A user may supply a literal reminder tag as the entire request.
+        # Only strip stale messages, never the actual current input.
+        history_for_llm = [
+            message
+            for message in self._context.history
+            if message is self._current_turn_user_message or not is_system_reminder_message(message)
+        ]
         history_was_pruned = False
 
         # ═══════════════════════════════════════════════════════════════════════
@@ -5001,7 +4934,11 @@ class KimiSoul:
 
         # Inject any pending mid-window prefix-change notices at the tail so the
         # KV-cached prefix stays byte-stable while the model sees tool/skill updates.
-        pending_prefix_notice = self._prefix_freeze.render_window_notices()
+        pending_prefix_notice = (
+            self._prefix_freeze.render_window_notices()
+            if self._loop_control.prefix_change_notices_enabled
+            else None
+        )
         prefix_notice_tokens = 0
         if pending_prefix_notice:
             effective_history = [
@@ -5024,6 +4961,14 @@ class KimiSoul:
         # supported."). Repair it here, at the single funnel every request goes
         # through, so no caller can turn a lost nudge into a hard provider 400.
         effective_history = await self._repair_model_tail(effective_history)
+        if (
+            effective_history
+            and effective_history[-1].role == "assistant"
+            and not effective_history[-1].tool_calls
+        ):
+            # No pending input. Keep the provider's answer instead of sending an
+            # invalid model-ending history or inventing a follow-up request.
+            return StepOutcome(stop_reason="no_tool_calls", assistant_message=effective_history[-1])
 
         # ═══════════════════════════════════════════════════════════════════════
         # 2e.4. LLM CALL WITH RETRY
@@ -5110,6 +5055,10 @@ class KimiSoul:
                             effective_history = await self._repair_model_tail(
                                 effective_history
                             )
+                            if effective_history and effective_history[-1].role == "assistant":
+                                raise ContextWindowExhausted(
+                                    "Context reduction left no pending user input or tool result"
+                                )
                             input_tokens = self._estimate_request_input_tokens(
                                 effective_history,
                                 system_prompt,
@@ -5610,7 +5559,7 @@ class KimiSoul:
         return StepOutcome(stop_reason="no_tool_calls", assistant_message=result.message)
 
     async def _repair_model_tail(self, history: list[Message]) -> list[Message]:
-        """Ensure the request history never ends on an assistant turn.
+        """Repair a lost follow-up only when verification was requested.
 
         Strict providers reject a request whose last message is a model turn
         (Gemini: ``Requests ending with a model turn are not supported.``).
@@ -5623,7 +5572,9 @@ class KimiSoul:
         if not history:
             return history
         last = history[-1]
-        if last.role != "assistant":
+        if last.role != "assistant" or not verification_enabled(
+            self._loop_control.verification_gate_enabled
+        ):
             return history
         if last.tool_calls:
             # An assistant turn carrying tool calls is completed by its tool
@@ -5974,7 +5925,7 @@ class KimiSoul:
                     is_compacting=True, compact_export_path=compact_export_path
                 )
                 replacement_messages = list(compaction_result.messages)
-                if self.is_root:
+                if self.is_root and self._loop_control.llm_notifications_enabled:
                     active_task_snapshot = build_active_task_snapshot(self._runtime.background_tasks)
                     if active_task_snapshot is not None:
                         replacement_messages.append(

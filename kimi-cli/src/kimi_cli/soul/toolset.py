@@ -48,6 +48,7 @@ from kosong.tooling.mcp import convert_mcp_content
 from kosong.utils.typing import JsonType
 
 from kimi_cli import logger
+from kimi_cli.config import cli_goal_mode
 from kimi_cli.exception import InvalidToolError, MCPRuntimeError
 from kimi_cli.soul.context_budget import context_reserve, safety_margin_for_window
 from kimi_cli.hooks.engine import HookEngine
@@ -2430,6 +2431,69 @@ class KimiToolset:
         self._failure_signature_state = None
         self._failure_signature_count = 0
 
+    def _tool_loop_guard_enabled(self) -> bool:
+        # Loop protection is independent of verification and applies to
+        # standalone toolsets without a Runtime too.
+        control = getattr(getattr(self._runtime, "config", None), "loop_control", None)
+        return getattr(control, "tool_loop_guard_enabled", True) is not False
+
+    def _repeat_reminder(self, call_key: ToolCallKey) -> str | None:
+        if not self._tool_loop_guard_enabled():
+            return None
+        tool_name, canonical_args = call_key
+        call_count = self._tool_call_counts[tool_name]
+        streak = _adjacent_streak(self._turn_call_history)
+        reminders: list[str] = []
+
+        # 1) Adjacent streak: the same call repeated back to back.
+        if streak >= _STREAK_FORCE_STOP:
+            reminders.append(_make_streak_stop_text(tool_name, streak))
+            self._mark_force_stop("adjacent-repeat", call_key)
+        elif streak == _STREAK_REMINDER_3_AT:
+            reminders.append(_make_streak_reminder_3(tool_name, streak))
+        elif streak == _STREAK_REMINDER_2_AT:
+            reminders.append(_make_streak_reminder_2(tool_name, streak, canonical_args))
+        elif streak == _STREAK_REMINDER_AT:
+            reminders.append(_STREAK_REMINDER_TEXT)
+
+        # 2) Different-args overuse: one tool, many distinct calls.  Counted
+        # per tool name, so reusing the same tool with new arguments is
+        # legitimate work until it gets absurd.
+        if call_count >= _DIFF_ARGS_FORCE_STOP:
+            reminders.append(_make_diff_args_stop_text(tool_name, call_count))
+            self._mark_force_stop("different-args-overuse", call_key)
+        elif call_count == _DIFF_ARGS_REMINDER_3_AT:
+            reminders.append(_make_diff_args_reminder_3(tool_name, call_count))
+        elif call_count == _DIFF_ARGS_REMINDER_2_AT:
+            reminders.append(_make_diff_args_reminder_2(tool_name, call_count))
+        elif call_count == _DIFF_ARGS_REMINDER_AT:
+            reminders.append(_DIFF_ARGS_REMINDER_TEXT)
+
+        # 3) Per-key cycle: one exact call reappearing across the turn.
+        # Only meaningful when the call is *not* adjacent to its twin (the
+        # streak ladder above owns that case), and only inside a cycle of at
+        # most ``_MAX_CYCLE_LENGTH`` calls.  Action tools are exempt: their
+        # identical repeats are real clicks, not a repeated reasoning step.
+        if streak == 1 and not _is_action_tool(tool_name):
+            cycle_count = _cycle_occurrences(self._turn_call_history, call_key)
+            if cycle_count >= _CYCLE_FORCE_STOP:
+                reminders.append(_make_cycle_stop_text(tool_name, cycle_count))
+                self._mark_force_stop("cycle-repeat", call_key)
+            elif cycle_count == _CYCLE_REMINDER_AT:
+                reminders.append(_make_cycle_reminder_text(tool_name, cycle_count))
+
+        # Soft nudge for very long turns: instead of force-stopping, remind
+        # the model how many tools it has called so it can decide to finish.
+        if cli_goal_mode.get() and self._turn_total_calls >= _TURN_TOTAL_REMINDER_START and (
+            self._turn_total_calls == _TURN_TOTAL_REMINDER_START
+            or (self._turn_total_calls - _TURN_TOTAL_REMINDER_START)
+            % _TURN_TOTAL_REMINDER_INTERVAL
+            == 0
+        ):
+            reminders.append(_make_turn_total_reminder(self._turn_total_calls))
+
+        return "".join(reminders) if reminders else None
+
     def _identical_failure_thresholds(self) -> tuple[int, int]:
         warn_at = _IDENTICAL_FAILURE_WARN_AT
         stop_at = _IDENTICAL_FAILURE_STOP_AT
@@ -2477,6 +2541,8 @@ class KimiToolset:
           a targeted warning is appended at the warn threshold (default 3) and
           the turn is force-stopped at the stop threshold (default 5).
         """
+        if not self._tool_loop_guard_enabled():
+            return
         try:
             result_list = list(results or ())
             failed_entries: list[tuple[ToolCallKey, str]] = []
@@ -2784,60 +2850,7 @@ class KimiToolset:
             self._dedup_triggered = call_key in self._seen_call_keys
             self._turn_call_history.append(call_key)
             self._tool_call_counts[tool_name] = self._tool_call_counts.get(tool_name, 0) + 1
-            call_count = self._tool_call_counts[tool_name]
-            streak = _adjacent_streak(self._turn_call_history)
-            reminders: list[str] = []
-
-            # 1) Adjacent streak: the same call repeated back to back.
-            if streak >= _STREAK_FORCE_STOP:
-                reminders.append(_make_streak_stop_text(tool_name, streak))
-                self._mark_force_stop("adjacent-repeat", call_key)
-            elif streak == _STREAK_REMINDER_3_AT:
-                reminders.append(_make_streak_reminder_3(tool_name, streak))
-            elif streak == _STREAK_REMINDER_2_AT:
-                reminders.append(_make_streak_reminder_2(tool_name, streak, canonical_args))
-            elif streak == _STREAK_REMINDER_AT:
-                reminders.append(_STREAK_REMINDER_TEXT)
-
-            # 2) Different-args overuse: one tool, many distinct calls.  Counted
-            # per tool name, so reusing the same tool with new arguments is
-            # legitimate work until it gets absurd.
-            if call_count >= _DIFF_ARGS_FORCE_STOP:
-                reminders.append(_make_diff_args_stop_text(tool_name, call_count))
-                self._mark_force_stop("different-args-overuse", call_key)
-            elif call_count == _DIFF_ARGS_REMINDER_3_AT:
-                reminders.append(_make_diff_args_reminder_3(tool_name, call_count))
-            elif call_count == _DIFF_ARGS_REMINDER_2_AT:
-                reminders.append(_make_diff_args_reminder_2(tool_name, call_count))
-            elif call_count == _DIFF_ARGS_REMINDER_AT:
-                reminders.append(_DIFF_ARGS_REMINDER_TEXT)
-
-            # 3) Per-key cycle: one exact call reappearing across the turn.
-            # Only meaningful when the call is *not* adjacent to its twin (the
-            # streak ladder above owns that case), and only inside a cycle of at
-            # most ``_MAX_CYCLE_LENGTH`` calls.  Action tools are exempt: their
-            # identical repeats are real clicks, not a repeated reasoning step.
-            if streak == 1 and not _is_action_tool(tool_name):
-                cycle_count = _cycle_occurrences(self._turn_call_history, call_key)
-                if cycle_count >= _CYCLE_FORCE_STOP:
-                    reminders.append(_make_cycle_stop_text(tool_name, cycle_count))
-                    self._mark_force_stop("cycle-repeat", call_key)
-                elif cycle_count == _CYCLE_REMINDER_AT:
-                    reminders.append(_make_cycle_reminder_text(tool_name, cycle_count))
-
-            # Soft nudge for very long turns: instead of force-stopping, remind
-            # the model how many tools it has called so it can decide to finish.
-            if self._turn_total_calls >= _TURN_TOTAL_REMINDER_START and (
-                self._turn_total_calls == _TURN_TOTAL_REMINDER_START
-                or (self._turn_total_calls - _TURN_TOTAL_REMINDER_START)
-                % _TURN_TOTAL_REMINDER_INTERVAL
-                == 0
-            ):
-                reminders.append(_make_turn_total_reminder(self._turn_total_calls))
-
-            # Merge all reminder texts
-            reminder_text: str | None = "".join(reminders) if reminders else None
-
+            reminder_text = self._repeat_reminder(call_key)
 
             # Detect argument keys the tool does not support. Never mutates
             # the arguments; the warning is appended to the tool result below.

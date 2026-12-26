@@ -596,13 +596,16 @@ def test_cli_and_runner_wire_finalize_session_memories() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
 async def test_auto_memory_retrieval_injects_reminder_without_mutating_prefix(
+    enabled: bool,
     runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(kimisoul_module, "wire_send", lambda _msg: None)
     store = MemoryStore(tmp_path / "memory.db")
     runtime.memory_store = store
     work_dir = str(runtime.session.work_dir)
+    runtime.config.loop_control.auto_memory_retrieval_enabled = enabled
     memory = store.save(
         "Always run uv run tools/syntax_check.py after editing Python files in this project",
         kind="convention",
@@ -630,6 +633,12 @@ async def test_auto_memory_retrieval_injects_reminder_without_mutating_prefix(
             assert provider.calls, "the model step should have run"
             sent_history = provider.calls[0]["history"]
             sent_text = _all_history_text(sent_history)
+            if not enabled:
+                assert sent_text.strip() == "syntax_check Python files workflow"
+                await soul._inject_post_compaction_memories()
+                assert "[memory]" not in _all_history_text(soul.context.history)
+                assert soul._last_memory_injection is None
+                return
             assert "tools/syntax_check.py" in sent_text
             assert "<system-reminder>" in sent_text
             assert "[auto-memory]" in sent_text

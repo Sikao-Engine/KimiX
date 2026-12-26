@@ -1,4 +1,4 @@
-"""Every role's system prompt carries the anti-repetition clause."""
+"""The cached prompt includes workflow guidance only when requested."""
 
 from __future__ import annotations
 
@@ -14,20 +14,21 @@ from kimix.utils.system_prompt import (
 )
 
 
-def _make_runtime(work_dir: Path) -> SimpleNamespace:
+def _make_runtime(work_dir: Path, *, guidance: bool = False) -> SimpleNamespace:
     builtin_args = SimpleNamespace(
         KIMI_WORK_DIR=work_dir,
         KIMI_SKILLS="",
         KIMI_OS="Windows",
     )
     session = SimpleNamespace(dir=work_dir, id="test-session", custom_data={})
-    return SimpleNamespace(builtin_args=builtin_args, session=session)
+    config = SimpleNamespace(loop_control=SimpleNamespace(worker_guidance_enabled=guidance))
+    return SimpleNamespace(builtin_args=builtin_args, session=session, config=config)
 
 
 @pytest.mark.parametrize("role", list(SystemPromptType))
 @pytest.mark.parametrize("yolo", [False, True])
 @pytest.mark.parametrize("weaker_provider", [False, True])
-def test_all_roles_include_dont_repeat_yourself(
+def test_all_roles_require_opt_in_for_anti_repetition(
     tmp_path: Path, role: SystemPromptType, yolo: bool, weaker_provider: bool
 ) -> None:
     prompt_func = get_system_prompt(
@@ -38,7 +39,15 @@ def test_all_roles_include_dont_repeat_yourself(
         weaker_provider=weaker_provider,
     )
     prompt = prompt_func(_make_runtime(tmp_path))
-    assert "- Don't repeat yourself." in prompt
+    assert "Don't repeat yourself." not in prompt
+    if role is SystemPromptType.Worker:
+        assert "Persist until done" not in prompt
+        assert "Verify with tests" not in prompt
+        assert "Once a targeted test passes" not in prompt
+        assert "never ask" not in prompt
+        assert "tool_search(exact_name=...)" in prompt
+        assert "Deferred tools (`python`" not in prompt
+    assert "- Don't repeat yourself." in prompt_func(_make_runtime(tmp_path, guidance=True))
 
 
 def test_no_repeat_clause_survives_role_callback(tmp_path: Path) -> None:
@@ -53,6 +62,6 @@ def test_no_repeat_clause_survives_role_callback(tmp_path: Path) -> None:
         extra_system_prompt=callback,
         max_system_prompt_tokens=10_000,
     )
-    prompt = prompt_func(_make_runtime(tmp_path))
+    prompt = prompt_func(_make_runtime(tmp_path, guidance=True))
     assert "Custom role rule." in prompt
     assert "Don't repeat yourself." in prompt

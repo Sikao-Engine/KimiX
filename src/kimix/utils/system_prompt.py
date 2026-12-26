@@ -19,9 +19,11 @@ _TEMPLATES: dict[str, str] = {
 - `wait_for_pattern` blocks up to `timeout` seconds.
 - `cwd`/`workdir` sets the working directory.
 ''',
-    'sp_base_items': 'Parallel tool calls.\nOS: {KIMI_OS} WORK DIR: {KIMI_WORK_DIR}\n',
+    'sp_base_items': 'OS: {KIMI_OS} WORK DIR: {KIMI_WORK_DIR}\n',
     'sp_windows_item': 'Windows paths use `\\`, never `/`.\n',
+    'sp_worker_tools': 'Deferred tools are available via `tool_search(exact_name=...)`.\n',
     'sp_worker_core': '''\
+Parallel tool calls.
 Read files/skills first; act on evidence.
 Persist until done; one action per turn.
 Use `bash`/`python` for long commands; on error retry, adjust, or decompose.
@@ -29,7 +31,6 @@ Verify with tests/checks — never declare done from reading alone; run the acce
 Edit files with `edit`/`write`, never a silent string replace in bash; scripted edits: assert old text exists, re-read after.
 Make minimal, idiomatic fixes using standard semantics; never subclass built-ins or override __eq__ to mask edge-case ambiguity.
 Avoid re-reading unchanged files or re-running full test suites when targeted checks suffice.
-Deferred tools (`python`, `glob`, `job_output`, …): load via `tool_search(exact_name=...)`.
 Grep the symbol or test name first, then read a narrow span — not shell cat/find; batch shell steps.
 Maven: `mvn -o -q` offline, targeted `-Dtest=`; on Windows use `cmd //c mvn.cmd ...` (the POSIX `mvn` script fails with a classworlds ClassNotFoundException).
 Stateful classes: consume or reset state per call; self-test repeated calls on one instance.
@@ -102,7 +103,7 @@ _WORKER_OPTIONAL_CLAUSES: dict[str, str] = {
     'TRIVIAL': 'Need clarification? Call `ask` with a self-contained question when available; otherwise output the question and stop — the parent answers by resuming your session.',
 }
 
-# Anti-repetition rule appended to every role's item list (kept outside
+# Optional anti-repetition rule for every role (kept outside
 # ``_TEMPLATES`` so the template character budget does not grow).
 _NO_REPEAT_CLAUSE = "Don't repeat yourself."
 
@@ -206,13 +207,17 @@ def get_system_prompt(
         skill_doc = ''
         use_agent_md = False
         use_skills = False
+        # This prompt is cached across regular and /goal turns. All turn-specific
+        # verification and recovery decisions belong in the agent loop.
+        control = getattr(getattr(runtime, "config", None), "loop_control", None)
+        guidance = getattr(control, "worker_guidance_enabled", False) is True
         items.extend(_load_items('sp_base_items', KIMI_OS=args.KIMI_OS,
                      KIMI_WORK_DIR=str(args.KIMI_WORK_DIR)))
         if args.KIMI_OS == 'Windows':
             items.extend(_load_items('sp_windows_item'))
         # Workspace without .git metadata: `git` always fails (exit 128).
         try:
-            if not (work_dir_path / '.git').exists():
+            if guidance and not (work_dir_path / '.git').exists():
                 items.append('No `.git` here: skip `git` commands.')
         except OSError:
             pass
@@ -225,14 +230,16 @@ def get_system_prompt(
             use_skills = True
             role_doc = role
             items.extend(_load_items('sp_worker_process', PID=str(os.getpid())))
-            items.extend(_load_items('sp_worker_core'))
+            items.extend(_load_items('sp_worker_tools'))
+            if guidance:
+                items.extend(_load_items('sp_worker_core'))
             subs = {'YOLO': '', 'SUBAGENT': '', 'TRIVIAL': ''}
             if is_sub_agent:
                 subs['SUBAGENT'] = _WORKER_OPTIONAL_CLAUSES['SUBAGENT']
             elif not supervised:
                 # A supervised Student may ask its supervisor, so the YOLO
                 # "never ask" clause must never be added on its behalf.
-                if yolo:
+                if yolo and guidance:
                     subs['YOLO'] = _WORKER_OPTIONAL_CLAUSES['YOLO']
             items.extend(_load_items('sp_worker_optional', **subs))
         if extra_system_prompt and extra_system_prompt.role_callback:
@@ -295,7 +302,8 @@ def get_system_prompt(
                 role_doc = "Swarm orchestrator"
                 items.extend(_load_items('sp_swarm_leader_items'))
 
-        items.append(_NO_REPEAT_CLAUSE)
+        if guidance:
+            items.append(_NO_REPEAT_CLAUSE)
 
         def _existing_agent_md() -> list[tuple[str, Path]]:
             """Return the present instruction files, skipping duplicate targets."""
