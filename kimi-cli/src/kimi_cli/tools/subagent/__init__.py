@@ -974,6 +974,9 @@ def _inject_constraint_ledger(
 
 class Agent(CallableTool2):
     name: str = "subagent"
+    # Delegating tasks is a primary worker/boss action: keep `subagent` in the
+    # initial tool list instead of withholding it behind `tool_search`.
+    first_class: ClassVar[bool] = True
     brief_description: ClassVar[str] = "Delegate a task to a subagent and get its report."
     description: str = (
         "Delegate a self-contained task to a subagent (own context; blocks until "

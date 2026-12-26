@@ -79,19 +79,25 @@ async def test_worker_initial_tool_surface_is_slim(runtime: Runtime) -> None:
     names = {tool.name for tool in tools}
     # Cold tools are deferred: the report measured 5 calls out of 351 across
     # the whole batch for glob (kimix_defection.md K-4).  job_output and python
-    # are deliberately first class: they pair with the first-class shells.
-    demoted = {"glob", "skill", "compact", "fetch_url", "subagent", "todo_list"}
+    # pair with the first-class shells, and subagent delegation is a primary
+    # worker action — all three stay first class.
+    demoted = {"glob", "skill", "compact", "fetch_url", "todo_list"}
     assert demoted.isdisjoint(names), f"second-class tools leaked: {demoted & names}"
     assert demoted <= set(toolset.second_class_tools)
     # Core coding tools stay first class.
-    for core in ("read", "edit", "write", "grep", "bash", "tool_search", "job_output", "python"):
+    for core in (
+        "read", "edit", "write", "grep", "bash", "tool_search",
+        "job_output", "python", "subagent",
+    ):
         assert core in names, f"missing first-class core tool: {core}"
     assert "job_output" not in toolset.second_class_tools
     assert "python" not in toolset.second_class_tools
-    assert len({name for name in names if name != "pwsh"}) <= 8
+    assert "subagent" not in toolset.second_class_tools
+    assert not toolset.is_deferred("subagent")
+    assert len({name for name in names if name != "pwsh"}) <= 9
     total_chars = len(orjson.dumps([tool.model_dump() for tool in tools]))
-    # 9_000 + the first-class `job_output` and `python` schemas.
-    assert total_chars <= 10_500, f"initial tool schema too large: {total_chars} chars"
+    # 10_500 + the first-class `subagent` schema (~2.9K chars).
+    assert total_chars <= 13_500, f"initial tool schema too large: {total_chars} chars"
 
 
 def test_tool_search_description_names_every_second_class_tool() -> None:
@@ -113,7 +119,6 @@ def test_tool_search_description_names_every_second_class_tool() -> None:
         "recall",
         "research",
         "skill",
-        "subagent",
         "todo_list",
         "web_search",
     ]

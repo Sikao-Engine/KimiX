@@ -24,7 +24,6 @@ async def test_worker_initial_tool_schema_budget(runtime: Runtime) -> None:
         "skill",
         "compact",
         "fetch_url",
-        "subagent",
         "todo_list",
         # `workflow` is a second-class tool (discover via tool_search).
         "workflow",
@@ -34,17 +33,24 @@ async def test_worker_initial_tool_schema_budget(runtime: Runtime) -> None:
     assert demoted.isdisjoint(names), f"second-class tools leaked: {demoted & names}"
     assert demoted <= set(toolset.second_class_tools)
     # Core coding tools stay first class.
-    for core in ("read", "edit", "write", "grep", "bash", "tool_search", "job_output", "python"):
+    for core in (
+        "read", "edit", "write", "grep", "bash", "tool_search",
+        "job_output", "python", "subagent",
+    ):
         assert core in names, f"missing first-class core tool: {core}"
     # job_output reads jobs started by first-class background shells, so it must
-    # be callable without a prior tool_search.
+    # be callable without a prior tool_search. subagent delegation is likewise a
+    # primary action and must be immediately callable.
     assert "job_output" not in toolset.second_class_tools
+    assert "subagent" not in toolset.second_class_tools
+    assert not toolset.is_second_class("subagent")
+    assert not toolset.is_deferred("subagent")
     total_chars = len(orjson.dumps([tool.model_dump() for tool in tools]))
     # Was 18_000 (16.2K body / 17.6K on the wire): the report measured 9 tools /
-    # 17_642 schema chars against the control's 7 tools / 9_236.  `job_output`
-    # and `python` are now deliberately first class (~2.8K extra schema chars),
-    # so the cap is 10_500.
-    assert total_chars <= 10_500, f"initial tool schema too large: {total_chars} chars"
+    # 17_642 schema chars against the control's 7 tools / 9_236.  `job_output`,
+    # `python` (~2.8K extra schema chars) and `subagent` (~2.9K) are deliberately
+    # first class, so the cap is 13_500.
+    assert total_chars <= 13_500, f"initial tool schema too large: {total_chars} chars"
     if sys.platform == "win32" and "bash" in names:
         # Single-primary-shell: pwsh is discoverable but not in the initial list.
         assert "pwsh" not in names
@@ -89,3 +95,16 @@ def test_build_tool_search_description_stays_concise() -> None:
     assert "skill" in desc and "pwsh" in desc
     # Deferred core tools must still be discoverable by name.
     assert "`glob`" in desc
+
+
+def test_subagent_declares_first_class_and_worker_manifest_keeps_it() -> None:
+    from types import SimpleNamespace
+
+    from kimi_cli.agentspec import load_agent_spec
+    from kimi_cli.tools.subagent import Agent
+
+    assert Agent.first_class is True
+    tool = Agent(SimpleNamespace(custom_config={}, custom_data={}))
+    assert tool.is_first_class is True
+    spec = load_agent_spec(WORKER_MANIFEST)
+    assert "subagent" not in spec.second_class_tools

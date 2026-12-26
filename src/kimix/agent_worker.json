@@ -42,7 +42,6 @@
       "glob",
       "read_image",
       "skill",
-      "subagent",
       "todo_list",
       "web_search",
       "workflow",
