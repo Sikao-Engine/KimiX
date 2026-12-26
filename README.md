@@ -106,11 +106,11 @@ Context memory keeps one session coherent; RepoMem makes knowledge survive acros
 
 ### Agent Harness: Self-Regulation & Reminders
 
-The `KimiSoul` core loop actively keeps long runs on track — no manual babysitting. It works in CLI, server, and sub-agent sessions alike.
+Regular prompts let the model decide when to finish. Use `/goal` for a multiline request that needs verification. End it with `/end`, or queue several `/goal` blocks inside one `/txt` batch.
 
-- **Verification Gate** — a turn can't end while todos are unfinished, or while files were edited without running any check. Failing checks are fed back to the agent to fix.
+- **Goal verification** gives the agent bounded reminders about unfinished todos, unmet acceptance criteria and code edits that lack a passing check. The next regular prompt returns to the default behavior.
 - **Anti-loop detection** — catches repeated edits to the same file across different tools, and the same error recurring without a root-cause fix; nudges the agent to change strategy.
-- **Todo reminders** — unfinished todos are periodically re-surfaced at the end of the context, so goals never drift out of attention.
+- **Todo reminders** give the agent a final opportunity to address unfinished items in a goal.
 - **Budget reminders** (opt-in) — wrap-up warnings as the per-turn step/time budget runs out, so the agent finishes gracefully instead of being cut off.
 - **Decision-aware compaction** — compaction summaries preserve a `Decisions & Conclusions` and a `Verification Status` section, so early decisions and verified work survive.
 - **Context pruning** — stale tool outputs, thinking blocks, and near-duplicate content are automatically elided to reclaim context space.

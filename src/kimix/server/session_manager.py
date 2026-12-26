@@ -1278,11 +1278,9 @@ class SessionManager:
                             step_usage = wire_msg.token_usage
                             step_input = int(getattr(step_usage, "input_other", 0) or 0)
                             step_output = int(getattr(step_usage, "output", 0) or 0)
-                            step_reasoning = int(getattr(step_usage, "reasoning", 0) or 0)
-                            if not step_reasoning:
-                                step_reasoning = int(
-                                    getattr(step_usage, "reasoning_tokens", 0) or 0
-                                )
+                            step_reasoning = getattr(step_usage, "reasoning_tokens", None)
+                            if step_reasoning is None:
+                                step_reasoning = getattr(step_usage, "reasoning", None)
                             step_cache_read = int(
                                 getattr(step_usage, "input_cache_read", 0) or 0
                             )
@@ -1291,7 +1289,7 @@ class SessionManager:
                             )
                             total_input_tokens += step_input
                             total_output_tokens += step_output
-                            total_reasoning_tokens += step_reasoning
+                            total_reasoning_tokens += int(step_reasoning or 0)
                             total_cache_read += step_cache_read
                             total_cache_write += step_cache_write
                             continue

@@ -409,6 +409,7 @@ class TestRetryPolicy:
 
 
 def _make_soul(runtime: Runtime, tmp_path: Path) -> KimiSoul:
+    runtime.config.loop_control.adaptive_retry_enabled = True
     agent = Agent(
         name="Retry Test Agent",
         system_prompt="Test system prompt.",

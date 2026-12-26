@@ -12,6 +12,7 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -41,6 +42,7 @@ from kimi_cli.soul.budget_guard import (
     BudgetExceededError,
     BudgetGuard,
     checkpoint_path_for_session,
+    format_budget_report,
 )
 from kimi_cli.soul.compaction import CompactionResult
 from kimi_cli.soul.context import Context
@@ -194,6 +196,35 @@ def _tokens(input_other: int, output: int, cache_read: int = 0) -> TokenUsage:
         input_cache_read=cache_read,
         input_cache_creation=0,
     )
+
+
+def test_reasoning_coverage_survives_restore_without_assuming_legacy_zero(tmp_path: Path) -> None:
+    path = tmp_path / "token_ledger.jsonl"
+    # Older writers stored 0 both for missing details and explicit zeroes.
+    path.write_bytes(b'{"output":8,"reasoning":0}\n{"output":8,"reasoning":3}\n')
+    ledger = TaskTokenLedger.restore(path)
+    for count in (None, 0, 7):
+        usage = TokenUsage(input_other=40, output=10, reasoning_tokens=count)
+        ledger.record_usage(usage, call_kind="main")
+    restored = TaskTokenLedger.restore(path)
+    assert [entry.reasoning for entry in restored.entries()] == [None, 3, None, 0, 7]
+    totals = restored.totals()
+    assert totals.reasoning == 10
+    assert totals.to_dict()["reasoning_calls"] == 3
+    assert totals.total_tokens == 166
+    assert totals.weighted_tokens == 120 + 4 * 46
+    assert "reasoning=10 (3/5 calls)" in format_budget_report(totals, None)
+
+
+def test_chunked_compaction_keeps_reasoning_subtotal() -> None:
+    from kimi_cli.soul.compaction import _sum_token_usage
+
+    first = TokenUsage(input_other=10, output=10, reasoning_tokens=7)
+    second = TokenUsage(input_other=15, output=4, reasoning_tokens=2)
+    total = _sum_token_usage(first, second)
+    assert total is not None and total.reasoning_tokens == 9 and total.total == 39
+    unknown = _sum_token_usage(first, _tokens(15, 4))
+    assert unknown is not None and unknown.reasoning_tokens is None
 
 
 def test_token_ledger_records_all_call_kinds_and_survives_restore(tmp_path: Path) -> None:
@@ -385,6 +416,51 @@ async def test_kimisoul_records_main_step_ledger_and_budget_status_update(
     assert su.token_usage is not None
     assert su.budget_tokens_used == 125
     assert su.budget_tokens_limit == 2000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_step_without_usage_counts_once_with_unknown_reasoning(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    runtime.token_ledger = ledger = TaskTokenLedger(None)
+    provider = _ScriptedProvider([asyncio.CancelledError() if cancel else _text_reply("ok")])
+    soul, _context = _build_soul(runtime, tmp_path, provider)
+    monkeypatch.setattr(kimisoul_module, "wire_send", lambda _msg: None)
+    turn = soul._turn(Message(role="user", content=[TextPart(text="hi")]))
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+    else:
+        await turn
+    (entry,) = ledger.entries()
+    assert entry.status == ("cancelled" if cancel else "ok")
+    assert entry.reasoning is None and ledger.totals().reasoning_calls == 0
+    assert "reasoning=unknown (0/1 calls)" in format_budget_report(ledger.totals(), None)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_after_usage_keeps_one_reported_snapshot(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class CancelledStream(_Stream):
+        async def __anext__(self) -> StreamedMessagePart:
+            if self._idx:
+                raise asyncio.CancelledError
+            return await super().__anext__()
+
+    runtime.token_ledger = ledger = TaskTokenLedger(None)
+    stream = CancelledStream(
+        [TextPart(text="partial")],
+        usage=TokenUsage(input_other=40, output=10, reasoning_tokens=7),
+    )
+    soul, _context = _build_soul(runtime, tmp_path, _ScriptedProvider([stream]))
+    monkeypatch.setattr(kimisoul_module, "wire_send", lambda _msg: None)
+    with pytest.raises(asyncio.CancelledError):
+        await soul._turn(Message(role="user", content=[TextPart(text="hi")]))
+    (entry,) = ledger.entries()
+    assert not entry.success and entry.status == "cancelled"
+    assert (entry.total_tokens, entry.reasoning) == (50, 7)
 
 
 @pytest.mark.asyncio
@@ -767,10 +843,15 @@ async def test_budget_slash_command_sets_and_reports(
     ledger.record_usage(
         _tokens(600, 100), call_kind="main", model="kimi-k2"
     )
+    ledger.record_task_outcome(
+        turn_id="untested", verified_success=False, verification_status="not_run",
+        criteria_summary={"stop_reason": "no_tool_calls"},
+    )
     sent.clear()
     await slash_mod.cmd_budget(soul, "")
     report = "\n".join(sent)
     assert "tokens:" in report and "700" in report
+    assert "natural_stops=1 self_checks_passed=0" in report
     assert "Forecast:" in report
 
     sent.clear()

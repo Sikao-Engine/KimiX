@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Literal, Protocol, Self, runtime_checkable
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationInfo, field_validator
 
 from kosong.message import ContentPart, Message, ToolCall, ToolCallPart
 from kosong.tooling import Tool
@@ -103,7 +104,20 @@ class TokenUsage(BaseModel):
     input_cache_read: int = 0
     """Cached input tokens."""
     input_cache_creation: int = 0
-    """Input tokens used for cache creation. For now, only Anthropic API supports this."""
+    """Input tokens used for cache creation."""
+    reasoning_tokens: int | None = None
+    """Provider-reported subset of output tokens, or None when not reported."""
+
+    @field_validator("reasoning_tokens", mode="before")
+    @classmethod
+    def _check_reasoning(cls, value: object, info: ValidationInfo) -> int | None:
+        if value is None:
+            return None
+        if type(value) is int and 0 <= value <= info.data.get("output", 0):
+            return value
+        # A bad breakdown must never fail generation or change billed tokens.
+        logging.getLogger(__name__).warning("Ignoring invalid reasoning_tokens in token usage")
+        return None
 
     @property
     def total(self) -> int:

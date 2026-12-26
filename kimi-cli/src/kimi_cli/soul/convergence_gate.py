@@ -39,12 +39,14 @@ from typing import Any
 
 import regex as re
 
+from kimi_cli.config import verification_enabled
 from kimi_cli.soul.tool_taxonomy import (
     COMMAND_PARAM_KEYS,
     EDIT_TOOLS,
     EXECUTION_TOOLS,
     PLAN_EDIT_TOOLS,
 )
+from kimi_cli.soul.verification_classifier import classify_execution
 from kosong.message import TextPart
 from kosong.tooling import ToolReturnValue
 
@@ -140,8 +142,6 @@ _EXTRA_EDIT_TOOLS = frozenset({"write_file", "edit_file"})
 
 #: Tool names whose command argument is Python code rather than a shell command.
 _PYTHON_TOOL_NAMES = frozenset({"python", "Python"})
-
-_TRACEBACK_MARKER = "Traceback (most recent call last)"
 
 
 def _directive_text(clean_command: str, *, force_stop: bool) -> str:
@@ -264,7 +264,9 @@ class ConvergenceGate:
     @classmethod
     def from_loop_control(cls, loop_control: Any) -> ConvergenceGate:
         """Build the gate from the live ``loop_control`` config block."""
-        enabled = bool(getattr(loop_control, "convergence_gate_enabled", True))
+        enabled = verification_enabled(
+            bool(getattr(loop_control, "convergence_gate_enabled", False))
+        )
         raw_max = getattr(loop_control, "convergence_gate_max_redundant_verifications", 2)
         try:
             max_redundant = int(raw_max)
@@ -433,20 +435,13 @@ class ConvergenceGate:
                 shell_write_indexes.append(index)
                 continue
 
-            exit_code = _extract_exit_code(combined)
-            passed = (
-                not is_error
-                and (exit_code is None or exit_code == 0)
-                and _TRACEBACK_MARKER not in combined
+            receipt = classify_execution(
+                lowered, command, combined, return_value,
+                configured_commands=configured_commands, changed_files=changed_files,
             )
-            verification = self._is_verification(
-                lowered,
-                command,
-                configured_commands=configured_commands,
-                changed_files=changed_files,
-            )
-            if not verification:
+            if not receipt.verification:
                 continue
+            passed = receipt.result.passed
             if self._edited:
                 # Any verification attempt after an edit answers "you have not
                 # verified your change yet" — passing or failing.
@@ -539,48 +534,7 @@ class ConvergenceGate:
         outcome.needs_verification = self.needs_verification
         return outcome
 
-    @staticmethod
-    def _is_verification(
-        lowered_tool_name: str,
-        command: str,
-        *,
-        configured_commands: Sequence[str],
-        changed_files: Sequence[str],
-    ) -> bool:
-        try:
-            from kimi_cli.soul.verification_classifier import (
-                is_python_verification_code,
-                is_shell_verification_command,
-            )
-
-            if lowered_tool_name in _PYTHON_TOOL_NAMES:
-                return bool(is_python_verification_code(command, list(changed_files)))
-            return bool(
-                is_shell_verification_command(
-                    command, configured_commands=configured_commands
-                )
-            )
-        except Exception:
-            return False
-
 
 def _normalized_command(command: str) -> str:
     """Collapse whitespace so ``pytest  -q`` and ``pytest -q`` compare equal."""
     return " ".join(command.split())
-
-
-def _extract_exit_code(text: str) -> int | None:
-    """Best-effort exit code from a shell/python tool result text."""
-    try:
-        from kimi_cli.soul.verification_classifier import extract_exit_code
-
-        return extract_exit_code(text)
-    except Exception:
-        pass
-    match = re.search(r"exit code[n]?[:\s]+(-?\d+)", text or "", re.IGNORECASE)
-    if match:
-        try:
-            return int(match.group(1))
-        except ValueError:
-            return None
-    return None

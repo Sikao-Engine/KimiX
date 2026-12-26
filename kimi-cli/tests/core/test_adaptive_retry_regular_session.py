@@ -32,6 +32,7 @@ from kimi_cli.soul.retry_policy import RetryPolicy
 
 
 def _make_soul(runtime: Runtime, tmp_path: Path) -> KimiSoul:
+    runtime.config.loop_control.adaptive_retry_enabled = True
     agent = Agent(
         name="Retry Session Agent",
         system_prompt="Test system prompt.",

@@ -133,6 +133,8 @@ def test_working_state_deterministic_updates_and_persistence(tmp_path: Path) -> 
         passed=False,
         artifact_id="art_aaaaaaaaaaaaaaaa",
         tool="bash",
+        covered_files=[target],
+        file_versions=store2.file_versions(),
     )
     check = store2.checks[-1]
     assert check["cmd"] == "uv run pytest tests/test_parser.py -q"
@@ -153,6 +155,8 @@ def test_working_state_deterministic_updates_and_persistence(tmp_path: Path) -> 
         passed=True,
         artifact_id="art_bbbbbbbbbbbbbbbb",
         tool="bash",
+        covered_files=[target],
+        file_versions=store2.file_versions(),
     )
     assert store2.changed_files["pkg/parser.py"]["last_verified_ok"] is True
     assert not any(

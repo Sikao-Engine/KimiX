@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -196,6 +197,24 @@ def normalize_finish_reason(value: Any) -> str | None:
     return None
 
 
+def reported_reasoning_tokens(usage: dict[str, Any]) -> int | None:
+    """Read the nested breakdown first, preserving explicit zero."""
+    details = usage.get("completion_tokens_details")
+    value = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    if value is None:
+        value = usage.get("reasoning_tokens")
+    if isinstance(value, str) and value.isdecimal():
+        try:
+            value = int(value)
+        except ValueError:
+            pass
+    if type(value) is int and value >= 0:
+        return value
+    if value is not None:
+        logging.getLogger(__name__).warning("Ignoring invalid reasoning_tokens in usage")
+    return None
+
+
 def normalize_usage(usage: Any) -> dict[str, Any] | None:
     if not isinstance(usage, dict):
         return None
@@ -241,13 +260,13 @@ def normalize_usage(usage: Any) -> dict[str, Any] | None:
     completion_details = (
         dict(raw_completion_details) if isinstance(raw_completion_details, dict) else {}
     )
-    if "reasoning_tokens" in completion_details:
-        reasoning_tokens = _int_or_zero(completion_details.get("reasoning_tokens"))
-    elif usage.get("reasoning_tokens") is not None:
-        reasoning_tokens = _int_or_zero(usage.get("reasoning_tokens"))
+    # Preserve the difference between an absent breakdown and a measured zero.
+    reasoning = reported_reasoning_tokens(usage)
+    if reasoning is not None:
+        completion_details["reasoning_tokens"] = reasoning
     else:
-        reasoning_tokens = 0
-    completion_details["reasoning_tokens"] = reasoning_tokens
+        completion_details.pop("reasoning_tokens", None)
+        result.pop("reasoning_tokens", None)
     result["completion_tokens_details"] = completion_details
 
     return result

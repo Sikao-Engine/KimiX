@@ -42,8 +42,8 @@ Security / shell-safety kernels (plan: commit 0582e09 "Study from hermes"):
       file/bash/safety.py)
   - foreground_background_guidance(command) -> str|None (WIRED in
       file/bash/safety.py)
-  - base_command_name(command) -> str                 (kernel; used by
-      interpret_exit_code)
+  - base_command_name(command) -> str                 (exit attribution)
+  - classify_exit(command, exit_code) -> (expected_reason, meaning)
   - interpret_exit_code(command, exit_code) -> str|None (pure Python; WIRED
       in file/bash/output_enhance.py)
   - is_expected_exit(command, exit_code) -> bool      (pure Python; WIRED
@@ -866,19 +866,95 @@ def _compat_foreground_background_guidance(command: str) -> str | None:
     return None
 
 
-def _compat_base_command_name(command: str) -> str:
-    """Exact mirror of output_enhance.py::_base_command_name (28-41)."""
-    last_segment = command.strip().split("&&")[-1].split("||")[-1]
-    last_segment = last_segment.split("|")[-1].split(";")[-1].strip()
-    for word in last_segment.split():
-        if "=" in word and not word.startswith("-"):
+_SEARCH_COMMANDS = frozenset({"grep", "egrep", "fgrep", "rg", "ag", "ack"})
+_EXPECTED_ONE = {
+    **dict.fromkeys(_SEARCH_COMMANDS, "no_match"),
+    "diff": "files_differ", "colordiff": "files_differ",
+    "test": "condition_false", "[": "condition_false",
+    "find": "partial_find",
+}
+_EXPECTED_MEANINGS = {
+    "no_match": "No matches found (not an error)",
+    "files_differ": "Files differ (expected, not an error)",
+    "condition_false": "Condition evaluated to false (expected, not an error)",
+    "partial_find": "Some directories were inaccessible (partial results may still be valid)",
+    "sigpipe": "SIGPIPE: an upstream pipeline stage was truncated (expected when piping to head/tail)",
+}
+
+
+def _exit_source(command: str, *, simple_only: bool = False) -> tuple[str, bool]:
+    """Return an attributable program name and whether the result is a pipeline.
+
+    Bash supplies only the final status. A skipped branch, a failed redirection
+    or an upstream stage under pipefail can produce exactly the same status
+    as the final program. Never infer a benign exit from that program alone.
+    """
+    from .shell_compat.lexer import TokenKind, lex
+
+    source = command.strip()
+    parsed = lex(source)
+    if parsed.diagnostics:
+        return "", False
+    name = ""
+    start = 0
+    ambiguous = pipeline = False
+    for token in parsed.tokens:
+        if token.kind in (TokenKind.RAW, TokenKind.COMMENT):
             continue
-        stem = word.split("/")[-1]
-        return stem[:-4] if stem.lower().endswith(".exe") else stem
-    return ""
+        if token.kind == TokenKind.WORD:
+            if not name:
+                word = token.span.text(source)
+                if re.match(r"[A-Za-z_][A-Za-z_0-9]*=", word):
+                    continue
+                if word in {
+                    "exit", "exec", "return", "set", "if", "case", "for", "while", "until", "{",
+                }:
+                    return "", False
+                if len(word) >= 2 and word[0] in {"'", '"'} and word[-1] == word[0]:
+                    word = word[1:-1]
+                name = word.rsplit("/", 1)[-1]
+                if name.lower().endswith(".exe"):
+                    name = name[:-4]
+                if not name:
+                    return "", False
+            elif simple_only and token.span.text(source) in {"--help", "--version", "--files", "-V"}:
+                return "", False
+            continue
+        if token.kind == TokenKind.REDIRECTION and token.text == "<<<" and name:
+            continue
+        if simple_only:
+            return "", False
+        if token.kind == TokenKind.NEWLINE and not name:
+            continue  # continuation after &&, || or |
+        if token.kind == TokenKind.NEWLINE or token.text == ";":
+            ambiguous = pipeline = False
+        elif token.text in ("&&", "||"):
+            if pipeline:
+                return "", False
+            prefix = source[start:token.span.start].strip()
+            guaranteed = ("true", ":") if token.text == "&&" else ("false",)
+            ambiguous |= prefix not in guaranteed
+        elif token.text in ("|", "|&"):
+            if ambiguous and not pipeline:
+                return "", False
+            pipeline = True
+            ambiguous |= name != "echo"
+        else:
+            return "", False  # grouping, redirection, background or unsupported syntax
+        start = token.span.end
+        name = ""
+    return ("" if ambiguous else name), pipeline and bool(name)
 
 
-def _compat_double_slash_flag_hint(command: str) -> str | None:
+def _compat_base_command_name(command: str) -> str:
+    return _exit_source(command)[0]
+
+
+def is_simple_search(command: str) -> bool:
+    return _exit_source(command, simple_only=True)[0].lower() in _SEARCH_COMMANDS
+
+
+def _compat_double_slash_flag_hint(command: str, name: str) -> str | None:
     """Hint for a doubled-slash flag passed to a native Windows tool.
 
     The Bash/Pwsh environments disable MSYS path conversion, so the classic
@@ -892,7 +968,6 @@ def _compat_double_slash_flag_hint(command: str) -> str | None:
     """
     if "//" not in command:
         return None
-    name = _compat_base_command_name(command).lower()
     try:
         from kimix_native.shell_compat.native_flags import (
             _DOUBLE_SLASH_FLAG_RE,
@@ -912,25 +987,22 @@ def _compat_double_slash_flag_hint(command: str) -> str | None:
     )
 
 
-def _compat_interpret_exit_code(command: str, exit_code: int | None) -> str | None:
-    """Exact mirror of output_enhance.py::interpret_exit_code (44-75)."""
-    if exit_code is None or exit_code == 0:
-        return None
-    name = _compat_base_command_name(command).lower()
-    code = exit_code
+def classify_exit(command: str, code: int | None) -> tuple[str | None, str | None]:
+    """Return (expected reason, explanation) from the same parsed command."""
+    if code is None or code == 0:
+        return None, None
+    name, pipeline = _exit_source(command)
+    name = name.lower()
+    reason = _EXPECTED_ONE.get(name) if code == 1 else None
+    if code == 141 and pipeline:
+        reason = "sigpipe"
+    if reason:
+        return reason, _EXPECTED_MEANINGS[reason]
     if "//" in command:
-        hint = _compat_double_slash_flag_hint(command)
+        hint = _compat_double_slash_flag_hint(command, name)
         if hint is not None:
-            return hint
+            return None, hint
 
-    if name in ("grep", "egrep", "fgrep", "rg", "ag", "ack") and code == 1:
-        return "No matches found (not an error)"
-    if name in ("diff", "colordiff") and code == 1:
-        return "Files differ (expected, not an error)"
-    if name == "find" and code == 1:
-        return "Some directories were inaccessible (partial results may still be valid)"
-    if name in ("test", "[") and code == 1:
-        return "Condition evaluated to false (expected, not an error)"
     if name == "curl":
         notes = {
             6: "Could not resolve host (DNS failure)",
@@ -938,69 +1010,18 @@ def _compat_interpret_exit_code(command: str, exit_code: int | None) -> str | No
             22: "HTTP error (server returned an error status)",
             28: "Connection timed out",
         }
-        if code in notes:
-            return notes[code]
+        return None, notes.get(code)
     if name == "git" and code == 1:
-        return "Non-zero exit (often normal — e.g. 'git diff' returns 1 when files differ)"
-    if code == 141 and _compat_has_top_level_pipe(command):
-        return "SIGPIPE: an upstream pipeline stage was truncated (expected when piping to head/tail)"
-    return None
+        return None, "Non-zero exit (often normal — e.g. 'git diff' returns 1 when files differ)"
+    return None, None
 
 
-def _compat_has_top_level_pipe(command: str) -> bool:
-    """Exact mirror of output_enhance.py::_has_top_level_pipe."""
-    if not command:
-        return False
-    quote = None
-    escaped = False
-    depth = 0
-    n = len(command)
-    for i, ch in enumerate(command):
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\":
-            escaped = True
-            continue
-        if quote is not None:
-            if ch == quote:
-                quote = None
-            continue
-        if ch in ("'", '"', "`"):
-            quote = ch
-            continue
-        if ch == "(":
-            depth += 1
-            continue
-        if ch == ")":
-            depth = max(0, depth - 1)
-            continue
-        if ch != "|" or depth != 0:
-            continue
-        # A ``||`` logical-OR operator is not a pipeline: skip both pipes.
-        if i + 1 < n and command[i + 1] == "|":
-            continue
-        if i > 0 and command[i - 1] == "|":
-            continue
-        return True
-    return False
+def _compat_interpret_exit_code(command: str, exit_code: int | None) -> str | None:
+    return classify_exit(command, exit_code)[1]
 
 
 def _compat_is_expected_exit(command: str, exit_code: int | None) -> bool:
-    """Exact mirror of output_enhance.py::is_expected_exit."""
-    if exit_code is None or exit_code == 0:
-        return False
-    if exit_code == 141 and _compat_has_top_level_pipe(command):
-        return True
-    name = _compat_base_command_name(command).lower()
-    if exit_code != 1:
-        return False
-    return (
-        name in ("grep", "egrep", "fgrep", "rg", "ag", "ack")
-        or name in ("diff", "colordiff")
-        or name in ("test", "[")
-        or name == "find"
-    )
+    return classify_exit(command, exit_code)[0] is not None
 
 
 def _compat_annotate_failure(output: str, command: str, exit_code: int | None) -> str | None:
@@ -1294,26 +1315,18 @@ def foreground_background_guidance(command: str) -> str | None:
 
 def base_command_name(command: str) -> str:
     """First non-assignment command word, directory-stripped, .exe removed."""
-    if use_native("TOOLS") and _native is not None and command.isascii():
-        return _native.tools.base_command_name(command)
     return _compat_base_command_name(command)
 
 
 def interpret_exit_code(command: str, exit_code: int | None) -> str | None:
     """Explain a non-zero exit code for well-known commands, else None."""
-    if use_native("TOOLS") and _native is not None and command.isascii():
-        shell = _get_builtin_shell()
-        if shell:
-            return shell.interpret_exit_code(command, exit_code)
+    # The compiled shell predates command attribution and takes the last
+    # text segment even when the shell skipped it. Keep both paths in sync.
     return _compat_interpret_exit_code(command, exit_code)
 
 
 def is_expected_exit(command: str, exit_code: int | None) -> bool:
     """True when *exit_code* is a normal, expected outcome for *command*."""
-    if use_native("TOOLS") and _native is not None and command.isascii():
-        shell = _get_builtin_shell()
-        if shell:
-            return shell.is_expected_exit(command, exit_code)
     return _compat_is_expected_exit(command, exit_code)
 
 

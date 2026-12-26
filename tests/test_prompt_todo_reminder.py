@@ -124,6 +124,15 @@ def _suppress_stream(monkeypatch: Any) -> None:
     monkeypatch.setattr(prompt_mod, "_print_usage", lambda *args, **kwargs: None)
 
 
+def test_regular_prompt_stops_with_unfinished_todos(monkeypatch: Any) -> None:
+    _suppress_stream(monkeypatch)
+    session = FakeSessionWithCLI(
+        todos=[TodoItemState(title="Left open", status="pending")], closing_rounds=2
+    )
+    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False))
+    assert session.prompts == ["hello"]
+
+
 def test_reminder_injected_when_todos_unfinished(monkeypatch: Any) -> None:
     _suppress_stream(monkeypatch)
     session = FakeSessionWithCLI(
@@ -136,7 +145,7 @@ def test_reminder_injected_when_todos_unfinished(monkeypatch: Any) -> None:
         closing_rounds=2,
     )
 
-    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False))
+    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False, goal=True))
 
     # The fake session never updates todo statuses, so both the regular and the
     # strong follow-up reminder are injected before cleanup (2 rounds configured).
@@ -171,7 +180,7 @@ def test_no_reminder_when_all_todos_done(monkeypatch: Any) -> None:
         ],
     )
 
-    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False))
+    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False, goal=True))
 
     assert session.prompts == ["hello"]
 
@@ -180,7 +189,7 @@ def test_no_reminder_when_todo_list_empty(monkeypatch: Any) -> None:
     _suppress_stream(monkeypatch)
     session = FakeSessionWithCLI(has_set_todo=True, todos=[])
 
-    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False))
+    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False, goal=True))
 
     assert session.prompts == ["hello"]
 
@@ -192,7 +201,7 @@ def test_no_reminder_when_set_todo_tool_absent(monkeypatch: Any) -> None:
         todos=[TodoItemState(title="Analyze requirement", status="pending")],
     )
 
-    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False))
+    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False, goal=True))
 
     assert session.prompts == ["hello"]
 
@@ -222,7 +231,7 @@ def test_reminder_stops_when_todos_marked_done(monkeypatch: Any) -> None:
 
     monkeypatch.setattr(FakeSessionWithCLI, "prompt", mark_done_prompt)
 
-    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False))
+    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False, goal=True))
 
     assert len(session.prompts) == 2
     assert session.prompts[0] == "hello"
@@ -241,7 +250,7 @@ def test_no_reminder_when_ensure_todo_finished_false(monkeypatch: Any) -> None:
 
     asyncio.run(
         prompt_mod.prompt_async(
-            "hello", session=session, info_print=False, ensure_todo_finished=False
+            "hello", session=session, info_print=False, ensure_todo_finished=False, goal=True
         )
     )
 
@@ -264,7 +273,7 @@ def test_reminder_includes_children(monkeypatch: Any) -> None:
     )
     session = FakeSessionWithCLI(has_set_todo=True, todos=[todo])
 
-    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False))
+    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False, goal=True))
 
     assert len(session.prompts) >= 2
     reminder = session.prompts[1]
@@ -387,7 +396,7 @@ def test_todos_cleared_even_when_reminder_fails(monkeypatch: Any) -> None:
     ]
     session = FakeSessionWithCLI(has_set_todo=True, todos=todos)
 
-    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False))
+    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False, goal=True))
 
     assert session._cli.session.state.todos == []
 
@@ -586,7 +595,7 @@ def test_reminder_renders_nested_children(monkeypatch: Any) -> None:
     )
     session = FakeSessionWithCLI(has_set_todo=True, todos=[todo])
 
-    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False))
+    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False, goal=True))
 
     reminder = session.prompts[1]
     assert "- [in_progress] Level 0" in reminder

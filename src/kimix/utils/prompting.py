@@ -12,6 +12,7 @@ import orjson
 import kimix.base as base
 from kaos.path import KaosPath
 from kimi_agent_sdk import Session
+from kimi_cli.config import cli_goal_mode
 from kosong.chat_provider import APIStatusError
 from kimi_cli.llm import LoopDetectedError, TextLoopDetector, format_loop_fallback_text
 from kimi_cli.soul import RunCancelled
@@ -235,19 +236,14 @@ async def _maybe_build_todo_reminder(session: Session, *, strong: bool = False) 
 
 
 def _get_cli_closing_reminder_rounds(session: Session) -> int:
-    """Read ``cli_closing_reminder_rounds`` from the session's loop control.
-
-    Defaults to 1 (soul gate is primary; CLI loop is the fallback).
-    """
+    """Allow bounded todo follow-ups only for the explicit goal prompt."""
+    if not cli_goal_mode.get():
+        return 0
     cli = getattr(session, "_cli", None)
     soul = getattr(cli, "soul", None) if cli is not None else None
     loop_control = getattr(soul, "_loop_control", None)
-    if getattr(loop_control, "non_interactive", False) is True:
-        return 0
     rounds = getattr(loop_control, "cli_closing_reminder_rounds", None)
-    if not isinstance(rounds, int) or rounds < 0:
-        return 1
-    return rounds
+    return rounds if isinstance(rounds, int) and rounds > 0 else 1
 
 
 async def _clear_session_todos(session: Session) -> None:
@@ -1276,8 +1272,13 @@ async def prompt_async(
     timeout: float | None = None,
     sanitize: bool = True,
     show_thinking_stream: bool | None = None,
+    *,
+    goal: bool = False,
 ) -> None:
     """Send *prompt_str* to *session* and print the turn to the CLI.
+
+    ``goal=True`` enables verification and todo follow-ups for this prompt
+    only, including its retries. Regular prompts end when the model stops.
 
     ``show_thinking_stream`` decides whether this prompt prints the model's
     reasoning content to the CLI: True streams the raw thinking text, False
@@ -1323,6 +1324,7 @@ async def prompt_async(
     # while the agent has simply been torn down.  Set below and honoured by the
     # final branch, so nothing is printed for it.
     cancelled_by_close = False
+    goal_token = cli_goal_mode.set(goal)
     try:
         if ensure_todo_finished:
             # When ensure_todo_finished=True, catch ALL exceptions from the
@@ -1407,6 +1409,7 @@ async def prompt_async(
             base._stream.colorful_print_word("prompt failed.", fg=Color.BRIGHT_RED, styles=[Style.BOLD], require_new_line=True)
 
     finally:
+        cli_goal_mode.reset(goal_token)
         try:
             if session:
                 if export_todo_list_path is not None:
@@ -1444,6 +1447,8 @@ def prompt(
     timeout: float | None = None,
     sanitize: bool = True,
     show_thinking_stream: bool | None = None,
+    *,
+    goal: bool = False,
 ) -> None:
     """Synchronous :func:`prompt_async`.
 
@@ -1472,6 +1477,7 @@ def prompt(
             timeout=timeout,
             sanitize=sanitize,
             show_thinking_stream=show_thinking_stream,
+            goal=goal,
         ))
 
 

@@ -750,6 +750,7 @@ class AnthropicStreamedMessage(BaseStreamedMessage):
     @property
     def usage(self) -> TokenUsage | None:
         # https://docs.claude.com/en/docs/build-with-claude/prompt-caching#tracking-cache-performance
+        details = getattr(self._usage, "output_tokens_details", None)
         return self._build_token_usage(
             # Note: in some Anthropic-compatible APIs, input_tokens can be None.
             # Anthropic reports input_tokens as non-cached input already, so
@@ -758,6 +759,7 @@ class AnthropicStreamedMessage(BaseStreamedMessage):
             output=self._usage.output_tokens,
             input_cache_read=self._usage.cache_read_input_tokens or 0,
             input_cache_creation=self._usage.cache_creation_input_tokens or 0,
+            reasoning_tokens=getattr(details, "thinking_tokens", None),
         )
 
     def _update_usage(self, delta_usage: MessageDeltaUsage) -> None:
@@ -769,6 +771,9 @@ class AnthropicStreamedMessage(BaseStreamedMessage):
             self._usage.input_tokens = delta_usage.input_tokens
         if delta_usage.output_tokens is not None:  # type: ignore
             self._usage.output_tokens = delta_usage.output_tokens
+        # Anthropic supplies its inclusive output breakdown in the final delta.
+        if (details := getattr(delta_usage, "output_tokens_details", None)) is not None:
+            self._usage.output_tokens_details = details
 
     async def _convert_non_stream_response(
         self,

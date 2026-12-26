@@ -9,6 +9,7 @@ if importlib.util.find_spec("google.genai") is None:
     )
 
 import json
+import logging
 import mimetypes
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self, TypedDict, Unpack, cast
@@ -291,11 +292,27 @@ class GoogleGenAIStreamedMessage:
     def usage(self) -> TokenUsage | None:
         if self._usage is None:
             return None
+        # Gemini's prompt count includes cached input. Tool input and thoughts
+        # are separate from the prompt and candidates, respectively.
+        prompt = self._usage.prompt_token_count or 0
+        cached = self._usage.cached_content_token_count or 0
+        if not 0 <= cached <= prompt:
+            cached = 0
+        tool_input = self._usage.tool_use_prompt_token_count or 0
+        candidates = self._usage.candidates_token_count or 0
+        thoughts = self._usage.thoughts_token_count
+        total = self._usage.total_token_count
+        if thoughts is not None and (
+            thoughts < 0
+            or (total is not None and prompt + tool_input + candidates + thoughts > total)
+        ):
+            logging.getLogger(__name__).warning("Ignoring invalid thoughts_token_count in usage")
+            thoughts = None
         return TokenUsage(
-            input_other=self._usage.prompt_token_count or 0,
-            output=self._usage.candidates_token_count or 0,
-            input_cache_read=self._usage.cached_content_token_count or 0,
-            input_cache_creation=0,
+            input_other=prompt - cached + tool_input,
+            output=candidates + (thoughts or 0),
+            input_cache_read=cached,
+            reasoning_tokens=thoughts,
         )
 
     async def _convert_non_stream_response(
@@ -329,8 +346,20 @@ class GoogleGenAIStreamedMessage:
                     self._id = response.response_id
 
                 # Extract usage information
-                if response.usage_metadata:
-                    self._usage = response.usage_metadata
+                if usage := response.usage_metadata:
+                    # A sparse duplicate must not erase a measured zero or a
+                    # reported thought count. Never infer it from total alone.
+                    if (
+                        self._usage is not None
+                        and usage.thoughts_token_count is None
+                        and usage.total_token_count is not None
+                        and usage.total_token_count == self._usage.total_token_count
+                        and usage.candidates_token_count == self._usage.candidates_token_count
+                    ):
+                        usage = usage.model_copy(
+                            update={"thoughts_token_count": self._usage.thoughts_token_count}
+                        )
+                    self._usage = usage
 
                 # Process candidates
                 for candidate in response.candidates or []:

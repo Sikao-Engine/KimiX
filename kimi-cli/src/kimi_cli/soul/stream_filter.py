@@ -133,6 +133,16 @@ class _EmptyPartFilteredChatProvider:
 
     def __init__(self, inner: Any) -> None:
         object.__setattr__(self, "_inner", inner)
+        self._stream: Any = None
+
+    @property
+    def reported_usage(self) -> Any:
+        """Read already-received counters without draining a failed stream."""
+        try:
+            return getattr(self._stream, "usage", None)
+        except Exception:
+            # An adapter error must not mask cancellation or affect retries.
+            return None
 
     def __getattr__(self, name: str) -> Any:
         # __getattr__ only fires for names not found normally, so _inner and
@@ -141,8 +151,9 @@ class _EmptyPartFilteredChatProvider:
 
     async def generate(self, system_prompt: str, tools: Any, history: Any) -> Any:
         inner = object.__getattribute__(self, "_inner")
-        stream = await inner.generate(system_prompt, tools, history)
-        return _EmptyPartFilteredStreamedMessage(stream)
+        self._stream = None
+        self._stream = await inner.generate(system_prompt, tools, history)
+        return _EmptyPartFilteredStreamedMessage(self._stream)
 
 
 def _is_async_callable(fn: Any) -> bool:

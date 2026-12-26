@@ -87,7 +87,7 @@ class LedgerEntry:
     output: int = 0
     input_cache_read: int = 0
     input_cache_creation: int = 0
-    reasoning: int = 0
+    reasoning: int | None = None
     elapsed_s: float | None = None
     step_no: int | None = None
     attempt: int | None = None
@@ -120,6 +120,7 @@ class LedgerEntry:
             "input_cache_read": self.input_cache_read,
             "input_cache_creation": self.input_cache_creation,
             "reasoning": self.reasoning,
+            "reasoning_reported": self.reasoning is not None,
             "elapsed_s": self.elapsed_s,
             "step_no": self.step_no,
             "attempt": self.attempt,
@@ -164,6 +165,11 @@ class LedgerEntry:
             ts = float(data.get("ts", 0.0) or 0.0)
         except (TypeError, ValueError):
             ts = 0.0
+        # Legacy writers defaulted unreported reasoning to 0. Positive counts
+        # survive replay, but only new records can establish a measured zero.
+        reasoning = _opt_int("reasoning")
+        if reasoning == 0 and not data.get("reasoning_reported"):
+            reasoning = None
         return cls(
             ts=ts,
             entry_id=_str("entry_id") or uuid.uuid4().hex,
@@ -176,7 +182,7 @@ class LedgerEntry:
             output=_int("output"),
             input_cache_read=_int("input_cache_read"),
             input_cache_creation=_int("input_cache_creation"),
-            reasoning=_int("reasoning"),
+            reasoning=reasoning,
             elapsed_s=_opt_float("elapsed_s"),
             step_no=_opt_int("step_no"),
             attempt=_opt_int("attempt"),
@@ -196,6 +202,7 @@ class LedgerTotals:
     input_cache_creation: int = 0
     output: int = 0
     reasoning: int = 0
+    reasoning_calls: int = 0
     total_tokens: int = 0
     weighted_tokens: float = 0.0
     weighted_tokens_by_kind: dict[str, float] = field(default_factory=dict)
@@ -216,6 +223,7 @@ class LedgerTotals:
             "input_cache_creation": self.input_cache_creation,
             "output": self.output,
             "reasoning": self.reasoning,
+            "reasoning_calls": self.reasoning_calls,
             "total_tokens": self.total_tokens,
             "weighted_tokens": self.weighted_tokens,
             "weighted_tokens_by_kind": dict(self.weighted_tokens_by_kind),
@@ -234,7 +242,9 @@ def _totals_from_entries(entries: Iterable[LedgerEntry]) -> LedgerTotals:
         totals.input_cache_read += entry.input_cache_read
         totals.input_cache_creation += entry.input_cache_creation
         totals.output += entry.output
-        totals.reasoning += entry.reasoning
+        if entry.reasoning is not None:
+            totals.reasoning += entry.reasoning
+            totals.reasoning_calls += 1
         totals.total_tokens += entry.total_tokens
         entry_weighted = weighted_tokens_for_entry(entry)
         totals.weighted_tokens += entry_weighted
@@ -505,9 +515,18 @@ class TaskTokenLedger:
         output = _count("output")
         cache_read = _count("input_cache_read")
         cache_write = _count("input_cache_creation")
-        reasoning = _count("reasoning")
-        if not reasoning:
-            reasoning = _count("reasoning_tokens")
+        try:
+            reasoning = getattr(usage, "reasoning_tokens", None)
+            if reasoning is None:
+                reasoning = getattr(usage, "reasoning", None)
+            if (
+                type(reasoning) is not int
+                or reasoning < 0
+                or (getattr(usage, "output", None) is not None and reasoning > output)
+            ):
+                reasoning = None
+        except Exception:
+            reasoning = None
         entry = LedgerEntry(
             ts=time.time(),
             turn_id=turn_id,
@@ -536,6 +555,7 @@ class TaskTokenLedger:
         *,
         turn_id: str,
         verified_success: bool,
+        verification_status: str | None = None,
         criteria_summary: Mapping[str, Any] | None = None,
         task_tier: str | None = None,
         totals: LedgerTotals | None = None,
@@ -558,6 +578,10 @@ class TaskTokenLedger:
                 dict(completion_report) if completion_report is not None else None
             ),
         }
+        if verification_status is not None:
+            record["outcome_version"] = 2
+            record["verification_status"] = verification_status
+            record["verified_success"] = bool(verified_success and verification_status == "passed")
         self._append_record(
             record,
             bucket=self._outcomes,
@@ -658,6 +682,19 @@ class TaskTokenLedger:
         with self._lock:
             self._refresh_locked()
             return list(self._outcomes)
+
+    def outcome_counts(self) -> dict[str, int]:
+        """Legacy success flags described termination, not a known self-test."""
+        records = self.outcomes()
+        return {
+            "turns": len(records),
+            "natural_stops": sum(
+                (r.get("criteria_summary") or {}).get("stop_reason") == "no_tool_calls"
+                for r in records
+            ),
+            "self_checks_passed": sum(r.get("verification_status") == "passed" for r in records),
+            "legacy": sum("verification_status" not in r for r in records),
+        }
 
     def routing_decisions(self) -> list[dict[str, Any]]:
         """Return routing / capability-escalation records in append order."""

@@ -49,6 +49,7 @@ from kosong.chat_provider.openai_common import (
     clamp_thinking_effort,
     convert_error,
     maybe_log_reasoning_content_error,  # noqa: F401
+    openai_cache_counts,
     reasoning_effort_to_thinking_effort,
     thinking_effort_to_reasoning_effort,
 )
@@ -727,14 +728,20 @@ class OpenAIResponsesStreamedMessage(BaseStreamedMessage):
         (``input_tokens_details.cached_tokens``).
         """
         if self._usage:
-            cached = 0
             total_input = self._usage.input_tokens
-            if self._usage.input_tokens_details and self._usage.input_tokens_details.cached_tokens:
-                cached = self._usage.input_tokens_details.cached_tokens
+            cached, written = openai_cache_counts(
+                total_input, getattr(self._usage, "input_tokens_details", None)
+            )
+            details = getattr(self._usage, "output_tokens_details", None)
+            reasoning = getattr(details, "reasoning_tokens", None)
+            if reasoning is None:
+                reasoning = getattr(self._usage, "reasoning_tokens", None)
             return self._build_token_usage(
-                input_other=total_input - cached,
+                input_other=total_input - cached - written,
                 output=self._usage.output_tokens,
                 input_cache_read=cached,
+                input_cache_creation=written,
+                reasoning_tokens=reasoning,
             )
         return None
 
@@ -820,8 +827,27 @@ class OpenAIResponsesStreamedMessage(BaseStreamedMessage):
                     if chunk.item_id not in self._streamed_reasoning_item_ids:
                         self._streamed_reasoning_item_ids.add(chunk.item_id)
                         yield ThinkPart(think=chunk.text)
-                elif chunk.type == "response.completed":
-                    self._usage = chunk.response.usage
+                elif chunk.type in ("response.completed", "response.incomplete", "response.failed"):
+                    usage = chunk.response.usage
+                    if usage is None:
+                        continue
+                    # A duplicate terminal frame can omit details already
+                    # reported for this exact output. Never sum snapshots.
+                    if (
+                        self._usage is not None
+                        and usage.output_tokens == self._usage.output_tokens
+                        and getattr(usage, "output_tokens_details", None) is None
+                        and getattr(usage, "reasoning_tokens", None) is None
+                    ):
+                        usage = usage.model_copy(
+                            update={
+                                "output_tokens_details": getattr(
+                                    self._usage, "output_tokens_details", None
+                                ),
+                                "reasoning_tokens": getattr(self._usage, "reasoning_tokens", None),
+                            }
+                        )
+                    self._usage = usage
         except json.JSONDecodeError as e:
             raise convert_invalid_json_error(e) from e
         except (OpenAIError, httpx.HTTPError) as e:

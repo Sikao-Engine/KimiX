@@ -189,6 +189,7 @@ Discovery accepts only live Python/Kimix processes registered for the current pr
 | `/context` | Print context usage |
 | `/fix:<command>` | Run command, auto-retry on error |
 | `/txt` (or `/t`) | Multi-line text mode (end with `/end` or `/e`, cancel with `/cancel` or `/cl`) |
+| `/goal` | Run one multiline request with verification in the current session. Finish with `/end` or `/e`. Cancel with `/cancel` or `/cl`. |
 | `/init` | Interactive LLM config initialization (resets session) |
 | `/compact` | Compact the current session's conversation context |
 | `/distill[:dry-run\|draft\|active\|base=<rev>\|<focus>]` | Distill the current conversation plus Git evidence into revision-anchored RepoMem memories (saved as `draft` by default — promote to `active` to serve them to the agent). Git repositories only; see [tutorial 9](9_repomem_en.md) |
@@ -202,6 +203,22 @@ Discovery accepts only live Python/Kimix processes registered for the current pr
 | `/cmd:<command>` | Execute system command |
 | `/code:<path> [args...]` | Run a script file (`.py` or other executables) with optional arguments |
 
+### Queue multiple goals
+
+Regular prompts let the model decide when to finish. Each `/goal` enables verification for one request, including reminders about unfinished todos and unverified code changes. Inside `/txt`, each new `/goal` starts a separate request. Use a single `/end` to submit the batch.
+
+```text
+/txt
+/goal
+Fix empty input handling in the parser.
+Cover the regression with a test.
+/goal
+Update the CLI to show the parser error.
+Check its exit code.
+/end
+```
+
+The goals run in order in the same conversation. The next ordinary prompt uses regular mode.
 
 ---
 

@@ -333,7 +333,7 @@ def build_structured_handoff(
     state_changed = state.get("changed_files")
     changed: list[str] = []
     diff_artifacts: list[str] = []
-    unverified: list[str] = []
+    unverified: dict[str, str] = {}
     if isinstance(state_changed, Mapping):
         for path, entry in state_changed.items():
             rel = str(path or "").strip().replace("\\", "/")
@@ -344,9 +344,9 @@ def build_structured_handoff(
                 diff_id = entry.get("diff_artifact_id")
                 if isinstance(diff_id, str) and diff_id.strip():
                     diff_artifacts.append(diff_id.strip())
-                verified = entry.get("last_verified_ok")
-                if verified is not True:
-                    unverified.append(rel)
+                verification = str(entry.get("verification_status") or "unknown")
+                if verification != "verified":
+                    unverified[rel] = verification
     elif isinstance(state_changed, (list, tuple, set, frozenset)):
         changed.extend(str(p).strip().replace("\\", "/") for p in state_changed if str(p).strip())
     for path in changed_files or []:
@@ -366,7 +366,10 @@ def build_structured_handoff(
             command = str(item.get("cmd") or item.get("command") or "").strip()
             passed = item.get("passed")
             exit_code = item.get("exit_code")
-            if passed:
+            if item.get("stale") or item.get("inconclusive"):
+                label = "Stale" if item.get("stale") else "Inconclusive"
+                failed_checks.append(f"{label} check: `{command}`")
+            elif passed:
                 label = command or "check"
                 detail = f"`{label}` (exit {exit_code})" if exit_code is not None else f"`{label}`"
                 passing_checks.append(detail)
@@ -406,8 +409,8 @@ def build_structured_handoff(
         if text and text not in risks:
             risks.append(text)
     risks.extend(failed_checks)
-    for rel in unverified:
-        text = f"Changed file {rel} has not been verified by a passing check"
+    for rel, verification in unverified.items():
+        text = f"Changed file {rel} has not been verified by a passing check ({verification})"
         if text not in risks:
             risks.append(text)
     for risk in extra_risks or []:

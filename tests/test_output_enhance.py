@@ -16,6 +16,15 @@ from kimi_cli.tools.file.bash.output_enhance import (
 # interpret_exit_code
 # ============================================================================
 
+def test_missing_or_older_shim_cannot_exempt_ambiguous_failures(monkeypatch):
+    from kimi_cli.tools.file.bash import output_enhance
+
+    for shim in (None, object()):
+        monkeypatch.setattr(output_enhance, "_compat_tools", lambda shim=shim: shim)
+        assert output_enhance.classify_exit("false && grep x f", 1) == (None, None)
+        assert not output_enhance.is_simple_search("grep x f")
+
+
 class TestInterpretExitCode:
     @pytest.mark.parametrize(
         ("command", "code", "expected"),
@@ -169,6 +178,44 @@ class TestIsExpectedExit:
     )
     def test_not_expected(self, command: str, code: int | None) -> None:
         assert is_expected_exit(command, code) is False
+
+    @pytest.mark.parametrize(
+        ("command", "code", "expected"),
+        [
+            ("false && test -f existing", 1, False),
+            ("false && grep x existing", 1, False),
+            ("python -m unittest test_probe && test -f existing", 1, False),
+            ("pytest &&\n grep x existing", 1, False),
+            ("unknown | grep x", 1, False),  # pipefail could have propagated unknown's exit
+            ("false && (grep x existing)", 1, False),
+            ("unknown $(grep x existing)", 1, False),
+            ("unknown # && grep x", 1, False),
+            ("unknown 'x && grep' y", 1, False),
+            ("unknown && producer | head", 141, False),
+            ("producer | head && unknown", 141, False),
+            ("grep x < missing", 1, False),  # shell redirection itself failed
+            ("true && grep x existing", 1, True),
+            (": && test -f missing", 1, True),
+            ("false || grep x existing", 1, True),
+            ("grep 'x && y' existing", 1, True),
+            ('"/usr/bin/grep" x existing', 1, True),
+            ('grep "x | y ; z" existing', 1, True),
+            (r"grep x\&\&y existing", 1, True),
+            ("test -f '空 && 格'", 1, True),
+            ("seq 100000 | head -1", 141, True),
+        ],
+    )
+    def test_exit_attribution(self, command: str, code: int, expected: bool) -> None:
+        from kimi_cli.native_loader import get_compat
+
+        shim = get_compat("tools")
+        for classify, explain in (
+            (is_expected_exit, interpret_exit_code),
+            (shim.is_expected_exit, shim.interpret_exit_code),
+            (shim._compat_is_expected_exit, shim._compat_interpret_exit_code),
+        ):
+            assert classify(command, code) is expected
+            assert bool(explain(command, code)) is expected
 
 
 # ============================================================================

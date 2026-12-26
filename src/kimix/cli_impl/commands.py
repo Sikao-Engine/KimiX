@@ -15,7 +15,7 @@ import kimix.base as base
 
 from kimi_cli.tools import resolve_tool_class
 
-from . import constants
+from . import constants, utils
 from .utils import _input, _split_command_input, _split_text
 
 
@@ -29,8 +29,8 @@ _CANCEL_INPUT_TOKENS = ('/cancel', '/cl')
 #: Commands whose handler reads multi-line input from the shared input queue.
 #: ``/txt`` already consumed its own ``/end`` terminator, so the batch it
 #: queues terminates each of these commands' blocks with a synthetic ``/end``;
-#: this lets several ``/supervisor`` blocks run in one ``/txt`` scope.
-_MULTILINE_COMMANDS = frozenset({'supervisor'})
+#: this lets several goals or supervisor runs share one ``/txt`` scope.
+_MULTILINE_COMMANDS = frozenset({'supervisor', 'goal'})
 
 
 def _command_chunk_name(chunk: str) -> str | None:
@@ -1159,6 +1159,39 @@ def _cmd_config(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]
 
     model = base._default_provider.get('model', 'unknown')
     print_success(f'Config reloaded from {config_path} (model: {model}). New default session created.')
+    return None, False
+
+
+def _cmd_goal(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
+    """Submit one multiline goal to the current session."""
+    if not text_arr:
+        print(
+            f'\n>>>> Enter your goal. Finish with {colorful_text("/end", Color.YELLOW)} '
+            f'or {colorful_text("/e", Color.YELLOW)}. '
+            f'Cancel with {colorful_text("/cancel", Color.YELLOW)} '
+            f'or {colorful_text("/cl", Color.YELLOW)}.'
+        )
+    lines, cancelled = _read_multi_line(text_arr)
+    if cancelled:
+        return None, False
+    goal = '\n'.join(lines).strip()
+    if not goal:
+        print_warning('No goal provided.')
+        return None, False
+    # Match ordinary prompt dispatch. Reading a goal needs an idle terminal,
+    # while streaming it must not capture keyboard input for the next prompt.
+    server = utils._active_ipc_server
+    if server is not None:
+        server.set_busy(True)
+    try:
+        prompt(prompt_str=goal, session=get_default_session(), format_output=True, goal=True)
+    except KeyboardInterrupt:
+        print_warning('Goal interrupted.')
+    except Exception as exc:
+        print_error(f'Goal failed: {exc}')
+    finally:
+        if server is not None:
+            server.set_busy(False)
     return None, False
 
 
@@ -4258,6 +4291,7 @@ _command_map = {
     'sessions': _cmd_sessions,
     'reflection': _cmd_reflection,
     'reflection_bash': _cmd_reflection_bash,
+    'goal': _cmd_goal,
     'supervisor': _cmd_supervisor,
     'init': _cmd_init,
     'config': _cmd_config,

@@ -692,10 +692,11 @@ def format_budget_report(
         f"({', '.join(f'{k}={v}' for k, v in sorted(totals.calls_by_kind.items())) or 'none'}); "
         f"retries={totals.retries}; failed={totals.failed_calls}"
     )
+    reasoning = f"{totals.reasoning:,}" if totals.reasoning_calls else "unknown"
     lines.append(
         f"  breakdown: input={totals.input_other:,} cache_read={totals.input_cache_read:,} "
         f"cache_write={totals.input_cache_creation:,} output={totals.output:,} "
-        f"reasoning={totals.reasoning:,}"
+        f"reasoning={reasoning} ({totals.reasoning_calls}/{totals.calls} calls)"
     )
     if turn_totals is not None and turn_totals.calls:
         lines.append(

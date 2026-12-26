@@ -218,6 +218,8 @@ def test_extract_verified_solution_facts_env_and_skill_candidates(tmp_path: Path
     ws = WorkingStateStore(path=tmp_path / "ws.json", work_dir=work)
     ws.begin_turn("t1", goal="Fix parser crash on empty input")
     ws.record_edit(parser, reason="guard empty input", diff_artifact_id="art_0123456789abcdef")
+    ws.record_edit("pkg/other.py", diff_artifact_id="art_1111111111111111")
+    ws.record_check("pytest tests/test_other.py", 0, artifact_id="art_2222222222222222")
     ws.record_fact("Parser rejects empty input", "pkg/parser.py:1")
     ws.record_check(
         "uv run pytest tests/test_parser.py -q",
@@ -225,6 +227,8 @@ def test_extract_verified_solution_facts_env_and_skill_candidates(tmp_path: Path
         passed=True,
         artifact_id="art_aaaaaaaaaaaaaaaa",
         tool="bash",
+        covered_files=[parser],
+        file_versions=ws.file_versions(),
     )
     env = {
         "test_commands": ["uv run pytest -q"],
@@ -241,6 +245,10 @@ def test_extract_verified_solution_facts_env_and_skill_candidates(tmp_path: Path
         assert "pkg/parser.py" in sol.derived_from
         assert "art_aaaaaaaaaaaaaaaa" in sol.derived_from
         assert "art_0123456789abcdef" in sol.derived_from
+        assert "pkg/other.py" not in sol.derived_from
+        assert "art_1111111111111111" not in sol.derived_from
+        assert "art_2222222222222222" not in sol.derived_from
+        assert "test_other.py" not in sol.content
         assert "pkg/parser.py" in sol.dep_fingerprints
         assert "uv run pytest tests/test_parser.py -q" in sol.content
         assert "Recipe:" in sol.content
@@ -280,7 +288,8 @@ def test_extract_verified_solution_facts_env_and_skill_candidates(tmp_path: Path
         ws_sub.record_edit(sub_parser, reason="fix sub helper")
         ws_sub.record_fact("sub helper returns one", "pkg/sub_fix.py:1")
         ws_sub.record_check(
-            "uv run pytest tests/test_sub_fix.py -q", 0, passed=True
+            "uv run pytest tests/test_sub_fix.py -q", 0, passed=True,
+            covered_files=[sub_parser], file_versions=ws_sub.file_versions(),
         )
         sub_extractor = MemoryExtractor(
             store, project_key=str(work), session_id="subagent-7"
@@ -294,6 +303,8 @@ def test_extract_verified_solution_facts_env_and_skill_candidates(tmp_path: Path
         )
         assert sub_saved
         assert all(i.kind == "solution" for i in sub_saved)
+        ws_sub.record_edit(sub_parser)
+        assert not sub_extractor.extract_from_working_state(ws_sub, verified_only=True)
         sub_items = store.list_recent(project_key=str(work), kind="solution", limit=20)
         assert any(i.source_session_id == "subagent-7" for i in sub_items)
         # facts/env were not re-extracted for the subagent (verified-only).
@@ -532,7 +543,10 @@ async def test_subagent_completion_helper_stores_verified_solution_only(
         assert ws is not None
         ws.begin_turn("sub-turn", goal="Fix value bug")
         ws.record_edit(target, reason="set value to 1")
-        ws.record_check("uv run pytest tests/test_fix.py -q", 0, passed=True)
+        ws.record_check(
+            "uv run pytest tests/test_fix.py -q", 0, passed=True,
+            covered_files=[target], file_versions=ws.file_versions(),
+        )
         ws.record_fact("fix module defines value", "pkg/fix.py:1")
         # Prose preference that must NOT be extracted for verified-only subagents.
         await soul.context.append_message(

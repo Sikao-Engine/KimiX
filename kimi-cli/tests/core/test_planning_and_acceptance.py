@@ -710,12 +710,12 @@ class TestCompletionReportOutcome:
             token_totals={"total_tokens": 7},
         )
         gate._last_completion_report = report
-        soul._record_task_outcome(
-            verified_success=True, criteria_summary={"stop_reason": "no_tool_calls"}
-        )
+        soul._record_task_outcome(criteria_summary={"stop_reason": "no_tool_calls"})
         outcomes = soul._token_ledger.outcomes()
         assert outcomes, "record_task_outcome did not record an outcome"
         record = outcomes[-1]
+        assert record["verified_success"] is False
+        assert record["completion_report"]["verified_success"] is False
         assert record["completion_report"] is not None
         assert record["completion_report"]["total_tokens"] == 7
         assert record["criteria_summary"]["completion_report"]["total_tokens"] == 7

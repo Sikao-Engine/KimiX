@@ -12,6 +12,7 @@ from typing import Any
 
 import regex as re
 from kosong.tooling import ToolError, ToolOk, ToolReturnValue
+from kosong.utils.typing import JsonType
 
 from kimi_cli.tools.common import (
     _append_elapsed,
@@ -22,8 +23,7 @@ from kimi_cli.tools.common import (
     _subprocess_elapsed,
 )
 from kimi_cli.tools.file.bash.output_enhance import (
-    interpret_exit_code,
-    is_expected_exit,
+    classify_exit,
     shell_failure_hint,
 )
 from kimi_cli.tools.file.bash.safety import (
@@ -36,6 +36,7 @@ from kimi_cli.tools.file.bash.safety import (
 
 __all__ = [
     "compile_wait_pattern",
+    "exit_metadata",
     "format_session_result",
     "hardline_blocked",
     "read_only_blocked",
@@ -159,6 +160,16 @@ async def stop_after_timeout(
     return ToolError(output=output, message=message, brief="Timeout")
 
 
+def exit_metadata(
+    code: int | None, reason: str | None, match_expectation: str | None = None
+) -> dict[str, JsonType]:
+    """Carry the shell's decision to working state separately from stdout."""
+    data: dict[str, JsonType] = {"exit_code": code, "expected_exit_reason": reason}
+    if match_expectation is not None:
+        data["match_expectation"] = match_expectation
+    return data
+
+
 async def format_session_result(
     *,
     task_id: str,
@@ -185,15 +196,12 @@ async def format_session_result(
         real_exit_code = stream.exit_code if stream else None
         if real_exit_code is None and stream is not None:
             real_exit_code = 0 if await stream.success() else None
-    if exit_code_meaning is None and real_exit_code is not None:
-        exit_code_meaning = neutralize_tool_text(
-            interpret_exit_code(command, real_exit_code)
-        )
+    reason, meaning = classify_exit(command, real_exit_code)
+    if exit_code_meaning is None:
+        exit_code_meaning = neutralize_tool_text(meaning)
     failed = False
     if status == "completed" and stream is not None:
-        failed = not await stream.success() and not is_expected_exit(
-            command, real_exit_code
-        )
+        failed = not await stream.success() and reason is None
     if failed and failure_hint is None:
         failure_hint = neutralize_tool_text(
             shell_failure_hint(shell, command, real_exit_code, output)
@@ -228,9 +236,13 @@ async def format_session_result(
             failure_message = f"{failure_message} {cmd_suffix}"
         if suffix:
             failure_message = f"{failure_message} {suffix}"
-        return ToolError(
+        result: ToolReturnValue = ToolError(
             output=block,
             message=_append_elapsed(failure_message, spent_seconds),
             brief="Command execution failed",
         )
-    return ToolOk(output=block, message=message, brief=brief)
+    else:
+        result = ToolOk(output=block, message=message, brief=brief)
+    if status == "completed":
+        result.extras = exit_metadata(real_exit_code, reason)
+    return result

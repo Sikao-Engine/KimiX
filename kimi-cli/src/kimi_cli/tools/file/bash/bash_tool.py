@@ -44,8 +44,10 @@ from kimi_cli.tools.common import (
 from kimi_cli.tools.file.bash.bash_fix import bash_compatibility_prelude
 from kimi_cli.tools.file.output_utils import resolve_max_context_size
 from kimi_cli.tools.file.bash.output_enhance import (
+    classify_exit,
     interpret_exit_code,
     is_expected_exit,
+    is_simple_search,
     redact_sensitive_output,
     shell_failure_hint,
 )
@@ -60,6 +62,7 @@ from kimi_cli.tools.file.bash.safety import (
 )
 from kimi_cli.tools.file.bash.shell_guards import (
     compile_wait_pattern,
+    exit_metadata,
     format_session_result,
     hardline_blocked,
     read_only_blocked,
@@ -714,6 +717,10 @@ class BashParams(BaseModel):
     task_id: str | None = task_id_field("cmd")
     wait_for_pattern: str | None = wait_for_pattern_field()
     max_lines: int | None = max_lines_field()
+    match_expectation: Literal["present", "absent"] | None = Field(
+        default=None,
+        description="Assert a standalone foreground grep/rg must match or must find no matches.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -868,6 +875,20 @@ class Bash(CallableTool2[BashParams]):
             if isinstance(command, ToolError):
                 return command
             params = params.model_copy(update={"cmd": command})
+
+        if params.match_expectation is not None and (
+            params.mode != "execute"
+            or params.task_id is not None
+            or params.wait_for_pattern is not None
+            or not is_simple_search(params.cmd)
+        ):
+            return ToolError(
+                message=(
+                    "match_expectation requires a single foreground grep/rg search "
+                    "without wait_for_pattern."
+                ),
+                brief="Invalid search assertion",
+            )
 
         # Read-only guard (explore subagent / read-only runtime): strict
         # allowlist of inspection commands; blocks mutations before spawn.
@@ -1152,7 +1173,8 @@ class Bash(CallableTool2[BashParams]):
 
         # Exit-code semantics + failure hints run on the raw output (the
         # redacted text is what gets displayed/exported below).
-        meaning = neutralize_tool_text(interpret_exit_code(params.cmd, real_exit_code))
+        reason, meaning = classify_exit(params.cmd, real_exit_code)
+        meaning = neutralize_tool_text(meaning)
         hint = neutralize_tool_text(shell_failure_hint("bash", params.cmd, real_exit_code, output))
         suggestion = neutralize_tool_text(suggest_failure_hint(output, params.cmd, os.getcwd()))
         if suggestion:
@@ -1160,7 +1182,17 @@ class Bash(CallableTool2[BashParams]):
         recovery = neutralize_tool_text(suggest_recovery_hint(output, params.cmd))
         if recovery:
             hint = f"{hint} {recovery}" if hint else recovery
-        expected = is_expected_exit(params.cmd, real_exit_code)
+        failed = not success and reason is None
+        if params.match_expectation is not None:
+            required_code = 0 if params.match_expectation == "present" else 1
+            failed = real_exit_code != required_code
+            if failed and real_exit_code in (0, 1):
+                reason = None
+                meaning = (
+                    "Expected a match, found none" if required_code == 0
+                    else "Expected no matches, found a match"
+                )
+        extras = exit_metadata(real_exit_code, reason, params.match_expectation)
 
         # Unify success/error path: always pass the real exit code.
         processed, output_path, output_truncated, original_path = await self._process_output(
@@ -1197,7 +1229,7 @@ class Bash(CallableTool2[BashParams]):
         except Exception:
             pass
         suffix = _original_saved_message(original_path)
-        if not success and not expected:
+        if failed:
             msg = "failed" + (f" Hint: {hint}" if hint else "")
             # Long failing commands are preserved as a re-runnable `.sh` script
             # in the shared temp folder so the exact source is never lost.
@@ -1206,11 +1238,13 @@ class Bash(CallableTool2[BashParams]):
                 msg = f"{msg} {cmd_suffix}"
             if suffix:
                 msg = f"{msg} {suffix}"
-            return ToolError(
+            error = ToolError(
                 output=block,
                 message=_append_elapsed(msg, spent_seconds),
                 brief="Command execution failed",
             )
+            error.extras = extras
+            return error
 
         if not success:
             # Expected/benign non-zero exit (grep "no matches", diff "files
@@ -1222,12 +1256,14 @@ class Bash(CallableTool2[BashParams]):
             msg = "[rtk] success" if rtk_rewritten else ""
         if suffix:
             msg = f"{msg} {suffix}" if msg else suffix
-        return ToolOk(
+        result = ToolOk(
             output=block,
             message=_append_elapsed(msg, spent_seconds) if msg else "",
             brief="Command executed successfully",
             display_block=ShellDisplayBlock(language="shell"),
         )
+        result.extras = extras
+        return result
 
     def _forbidden_error(
         self, command: str, *, display_command: str | None = None

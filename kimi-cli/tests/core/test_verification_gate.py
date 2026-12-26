@@ -428,7 +428,8 @@ async def test_bash_pytest_exit_0_is_passing_verification() -> None:
     check = evidence["passing_checks"][-1]
     assert check["command"] == "pytest tests/ -q"
     assert check["exit_code"] == 0
-    assert check["files"] == ["a.py"]
+    assert evidence["edited_paths"] == ["a.py"]
+    assert check["files"] == []  # No report mapped tests/ to a.py.
     assert isinstance(check["timestamp"], (int, float))
     assert soul._last_verification_evidence["verified"] is True
 

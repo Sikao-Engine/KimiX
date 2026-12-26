@@ -73,6 +73,11 @@ def _sum_token_usage(
         output=total.output + extra.output,
         input_cache_read=total.input_cache_read + extra.input_cache_read,
         input_cache_creation=total.input_cache_creation + extra.input_cache_creation,
+        reasoning_tokens=(
+            total.reasoning_tokens + extra.reasoning_tokens
+            if total.reasoning_tokens is not None and extra.reasoning_tokens is not None
+            else None
+        ),
     )
 
 

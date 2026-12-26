@@ -25,6 +25,7 @@ from pydantic.json_schema import GetJsonSchemaHandler, JsonSchemaValue
 from pydantic_core import CoreSchema
 
 from kimi_cli import logger
+from kimi_cli.config import verification_enabled
 from kimi_cli.session_state import SupersededTodoRecord, TodoItemState, TodoStatus
 from kimi_cli.soul.agent import Runtime
 from kimi_cli.tools.display import TodoDisplayBlock, TodoDisplayItem
@@ -1320,6 +1321,15 @@ class TodoList(CallableTool2[Params]):
 
         return clamp(final_todos), regressions
 
+    def _all_done_message(self) -> str:
+        """Always confirm completion. Request a review only when verification is active."""
+        if not verification_enabled(self._runtime.config.loop_control.verification_gate_enabled):
+            return "All todos are done."
+        current_prompt = getattr(self._runtime, "current_prompt", None)
+        if current_prompt:
+            return _ALL_DONE_REMINDER + "\nOriginal prompt:\n\n" + _truncate_prompt(current_prompt)
+        return _ALL_DONE_REMINDER
+
     def _build_success_response(
         self,
         todos: list[Todo],
@@ -1351,26 +1361,18 @@ class TodoList(CallableTool2[Params]):
         output_lines: list[str] = [f"Todo list {mode_msg} {stats}"]
         if active_summary:
             output_lines.append(active_summary)
+        message_lines: list[str] = [f"Todo list {mode_msg}."]
+        if counts["pending"] == 0 and counts["in_progress"] == 0 and todos:
+            done_message = self._all_done_message()
+            output_lines.append(done_message)
+            message_lines.append(done_message)
         output = "\n".join(output_lines)
-
-        # Append all-done reminder when all todos are done.
-        all_done_reminder = _ALL_DONE_REMINDER
-        # Append the original user prompt as context when available.
-        current_prompt = getattr(self._runtime, "current_prompt", None)
-        if current_prompt:
-            all_done_reminder += "\nOriginal prompt:\n\n" + _truncate_prompt(current_prompt)
-        if counts["pending"] == 0 and counts["in_progress"] == 0 and len(todos) > 0:
-            output_lines.append(all_done_reminder)
-            output = "\n".join(output_lines)
 
         # One-line cross-tool hint (output ONLY — never message; suppressed for
         # the 0-total case so exact-output assertions on empty writes hold).
         if self._count_all(todos) > 0:
             output += _hint_next(_TODOLIST_SUCCESS_HINT)
 
-        message_lines: list[str] = [f"Todo list {mode_msg}."]
-        if counts["pending"] == 0 and counts["in_progress"] == 0 and len(todos) > 0:
-            message_lines.append(all_done_reminder)
         if force and had_old_todos:
             message_lines.append(
                 "Warning: force=True overrode the all-done guard and replaced the existing list."
@@ -1540,14 +1542,10 @@ class TodoList(CallableTool2[Params]):
                 f"Superseded: {len(superseded)} earlier plan item(s) retained for audit."
             )
 
-        # Append all-done reminder.
-        all_done_reminder = _ALL_DONE_REMINDER
-        # Append the original user prompt as context when available.
-        current_prompt = getattr(self._runtime, "current_prompt", None)
-        if current_prompt:
-            all_done_reminder += "\nOriginal prompt:\n\n" + _truncate_prompt(current_prompt)
+        message = "Current todo list displayed."
         if all_done:
-            output_lines.append(all_done_reminder)
+            message = self._all_done_message()
+            output_lines.append(message)
 
         # One-line cross-tool hint (output ONLY — never message).
         output_lines.append("Next: " + _TODOLIST_SUCCESS_HINT)
@@ -1555,7 +1553,7 @@ class TodoList(CallableTool2[Params]):
         return ToolReturnValue(
             is_error=False,
             output="\n".join(output_lines),
-            message=all_done_reminder if all_done else "Current todo list displayed.",
+            message=message,
             display=[],
         )
 

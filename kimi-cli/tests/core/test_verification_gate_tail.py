@@ -27,6 +27,7 @@ import pytest
 from pydantic import BaseModel
 
 import kimi_cli.soul.kimisoul as kimisoul_module
+from kimi_cli.config import LoopControl, cli_goal_mode
 from kimi_cli.llm import LLM
 from kimi_cli.soul.agent import Agent, Runtime
 from kimi_cli.soul.context import Context
@@ -160,6 +161,88 @@ def _tail_roles(provider: _ScriptedProvider) -> list[str]:
     return [history[-1].role for history in provider.histories if history]
 
 
+def test_verification_controls_are_off_by_default() -> None:
+    control = LoopControl()
+    assert not control.verification_gate_enabled
+    assert not control.convergence_gate_enabled
+    assert not control.adaptive_retry_enabled
+    assert not control.capability_escalation_enabled
+    assert not control.specialist_review_enabled
+    assert control.cli_closing_reminder_rounds == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("piped", [False, True])
+async def test_goal_then_regular_turn_on_same_session(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, piped: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from kimix.utils import prompting
+
+    monkeypatch.setattr(kimisoul_module, "wire_send", lambda _msg: None)
+    monkeypatch.setattr(prompting.base._stream, "print_word", lambda *_: None)
+    runtime.config.loop_control.non_interactive = piped
+    provider = _ScriptedProvider()
+    soul = _make_soul(runtime, provider, ["write", "bash"], tmp_path)
+    session = SimpleNamespace(_cli=SimpleNamespace(soul=soul))
+    before = runtime.config.loop_control.model_dump()
+    histories: list[list[list[Message]]] = []
+    retry: list[bool] = []
+
+    async def submit(_session: object, text: str, *_args: object, **_kwargs: object) -> bool:
+        provider.histories = []
+        await soul._turn(Message(role="user", content=text))
+        histories.append(provider.histories)
+        retry.append(soul._retry_policy.enabled)
+        assert runtime.config.loop_control.model_dump() == before
+        return True
+
+    monkeypatch.setattr(prompting, "_run_single_prompt", submit)
+    for goal in (False, True, False, True):
+        await prompting.prompt_async(
+            f"edit number {len(histories)}", session=session, goal=goal, ensure_todo_finished=False
+        )
+    assert [len(history) for history in histories] == [2, 4, 2, 4]
+    assert retry == [False, True, False, True]
+    for regular, goal_history in zip(histories[::2], histories[1::2], strict=True):
+        assert regular[1][-1].role == "tool"
+        assert "[verify]" in goal_history[1][-1].extract_text(" ")
+        assert "[verification-gate]" in goal_history[2][-1].extract_text(" ")
+    assert runtime.config.loop_control.model_dump() == before
+
+
+@pytest.mark.asyncio
+async def test_goal_reviews_only_its_own_edits(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kimi_cli.tools.file.scope_guard import EditArtifact
+
+    monkeypatch.setattr(kimisoul_module, "wire_send", lambda _msg: None)
+    provider = _ScriptedProvider()
+    soul = _make_soul(runtime, provider, ["write", "bash"], tmp_path)
+    old = EditArtifact("old", "old.py", "a", "b", "+old", "1")
+    new = EditArtifact("new", "a.py", "a", "b", "+new", "2")
+    edits = [old]
+    monkeypatch.setattr("kimi_cli.tools.file.scope_guard.get_edit_artifacts", lambda _: edits[:])
+    reviewed = []
+
+    async def write(_tool: _StubTool, _params: _Params) -> ToolReturnValue:
+        edits.append(new)
+        return ToolOk(output="written")
+
+    def review(changes, **kwargs):
+        reviewed.append(changes)
+        return kimisoul_module._specialist_review.SpecialistReviewResult()
+
+    monkeypatch.setattr(_StubTool, "__call__", write)
+    monkeypatch.setattr(kimisoul_module._specialist_review, "analyze_specialist_review", review)
+    with cli_goal_mode.set(True):
+        await soul._turn(Message(role="user", content="edit one file"))
+        await soul._turn(Message(role="user", content="explain a concept"))
+    assert reviewed == [[new.to_dict()]]
+
+
 @pytest.mark.asyncio
 async def test_gate_nudge_reaches_model_as_real_user_message(
     runtime: Runtime,
@@ -170,6 +253,7 @@ async def test_gate_nudge_reaches_model_as_real_user_message(
     monkeypatch.setattr(kimisoul_module, "wire_send", lambda _msg: None)
     provider = _ScriptedProvider()
     # ``bash`` makes the toolset verification-capable, so the edit nudge fires.
+    runtime.config.loop_control.verification_gate_enabled = True
     soul = _make_soul(runtime, provider, ["write", "bash"], tmp_path)
 
     outcome = await soul._turn(Message(role="user", content="implement it"))
@@ -198,6 +282,7 @@ async def test_read_only_session_gets_no_extra_turn_after_answer(
     """Plan mode: the turn ends on the done answer (no post-answer nudge)."""
     monkeypatch.setattr(kimisoul_module, "wire_send", lambda _msg: None)
     runtime.read_only = True
+    runtime.config.loop_control.verification_gate_enabled = True
     provider = _ScriptedProvider()
     soul = _make_soul(runtime, provider, ["write", "bash"], tmp_path)
 

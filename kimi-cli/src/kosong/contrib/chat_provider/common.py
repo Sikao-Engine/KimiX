@@ -451,6 +451,7 @@ class BaseStreamedMessage:
         output: int,
         input_cache_read: int = 0,
         input_cache_creation: int = 0,
+        reasoning_tokens: int | None = None,
     ) -> TokenUsage:
         """Canonical factory for ``TokenUsage``.
 
@@ -463,4 +464,5 @@ class BaseStreamedMessage:
             output=output,
             input_cache_read=input_cache_read,
             input_cache_creation=input_cache_creation,
+            reasoning_tokens=reasoning_tokens,
         )

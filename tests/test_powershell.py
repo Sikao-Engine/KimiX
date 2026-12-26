@@ -158,6 +158,24 @@ class TestPowershellArgumentBuilding:
             result = await pwsh(PowershellParams(cmd='throw "boom"'))
         assert isinstance(result, ToolError)
         assert "Exit 1 is PowerShell's generic failure code" in result.message
+        assert result.extras == {"exit_code": 1, "expected_exit_reason": None}
+
+    async def test_no_match_retains_expected_exit(self, mock_session: MagicMock) -> None:
+        with (
+            patch("kimi_cli.tools.file.bash.pwsh_tool.find_pwsh", return_value="pwsh"),
+            patch("kimi_cli.tools.file.bash.pwsh_tool.ProcessTask", return_value=AsyncMock()) as process,
+        ):
+            task = process.return_value
+            task.start.return_value = "pwsh_search"
+            task.wait_with_monitor.return_value = (False, 0.01, False)
+            task.thread_is_alive.return_value = False
+            task.stream.pop_output.return_value = ""
+            task.stream.success.return_value = False
+            task.stream.exit_code = 1
+            task.stream.process_elapsed = None
+            result = await Powershell(session=mock_session)(PowershellParams(cmd="rg missing file"))
+        assert isinstance(result, ToolOk)
+        assert result.extras == {"exit_code": 1, "expected_exit_reason": "no_match"}
 
     async def test_interactive_args_with_cmd(self, mock_session: MagicMock) -> None:
         with patch("kimi_cli.tools.file.bash.pwsh_tool.find_pwsh", return_value=r"C:\pwsh\pwsh.exe"):

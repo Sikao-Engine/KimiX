@@ -9,7 +9,7 @@ import httpx
 import openai
 import orjson
 import pytest
-from openai.types.chat import ChatCompletionChunk
+from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
 from kosong.chat_provider import (
     DEFAULT_MAX_RETRIES,
@@ -27,7 +27,80 @@ from kosong.chat_provider.openai_common import (
     reasoning_effort_to_thinking_effort,
     thinking_effort_to_reasoning_effort,
 )
-from kosong.contrib.chat_provider.openai_legacy import OpenAILegacy
+from kosong.contrib.chat_provider.openai_legacy import OpenAILegacy, OpenAILegacyStreamedMessage
+
+
+def _usage_with_reasoning(nested: int | None, top: int | None = None) -> dict[str, Any]:
+    usage: dict[str, Any] = {
+        "prompt_tokens": 40,
+        "completion_tokens": 10,
+        "total_tokens": 50,
+        "prompt_tokens_details": {"cached_tokens": 12},
+    }
+    if nested is not None:
+        usage["completion_tokens_details"] = {"reasoning_tokens": nested}
+    if top is not None:
+        usage["reasoning_tokens"] = top
+    return usage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "nested, top, expected",
+    [(None, None, None), (None, 4, 4), (0, 4, 0), (7, 4, 7), (11, 4, None), (-1, None, None)],
+)
+async def test_legacy_reasoning_is_an_optional_output_breakdown(
+    nested: int | None, top: int | None, expected: int | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    response = ChatCompletion.model_validate(
+        {
+            "id": "local",
+            "created": 1,
+            "model": "mock",
+            "object": "chat.completion",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "done"},
+                }
+            ],
+            "usage": _usage_with_reasoning(nested, top),
+        }
+    )
+    message = OpenAILegacyStreamedMessage(response, reasoning_key=None)
+    async for _ in message:
+        pass
+    usage = message.usage
+    assert usage is not None
+    assert usage.reasoning_tokens == expected
+    assert (usage.input, usage.input_cache_read, usage.output, usage.total) == (40, 12, 10, 50)
+    if nested is not None and expected is None:
+        assert "reasoning_tokens" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_legacy_cumulative_usage_repeated_and_sparse_tails() -> None:
+    async def chunks() -> AsyncIterator[ChatCompletionChunk]:
+        for count in (1, 7, 7, None):
+            yield ChatCompletionChunk.model_validate(
+                {
+                    "id": "local",
+                    "created": 1,
+                    "model": "mock",
+                    "object": "chat.completion.chunk",
+                    "choices": [],
+                    "usage": _usage_with_reasoning(count),
+                }
+            )
+
+    message = OpenAILegacyStreamedMessage(chunks(), reasoning_key=None)  # type: ignore[arg-type]
+    assert message.usage is None
+    async for _ in message:
+        pass
+    usage = message.usage
+    assert usage is not None
+    assert (usage.total, usage.reasoning_tokens) == (50, 7)
 
 
 class TestClampThinkingEffort:

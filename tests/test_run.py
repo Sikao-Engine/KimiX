@@ -240,6 +240,7 @@ class TestRunStartModes:
             assert "task_id:" not in result.output
             assert "status:" not in result.output
             assert "exit_code: 0" in result.output
+            assert result.extras == {"exit_code": 0, "expected_exit_reason": None}
             assert "mock output" in result.output
 
     async def test_background_with_wait_for_pattern(self, mock_session: MagicMock) -> None:
@@ -321,6 +322,29 @@ class TestRunSafetyWiring:
 
         assert isinstance(result, ToolError)
         assert "exit_code: 42" in result.output
+        assert result.extras == {"exit_code": 42, "expected_exit_reason": None}
+
+    @pytest.mark.parametrize(
+        ("command", "reason"),
+        [("grep missing file", "no_match"), ("other ; grep missing file", None)],
+    )
+    async def test_exit_belongs_to_process(
+        self, mock_session: MagicMock, command: str, reason: str | None
+    ) -> None:
+        run = _run_instance(mock_session)
+        with (
+            patch("kimi_cli.tools.file.run.ProcessTask", return_value=AsyncMock()) as process,
+            patch("kimi_cli.tools.file.run.shutil.which", return_value="/fake/grep"),
+        ):
+            task = process.return_value
+            task.start.return_value = "run_search"
+            task.thread_is_alive.return_value = False
+            task.stream.pop_output.return_value = ""
+            task.stream.success.return_value = False
+            task.stream.exit_code = 1
+            result = await run(RunParams(command=command))
+        assert result.is_error is (reason is None)
+        assert result.extras == {"exit_code": 1, "expected_exit_reason": reason}
 
 
 class TestRunOriginalSavedSuffix:

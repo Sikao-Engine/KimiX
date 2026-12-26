@@ -44,6 +44,7 @@ from kimi_cli.tools.common import (
 )
 from kimi_cli.tools.file.output_utils import resolve_max_context_size
 from kimi_cli.tools.file.bash.output_enhance import (
+    classify_exit,
     interpret_exit_code,
     is_expected_exit,
     redact_sensitive_output,
@@ -57,6 +58,7 @@ from kimi_cli.tools.file.bash.safety import (
 )
 from kimi_cli.tools.file.bash.shell_guards import (
     compile_wait_pattern,
+    exit_metadata,
     format_session_result,
     hardline_blocked,
     read_only_blocked,
@@ -719,9 +721,9 @@ class Powershell(CallableTool2[PowershellParams]):
 
         # Exit-code semantics + failure hints run on the raw output (the
         # redacted text is what gets displayed/exported below).
-        meaning = neutralize_tool_text(interpret_exit_code(params.command, real_exit_code))
+        reason, meaning = classify_exit(params.command, real_exit_code)
+        meaning = neutralize_tool_text(meaning)
         hint = neutralize_tool_text(shell_failure_hint("pwsh", params.command, real_exit_code, output))
-        expected = is_expected_exit(params.command, real_exit_code)
 
         # Unify success/error path: always pass the real exit code.
         processed, output_path, output_truncated, original_path = await self._process_output(
@@ -759,7 +761,7 @@ class Powershell(CallableTool2[PowershellParams]):
             pass
 
         suffix = _original_saved_message(original_path)
-        if not success and not expected:
+        if not success and reason is None:
             msg = "failed" + (f" Hint: {hint}" if hint else "")
             msg += transform_warning
             # Long failing commands are preserved as a re-runnable `.ps1` script
@@ -769,11 +771,13 @@ class Powershell(CallableTool2[PowershellParams]):
                 msg = f"{msg} {cmd_suffix}"
             if suffix:
                 msg = f"{msg} {suffix}"
-            return ToolError(
+            error = ToolError(
                 output=block,
                 message=_append_elapsed(msg, spent_seconds),
                 brief="Command execution failed",
             )
+            error.extras = exit_metadata(real_exit_code, reason)
+            return error
 
         if not success:
             # Expected/benign non-zero exit (grep "no matches", diff "files
@@ -784,12 +788,14 @@ class Powershell(CallableTool2[PowershellParams]):
             msg += transform_warning
         if suffix:
             msg = f"{msg} {suffix}" if msg else suffix
-        return ToolOk(
+        result = ToolOk(
             output=block,
             message=_append_elapsed(msg, spent_seconds) if msg else "",
             brief="Command executed successfully",
             display_block=ShellDisplayBlock(language="powershell"),
         )
+        result.extras = exit_metadata(real_exit_code, reason)
+        return result
 
     @staticmethod
     def _validate_command_for_ps(cmd: str) -> str | None:

@@ -272,6 +272,7 @@ printf '/context\nSummarize the current task\n' | kimix --connect=12345
 | `/context` | 打印当前上下文的使用情况 |
 | `/fix:<command>` | 运行一条命令，如果出错则自动尝试修复 |
 | `/txt`（或 `/t`） | 进入多行文本输入模式（以 `/end` 或 `/e` 结束，`/cancel` 或 `/cl` 取消），内容加入输入队列，可随后批量发送 |
+| `/goal` | 在当前会话中输入一个需要验证的多行任务。以 `/end` 或 `/e` 结束，用 `/cancel` 或 `/cl` 取消。 |
 | `/init` | 交互式初始化默认 LLM 配置文件（执行后会重置当前会话） |
 | `/compact` | 压缩当前会话的对话上下文 |
 | `/distill[:dry-run\|draft\|active\|base=<rev>\|<focus>]` | 把当前对话与 Git 证据蒸馏为 RepoMem 中按版本锚定的记忆（默认以 `draft` 保存，需手动提升为 `active`）。仅在 Git 仓库中可用，详见 [教程 9](9_repomem.md) |
@@ -285,8 +286,22 @@ printf '/context\nSummarize the current task\n' | kimix --connect=12345
 | `/cmd:<command>` | 执行系统命令 |
 | `/code:<path> [args...]` | 运行脚本文件（支持 `.py` 和其他可执行文件），可附带参数 |
 
-除上述命令外，你也可以直接输入任意自然语言提示词（prompt）发送给 Agent 进行处理。
+### 批量提交多个目标
 
+普通提示由模型自行决定何时结束。每次 `/goal` 只为当前请求启用验证，包括提醒处理未完成的待办和检查改动后的代码。在 `/txt` 内，每行单独的 `/goal` 开始一个新目标。最后只需输入一次 `/end` 提交整批任务。
+
+```text
+/txt
+/goal
+修复解析器处理空输入的问题。
+添加回归测试。
+/goal
+让命令行显示解析错误。
+检查退出码。
+/end
+```
+
+各目标在同一会话中依次执行。接下来直接输入自然语言提示词即可恢复普通模式。
 
 ---
 

@@ -63,6 +63,7 @@ Available commands:
     {colorful_text('/distill[:dry-run|draft|active|base=<rev>|<focus>]', fg=Color.YELLOW)} - Distill context into RepoMem Git-anchored memories (draft by default)
   {colorful_text('/subagent:<on|off>', fg=Color.YELLOW)} - Enable or disable subagent tools in this session
   {colorful_text('/continue', fg=Color.YELLOW)} - Let the agent continue its unfinished work in the current session
+  {colorful_text('/goal', fg=Color.YELLOW)} - Run one multiline goal with verification (end with /end or /e, cancel with /cancel or /cl). Repeat /goal inside /txt to queue goals.
   {colorful_text('/export:<path>', fg=Color.YELLOW)}  - Export session messages to file
   {colorful_text('/resume:<id>', fg=Color.YELLOW)} - Close current session and resume a session by ID
   {colorful_text('/store:<id>', fg=Color.YELLOW)} - Copy the current session to a new named session

@@ -21,7 +21,7 @@ import regex as re
 import xxhash
 
 from .stream_log import SessionStreamLogger
-from .translate import is_emitted_chunk
+from .translate import is_emitted_chunk, reported_reasoning_tokens
 
 logger = logging.getLogger("kimix.middle.analyze")
 
@@ -414,19 +414,16 @@ def normalize_usage(usage: Any) -> dict[str, int] | None:
         cached_tokens = _to_int(prompt_details.get("cached_tokens"))
     elif usage.get("cached_tokens") is not None:
         cached_tokens = _to_int(usage.get("cached_tokens"))
-    reasoning_tokens = 0
-    completion_details = usage.get("completion_tokens_details")
-    if isinstance(completion_details, dict) and "reasoning_tokens" in completion_details:
-        reasoning_tokens = _to_int(completion_details.get("reasoning_tokens"))
-    elif usage.get("reasoning_tokens") is not None:
-        reasoning_tokens = _to_int(usage.get("reasoning_tokens"))
-    return {
+    counters = {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": total_tokens,
         "cached_tokens": cached_tokens,
-        "reasoning_tokens": reasoning_tokens,
     }
+    reasoning = reported_reasoning_tokens(usage)
+    if reasoning is not None and reasoning <= completion_tokens:
+        counters["reasoning_tokens"] = reasoning
+    return counters
 
 
 def extract_response_message(payload: Any) -> tuple[dict[str, Any] | None, str | None]:
@@ -595,6 +592,7 @@ class _TokenTotals:
         )
     )
     responses_with_usage: int = 0
+    responses_with_reasoning_usage: int = 0
     usage_latency_ms: int = 0
 
     def add_response(
@@ -605,12 +603,15 @@ class _TokenTotals:
         if usage is not None:
             self.usage.update(usage)
             self.responses_with_usage += 1
+            if "reasoning_tokens" in usage:
+                self.responses_with_reasoning_usage += 1
             self.usage_latency_ms += latency_ms
 
     def report(self) -> dict[str, Any]:
         return {
             "upstream_usage": dict(self.usage),
             "responses_with_usage": self.responses_with_usage,
+            "responses_with_reasoning_usage": self.responses_with_reasoning_usage,
             "cached_prompt_fraction": (
                 round(self.usage["cached_tokens"] / self.usage["prompt_tokens"], 4)
                 if self.usage["prompt_tokens"]
@@ -1377,8 +1378,8 @@ class MiddleAnalyzer:
                 "context_total": "per-request full prompt context summed over all requests",
                 "output_total": "per-response generated output summed over all responses",
                 "upstream_usage": (
-                    "Only responses with usage contribute to provider totals. Missing "
-                    "cache and reasoning counts default to zero."
+                    "Only responses with usage contribute to provider totals. Reasoning "
+                    "totals include only responses with a reported breakdown."
                 ),
                 "completion_tokens_per_second": (
                     "Reported completion tokens divided by the summed request time of "
@@ -1484,7 +1485,8 @@ class MiddleAnalyzer:
         lines.append("")
         lines.append(
             f"Usage reported for {summary['tokens']['responses_with_usage']} "
-            f"of {req['ok']} successful responses."
+            f"of {req['ok']} successful responses. "
+            f"Reasoning tokens reported for {summary['tokens']['responses_with_reasoning_usage']}."
         )
         lines.append("")
         lines.append("| prompt_tokens | completion_tokens | total_tokens | reasoning_tokens | cached_tokens |")

@@ -1096,13 +1096,27 @@ def extract_usage_from_chunk(chunk: ChatCompletionChunk) -> CompletionUsage | No
     return None
 
 
+def openai_cache_counts(
+    total_input: int, details: Any, *, cached: int | None = None
+) -> tuple[int, int]:
+    """Cache reads and writes are disjoint subsets of the reported input."""
+    if cached is None:
+        cached = getattr(details, "cached_tokens", None)
+    written = getattr(details, "cache_write_tokens", None)
+    if type(cached) is not int or not 0 <= cached <= total_input:
+        cached = 0
+    if type(written) is not int or not 0 <= written <= total_input - cached:
+        written = 0
+    return cached, written
+
+
 class OpenAICompatibleStreamedMessage(BaseStreamedMessage):
     """Base class for streamed messages using the OpenAI Chat Completions wire format.
 
     Handles both streaming and non-streaming responses, text / reasoning /
     tool-call delta processing, and usage extraction.  Subclasses only need
     to supply *reasoning_key* (e.g. ``"reasoning_content"`` for Kimi) and,
-    optionally, override :meth:`usage` for provider-specific cache-token
+    optionally, override :meth:`_cached_tokens` for provider-specific cache-token
     extraction.
     """
 
@@ -1123,33 +1137,44 @@ class OpenAICompatibleStreamedMessage(BaseStreamedMessage):
             # is killed as "stalled" even though the connection is healthy.
             self._watch = StallWatch()
             self._iter = self._convert_stream_response(response, watch=self._watch)
-        self._usage: CompletionUsage | None = None
+        self._usage: TokenUsage | None = None
 
     # -- usage (OpenAI-standard CompletionUsage → TokenUsage) ------------------
 
     @property
     def usage(self) -> TokenUsage | None:
-        """Derive ``TokenUsage`` from the collected ``CompletionUsage``.
+        return self._usage
 
-        The default implementation handles the standard OpenAI caching
-        schema (``prompt_tokens_details.cached_tokens``).  Providers whose
-        models surface caching via non-standard attributes (e.g. Moonshot's
-        legacy ``cached_tokens`` field) should override this property.
-        """
-        if self._usage:
-            cached = 0
-            total_input = self._usage.prompt_tokens
-            if (
-                self._usage.prompt_tokens_details
-                and self._usage.prompt_tokens_details.cached_tokens
-            ):
-                cached = self._usage.prompt_tokens_details.cached_tokens
-            return self._build_token_usage(
-                input_other=total_input - cached,
-                output=self._usage.completion_tokens,
-                input_cache_read=cached,
-            )
-        return None
+    def _cached_tokens(self, usage: CompletionUsage) -> int | None:
+        cached = getattr(usage.prompt_tokens_details, "cached_tokens", None)
+        if cached is None:
+            cached = getattr(usage, "cached_tokens", None)
+        if cached is None:  # DeepSeek-compatible responses
+            cached = getattr(usage, "prompt_cache_hit_tokens", None)
+        return cached
+
+    def _update_usage(self, usage: CompletionUsage) -> None:
+        cached, written = openai_cache_counts(
+            usage.prompt_tokens, usage.prompt_tokens_details, cached=self._cached_tokens(usage)
+        )
+        reasoning = getattr(usage.completion_tokens_details, "reasoning_tokens", None)
+        if reasoning is None:
+            reasoning = getattr(usage, "reasoning_tokens", None)
+        # Frames are cumulative. A duplicate tail may omit a breakdown already
+        # reported for this exact output count. Never add the snapshots.
+        if (
+            reasoning is None
+            and self._usage is not None
+            and self._usage.output == usage.completion_tokens
+        ):
+            reasoning = self._usage.reasoning_tokens
+        self._usage = self._build_token_usage(
+            input_other=usage.prompt_tokens - cached - written,
+            output=usage.completion_tokens,
+            input_cache_read=cached,
+            input_cache_creation=written,
+            reasoning_tokens=reasoning,
+        )
 
     # -- non-streaming conversion ---------------------------------------------
 
@@ -1158,7 +1183,8 @@ class OpenAICompatibleStreamedMessage(BaseStreamedMessage):
         response: ChatCompletion,
     ) -> AsyncIterator[StreamedMessagePart]:
         self._id = response.id
-        self._usage = response.usage
+        if response.usage is not None:
+            self._update_usage(response.usage)
         if not response.choices:
             # JSON-valid but schema-invalid body (the SDK constructs
             # leniently): nothing usable arrived, so treat it like a
@@ -1223,7 +1249,7 @@ class OpenAICompatibleStreamedMessage(BaseStreamedMessage):
                 if chunk.id:
                     self._id = chunk.id
                 if usage := extract_usage_from_chunk(chunk):
-                    self._usage = usage
+                    self._update_usage(usage)
 
                 if not chunk.choices:
                     continue

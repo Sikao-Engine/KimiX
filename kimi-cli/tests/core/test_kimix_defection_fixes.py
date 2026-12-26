@@ -181,7 +181,7 @@ def test_loop_control_exposes_worker_cost_knobs() -> None:
 
     lc = Config().loop_control
     assert lc.compaction_soft_token_threshold == 0  # opt-in, percentage trigger by default
-    assert lc.convergence_gate_enabled is True
+    assert lc.convergence_gate_enabled is False
     assert lc.convergence_gate_max_redundant_verifications == 2
 
 
@@ -879,6 +879,7 @@ async def test_convergence_gate_does_not_end_turn_on_tool_call(
     toolset.add(_EditTool())
     toolset.add(_BashTool())
 
+    runtime.config.loop_control.convergence_gate_enabled = True
     provider = _ScriptProvider()
     llm = LLM(chat_provider=provider, max_context_size=100_000, capabilities=set())
     llm_runtime = Runtime(

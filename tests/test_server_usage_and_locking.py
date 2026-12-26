@@ -194,6 +194,20 @@ class _UsageWithReasoning(TokenUsage):
     reasoning: int = 0
 
 
+@pytest.mark.parametrize("reported", [0, 7])
+async def test_server_preserves_provider_breakdown(monkeypatch, tmp_path, reported):
+    from kimi_cli.wire.types import StatusUpdate, TextPart
+
+    usage = _UsageWithReasoning(input_other=40, output=10, reasoning=3, reasoning_tokens=reported)
+    result, _ = await _prompt_once(
+        monkeypatch, tmp_path, outcomes=[[StatusUpdate(token_usage=usage), TextPart(text="done")]]
+    )
+    assert result["info"]["tokens"]["reasoning"] == reported
+    finish = [p for p in result["parts"] if p.get("type") == "step-finish"][-1]
+    assert finish["tokens"]["reasoning"] == reported
+    assert finish["prompt"]["total"] == 50
+
+
 @pytest.mark.asyncio
 async def test_server_step_finish_emits_non_zero_tokens(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path

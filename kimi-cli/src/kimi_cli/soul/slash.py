@@ -362,6 +362,7 @@ def budget_forecast_prompt(soul: KimiSoul, raw_args: str) -> str:
 async def cmd_budget(soul: KimiSoul, args: str):
     """Show task token usage, limits and forecast; set limits with /budget <tokens> or /budget off."""
     from kimi_cli.soul.budget_guard import format_budget_report
+    from kimi_cli.soul.token_ledger import TaskTokenLedger
 
     loop_control = soul.runtime.config.loop_control
     ledger = getattr(soul.runtime, "token_ledger", None)
@@ -396,13 +397,15 @@ async def cmd_budget(soul: KimiSoul, args: str):
             forecast = await _build_budget_forecast(soul, prompt)
         except Exception:
             forecast = None
-    wire_send(
-        TextPart(
-            text=format_budget_report(
-                totals, loop_control, turn_totals=turn_totals, forecast=forecast
-            )
-        )
+    text = format_budget_report(
+        totals, loop_control, turn_totals=turn_totals, forecast=forecast
     )
+    if isinstance(ledger, TaskTokenLedger) and (counts := ledger.outcome_counts())["turns"]:
+        text += (
+            f"\n  turns={counts['turns']} natural_stops={counts['natural_stops']}"
+            f" self_checks_passed={counts['self_checks_passed']} legacy={counts['legacy']}"
+        )
+    wire_send(TextPart(text=text))
 
 
 async def cmd_yolo(soul: KimiSoul, args: str):

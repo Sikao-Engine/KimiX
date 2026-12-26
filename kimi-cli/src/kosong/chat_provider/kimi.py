@@ -17,6 +17,7 @@ lazy from openai.types.chat import (
     ChatCompletionMessageParam,
     ChatCompletionToolParam,
 )
+lazy from openai.types.completion_usage import CompletionUsage
 from pydantic import BaseModel
 from typing_extensions import TypedDict
 
@@ -25,7 +26,6 @@ from kosong.chat_provider import (
     ChatProviderError,
     RetryableChatProvider,
     ThinkingEffort,
-    TokenUsage,
 )
 from kosong.chat_provider.openai_common import (
     convert_invalid_json_error,
@@ -477,26 +477,10 @@ class KimiStreamedMessage(OpenAICompatibleStreamedMessage):
     def __init__(self, response: ChatCompletion | AsyncStream[ChatCompletionChunk]):
         super().__init__(response, reasoning_key="reasoning_content")
 
-    @property
-    def usage(self) -> TokenUsage | None:
-        if self._usage:
-            cached = 0
-            total_input = self._usage.prompt_tokens
-            if hasattr(self._usage, "cached_tokens"):
-                # https://platform.moonshot.cn/docs/api/chat#%E8%BF%94%E5%9B%9E%E5%86%85%E5%AE%B9
-                # TODO: delete this when Moonshot API becomes compatible with OpenAI API
-                cached = getattr(self._usage, "cached_tokens") or 0  # noqa: B009
-            elif (
-                self._usage.prompt_tokens_details
-                and self._usage.prompt_tokens_details.cached_tokens
-            ):
-                cached = self._usage.prompt_tokens_details.cached_tokens
-            return self._build_token_usage(
-                input_other=total_input - cached,
-                output=self._usage.completion_tokens,
-                input_cache_read=cached,
-            )
-        return None
+    def _cached_tokens(self, usage: CompletionUsage) -> int | None:
+        # Moonshot's legacy cache counter takes precedence over standard details.
+        cached = getattr(usage, "cached_tokens", None)
+        return cached if cached is not None else super()._cached_tokens(usage)
 
 
 if __name__ == "__main__":

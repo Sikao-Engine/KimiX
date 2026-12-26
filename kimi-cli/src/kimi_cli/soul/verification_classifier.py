@@ -16,32 +16,36 @@ need no test run at all.
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import orjson
 import regex as re
-from kosong.message import Message, TextPart
 
 from kimi_cli.soul.tool_taxonomy import (
     COMMAND_PARAM_KEYS,
     EDIT_TOOLS,
     EXECUTION_TOOLS,
     PATH_PARAM_KEYS,
-    PLAN_EDIT_TOOLS,
     is_code_edit_path,
 )
+from kosong.message import Message, TextPart
 
 __all__ = [
     "VerificationCheck",
     "TurnVerificationAnalysis",
     "analyze_turn_verification",
+    "classify_execution",
     "classify_turn_verification",
+    "edit_paths_from_args",
+    "explicit_check_targets",
     "extract_exit_code",
     "is_shell_verification_command",
     "is_python_verification_code",
     "is_result_error",
+    "summarize_turn_checks",
 ]
 
 
@@ -58,6 +62,7 @@ class VerificationCheck:
     files: tuple[str, ...] = ()
     detail: str = ""
     error: str | None = None
+    tool_call_id: str = ""
 
     def evidence(self) -> dict[str, Any]:
         return {
@@ -149,20 +154,22 @@ def _patch_target_paths(patch_text: str) -> list[str]:
     return paths
 
 
-def _edit_paths_from_args(args: dict[str, Any]) -> list[str]:
+def edit_paths_from_args(args: dict[str, Any], tool_name: str) -> list[str]:
+    """Use the same paths for the gate, dispatch snapshots and working state."""
     paths: list[str] = []
-    for key in PATH_PARAM_KEYS:
+    for key in (*PATH_PARAM_KEYS, "file", "target_file"):
         value = args.get(key)
         if isinstance(value, str) and value.strip():
-            paths.append(value)
+            paths.append(value.strip())
         elif isinstance(value, (list, tuple)):
-            paths.extend(str(v) for v in value if isinstance(v, str) and v.strip())
-    patch_text = args.get("patch")
-    if isinstance(patch_text, str) and patch_text.strip():
-        for target in _patch_target_paths(patch_text):
-            if target not in paths:
-                paths.append(target)
-    return paths
+            paths.extend(v.strip() for v in value if isinstance(v, str) and v.strip())
+    if tool_name.lower() in ("apply_patch", "applypatch", "apply_patch_tool"):
+        patch = _first_str(args, ("patch", "diff", "input")) or ""
+        paths.extend(_patch_target_paths(patch))
+        paths.extend(re.findall(
+            r"^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$", patch, re.MULTILINE,
+        ))
+    return list(dict.fromkeys(paths))
 
 
 # ---------------------------------------------------------------------------
@@ -273,7 +280,6 @@ _CARGO_VERIFY = frozenset({"test", "check", "clippy", "build", "nextest"})
 _GO_VERIFY = frozenset({"test", "vet", "build"})
 _MAKE_VERIFY = frozenset({"test", "check", "verify", "lint"})
 _XMAKE_VERIFY = frozenset({"build", "test", "check"})
-_GRADLE_MVN_VERIFY = frozenset({"test", "check", "verify", "build", "compile"})
 _DOTNET_VERIFY = frozenset({"test", "build", "check"})
 _PYTHON_RUNNERS = frozenset({"python", "python3", "py"})
 _SCRIPT_RUNNERS = frozenset({"uv", "poetry", "pdm", "pipenv"})
@@ -313,8 +319,6 @@ _GRADLE_MVN_VERIFY: frozenset[str] = frozenset(
         "check",
         "verify",
         "build",
-        "compile",
-        "test-compile",
         "package",
         "install",
         "integration-test",
@@ -331,10 +335,9 @@ _MVN_VALUE_FLAGS: frozenset[str] = frozenset(
         "-gs",
         "-pl",
         "--projects",
-        "-T",
-        "-P",
+        "-t",
+        "-p",
         "--project-dir",
-        "-b",
         "-x",
         "--tests",
     }
@@ -365,7 +368,7 @@ _NODE_INLINE_MARKERS = (
 )
 
 
-def _split_shell_segments_safe(command: str) -> list[str]:
+def _split_shell_segments_safe(command: str, *, operators: list[str] | None = None) -> list[str]:
     """Split *command* on top-level ``&&``/``||``/``;``/``|``/newlines.
 
     Quote- and heredoc-aware: separators inside single/double quotes,
@@ -469,11 +472,15 @@ def _split_shell_segments_safe(command: str) -> list[str]:
                 pending_heredocs = []
             continue
         if ch == ";":
+            if operators is not None:
+                operators.append(ch)
             segments.append("".join(buf))
             buf = []
             i += 1
             continue
         if ch == "|":
+            if operators is not None:
+                operators.append(ch)
             segments.append("".join(buf))
             buf = []
             i += 2 if i + 1 < n and command[i + 1] == "|" else 1
@@ -598,7 +605,7 @@ def _command_matches_configured(command: str, configured_commands: Sequence[str]
         if not isinstance(raw, str):
             continue
         candidate = " ".join(raw.split()).lower()
-        if candidate and (normalized == candidate or normalized.startswith(candidate)):
+        if candidate and (normalized == candidate or normalized.startswith(candidate + " ")):
             return True
     return False
 
@@ -635,12 +642,34 @@ def _python_inline_code(rest_norm: Sequence[str]) -> bool:
     return False
 
 
-def _segment_is_verification(
-    segment: str, *, shell_vars: dict[str, str] | None = None
-) -> bool:
-    tokens = _strip_leading_noise(_tokenize_segment(segment), shell_vars)
-    if not tokens:
-        return False
+def _invocation_tokens(
+    segment: str, shell_vars: dict[str, str] | None = None
+) -> list[str]:
+    """Unwrap known runners without executing or expanding the command."""
+    raw = _tokenize_segment(segment)
+    tokens = _strip_leading_noise(raw, shell_vars)
+    if tokens and tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower() in ("cmd", "cmd.exe"):
+        # /C consumes the original remainder. Rejoining tokenized words here
+        # loses the distinction between a quoted executable and a quoted line.
+        i = 1
+        while i < len(tokens) and tokens[i].lower() in ("/d", "/s", "/q", "/v:off"):
+            i += 1
+        if i >= len(tokens) or tokens[i].lower() not in ("/c", "//c"):
+            return []
+        matches = [m for m in _TOKEN_RE.finditer(segment) if any(m.groups())]
+        payload = segment[matches[len(raw) - len(tokens) + i].end():].strip()
+        if not payload:
+            return []
+        # cmd /s /c ""C:\Program Files\tool.exe" args", or a whole
+        # command quoted for Bash. Leave "path with spaces" args intact.
+        if payload[0] in "\"'" and payload[-1] == payload[0] and (
+            payload.startswith('""') or len(_tokenize_segment(payload)) == 1
+            or r'\"' in payload
+        ):
+            payload = payload[1:-1].replace(r'\"', '"')
+        if payload.count('"') % 2 or any(c in payload for c in ("^", "&", "|", "\n")):
+            return []
+        tokens = _strip_leading_noise(_tokenize_segment(payload))
 
     # Explicit trailing/leading wrappers.
     while tokens:
@@ -664,11 +693,18 @@ def _segment_is_verification(
                 while tokens and tokens[0].startswith("-"):
                     tokens = tokens[1:]
                 continue
-            return False
+            return []
         if head in ("run",) and len(tokens) > 1:
             tokens = tokens[1:]
             continue
         break
+    return tokens
+
+
+def _segment_is_verification(
+    segment: str, *, shell_vars: dict[str, str] | None = None
+) -> bool:
+    tokens = _invocation_tokens(segment, shell_vars)
     if not tokens:
         return False
 
@@ -676,6 +712,9 @@ def _segment_is_verification(
     rest = tokens[1:]
     rest_norm = [_norm_token(tok) for tok in rest]
     has_heredoc = "<<" in segment
+
+    if any(flag in rest for flag in ("--help", "--version", "--collect-only", "--co", "--dry-run")):
+        return False
 
     if head in _DIRECT_VERIFICATION_TOKENS:
         return True
@@ -750,7 +789,7 @@ def _segment_is_verification(
         return bool(words and words[0] in _XMAKE_VERIFY)
 
     if head in ("gradle", "gradlew", "mvn", "mvnw"):
-        return _gradle_mvn_is_verification(rest_norm)
+        return _gradle_mvn_is_verification(rest)
 
     if head == "dotnet":
         words = [tok for tok in rest_norm if not tok.startswith("-")]
@@ -770,13 +809,22 @@ def _segment_is_verification(
     return False
 
 
-def _gradle_mvn_is_verification(rest_norm: Sequence[str]) -> bool:
+def _gradle_mvn_is_verification(args: Sequence[str]) -> bool:
     """True when a Maven/Gradle invocation runs a verify/test goal."""
+    rest_norm = [arg.lower() for arg in args]
+    for i, tok in enumerate(rest_norm):
+        if re.fullmatch(r"-d(?:skiptests|maven\.test\.skip(?:\.exec)?)(?:=(?!false$).*)?", tok):
+            return False
+        if (tok in ("-x", "--exclude-task") and i + 1 < len(rest_norm)
+                and rest_norm[i + 1].split(":")[-1] == "test"):
+            return False
+        if tok in ("-xtest", "--exclude-task=test", "-m"):
+            return False
     idx = 0
     while idx < len(rest_norm):
         tok = rest_norm[idx]
         if tok.startswith("-"):
-            if tok in _MVN_VALUE_FLAGS:
+            if tok in _MVN_VALUE_FLAGS or args[idx] == "-b":
                 idx += 2
                 continue
             idx += 1
@@ -807,12 +855,10 @@ def is_shell_verification_command(
     shell_vars = _extract_shell_vars(segments)
 
     leading_tokens = [
-        _norm_token(_strip_leading_noise(_tokenize_segment(seg), shell_vars)[0])
-        if _strip_leading_noise(_tokenize_segment(seg), shell_vars)
-        else ""
-        for seg in segments
+        _norm_token(tokens[0])
+        for seg in segments if (tokens := _invocation_tokens(seg, shell_vars))
     ]
-    if all(tok in _TRIVIAL_COMMAND_TOKENS for tok in leading_tokens if tok):
+    if all(tok in _TRIVIAL_COMMAND_TOKENS for tok in leading_tokens):
         return False
 
     if _command_matches_configured(command, configured_commands):
@@ -856,6 +902,129 @@ def is_python_verification_code(
         if str(path) in stripped and re.search(r"runpy|exec\s*\(", stripped):
             return True
     return False
+
+
+def explicit_check_targets(command: str) -> list[str]:
+    """Only literal file operands of known checkers, never guessed dependencies."""
+    if len(_split_shell_segments_safe(command)) != 1 or "\n" in command:
+        return []
+    tokens = _invocation_tokens(command)
+    if len(tokens) >= 3 and _norm_token(tokens[0]) in _PYTHON_RUNNERS and tokens[1] == "-m":
+        tokens = tokens[2:]
+    if not tokens:
+        return []
+    checker = _norm_token(tokens[0])
+    args = tokens[1:]
+    if checker == "ruff" and args[:1] == ["check"]:
+        args = args[1:]
+    elif checker not in ("py_compile", "pytest", "py.test", "mypy", "pyright", "flake8"):
+        return []
+    # Unknown switches could consume an operand (config file, output, etc.).
+    if any(arg.startswith("-") and arg not in ("-q", "-v", "--quiet", "--verbose") for arg in args):
+        return []
+    return [arg for arg in args if arg.endswith((".py", ".pyi")) and not re.search(r"[$*?<>]", arg)]
+
+
+@dataclass(frozen=True, slots=True)
+class CheckResult:
+    passed: bool
+    inconclusive: bool = False
+    test_count: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionReceipt:
+    verification: bool
+    exit_code: int | None
+    result: CheckResult
+    match_expectation: str | None = None
+
+
+def classify_execution(
+    tool_name: str,
+    command: str,
+    text: str,
+    return_value: Any,
+    *,
+    configured_commands: Sequence[str],
+    changed_files: Sequence[str],
+) -> ExecutionReceipt:
+    """One receipt interpretation for retry, convergence and working state."""
+    extras = getattr(return_value, "extras", None) or {}
+    code = extras["exit_code"] if "exit_code" in extras else extract_exit_code(text)
+    is_error = bool(getattr(return_value, "is_error", False))
+    expectation = extras.get("match_expectation")
+    python = tool_name.lower() == "python"
+    if expectation in ("present", "absent"):
+        verification = True
+    elif python:
+        verification = is_python_verification_code(command, changed_files)
+    else:
+        verification = is_shell_verification_command(
+            command, configured_commands=configured_commands
+        )
+    if verification:
+        result = evaluate_check(
+            command, text, code, is_error=is_error,
+            match_expectation=expectation, require_exit_code=not python,
+        )
+    else:
+        expected = bool(extras.get("expected_exit_reason"))
+        result = CheckResult(not is_error and (
+            expected or (code in (None, 0) and "Traceback (most recent call last)" not in text)
+        ))
+    return ExecutionReceipt(verification, code, result, expectation)
+
+
+def evaluate_check(
+    command: str, text: str, exit_code: int | None, *, is_error: bool,
+    match_expectation: str | None = None, require_exit_code: bool = True,
+) -> CheckResult:
+    """Interpret this invocation's receipt, without reading old reports from disk."""
+    if match_expectation in ("present", "absent"):
+        expected = 0 if match_expectation == "present" else 1
+        return CheckResult(not is_error and exit_code == expected)
+    if is_error or exit_code not in (0, None) or "Traceback (most recent call last)" in text:
+        return CheckResult(False)
+    if require_exit_code and exit_code is None:
+        return CheckResult(False, inconclusive=True)
+    # A pipeline or fallback may mask an earlier failure. A fresh process
+    # exit alone cannot establish success for the individual test in it.
+    operators: list[str] = []
+    segments = _split_shell_segments_safe(command, operators=operators)
+    if operators and len(segments) > 1:
+        return CheckResult(False, inconclusive=True)
+    # Surefire prints per-class counts followed by a combined summary.
+    summaries = re.findall(
+        r"Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),\s*Skipped:\s*(\d+)",
+        text, re.I,
+    )
+    if summaries:
+        count, failures, errors, skipped = map(int, summaries[-1])
+        if failures or errors:
+            return CheckResult(False, test_count=count)
+        return CheckResult(count > skipped, inconclusive=count <= skipped, test_count=count)
+    ran = re.search(r"\bRan (\d+) tests?\b", text)
+    if ran:
+        count = int(ran[1])
+        skipped = re.search(r"OK \(skipped=(\d+)\)", text)
+        empty = count == 0 or (skipped is not None and int(skipped[1]) >= count)
+        return CheckResult(not empty, inconclusive=empty, test_count=count)
+    passed = re.search(r"\b(\d+) passed\b", text)
+    if passed:
+        count = int(passed[1])
+        return CheckResult(count > 0, inconclusive=count == 0, test_count=count)
+    if re.search(
+        r"(?i)\b(?:no tests (?:ran|found|collected|to run)|tests are skipped|"
+        r"\d+ skipped|collected 0 items|test (?:SKIPPED|UP-TO-DATE|FROM-CACHE|NO-SOURCE))\b",
+        text,
+    ):
+        return CheckResult(False, inconclusive=True, test_count=0)
+    for seg in segments:
+        tokens = _invocation_tokens(seg)
+        if tokens and _norm_token(tokens[0]) in ("mvn", "mvnw"):
+            return CheckResult(False, inconclusive=True)
+    return CheckResult(True)
 
 
 # ---------------------------------------------------------------------------
@@ -939,7 +1108,9 @@ def _result_timeout(msg: Message) -> bool:
     return bool(re.search(r"(?im)^\s*status\s*:\s*timeout\b", text))
 
 
-def _evaluate_result(tool_name: str, msg: Message | None) -> tuple[bool, int | None, str]:
+def _evaluate_result(
+    tool_name: str, msg: Message | None, command: str, expectation: str | None,
+) -> tuple[bool, int | None, str]:
     """Return ``(passed, exit_code, detail)`` for one verification tool result."""
     if msg is None:
         return False, None, "no result recorded (tool call did not complete)"
@@ -953,23 +1124,78 @@ def _evaluate_result(tool_name: str, msg: Message | None) -> tuple[bool, int | N
         return False, exit_code, "verification timed out"
     if is_error:
         return False, exit_code, "tool reported an error"
-    if exit_code is not None:
-        if exit_code != 0:
-            return False, exit_code, f"exited with code {exit_code}"
-        return True, 0, "exit code 0"
-    # No structured exit code: fall back to error/traceback markers.
-    if _TRACEBACK_RE.search(text):
+    if exit_code is None and _TRACEBACK_RE.search(text):
         return False, None, "result contains an error/traceback marker"
-    if tool_name in EXECUTION_TOOLS:
-        # Only trust an execution result without an explicit exit code when the
-        # tool itself did not mark an error (e.g. simple ToolOk output).
-        return True, None, "completed without error"
-    return True, None, "completed without error"
+    result = evaluate_check(
+        command, text, exit_code, is_error=False, match_expectation=expectation,
+        require_exit_code=tool_name.lower() != "python",
+    )
+    if result.inconclusive:
+        return False, exit_code, "no conclusive verification result"
+    detail = f"exited with code {exit_code}" if exit_code is not None else "completed without error"
+    return result.passed, exit_code, detail
 
 
 # ---------------------------------------------------------------------------
 # Turn analysis
 # ---------------------------------------------------------------------------
+
+def summarize_turn_checks(state: dict[str, Any], turn_id: str) -> dict[str, Any]:
+    """Summarize the bounded state snapshot independently of gate nudges.
+
+    A later pass resolves only the same command. File-scoped results can
+    survive an unrelated edit. Unknown scope needs an unchanged revision.
+    """
+    if not turn_id or state.get("current_turn_id") != turn_id:
+        return {"status": "insufficient_evidence", "checks": []}
+    files = state["changed_files"]
+    revision = state["edit_revision"]
+    edits = {
+        path: {"revision": entry["edit_revision"], "artifact_id": entry.get("diff_artifact_id")}
+        for path, entry in files.items() if entry.get("turn_id") == turn_id
+    }
+    checks = [
+        c for c in state["checks"] if c.get("turn_id") == turn_id and c.get("verification")
+    ]
+    current: dict[tuple[str, str], dict[str, Any]] = {}
+    for check in checks:
+        if check.get("stale"):
+            continue
+        key = (check["tool"], check["command_id"])
+        previous = current.get(key)
+        if check.get("inconclusive") and previous and not previous["passed"]:
+            continue  # An empty retry cannot resolve a known failure.
+        current[key] = check
+    decisive = [c for c in current.values() if not c.get("inconclusive")]
+    passes = [c for c in decisive if c.get("passed")]
+    covered = {path for c in passes for path in c["file_versions"]}
+    # A selected suite can report passing cases without mapping any of
+    # its tests to edited source. Keep that task result separate from
+    # per-file evidence. A file-only check still needs the right targets.
+    file_only = all(
+        c["file_versions"] or (c["covered_files"] and not c.get("test_count"))
+        for c in passes
+    )
+    partial_scope = file_only and not covered.issuperset(edits)
+    if not checks and not state.get("dropped_turn_checks"):
+        status = "not_run"
+    elif not decisive:
+        status = "insufficient_evidence"
+    elif not passes:
+        status = "failed"
+    elif len(passes) != len(current) or state.get("dropped_turn_checks") or partial_scope:
+        status = "partial"
+    else:
+        status = "passed"
+    return {
+        "status": status,
+        "edit_revision": revision,
+        "edited_files": edits,
+        "checks": list(current.values()),
+        "superseded_checks": len(checks) - len(current),
+        "truncated": state.get("dropped_turn_checks", False),
+    }
+
 
 def analyze_turn_verification(
     turn_history: Sequence[Message],
@@ -998,7 +1224,7 @@ def analyze_turn_verification(
             result_msg = results_by_id.get(tool_call.id)
 
             if name in EDIT_TOOLS:
-                paths = _edit_paths_from_args(args)
+                paths = edit_paths_from_args(args, name)
                 if not paths:
                     paths = [""]
                 for path in paths:
@@ -1016,7 +1242,10 @@ def analyze_turn_verification(
 
             if name in EXECUTION_TOOLS:
                 command = _first_str(args, COMMAND_PARAM_KEYS) or ""
-                if name in ("python", "Python"):
+                expectation = args.get("match_expectation") if name == "bash" else None
+                if expectation in ("present", "absent"):
+                    is_verification = True
+                elif name in ("python", "Python"):
                     is_verification = is_python_verification_code(
                         command, code_edited_paths
                     )
@@ -1047,7 +1276,6 @@ def analyze_turn_verification(
                     passed=passed,
                     exit_code=extract_exit_code(text),
                     position=position,
-                    files=tuple(code_edited_paths),
                     detail="diagnostics clean" if passed else "diagnostics reported problems",
                 )
                 if passed:
@@ -1059,14 +1287,19 @@ def analyze_turn_verification(
                     analysis.failing_verifications.append(check)
                 continue
 
-            passed, exit_code, detail = _evaluate_result(name, result_msg)
+            passed, exit_code, detail = _evaluate_result(name, result_msg, command, expectation)
             check = VerificationCheck(
                 tool=name,
+                tool_call_id=tool_call.id,
                 command=command[:400],
                 passed=passed,
                 exit_code=exit_code,
                 position=position,
-                files=tuple(code_edited_paths),
+                files=(
+                    tuple(explicit_check_targets(command))
+                    if name.lower() != "python" and not (args.get("cwd") or args.get("workdir"))
+                    else ()
+                ),
                 detail=detail,
                 error=None if passed else detail,
             )

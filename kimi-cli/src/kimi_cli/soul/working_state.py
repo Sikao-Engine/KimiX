@@ -8,8 +8,9 @@ task at ``<session.dir>/working_state.json``:
 * ``facts_confirmed`` — ``(statement, evidence_ref)`` pairs backed by evidence
 * ``hypotheses`` — unverified working hypotheses (kept strictly separate)
 * ``decisions_and_rejections`` — ConstraintLedger entries + explicit decisions
-* ``changed_files`` — ``rel_path -> {edits, diff_artifact_id, last_verified_ok, reason}``
-* ``checks`` — recent verification runs ``(cmd, exit_code, passed, artifact_id, ts)``
+* ``changed_files`` — per-file edit revisions and verification status
+* ``checks`` — verification runs with turn, revision and optional scope evidence
+* ``tool_errors`` — incidental command failures, separate from verification
 * ``blockers`` — active blockers with classification
 * ``next_action`` — concise next step from the active in-progress todo
 
@@ -31,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 import orjson
+import xxhash
 
 from kimi_cli.utils.io import atomic_write_bytes
 from kimi_cli.utils.logging import logger
@@ -60,6 +62,14 @@ _MAX_CHANGED_FILES = 200
 
 def _now() -> float:
     return time.time()
+
+
+def _check_verdict(check: Mapping[str, Any]) -> str:
+    if check.get("stale"):
+        return "STALE"
+    if check.get("inconclusive"):
+        return "INCONCLUSIVE"
+    return "PASS" if check.get("passed") else "FAIL"
 
 
 def _norm_text(value: Any, *, max_chars: int = _MAX_TEXT_CHARS) -> str:
@@ -166,7 +176,7 @@ class WorkingStateStore:
             str(work_dir) if work_dir is not None and str(work_dir).strip() else None
         )
         self._lock = threading.RLock()
-        self.version: int = 1
+        self.version: int = 2
         self.session_id: str = ""
         self.updated_at: float = 0.0
         self.current_turn_id: str = ""
@@ -176,7 +186,10 @@ class WorkingStateStore:
         self.hypotheses: list[dict[str, Any]] = []
         self.decisions_and_rejections: list[dict[str, Any]] = []
         self.changed_files: dict[str, dict[str, Any]] = {}
+        self.edit_revision = 0
+        self.dropped_turn_checks = False
         self.checks: list[dict[str, Any]] = []
+        self.tool_errors: list[dict[str, Any]] = []
         self.blockers: list[dict[str, Any]] = []
         self.next_action: str = ""
         self.last_save_error: str | None = None
@@ -234,7 +247,10 @@ class WorkingStateStore:
                 "changed_files": {
                     path: dict(entry) for path, entry in self.changed_files.items()
                 },
+                "edit_revision": self.edit_revision,
+                "dropped_turn_checks": self.dropped_turn_checks,
                 "checks": [dict(item) for item in self.checks],
+                "tool_errors": [dict(item) for item in self.tool_errors],
                 "blockers": [dict(item) for item in self.blockers],
                 "next_action": self.next_action,
             }
@@ -252,7 +268,9 @@ class WorkingStateStore:
                 data = orjson.loads(path.read_bytes())
                 if not isinstance(data, Mapping):
                     return
-                self.version = int(data.get("version") or 1)
+                self.version = max(2, int(data.get("version") or 1))
+                self.edit_revision = int(data.get("edit_revision") or 0)
+                self.dropped_turn_checks = bool(data.get("dropped_turn_checks"))
                 self.session_id = str(data.get("session_id") or "")
                 raw_updated = data.get("updated_at")
                 self.updated_at = (
@@ -295,6 +313,11 @@ class WorkingStateStore:
                 self.checks = [
                     dict(item)
                     for item in (data.get("checks") or [])
+                    if isinstance(item, Mapping)
+                ]
+                self.tool_errors = [
+                    dict(item)
+                    for item in (data.get("tool_errors") or [])
                     if isinstance(item, Mapping)
                 ]
                 self.blockers = [
@@ -345,6 +368,12 @@ class WorkingStateStore:
         edits = entry.get("edits", 0)
         last_verified = entry.get("last_verified_ok")
         return {
+            "edit_revision": int(entry.get("edit_revision") or 0),
+            "turn_id": str(entry.get("turn_id") or ""),
+            # Legacy booleans came from unscoped task checks. Keep them for
+            # compatibility but never present them as file-level evidence.
+            "verification_status": str(entry.get("verification_status") or "unknown"),
+            "failed_checks": list(entry.get("failed_checks") or []),
             "edits": (
                 int(edits)
                 if isinstance(edits, (int, float)) and not isinstance(edits, bool)
@@ -372,6 +401,8 @@ class WorkingStateStore:
     ) -> None:
         with self._lock:
             if turn_id:
+                if self.current_turn_id != str(turn_id):
+                    self.dropped_turn_checks = False
                 self.current_turn_id = str(turn_id)
             if goal is not None and update_goal:
                 normalized = _norm_text(goal)
@@ -633,6 +664,31 @@ class WorkingStateStore:
     def _rel(self, path: Any) -> str:
         return _norm_rel_path(path, self._work_dir)
 
+    def file_versions(self) -> dict[str, int]:
+        """Snapshot before running a check. Scope must come from separate evidence."""
+        with self._lock:
+            return {path: entry["edit_revision"] for path, entry in self.changed_files.items()}
+
+    def _invalidate_file(self, entry: dict[str, Any]) -> None:
+        entry["edit_revision"] = self.edit_revision
+        entry["diff_artifact_id"] = None
+        entry["failed_checks"] = []
+        entry["last_verified_ok"] = False
+        if entry.get("verification_status") in ("verified", "failed", "stale"):
+            entry["verification_status"] = "stale"
+        else:
+            entry["verification_status"] = "untested"
+
+    def note_unscoped_edit(self) -> None:
+        """An unknown write may invalidate any previous or in-flight check."""
+        with self._lock:
+            self.edit_revision += 1
+            for entry in self.changed_files.values():
+                self._invalidate_file(entry)
+            for check in self.checks:
+                check["stale"] = True
+            self.save()
+
     def record_edit(
         self,
         path: str | Path,
@@ -652,10 +708,19 @@ class WorkingStateStore:
                     "edits": 0,
                     "diff_artifact_id": None,
                     "last_verified_ok": None,
+                    "verification_status": "untested",
                     "reason": "",
                 }
                 self.changed_files[rel] = entry
             if edits:
+                self.edit_revision += 1
+                self._invalidate_file(entry)
+                for check in self.checks:
+                    versions = check.get("file_versions")
+                    if not versions or rel in versions:
+                        check["stale"] = True
+                # Only an observed path belongs in this turn's edited_files.
+                entry["turn_id"] = self.current_turn_id
                 entry["edits"] = int(entry.get("edits") or 0) + int(edits)
             reason_text = _norm_text(reason, max_chars=_MAX_REASON_CHARS)
             if reason_text:
@@ -664,9 +729,8 @@ class WorkingStateStore:
                 entry["diff_artifact_id"] = str(diff_artifact_id)
             if verified_ok is not None:
                 entry["last_verified_ok"] = bool(verified_ok)
-            elif edits:
-                # A fresh edit invalidates any previous verification.
-                entry["last_verified_ok"] = False
+                entry["verification_status"] = "verified" if verified_ok else "failed"
+                entry["failed_checks"] = []
             entry = self._normalize_file_entry(entry)
             self.changed_files[rel] = entry
             # Preserve a bounded map (evict oldest insertion order).
@@ -687,6 +751,7 @@ class WorkingStateStore:
                     "edits": 0,
                     "diff_artifact_id": None,
                     "last_verified_ok": None,
+                    "verification_status": "untested",
                     "reason": reason_text,
                 }
             else:
@@ -705,10 +770,32 @@ class WorkingStateStore:
                 return
             entry = dict(entry)
             entry["last_verified_ok"] = bool(ok)
+            entry["verification_status"] = "verified" if ok else "failed"
+            entry["failed_checks"] = []
             self.changed_files[rel] = self._normalize_file_entry(entry)
             self.save()
 
     # ── checks / blockers ────────────────────────────────────────────────
+
+    def _apply_file_check(
+        self, versions: Mapping[str, int], command_id: str, passed: bool
+    ) -> None:
+        """Apply only matching revisions. Each failed check needs its own retry."""
+        for path, revision in versions.items():
+            entry = self.changed_files.get(path)
+            if entry is None or entry.get("edit_revision") != revision:
+                continue
+            failures = set(entry["failed_checks"])
+            if passed:
+                failures.discard(command_id)
+            elif len(failures) < _MAX_CHECKS or command_id in failures:
+                failures.add(command_id)
+            else:
+                # Stay conservative if the list of outstanding failures overflowed.
+                failures.add("overflow")
+            entry["failed_checks"] = sorted(failures)
+            entry["last_verified_ok"] = not failures
+            entry["verification_status"] = "failed" if failures else "verified"
 
     def record_check(
         self,
@@ -720,44 +807,94 @@ class WorkingStateStore:
         ts: float | None = None,
         tool: str = "",
         verification: bool = True,
+        covered_files: Iterable[str | Path] | None = None,
+        scope_source: str = "",
+        file_versions: Mapping[str, int] | Mapping[Path, int] | None = None,
+        edit_revision: int | None = None,
+        inconclusive: bool = False,
+        test_count: int | None = None,
     ) -> None:
+        """Record an execution. Only explicit, versioned coverage updates files.
+
+        Capture ``file_versions()`` and ``edit_revision`` before execution when
+        results may arrive after another edit. The former describes the inputs,
+        not the scope. Supply ``covered_files`` from real targets or a report.
+        """
         command = _norm_text(cmd, max_chars=300)
         if not command:
             return
         if passed is None:
-            passed = exit_code == 0 if exit_code is not None else True
-        check = {
+            inconclusive = inconclusive or exit_code is None
+            passed = exit_code == 0
+        if passed and test_count == 0:
+            inconclusive = True
+        passed = bool(passed) and not inconclusive
+        command_id = xxhash.xxh64_hexdigest(cmd.encode())
+        check: dict[str, Any] = {
             "cmd": command,
+            "command_id": command_id,
             "exit_code": exit_code,
-            "passed": bool(passed),
+            "passed": passed,
             "artifact_id": str(artifact_id) if artifact_id else None,
             "ts": float(ts) if ts is not None else _now(),
             "tool": str(tool or ""),
+            "verification": verification,
         }
         with self._lock:
+            check["turn_id"] = self.current_turn_id
+            if not verification:
+                if not passed:
+                    self.tool_errors.append(check)
+                    del self.tool_errors[:-_MAX_CHECKS]
+                    self.save()
+                return
+            if isinstance(covered_files, str):
+                covered_files = (covered_files,)
+            scope = {self._rel(path) for path in covered_files or ()} - {""}
+            versions: dict[str, int] = {}
+            if scope and file_versions:
+                for path, version in file_versions.items():
+                    rel = str(path) if path in self.changed_files else self._rel(path)
+                    if rel in scope and type(version) is int:
+                        versions[rel] = version
+            revision = self.edit_revision if edit_revision is None else edit_revision
+            stale = (
+                any(
+                    self.changed_files.get(rel, {}).get("edit_revision") != version
+                    for rel, version in versions.items()
+                )
+                if versions
+                else revision != self.edit_revision
+            )
+            check.update(
+                edit_revision=revision,
+                covered_files=sorted(scope),
+                scope_source=_norm_text(scope_source, max_chars=100),
+                file_versions=versions,
+                stale=stale,
+                inconclusive=inconclusive,
+                test_count=test_count,
+            )
             self.checks.append(check)
             if len(self.checks) > _MAX_CHECKS:
-                del self.checks[: len(self.checks) - _MAX_CHECKS]
-            if verification:
-                for rel, entry in list(self.changed_files.items()):
-                    updated = dict(entry)
-                    updated["last_verified_ok"] = bool(passed)
-                    self.changed_files[rel] = self._normalize_file_entry(updated)
+                if self.checks[0].get("turn_id") == self.current_turn_id:
+                    self.dropped_turn_checks = True
+                del self.checks[:-_MAX_CHECKS]
+            if versions and not inconclusive:
+                self._apply_file_check(versions, command_id, passed)
+            if stale or inconclusive:
+                self.save()
+                return
             # Resolve/raise failing-check blockers keyed by the command.
-            key = command.lower()
             self.blockers = [
                 b
                 for b in self.blockers
                 if not (
                     b.get("classification") == "failing_check"
-                    and str(b.get("key") or "") == key
-                    and passed
+                    and b.get("key") in (command_id, command.lower())
                 )
             ]
             if not passed:
-                self.blockers = [
-                    b for b in self.blockers if str(b.get("key") or "") != key
-                ]
                 exit_part = f"exit {exit_code}" if exit_code is not None else "failed"
                 self.blockers.append(
                     {
@@ -765,7 +902,7 @@ class WorkingStateStore:
                             f"`{command}` failed ({exit_part})", max_chars=300
                         ),
                         "classification": "failing_check",
-                        "key": key,
+                        "key": command_id,
                         "ts": _now(),
                     }
                 )
@@ -909,11 +1046,7 @@ class WorkingStateStore:
             lines.append("Changed files:")
             for rel, entry in list(self.changed_files.items())[:12]:
                 bits = [f"{int(entry.get('edits') or 0)} edits"]
-                verified = entry.get("last_verified_ok")
-                if verified is True:
-                    bits.append("verified=yes")
-                elif verified is False:
-                    bits.append("verified=no")
+                bits.append(entry.get("verification_status", "unknown"))
                 if entry.get("diff_artifact_id"):
                     bits.append(f"diff={entry['diff_artifact_id']}")
                 reason = entry.get("reason")
@@ -925,7 +1058,7 @@ class WorkingStateStore:
         if self.checks:
             lines.append("Checks:")
             for check in self.checks[-6:]:
-                verdict = "PASS" if check.get("passed") else "FAIL"
+                verdict = _check_verdict(check)
                 exit_code = check.get("exit_code")
                 exit_part = f"exit {exit_code}" if exit_code is not None else "exit ?"
                 art = (
@@ -1020,7 +1153,7 @@ class WorkingStateStore:
                     exit_part = (
                         f"exit {exit_code}" if exit_code is not None else "exit ?"
                     )
-                    verdict = "PASS" if latest.get("passed") else "FAIL"
+                    verdict = _check_verdict(latest)
                     art = (
                         f", artifact `{latest['artifact_id']}`"
                         if latest.get("artifact_id")
@@ -1031,7 +1164,7 @@ class WorkingStateStore:
                         f"-> {exit_part} ({verdict}{art})"
                     )
                     failing = next(
-                        (c for c in reversed(self.checks) if not c.get("passed")),
+                        (c for c in reversed(self.checks) if _check_verdict(c) == "FAIL"),
                         None,
                     )
                     if failing is not None and failing is not latest:
@@ -1091,7 +1224,7 @@ class WorkingStateStore:
                         "- Changed files: "
                         + ", ".join(
                             f"`{rel}` ({int(entry.get('edits') or 0)} edits, "
-                            f"{'verified' if entry.get('last_verified_ok') else 'unverified'})"
+                            f"{entry.get('verification_status', 'unknown')})"
                             for rel, entry in list(self.changed_files.items())[:8]
                         )
                     )
@@ -1103,8 +1236,12 @@ class WorkingStateStore:
                     )
                     lines.append(
                         f"- Latest check: `{_norm_text(latest.get('cmd', ''), max_chars=120)}` "
-                        f"-> {exit_part} ({'PASS' if latest.get('passed') else 'FAIL'})"
+                        f"-> {exit_part} ({_check_verdict(latest)})"
                     )
+                    if scope := latest.get("covered_files"):
+                        paths = ", ".join(str(p) for p in scope[:4])
+                        source = latest.get("scope_source") or "explicit"
+                        lines.append(f"- Scope ({source}): {_norm_text(paths, max_chars=120)}")
                 if self.blockers:
                     lines.append(
                         "- Blockers: "
@@ -1343,7 +1480,7 @@ def _evidence_missing(summary: str, view: Mapping[str, Any]) -> list[str]:
             missing.append(f"latest_check:{cmd[:80] or '?'} exit={exit_code}")
     # 3. Failing checks
     for check in check_list:
-        if check.get("passed"):
+        if _check_verdict(check) != "FAIL":
             continue
         cmd = str(check.get("cmd") or "").strip()
         exit_code = check.get("exit_code")

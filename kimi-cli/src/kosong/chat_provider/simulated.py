@@ -102,6 +102,7 @@ class SimulatedReply:
         output: int = 0,
         input_cache_read: int = 0,
         input_cache_creation: int = 0,
+        reasoning_tokens: int | None = None,
     ) -> SimulatedReply:
         """Return a copy of this reply with explicit deterministic usage."""
         return SimulatedReply(
@@ -113,6 +114,7 @@ class SimulatedReply:
                 output=output,
                 input_cache_read=input_cache_read,
                 input_cache_creation=input_cache_creation,
+                reasoning_tokens=reasoning_tokens,
             ),
             error=self.error,
             response_id=self.response_id,
@@ -125,6 +127,7 @@ def simulated_usage(
     output_tokens: int = 0,
     cache_read: int = 0,
     cache_write: int = 0,
+    reasoning_tokens: int | None = None,
 ) -> TokenUsage:
     """Helper building a :class:`TokenUsage` with predictable values."""
     return TokenUsage(
@@ -132,6 +135,7 @@ def simulated_usage(
         output=output_tokens,
         input_cache_read=cache_read,
         input_cache_creation=cache_write,
+        reasoning_tokens=reasoning_tokens,
     )
 
 

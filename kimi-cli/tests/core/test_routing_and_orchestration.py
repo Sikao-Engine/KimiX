@@ -879,7 +879,7 @@ class TestAdaptiveReasoning:
     def test_disabled_by_default_and_toggle_config(self) -> None:
         lc = LoopControl()
         assert lc.routing_enabled is True
-        assert lc.capability_escalation_enabled is True
+        assert lc.capability_escalation_enabled is False
         assert lc.capability_escalation_max_per_turn == 1
         assert lc.adaptive_reasoning_enabled is False
         assert lc.adaptive_reasoning_default_effort == "medium"
@@ -890,14 +890,14 @@ class TestAdaptiveReasoning:
         cfg = load_config_from_string(
             '{"loop_control": {'
             '"routing_enabled": false, '
-            '"capability_escalation_enabled": false, '
+            '"capability_escalation_enabled": true, '
             '"adaptive_reasoning_enabled": true, '
             '"adaptive_reasoning_default_effort": "high", '
             '"specialist_review_enabled": true, '
             '"specialist_review_agent_enabled": true}}'
         )
         assert cfg.loop_control.routing_enabled is False
-        assert cfg.loop_control.capability_escalation_enabled is False
+        assert cfg.loop_control.capability_escalation_enabled is True
         assert cfg.loop_control.adaptive_reasoning_enabled is True
         assert cfg.loop_control.adaptive_reasoning_default_effort == "high"
         assert cfg.loop_control.specialist_review_enabled is True
@@ -1009,7 +1009,10 @@ class TestStructuredHandoff:
         store.record_edit(
             "pkg/parser.py", reason="fix empty input", diff_artifact_id="art_diff0000000000"
         )
-        store.record_check("uv run pytest -q tests/test_parser.py", 0, passed=True)
+        store.record_check(
+            "uv run pytest -q tests/test_parser.py", 0, passed=True,
+            covered_files=["pkg/parser.py"], file_versions=store.file_versions(),
+        )
         store.record_fact("Parser rejects empty input", "pkg/parser.py:42")
 
         artifact_store = ArtifactStore(tmp_path / "session")

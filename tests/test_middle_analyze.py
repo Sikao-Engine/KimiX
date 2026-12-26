@@ -182,6 +182,25 @@ def _completion_payload(
     return payload
 
 
+def test_analyzer_distinguishes_missing_reasoning_from_reported_zero() -> None:
+    with_zero = analyze_mod.normalize_usage(
+        {
+            "completion_tokens": 10,
+            "reasoning_tokens": 7,
+            "completion_tokens_details": {"reasoning_tokens": 0},
+        }
+    )
+    assert with_zero is not None and with_zero["reasoning_tokens"] == 0
+    for missing_or_invalid in (None, -1, 11, "unknown"):
+        usage = analyze_mod.normalize_usage(
+            {
+                "completion_tokens": 10,
+                "reasoning_tokens": missing_or_invalid,
+            }
+        )
+        assert usage is not None and "reasoning_tokens" not in usage
+
+
 @pytest.mark.asyncio
 async def test_analyze_non_stream_agent_loop_e2e(tmp_path: Path) -> None:
     fake = FakeUpstream()
@@ -361,6 +380,8 @@ async def test_analyze_non_stream_agent_loop_e2e(tmp_path: Path) -> None:
     assert usage["completion_tokens"] == 80
     assert usage["total_tokens"] == 680
     assert usage["reasoning_tokens"] == 17
+    assert summary["tokens"]["responses_with_reasoning_usage"] == 2
+    assert summary["tokens"]["responses_with_usage"] == 3
     assert usage["cached_tokens"] == 0
 
     # per-tool situation
@@ -633,6 +654,7 @@ async def test_analyze_stream_reasoning_tool_calls_and_usage(tmp_path: Path) -> 
     assert usage["completion_tokens"] == 25
     assert usage["total_tokens"] == 155
     assert usage["reasoning_tokens"] == 8
+    assert summary["tokens"]["responses_with_reasoning_usage"] == 1
 
     estimated = summary["tokens"]["estimated"]
     unique = estimated["unique_conversation"]
@@ -654,6 +676,7 @@ async def test_analyze_stream_reasoning_tool_calls_and_usage(tmp_path: Path) -> 
     assert session["first_output_ms"]["count"] == 2
     assert all(0 <= row["first_output_ms"] <= row["latency_ms"] for row in records)
     assert session["tokens"]["upstream_usage"] == usage
+    assert session["tokens"]["responses_with_reasoning_usage"] == 1
 
     assert report_path.exists()
     persisted = orjson.loads(report_path.read_bytes())

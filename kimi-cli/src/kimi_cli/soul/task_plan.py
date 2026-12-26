@@ -1314,7 +1314,9 @@ class CompletionReport:
 
     @property
     def verified_success(self) -> bool:
-        return not self.unverified_risks
+        return not self.unverified_risks and any(
+            check.get("passed") for check in self.verification_commands
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {

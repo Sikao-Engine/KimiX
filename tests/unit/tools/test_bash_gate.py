@@ -1021,6 +1021,71 @@ async def test_probe18d_expected_nonzero_exit_is_a_success() -> None:
     assert isinstance(result, ToolOk), result
     assert "No matches found" in result.message
     assert "failed" not in result.message.lower()
+    assert result.extras == {"exit_code": 1, "expected_exit_reason": "no_match"}
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("command", "exit_code", "reason"),
+    [
+        ("false && test -f README.md", 1, None),
+        ("false && grep x README.md", 1, None),
+        ("true && test -f /dev/null", 1, "condition_false"),
+        ("true && grep x /dev/null", 1, "no_match"),
+        ("grep x /definitely-not-a-real-path-k17", 2, None),
+        ("grep '[' /dev/null", 2, None),
+    ],
+)
+async def test_bash_preserves_exit_source(command: str, exit_code: int, reason: str | None) -> None:
+    result = await _tool(real_bash=True)(BashParams(cmd=command))
+    assert result.is_error is (reason is None)
+    assert result.extras == {"exit_code": exit_code, "expected_exit_reason": reason}
+    assert f"exit_code: {exit_code}" in result.output
+    assert ("not an error" in result.output) is (reason is not None)
+
+
+@needs_bash
+@pytest.mark.parametrize("expectation", ["present", "absent"])
+@pytest.mark.parametrize(("pattern", "code"), [("apple", 0), ("pear", 1), ("[", 2)])
+async def test_bash_explicit_match_assertion(expectation: str, pattern: str, code: int) -> None:
+    result = await _tool(real_bash=True)(
+        BashParams(cmd=f"grep '{pattern}' <<< apple", match_expectation=expectation)
+    )
+    assert result.is_error is (code != (0 if expectation == "present" else 1))
+    assert result.extras["exit_code"] == code
+    assert result.extras["match_expectation"] == expectation
+    assert f"exit_code: {code}" in result.output
+    if result.is_error:
+        assert "not an error" not in result.output
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"cmd": "false && grep x f"},
+        {"cmd": "grep x f | head"},
+        {"cmd": "echo grep"},
+        {"cmd": "grep --version"},
+        {"cmd": "rg --files"},
+        {"cmd": "grep x f", "mode": "send"},
+        {"cmd": "grep x f", "wait_for_pattern": "x"},
+    ],
+)
+async def test_match_assertion_requires_one_foreground_search(params: dict) -> None:
+    with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask") as process_task:
+        result = await _tool()(BashParams(**params, match_expectation="absent"))
+    process_task.assert_not_called()
+    assert isinstance(result, ToolError)
+    assert "match_expectation" in result.message
+
+
+@pytest.mark.parametrize(("cmd", "reason"), [("grep x file", "no_match"), ("false", None)])
+async def test_completed_send_exit_metadata(cmd: str, reason: str | None) -> None:
+    task = _process_task(success=False, exit_code=1)
+    with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=task):
+        result = await _tool()(BashParams(cmd=cmd, mode="send", wait_for_pattern="no output"))
+    assert result.is_error is (reason is None)
+    assert result.extras == {"exit_code": 1, "expected_exit_reason": reason}
 
 
 # ---------------------------------------------------------------------------

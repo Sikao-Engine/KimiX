@@ -309,18 +309,24 @@ class TestTodoListActiveSummary:
             "- [pending] Fifth",
         ]
 
-    async def test_read_mode_all_done_shows_reminder(self, todo_list_tool: TodoList):
-        """Read mode when all todos are done shows all-done reminder."""
-        await todo_list_tool(
-            Params(todos=[Todo(content="Task A", status="done", notes="")])
-        )
-        result = await todo_list_tool(Params(todos=None))
-        assert not result.is_error
-        assert "All todos are done." in result.output
-        assert result.message == (
-            "All todos are done. "
-            "Please review the requirements again to ensure nothing is left unfinished."
-        )
+    @pytest.mark.parametrize("goal", [False, True])
+    async def test_all_done_review_is_scoped_to_goal(
+        self, todo_list_tool: TodoList, runtime: Runtime, goal: bool
+    ):
+        from kimi_cli.config import cli_goal_mode
+
+        runtime.current_prompt = "Implement Task A"
+        with cli_goal_mode.set(goal):
+            write = await todo_list_tool(
+                Params(todos=[Todo(content="Task A", status="done", notes="")])
+            )
+            read = await todo_list_tool(Params(todos=None))
+        for result in (write, read):
+            assert not result.is_error
+            for text in (result.output, result.message):
+                assert "All todos are done." in text
+                assert ("Please review the requirements again" in text) is goal
+                assert ("Implement Task A" in text) is goal
 
     async def test_write_mode_all_done_shows_reminder(self, todo_list_tool: TodoList):
         """Write mode when all todos are done shows all-done reminder."""

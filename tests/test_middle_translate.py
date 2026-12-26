@@ -702,6 +702,27 @@ def test_normalize_usage_variants() -> None:
     assert usage2["total_tokens"] == 20
     assert usage2["prompt_tokens_details"] == {"cached_tokens": 2, "other": 1}
     assert usage2["completion_tokens_details"]["reasoning_tokens"] == 7
+    assert normalize_usage({})["completion_tokens_details"] == {}
+    assert normalize_usage({"reasoning_tokens": "7"})["completion_tokens_details"] == {
+        "reasoning_tokens": 7
+    }
+    invalid = normalize_usage(
+        {"completion_tokens_details": {"reasoning_tokens": "unknown"}, "reasoning_tokens": 3}
+    )
+    assert "reasoning_tokens" not in invalid["completion_tokens_details"]
+    assert "reasoning_tokens" not in invalid
+    assert normalize_usage({"reasoning_tokens": 0})["completion_tokens_details"] == {
+        "reasoning_tokens": 0
+    }
+    assert (
+        normalize_usage(
+            {
+                "reasoning_tokens": 4,
+                "completion_tokens_details": {"reasoning_tokens": 0},
+            }
+        )["completion_tokens_details"]["reasoning_tokens"]
+        == 0
+    )
     assert normalize_usage(None) is None
 
 

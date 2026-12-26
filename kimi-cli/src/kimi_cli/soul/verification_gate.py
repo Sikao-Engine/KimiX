@@ -24,24 +24,21 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import orjson
-from kosong.message import Message
 
 from kimi_cli.soul.failure_analysis import FailureAnalysis, analyze_failure
+from kimi_cli.soul.message import is_system_reminder_message
 from kimi_cli.soul.task_plan import (
     AcceptanceCriteriaStore,
     CompletionReport,
     build_completion_report,
 )
-from kimi_cli.soul.tool_taxonomy import COMMAND_PARAM_KEYS, EXECUTION_TOOLS, VERIFICATION_TOOL_HINTS
+from kimi_cli.soul.tool_taxonomy import VERIFICATION_TOOL_HINTS
 from kimi_cli.soul.verification_classifier import (
     TurnVerificationAnalysis,
     VerificationCheck,
     analyze_turn_verification,
-    extract_exit_code,
-    is_result_error,
-    parse_tool_arguments,
 )
-from kimi_cli.soul.message import is_system_reminder_message
+from kosong.message import Message
 
 if TYPE_CHECKING:
     from kimi_cli.soul.kimisoul import KimiSoul
@@ -468,66 +465,29 @@ class VerificationGate:
         except Exception:
             pass
 
-    @staticmethod
-    def _failing_verification_outputs(
-        turn_history: list[Message],
-    ) -> list[tuple[str, str]]:
-        results_by_id = {
-            msg.tool_call_id: msg
-            for msg in turn_history
-            if msg.role == "tool" and msg.tool_call_id
-        }
-        outputs: list[tuple[str, str]] = []
-        for msg in turn_history:
-            if msg.role != "assistant" or not msg.tool_calls:
-                continue
-            for tool_call in msg.tool_calls:
-                name = tool_call.function.name
-                if name not in EXECUTION_TOOLS:
-                    continue
-                args = parse_tool_arguments(tool_call.function.arguments)
-                command = ""
-                for key in COMMAND_PARAM_KEYS:
-                    value = args.get(key)
-                    if isinstance(value, str) and value.strip():
-                        command = value
-                        break
-                if not command:
-                    continue
-                result_msg = results_by_id.get(tool_call.id)
-                if result_msg is None:
-                    continue
-                text = result_msg.extract_text("\n")
-                exit_code = extract_exit_code(text)
-                failed = (
-                    is_result_error(result_msg)
-                    or (exit_code is not None and exit_code != 0)
-                    or "Traceback (most recent call last)" in text
-                    or "FAILED " in text
-                )
-                if failed:
-                    outputs.append((command, text))
-        return outputs
-
     def _classify_failure(
         self,
         soul: KimiSoul,
         turn_history: list[Message],
         analysis: TurnVerificationAnalysis,
     ) -> FailureAnalysis | None:
-        if not analysis.failing_verifications:
+        failure = analysis.latest_failing_verification
+        if failure is None or not failure.tool_call_id:
             return None
         try:
-            outputs = self._failing_verification_outputs(turn_history)
-            if not outputs:
+            result = next(
+                (m for m in reversed(turn_history)
+                 if m.role == "tool" and m.tool_call_id == failure.tool_call_id),
+                None,
+            )
+            if result is None:
                 return None
-            command, text = outputs[-1]
             return analyze_failure(
-                text,
+                result.extract_text("\n"),
                 changed_files=list(analysis.code_edited_paths or analysis.edited_paths),
                 env_recon=self._env_recon(soul),
                 command_history=None,
-                command=command,
+                command=failure.command,
                 work_dir=self._raw_work_dir(soul),
             )
         except Exception:

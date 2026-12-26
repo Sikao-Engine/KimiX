@@ -32,6 +32,7 @@ from tenacity import RetryCallState, retry_if_exception, stop_after_attempt
 from tenacity.wait import wait_base
 
 from kimi_cli.background import build_active_task_snapshot
+from kimi_cli.config import cli_goal_mode, verification_enabled
 from kimi_cli.hooks.engine import HookEngine
 from kimi_cli.llm import (
     LoopDetectedError,
@@ -127,12 +128,17 @@ from kimi_cli.soul.working_state import (
 )
 from kimi_cli.soul.verification_classifier import (
     analyze_turn_verification,
+    classify_execution,
+    edit_paths_from_args,
+    explicit_check_targets,
     parse_tool_arguments,
+    summarize_turn_checks,
 )
 from kimi_cli.soul.verification_gate import VerificationGate
 from kimi_cli.soul.convergence_gate import (
     ConvergenceGate,
     exploration_directive,
+    is_shell_source_write,
     verification_nudge_directive,
 )
 from kimi_cli.soul.error_log import (
@@ -954,13 +960,7 @@ class KimiSoul:
         # the first reasoning chunk has already arrived.
         self._request_started_at: float | None = None
         self._hook_engine: HookEngine = HookEngine()
-        self._verification_gate = VerificationGate(
-            max_nudges=self._loop_control.verification_gate_max_nudges,
-        )
-        # Convergence gate (kimix_defection.md K-2/K-6): once an edit has a
-        # clean verification pass on record, repeated verification is flagged
-        # and the turn is ended instead of replaying a long context again.
-        self._convergence_gate = ConvergenceGate.from_loop_control(self._loop_control)
+        self._init_verification_gates()
         self._last_verification_evidence: dict[str, Any] | None = None
         # Cost nudges driven by the convergence gate's step observation:
         # the pre-edit exploration budget and the "edited, not verified yet" note.
@@ -1028,14 +1028,6 @@ class KimiSoul:
                     self._runtime.artifact_store = self._artifact_store
             except Exception:  # noqa: BLE001
                 self._artifact_store = None
-        self._retry_policy = RetryPolicy(
-            max_strategies=self._loop_control.failure_retry_max_strategies,
-            enabled=self._loop_control.adaptive_retry_enabled,
-            capability_escalation_enabled=self._loop_control.capability_escalation_enabled,
-            max_capability_escalations_per_turn=(
-                self._loop_control.capability_escalation_max_per_turn
-            ),
-        )
         # Trace-driven orchestration state (per turn).
         self._task_profile: Any | None = None
         self._route_decision: Any | None = None
@@ -1051,6 +1043,7 @@ class KimiSoul:
         self._specialist_review_result: Any | None = None
         self._last_specialist_review: dict[str, Any] | None = None
         self._specialist_review_nudged: bool = False
+        self._prior_review_edits: set[tuple[str, str]] = set()
         self._turn_command_history: list[dict[str, Any]] = []
         self._pending_failure_recovery: tuple[RetryDecision, Any] | None = None
         self._failure_recovery_messages_used = 0
@@ -1481,7 +1474,7 @@ class KimiSoul:
         try:
             if not self.is_root:
                 return
-            if not getattr(self._loop_control, "capability_escalation_enabled", True):
+            if not self._retry_policy.capability_escalation_enabled:
                 return
             if getattr(self, "_capability_escalations_used", 0) >= 1:
                 return
@@ -1493,9 +1486,6 @@ class KimiSoul:
             )
             ctx = self._routing_context()
             current_role = self._effective_route_role()
-            escalation_enabled = bool(
-                getattr(self._loop_control, "capability_escalation_enabled", True)
-            )
             decision = self._retry_policy.evaluate_capability_escalation(
                 current_role=current_role,
                 risk_level=risk,
@@ -1504,7 +1494,6 @@ class KimiSoul:
                 role_models=getattr(ctx, "role_models", None),
                 working_state_store=self._working_state_store,
                 failure_analysis=failure,
-                enabled=escalation_enabled,
                 record=False,
             )
             if decision is None or not getattr(decision, "escalate", False):
@@ -1522,9 +1511,7 @@ class KimiSoul:
                 return
             if not self._swap_turn_llm(target_llm):
                 return
-            if not self._retry_policy.note_capability_escalation(
-                decision.to_role, enabled=escalation_enabled
-            ):
+            if not self._retry_policy.note_capability_escalation(decision.to_role):
                 return
             self._capability_escalations_used = (
                 self._retry_policy.capability_escalations_used
@@ -1617,7 +1604,9 @@ class KimiSoul:
     async def _maybe_specialist_review_gate(self) -> str | None:
         """Pre-completion risk-triggered specialist review (opt-in)."""
         try:
-            if not getattr(self._loop_control, "specialist_review_enabled", False):
+            if not verification_enabled(self._loop_control.specialist_review_enabled):
+                return None
+            if self._runtime.read_only:
                 return None
             if getattr(self, "_specialist_review_nudged", False):
                 return None
@@ -1628,11 +1617,16 @@ class KimiSoul:
                 artifacts = [
                     artifact.to_dict()
                     for artifact in get_edit_artifacts(self._runtime.session)
+                    if (artifact.patch_id, artifact.ts) not in self._prior_review_edits
                 ]
             changed_paths: list[str] = []
-            if self._working_state_store is not None:
+            store = self._working_state_store
+            if store is not None:
                 with suppress(Exception):
-                    changed_paths = list(self._working_state_store.changed_files.keys())
+                    changed_paths = [
+                        path for path, state in store.changed_files.items()
+                        if state.get("turn_id") == store.current_turn_id
+                    ]
             work_dir: str | None = None
             with suppress(Exception):
                 work_dir = str(self._runtime.builtin_args.KIMI_WORK_DIR)
@@ -1713,8 +1707,8 @@ class KimiSoul:
         """Classify failing execution/verification results for the retry policy."""
         try:
             if not (
-                self._loop_control.adaptive_retry_enabled
-                or self._loop_control.capability_escalation_enabled
+                self._retry_policy.enabled
+                or self._retry_policy.capability_escalation_enabled
             ) or not results:
                 return
             calls: dict[str, tuple[str, str, dict[str, Any]]] = {}
@@ -1764,12 +1758,6 @@ class KimiSoul:
                     env_recon = None
             configured_commands = self._configured_verification_commands()
 
-            from kimi_cli.soul.verification_classifier import (
-                extract_exit_code,
-                is_python_verification_code,
-                is_shell_verification_command,
-            )
-
             for tool_result in results:
                 try:
                     return_value = tool_result.return_value
@@ -1798,31 +1786,23 @@ class KimiSoul:
                     combined = (
                         f"{message_text}\n{output_text}" if message_text else output_text
                     ).strip()
-                    exit_code = extract_exit_code(combined)
-                    failed = bool(getattr(return_value, "is_error", False)) or (
-                        exit_code is not None and exit_code != 0
+                    receipt = classify_execution(
+                        tool_name, command, combined, return_value,
+                        configured_commands=configured_commands, changed_files=changed_files,
                     )
-                    if not failed and "Traceback (most recent call last)" in combined:
-                        failed = True
-                    is_verify_cmd = False
-                    if command:
-                        if tool_name in ("python", "Python"):
-                            is_verify_cmd = is_python_verification_code(
-                                command, changed_files
-                            )
-                        else:
-                            is_verify_cmd = is_shell_verification_command(
-                                command, configured_commands=configured_commands
-                            )
-                        if is_execution or is_verify_cmd:
-                            self._turn_command_history.append(
-                                {
-                                    "command": command,
-                                    "passed": not failed,
-                                    "repo_hash": repo_hash,
-                                    "timestamp": time.time(),
-                                }
-                            )
+                    if receipt.result.inconclusive:
+                        continue
+                    failed = not receipt.result.passed
+                    is_verify_cmd = receipt.verification
+                    if command and (is_execution or is_verify_cmd):
+                        self._turn_command_history.append(
+                            {
+                                "command": command,
+                                "passed": not failed,
+                                "repo_hash": repo_hash,
+                                "timestamp": time.time(),
+                            }
+                        )
                     if not failed:
                         continue
                     if is_execution and not is_verify_cmd:
@@ -1945,8 +1925,8 @@ class KimiSoul:
           tell the model to run the check instead of piling up more edits or
           reads (T30 never ran the visible jest at all).
 
-        Both are internal guidance: appended to the context, never sent on the
-        wire.  Enabled only when ``exploration_nudge_steps > 0`` (workers set 8).
+        Both require an active convergence gate. Only the exploration
+        directive also requires a positive ``exploration_nudge_steps`` limit.
         """
         outcome = getattr(self, "_last_convergence_outcome", None)
         if outcome is None:
@@ -2002,13 +1982,34 @@ class KimiSoul:
     def _record_task_outcome(
         self,
         *,
-        verified_success: bool,
         criteria_summary: dict[str, Any] | None = None,
     ) -> None:
         try:
             prompt = self._current_turn_user_text or ""
             tier = classify_task_complexity(prompt) if prompt else None
             summary = dict(criteria_summary or {})
+            # The interactive gate can be disabled, skipped or out of nudges.
+            # Always use the same read-only receipt snapshot for this verdict.
+            state = self._working_state_store
+            try:
+                self_check = summarize_turn_checks(
+                    state.snapshot() if state is not None else {}, self._current_turn_id
+                )
+            except Exception as exc:
+                logger.debug("Could not read self-check evidence: {err}", err=exc)
+                self_check = {"status": "insufficient_evidence", "checks": []}
+            edited = self_check.get("edited_files", {})
+            if edited:
+                with suppress(Exception):
+                    from kimi_cli.tools.file.scope_guard import get_edit_artifacts
+
+                    for artifact in get_edit_artifacts(self._runtime.session):
+                        path = artifact.path
+                        if state is not None and state.work_dir and Path(path).is_absolute():
+                            path = Path(path).relative_to(state.work_dir).as_posix()
+                        if path in edited:
+                            edited[path]["after_hash"] = artifact.after_hash
+            summary["self_check"] = self_check
             evidence = self._verification_gate.evidence()
             if evidence is not None:
                 summary.setdefault("verification", evidence)
@@ -2040,7 +2041,11 @@ class KimiSoul:
                 summary.setdefault("specialist_review", self._last_specialist_review)
             self._token_ledger.record_task_outcome(
                 turn_id=self._current_turn_id or "",
-                verified_success=verified_success,
+                verification_status=self_check["status"],
+                verified_success=(
+                    summary.get("stop_reason") == "no_tool_calls"
+                    and self_check["status"] == "passed"
+                ),
                 criteria_summary=summary,
                 task_tier=tier,
                 completion_report=completion_report,
@@ -2705,25 +2710,7 @@ class KimiSoul:
 
     @staticmethod
     def _working_state_edit_paths(tool_name: str, args: dict[str, Any]) -> list[str]:
-        paths: list[str] = []
-        for key in ("file_path", "path", "target_file", "file", "filename"):
-            value = args.get(key)
-            if isinstance(value, str) and value.strip():
-                candidate = value.strip()
-                if candidate not in paths:
-                    paths.append(candidate)
-        if tool_name in ("apply_patch", "ApplyPatch", "apply_patch_tool"):
-            patch = args.get("patch")
-            if isinstance(patch, str):
-                for match in re.finditer(
-                    r"^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$",
-                    patch,
-                    re.MULTILINE,
-                ):
-                    candidate = match.group(1).strip()
-                    if candidate and candidate not in paths:
-                        paths.append(candidate)
-        return paths
+        return edit_paths_from_args(args, tool_name)
 
     def _working_state_edit_artifact_id(self, path: str) -> str | None:
         store = getattr(self, "_artifact_store", None)
@@ -2804,19 +2791,14 @@ class KimiSoul:
             return False
 
     def _observe_working_state(
-        self, results: Any, assistant_message: Message | None
+        self, results: Any, assistant_message: Message | None,
+        *, check_inputs: tuple[int, dict[str, int]] | None = None,
     ) -> None:
         """Deterministically update working state from a step's tool results."""
         store = getattr(self, "_working_state_store", None)
         if store is None or not results:
             return
         try:
-            from kimi_cli.soul.verification_classifier import (
-                extract_exit_code,
-                is_python_verification_code,
-                is_shell_verification_command,
-            )
-
             calls: dict[str, tuple[str, dict[str, Any]]] = {}
             for tool_call in getattr(assistant_message, "tool_calls", None) or []:
                 try:
@@ -2828,7 +2810,9 @@ class KimiSoul:
             if not calls:
                 return
             configured_commands = self._configured_verification_commands()
-            changed_paths = list(store.changed_files.keys())
+            # Parallel edits and checks in a single model response have no
+            # guaranteed order. Do not bless a version first seen on return.
+            revision, versions = check_inputs or (store.edit_revision, store.file_versions())
             todo_touched = False
             for tool_result in results:
                 pair = calls.get(getattr(tool_result, "tool_call_id", ""))
@@ -2865,6 +2849,8 @@ class KimiSoul:
                     if is_error:
                         continue
                     paths = self._working_state_edit_paths(tool_name, args)
+                    if not paths:
+                        store.note_unscoped_edit()
                     reason_raw = args.get("justification") or args.get("reason") or ""
                     reason = reason_raw if isinstance(reason_raw, str) else ""
                     for path in paths:
@@ -2887,45 +2873,42 @@ class KimiSoul:
                         break
                 if not command:
                     continue
-                exit_code = extract_exit_code(combined)
-                passed = (
-                    not is_error
-                    and (exit_code is None or exit_code == 0)
-                    and "Traceback (most recent call last)" not in combined
-                )
-                try:
-                    if lowered == "python":
-                        verification = is_python_verification_code(
-                            command, list(store.changed_files.keys())
-                        )
-                    else:
-                        verification = is_shell_verification_command(
-                            command, configured_commands=configured_commands
-                        )
-                except Exception:
-                    verification = False
-                if not verification and passed and exit_code in (None, 0):
-                    # Skip incidental successful commands (ls/cat). Failing
-                    # commands are still recorded so blockers surface.
+                if not is_error and is_shell_source_write(lowered, command):
+                    store.note_unscoped_edit()
                     continue
+                receipt = classify_execution(
+                    tool_name, command, combined, return_value,
+                    configured_commands=configured_commands, changed_files=list(versions),
+                )
+                check = receipt.result
+                verification = receipt.verification
+                if not verification and check.passed:
+                    continue
+                expectation = receipt.match_expectation
+                exit_code = receipt.exit_code
+                targets = []
+                if verification and lowered != "python" and not (
+                    args.get("cwd") or args.get("workdir")
+                ):
+                    targets = explicit_check_targets(command)
                 artifact_match = re.search(r"art_[0-9a-f]{16}", combined)
                 artifact_id = artifact_match.group(0) if artifact_match else None
-                display_cmd = (
-                    command if len(command) <= 300 else command[:299] + "…"
-                )
-                if "\n" in display_cmd:
-                    display_cmd = " ".join(display_cmd.split())
-                    if len(display_cmd) > 200:
-                        display_cmd = display_cmd[:199] + "…"
+                display_cmd = f"[expect {expectation}] {command}" if expectation else command
                 store.record_check(
                     display_cmd,
                     exit_code,
-                    passed=passed,
+                    passed=check.passed,
                     artifact_id=artifact_id,
                     tool=tool_name,
                     verification=verification,
+                    covered_files=targets,
+                    scope_source="explicit_target" if targets else "",
+                    file_versions=versions,
+                    edit_revision=revision,
+                    inconclusive=check.inconclusive,
+                    test_count=check.test_count,
                 )
-                if verification and passed:
+                if verification and check.passed and store.edit_revision == revision:
                     store.record_fact(
                         f"Verification passed: {display_cmd[:120]}",
                         f"turn:{self._current_turn_id}",
@@ -4006,6 +3989,22 @@ class KimiSoul:
                     getattr(self, "_current_turn_id", None),
                 )
 
+    def _init_verification_gates(self) -> None:
+        """Resolve per-turn controls even when the CLI reuses a long-lived soul."""
+        control = self._loop_control
+        nudges = control.verification_gate_max_nudges
+        self._verification_gate = (
+            VerificationGate() if cli_goal_mode.get() and not nudges
+            else VerificationGate(max_nudges=nudges)
+        )
+        self._convergence_gate = ConvergenceGate.from_loop_control(control)
+        self._retry_policy = RetryPolicy(
+            max_strategies=control.failure_retry_max_strategies,
+            enabled=verification_enabled(control.adaptive_retry_enabled),
+            capability_escalation_enabled=verification_enabled(control.capability_escalation_enabled),
+            max_capability_escalations_per_turn=control.capability_escalation_max_per_turn,
+        )
+
     async def _turn(self, user_message: Message) -> TurnOutcome:
         if self._runtime.llm is None:
             raise LLMNotSet()
@@ -4017,9 +4016,9 @@ class KimiSoul:
         self._current_turn_user_text = user_message.extract_text(" ").strip()
         self._last_tool_calls = []
         self._last_verification_evidence = None
+        self._init_verification_gates()
         self._verification_gate.begin_turn(self._current_turn_id)
-        with suppress(Exception):
-            self._convergence_gate.reset()
+        self._retry_policy.begin_turn(self._current_turn_id)
         self._last_convergence_outcome = None
         self._exploration_nudge_fired = False
         self._verify_nudged_for_edit = False
@@ -4032,11 +4031,6 @@ class KimiSoul:
             self._sync_working_state_turn_start(
                 self._current_turn_id, self._current_turn_user_text
             )
-        self._retry_policy.begin_turn(
-            self._current_turn_id,
-            max_strategies=self._loop_control.failure_retry_max_strategies,
-            enabled=self._loop_control.adaptive_retry_enabled,
-        )
         self._task_profile = None
         self._route_decision = None
         self._routing_context_cache = None
@@ -4051,6 +4045,16 @@ class KimiSoul:
         self._specialist_review_result = None
         self._last_specialist_review = None
         self._specialist_review_nudged = False
+        # A queued goal shares the session's bounded edit history. Only review
+        # changes committed during this turn, even if the history rolls over.
+        self._prior_review_edits.clear()
+        if verification_enabled(self._loop_control.specialist_review_enabled):
+            with suppress(Exception):
+                from kimi_cli.tools.file.scope_guard import get_edit_artifacts
+
+                self._prior_review_edits = {
+                    (edit.patch_id, edit.ts) for edit in get_edit_artifacts(self._runtime.session)
+                }
         self._turn_command_history = []
         self._pending_failure_recovery = None
         self._failure_recovery_messages_used = 0
@@ -4088,13 +4092,11 @@ class KimiSoul:
             outcome = await self._agent_loop()
         except BudgetExceededError as exc:
             self._record_task_outcome(
-                verified_success=False,
                 criteria_summary={"stop_reason": "budget_exhausted", "error": str(exc)},
             )
             raise
         except BaseException as exc:
             self._record_task_outcome(
-                verified_success=False,
                 criteria_summary={"stop_reason": "error", "error_type": type(exc).__name__},
             )
             raise
@@ -4114,7 +4116,6 @@ class KimiSoul:
         except Exception:
             pass
         self._record_task_outcome(
-            verified_success=(outcome.stop_reason == "no_tool_calls"),
             criteria_summary={
                 "stop_reason": outcome.stop_reason,
                 "steps": outcome.step_count,
@@ -4629,8 +4630,10 @@ class KimiSoul:
                 # turn is actually finished (todos done, verifications run).
                 if (
                     step_outcome.stop_reason == "no_tool_calls"
-                    and self._loop_control.verification_gate_enabled
-                    and not getattr(self._loop_control, "non_interactive", False)
+                    and verification_enabled(
+                        self._loop_control.verification_gate_enabled
+                        and not self._loop_control.non_interactive
+                    )
                 ):
                     gate_msg = await self._verification_gate.check(self)
                     with suppress(Exception):
@@ -4658,12 +4661,7 @@ class KimiSoul:
                         continue  # do not end the turn; force another step
 
                 # ── 2g-i. Specialist review gate (opt-in, risk-triggered) ────
-                if (
-                    step_outcome.stop_reason == "no_tool_calls"
-                    and getattr(
-                        self._loop_control, "specialist_review_enabled", False
-                    )
-                ):
+                if step_outcome.stop_reason == "no_tool_calls":
                     specialist_msg = await self._maybe_specialist_review_gate()
                     if specialist_msg is not None:
                         await self._context.append_message(
@@ -5031,6 +5029,10 @@ class KimiSoul:
         # 2e.4. LLM CALL WITH RETRY
         # ═══════════════════════════════════════════════════════════════════════
         step_attempt = 0
+        check_inputs = None
+        if (state := getattr(self, "_working_state_store", None)) is not None:
+            with suppress(Exception):
+                check_inputs = state.edit_revision, state.file_versions()
         # Per-step provider clone: retry escalation mutates this clone only,
         # never the shared runtime provider (subagents/background compaction).
         step_chat_provider = chat_provider
@@ -5199,7 +5201,7 @@ class KimiSoul:
                 else:
                     attempt_status, attempt_error_type = "failed", type(exc).__name__
                 self._record_usage(
-                    None,
+                    filtered_provider.reported_usage,
                     call_kind=self._ledger_call_kind(step_attempt),
                     elapsed_s=time.monotonic() - attempt_t0,
                     step_no=getattr(self, "_current_step_no", None),
@@ -5424,15 +5426,16 @@ class KimiSoul:
         usage = result.usage
         throughput = _stream_throughput(result)
         recorded_to_api = False
+        # Include calls without usage in the reporting coverage denominator.
+        self._record_usage(
+            usage,
+            call_kind=self._ledger_call_kind(step_attempt),
+            elapsed_s=llm_elapsed,
+            step_no=getattr(self, "_current_step_no", None),
+            attempt=step_attempt,
+            message_id=result.id,
+        )
         if usage is not None:
-            self._record_usage(
-                usage,
-                call_kind=self._ledger_call_kind(step_attempt),
-                elapsed_s=llm_elapsed,
-                step_no=getattr(self, "_current_step_no", None),
-                attempt=step_attempt,
-                message_id=result.id,
-            )
             recorded_to_api = self._record_api_key_usage(
                 usage,
                 stream_seconds=throughput.stream_seconds,
@@ -5555,7 +5558,7 @@ class KimiSoul:
         self._observe_step_failures(results, result.message)
         # Deterministic structured working-state updates (changed
         # files, verification checks, blockers) from this step's tool results.
-        self._observe_working_state(results, result.message)
+        self._observe_working_state(results, result.message, check_inputs=check_inputs)
 
         # ── 2e.7.5 Reasoning-aware loop counting ─────────────────────────────
         # Handled by ``record_step_outcomes`` above (before context growth):

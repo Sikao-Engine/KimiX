@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from collections import Counter
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
@@ -256,6 +257,18 @@ class LLMModel(BaseModel):
 
         return self
 
+# None leaves direct SDK and wire clients in control of their own settings.
+# CLI prompts select regular or goal mode for one async call tree, including
+# provider retries and session restarts, without modifying shared Config objects.
+cli_goal_mode: ContextVar[bool | None] = ContextVar("cli_goal_mode", default=None)
+
+
+def verification_enabled(configured: bool) -> bool:
+    """Resolve a verification control for the current prompt."""
+    goal = cli_goal_mode.get()
+    return configured if goal is None else goal
+
+
 class LoopControl(BaseModel):
     """Agent loop control configuration."""
 
@@ -367,15 +380,15 @@ an empty/whitespace-only final response triggers the continuation turn."""
     """Maximum todo tree/stack depth (layers). push beyond this errors.
     Default 4."""
 
-    verification_gate_enabled: bool = Field(default=True)
+    verification_gate_enabled: bool = Field(default=False)
     """When true, a turn that ends with unfinished todos or unverified code
     edits is nudged to continue instead of finishing. Applies at the soul
     layer, so it covers CLI, server, subagent, and DAG/flow sessions.
-    Default is true."""
+    Default is false. The CLI enables this for /goal."""
     verification_gate_max_nudges: int = Field(default=2, ge=0, le=10)
     """Maximum number of verification-gate nudges per turn before the gate
     lets the turn finish anyway (deadlock prevention). Default is 2."""
-    convergence_gate_enabled: bool = Field(default=True)
+    convergence_gate_enabled: bool = Field(default=False)
     """When true, a verification call that repeats an already-clean pass with
     no file edit in between is flagged as redundant: a stop directive is
     appended to its tool result, and after
@@ -383,7 +396,7 @@ an empty/whitespace-only final response triggers the continuation turn."""
     steps the directive escalates to demand a text-only summary. Stops the
     "self-test already passed, keep verifying" tail that dominates long
     sessions (kimix_defection.md K-2/K-6). The gate is advisory only: it never
-    ends the turn on the tool-calling step itself. Default is true."""
+    ends the turn on the tool-calling step itself. Default is false."""
     convergence_gate_max_redundant_verifications: int = Field(default=2, ge=1, le=10)
     """Consecutive redundant-verification steps tolerated before the directive
     escalates to a text-only stop request. Default is 2."""
@@ -393,17 +406,17 @@ an empty/whitespace-only final response triggers the continuation turn."""
     to stop exploring and make the change (then verify). 0 disables. Default 0
     (opt-in; workers set it via the non-interactive cost defaults)."""
     non_interactive: bool = Field(default=False)
-    """When true the run has no human at the terminal: verification-gate
-    nudges and ``[blocker-report]`` injections are suppressed, and the
-    CLI-layer closing reminder rounds are disabled. Populated at the CLI
+    """When true the run has no human at the terminal. Verification nudges
+    and closing reminders are suppressed unless explicitly running /goal.
+    Blocker reports stay off without a human. Populated at the CLI
     entrypoint (piped stdin / ``--non-interactive`` / ``KIMIX_NON_INTERACTIVE``)
     — never inferred via ``sys.stdin.isatty()`` inside the soul layer, so unit
     tests running under pytest keep interactive semantics. Default is false."""
-    adaptive_retry_enabled: bool = Field(default=True)
-    """When true (default), failing verification/tool results are classified
+    adaptive_retry_enabled: bool = Field(default=False)
+    """When true, failing verification/tool results are classified
     and fed into the per-turn evidence-gated retry policy: repeating the same
     failing strategy emits a targeted recovery directive, and repeated
-    distinct failed strategies emit a structured blocker report. Default true."""
+    distinct failed strategies emit a structured blocker report. Default false."""
     failure_retry_max_strategies: int = Field(default=3, ge=1, le=10)
     """Maximum number of distinct failed strategies per streak before the
     adaptive retry policy emits a structured blocker report and escalates.
@@ -416,11 +429,11 @@ an empty/whitespace-only final response triggers the continuation turn."""
     -> primary, complex/high-risk -> strong role when configured). Always
     pass-through when only one provider is configured (zero regressions for
     single-model setups). Default true."""
-    capability_escalation_enabled: bool = Field(default=True)
-    """When true (default), repeated distinct implementation_bug/verification
+    capability_escalation_enabled: bool = Field(default=False)
+    """When true, repeated distinct implementation_bug/verification
     failures (or a high-risk failure) escalate at most once per turn to a
     configured escalate/stronger model role, preserving working state and the
-    failure analysis. Separate from transport/backup failover. Default true;
+    failure analysis. Separate from transport/backup failover. Default false;
     never triggers unless a stronger role is configured."""
     capability_escalation_max_per_turn: int = Field(default=1, ge=1, le=1)
     """Maximum capability escalations per turn. Strictly bounded to 1."""
@@ -448,11 +461,11 @@ an empty/whitespace-only final response triggers the continuation turn."""
     """When true (and specialist_review_enabled), also invoke the read-only
     (agent_readonly.json) reviewer agent for the targeted checklists.
     Failure-isolated. Default false."""
-    cli_closing_reminder_rounds: int = Field(default=1, ge=0, le=5)
+    cli_closing_reminder_rounds: int = Field(default=0, ge=0, le=5)
     """Number of CLI-layer closing reminder rounds (todo checks) after a
     successful prompt. The soul-layer verification gate is the primary
-    mechanism; this is the CLI fallback. 0 disables the CLI fallback.
-    Default is 1."""
+    mechanism. Regular prompts run zero rounds. /goal runs one round
+    unless a higher limit is configured."""
     stream_loop_recovery_rounds: int = Field(default=2, ge=0, le=5)
     """Maximum in-turn recovery nudges after the LLM output (reasoning or text)
     enters an infinite repetition loop. The looping stream is aborted and its

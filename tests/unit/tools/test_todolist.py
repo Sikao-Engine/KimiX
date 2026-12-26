@@ -3,8 +3,15 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from kimi_cli.tools.todo import Params as TodoListParams
 from kimi_cli.tools.todo import Todo
+
+
+@pytest.fixture(autouse=True)
+def enable_todo_review(mock_runtime: MagicMock) -> None:
+    mock_runtime.config.loop_control.verification_gate_enabled = True
 
 
 class TestTodoListSingleInProgress:

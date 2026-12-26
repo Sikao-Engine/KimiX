@@ -263,30 +263,31 @@ class MemoryExtractor:
             changed_files: dict[str, dict[str, Any]] = {}
             if isinstance(changed_raw, Mapping):
                 for path, entry in changed_raw.items():
-                    if isinstance(path, str) and path.strip():
-                        changed_files[path.strip()] = (
-                            dict(entry) if isinstance(entry, Mapping) else {}
-                        )
+                    if (
+                        isinstance(path, str) and path.strip()
+                        and isinstance(entry, Mapping)
+                        and entry.get("verification_status") == "verified"
+                    ):
+                        changed_files[path.strip()] = dict(entry)
             checks_raw = self._ws_get(working_state, "checks", []) or []
             checks: list[dict[str, Any]] = [
                 dict(c) for c in checks_raw if isinstance(c, Mapping)
             ]
 
-            # Passing verification checks (exit 0 / passed flag).
+            # A task-level pass cannot identify which files a recipe verified.
             passing_checks: list[dict[str, Any]] = []
             for check in checks:
-                passed = check.get("passed")
-                exit_code = check.get("exit_code")
-                if passed is True or (exit_code == 0 and passed is not False):
-                    if check.get("cmd"):
-                        passing_checks.append(check)
-            has_verified_edit = any(
-                bool(entry.get("last_verified_ok"))
-                for entry in changed_files.values()
-            )
+                if not check.get("passed") or not check.get("cmd") or check.get("stale"):
+                    continue
+                versions = check.get("file_versions") or {}
+                if any(
+                    path in changed_files and changed_files[path]["edit_revision"] == version
+                    for path, version in versions.items()
+                ):
+                    passing_checks.append(check)
 
             # 1) Verified solution / bug fix (kind="solution").
-            if changed_files and (passing_checks or has_verified_edit):
+            if changed_files:
                 files = sorted(changed_files.keys())
                 cmds = list(
                     dict.fromkeys(
@@ -313,7 +314,7 @@ class MemoryExtractor:
                 goal_part = f". Goal: {goal[:200]}" if goal else ""
                 cmd_part = (
                     "; verified by: "
-                    + ", ".join(f"`{c[:160]}` (exit 0)" for c in cmds[:3])
+                    + ", ".join(f"`{c[:160]}`" for c in cmds[:3])
                     if cmds
                     else "; verified by passing checks"
                 )

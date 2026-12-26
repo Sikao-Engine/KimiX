@@ -99,6 +99,9 @@ def _parse_usage(payload: str) -> TokenUsage:
         output=_int_value("output"),
         input_cache_read=_int_value("input_cache_read"),
         input_cache_creation=_int_value("input_cache_creation"),
+        reasoning_tokens=(
+            _int_value("reasoning_tokens") if mapping.get("reasoning_tokens") is not None else None
+        ),
     )
 
 

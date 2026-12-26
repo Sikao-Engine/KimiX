@@ -252,7 +252,7 @@ async def test_sse_tolerance_and_usage_normalization(tmp_path: Path) -> None:
     assert usage_payload["choices"] == []
     assert usage_payload["usage"]["total_tokens"] == 7
     assert usage_payload["usage"]["prompt_tokens_details"]["cached_tokens"] == 1
-    assert usage_payload["usage"]["completion_tokens_details"]["reasoning_tokens"] == 0
+    assert "reasoning_tokens" not in usage_payload["usage"]["completion_tokens_details"]
 
 
 @pytest.mark.asyncio

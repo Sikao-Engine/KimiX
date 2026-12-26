@@ -28,6 +28,9 @@ public API and the native fast-path dispatch and delegates the pure-Python
 fallback to the shim.
 """
 
+from types import ModuleType
+from typing import cast
+
 from kimi_cli.native_loader import (
     get_compat as _native_get_compat,
 )
@@ -42,10 +45,10 @@ from kimi_cli.native_loader import (
 _NATIVE_TOOLS = _native_get_module("tools")
 # Pure-Python reference implementation (canonical copy lives in the shim);
 # resolved lazily to avoid an import-time dependency on the shim package.
-_COMPAT_TOOLS = None
+_COMPAT_TOOLS: ModuleType | None = None
 
 
-def _compat_tools():
+def _compat_tools() -> ModuleType | None:
     global _COMPAT_TOOLS
     if _COMPAT_TOOLS is None:
         _COMPAT_TOOLS = _native_get_compat("tools")
@@ -53,8 +56,10 @@ def _compat_tools():
 
 __all__ = [
     "annotate_failure",
+    "classify_exit",
     "interpret_exit_code",
     "is_expected_exit",
+    "is_simple_search",
     "redact_sensitive_output",
     "shell_exit_hint",
     "shell_failure_hint",
@@ -68,23 +73,25 @@ def interpret_exit_code(command: str, exit_code: int | None) -> str | None:
     not special.  The caller keeps ``ToolError`` semantics; this only enriches
     the message.
     """
+    return classify_exit(command, exit_code)[1]
+
+
+def classify_exit(command: str, exit_code: int | None) -> tuple[str | None, str | None]:
+    """Return the expected-exit reason and the human-readable explanation."""
     if exit_code is None or exit_code == 0:
-        return None
-    # Checked before the native fast path: the compiled kernel predates the
-    # SIGPIPE rule, so the pipeline-truncation meaning must be decided here to
-    # stay identical under native and pure-Python execution.
-    if exit_code == 141 and _compat_tools()._compat_has_top_level_pipe(command):
-        return "SIGPIPE: an upstream pipeline stage was truncated (expected when piping to head/tail)"
-    # Checked before the native fast path (like the SIGPIPE rule): the
-    # compiled kernel predates the doubled-slash flag rule, so it must be
-    # decided here to stay identical under native and pure-Python execution.
-    if "//" in command:
-        hint = _compat_tools()._compat_double_slash_flag_hint(command)
-        if hint is not None:
-            return hint
-    if _native_use_native("TOOLS") and _NATIVE_TOOLS is not None and command.isascii():
-        return _NATIVE_TOOLS.interpret_exit_code(command, exit_code)
-    return _compat_tools()._compat_interpret_exit_code(command, exit_code)
+        return None, None
+    # An older installed shim cannot attribute compound exits. Preserve
+    # errors in that case rather than applying the skipped tail's meaning.
+    classify = getattr(_compat_tools(), "classify_exit", None)
+    if classify is None:
+        return None, None
+    return cast(tuple[str | None, str | None], classify(command, exit_code))
+
+
+def is_simple_search(command: str) -> bool:
+    """True for a standalone search whose 0/1 exit can be used as an assertion."""
+    check = getattr(_compat_tools(), "is_simple_search", None)
+    return check is not None and bool(check(command))
 
 
 def is_expected_exit(command: str, exit_code: int | None) -> bool:
@@ -97,13 +104,7 @@ def is_expected_exit(command: str, exit_code: int | None) -> bool:
     as ``failed ... Edit the saved script and run it again``, which misled the
     agent into retrying a command that ran exactly as intended.
     """
-    if exit_code is None or exit_code == 0:
-        return False
-    if _native_use_native("TOOLS") and _NATIVE_TOOLS is not None and command.isascii():
-        impl = getattr(_NATIVE_TOOLS, "is_expected_exit", None)
-        if impl is not None:
-            return impl(command, exit_code)
-    return _compat_tools()._compat_is_expected_exit(command, exit_code)
+    return classify_exit(command, exit_code)[0] is not None
 
 
 def annotate_failure(output: str, command: str, exit_code: int | None) -> str | None:
@@ -118,7 +119,8 @@ def annotate_failure(output: str, command: str, exit_code: int | None) -> str | 
     if _native_use_native("TOOLS") and _NATIVE_TOOLS is not None and output.isascii():
         hint = _NATIVE_TOOLS.annotate_failure(output, command, exit_code)
     else:
-        hint = _compat_tools()._compat_annotate_failure(output, command, exit_code)
+        tools = _compat_tools()
+        hint = tools._compat_annotate_failure(output, command, exit_code) if tools else None
     return _sanitize_module_hint(hint)
 
 
@@ -163,7 +165,10 @@ def shell_exit_hint(
     """
     if exit_code is None or exit_code == 0:
         return None
-    return _compat_tools()._compat_shell_exit_hint(tool, command, exit_code, output)
+    tools = _compat_tools()
+    if tools is None:
+        return None
+    return cast(str | None, tools._compat_shell_exit_hint(tool, command, exit_code, output))
 
 
 def shell_failure_hint(

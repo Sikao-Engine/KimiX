@@ -38,8 +38,8 @@ from kimi_cli.tools.common import (
 )
 from kimi_cli.tools.file.bash.output_enhance import (
     annotate_failure,
+    classify_exit,
     interpret_exit_code,
-    is_expected_exit,
     redact_sensitive_output,
 )
 from kimi_cli.tools.file.bash.safety import (
@@ -48,6 +48,7 @@ from kimi_cli.tools.file.bash.safety import (
 )
 from kimi_cli.tools.file.bash.shell_guards import (
     compile_wait_pattern,
+    exit_metadata,
     hardline_blocked,
 )
 from kimi_cli.tools.prompt_common import (
@@ -350,6 +351,9 @@ class Run(CallableTool2[RunParams]):
                     brief='Not an executable.'
                 )
 
+            # Direct execution passes operators as data. Only the executable
+            # can own this status, never a command spelled out in an argument.
+            program = Path(executable).name
             # Rewrite known commands through RTK using the share-bin binary only.
             # Dedup is always enabled (the ``deduplicate_output`` param was removed).
             rtk_rewritten = False
@@ -503,11 +507,10 @@ class Run(CallableTool2[RunParams]):
                 # Check success
                 success = await task.stream.success() if task.stream else False
                 real_exit_code = task.stream.exit_code if task.stream else None
-                meaning = interpret_exit_code(params.command, real_exit_code)
+                reason, meaning = classify_exit(program, real_exit_code)
                 hint = annotate_failure(output, params.command, real_exit_code)
-                expected = is_expected_exit(params.command, real_exit_code)
 
-                if not success and not expected:
+                if not success and reason is None:
                     if output and not params.output_path:
                         if len(output) > resolve_shell_output_limit(65536, self._session, max_factor=8.0):
                             original_path = await _save_original_output_async(output, original_path)
@@ -551,11 +554,13 @@ class Run(CallableTool2[RunParams]):
                     suffix = _original_saved_message(original_path)
                     if suffix:
                         msg = f"{msg} {suffix}"
-                    return ToolError(
+                    error = ToolError(
                         output=block,
                         message=msg,
                         brief="Command execution failed",
                     )
+                    error.extras = exit_metadata(real_exit_code, reason)
+                    return error
 
                 output = await _maybe_export_output_async(output, source=self._session)
                 if not output_path:
@@ -589,12 +594,14 @@ class Run(CallableTool2[RunParams]):
                 suffix = _original_saved_message(original_path)
                 if suffix:
                     msg = f"{msg} {suffix}"
-                return ToolOk(
+                result = ToolOk(
                     output=block,
                     message=msg,
                     brief="Command executed successfully",
                     display_block=ShellDisplayBlock(language="shell"),
                 )
+                result.extras = exit_metadata(real_exit_code, reason)
+                return result
         except Exception:
             return ToolError(
                 output='',

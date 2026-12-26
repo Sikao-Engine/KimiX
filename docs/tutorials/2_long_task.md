@@ -106,9 +106,9 @@
 
 ### 待办提醒（ensure_todo_finished）
 
-默认情况下（`ensure_todo_finished=True`），主提示成功后进入「待办收尾」循环：
+普通提示不会自动追加待办提醒。使用 `/goal`（Python API 中为 `goal=True`）且保留 `ensure_todo_finished=True` 时，主提示成功后会检查未完成的待办。
 
-1. **待办提醒轮次**：由 `loop_control.cli_closing_reminder_rounds` 控制（默认 `1`，范围 0–5）。每轮检查会话中未完成的 `todos`（含子待办与备注，并带上截断后的原始请求作为上下文）：
+1. **待办提醒轮次** 由 `loop_control.cli_closing_reminder_rounds` 控制（默认 `0`，范围 0–5）。目标模式下，若配置为 `0`，则使用一轮提醒。每轮检查会话中未完成的 `todos`（含子待办与备注，并带上截断后的原始请求作为上下文）。
    - 第 1 轮以「Todo review...」提示；后续轮次（`strong=True`）以「Final todo review...」发出 CRITICAL 强提醒，要求先把所有待办标记为 `done` 再结束。
    - 若所有待办均已完成，则无需提醒。
 2. **收尾清理**：全部结束后清除会话中的待办（`_clear_session_todos`）；若指定了 `export_todo_list_path`（须以 `.json` 结尾），会先把待办列表导出为 JSON 再清理；若 `close_session_after_prompt=True` 还会关闭会话。

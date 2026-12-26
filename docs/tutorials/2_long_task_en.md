@@ -86,7 +86,7 @@ Prompts exceeding **65536 chars** are exported to a temp file and replaced with 
 
 ### TODO Reminder
 
-After each main prompt execution, the system checks whether there are unfinished `todos` in the current session. If so, a `<system-reminder>` is automatically appended reminding the Agent to complete all pending / in_progress todos before finishing. This works with the `todo_list` tool to ensure intermediate steps are not missed in long tasks.
+Regular prompts finish without a todo follow-up. With `/goal` (`goal=True` in Python) and `ensure_todo_finished=True`, the CLI checks for unfinished items after a successful prompt. It sends one follow-up if needed. Set `loop_control.cli_closing_reminder_rounds` to a higher value for up to five rounds. The default value of zero allows one round in goal mode and none in regular mode.
 
 ---
 
