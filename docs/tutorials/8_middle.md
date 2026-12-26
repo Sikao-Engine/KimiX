@@ -284,7 +284,23 @@ kimix --middle --config=middle.json \
     - 当两者同时出现时优先归类为 `llm_schema_error`。
   - **reasoning**：`blocks`（含非空 reasoning/thinking 的 assistant 响应块数）、`estimated_tokens`、`usage_reasoning_tokens`。
   - **other**：`orphan_tool_results`（找不到对应调用的 tool 结果，例如中途接入已有会话）、`providers_used`、`sessions` 数。
-  - **sessions**：按会话聚合请求数、agent loops、工具调用/成功/失败、reasoning blocks、待配对调用等。会话 key 与 pin 规则一致（`body.user` → 会话头 → system + 首条 user 的 xxhash），报告中只保存哈希摘要。
+
+  ### 如何查看单个会话
+
+  在 Markdown 中先看 **Sessions**，在 JSON 中查看 `sessions[session_id]`。每条请求明细都带有对应的会话哈希 ID。多次基准测试使用相同的开场提示时，可以为每次测试设置不同的 `x-kimix-session` 请求头，并在同一次测试的各轮请求中保持一致。如果设置了 `body.user`，它会优先于会话头生效。两者都没有时，系统会按 system 消息和首条 user 消息分组。
+
+  | 想了解的问题 | 查看哪些指标 |
+  |---|---|
+  | 请求是否正常结束？ | `request_stats` 统计成功、失败、进行中、流式和非流式请求数。成功率只计算已结束的请求。即使请求成功，也可以检查 `finish_reasons` 中是否出现 `length` 或 `content_filter`。 |
+  | 哪个提供商实际响应？ | `models` 统计请求的模型别名（含 `auto`），`providers_used` 统计各提供商成功响应的次数。`request_stats` 中的 `fallback_successes` 统计某个候选提供商失败或被跳过后由其他提供商成功响应的请求数。`error_providers`、`error_kinds`、`error_statuses` 分别统计最终失败请求中已知的提供商、错误类型和状态码。 |
+  | 时间花在哪里？ | `duration_ms` 从首次请求算到最近一次请求开始或结束，包含请求间隔。`latency_ms` 统计已结束的请求耗时，包含失败请求。`first_output_ms` 统计从请求开始到首次流式输出正文、推理或工具调用的耗时。两类耗时都有样本数、总和、最小值、均值、最大值和最慢请求序号 `slowest_request_index`。 |
+  | 上游用量覆盖了多少响应？ | 比较 `tokens.responses_with_usage` 和 `request_stats.ok`。例如 5 次成功响应中只有 2 次上报用量，那么上游合计值仅覆盖这 2 次。`cached_prompt_fraction` 为缓存 token 数除以输入 token 数。`completion_tokens_per_second` 为上报的输出 token 总数除以这些请求的端到端总耗时（秒）。分母缺失或为零时，JSON 返回 `null`，Markdown 显示短横线。 |
+  | 上下文是否增长？ | `context` 给出首次、最近一次和峰值输入 token 估算，以及新增用户消息数和历史改写次数。前一次输入历史被缩短或修改都会记为改写，可能来自编辑或压缩。对比 `tokens.estimated.context_total` 和 `unique_conversation` 可了解各类内容的重复输入情况。 |
+  | 哪些工具有问题？ | `tools` 提供与全局报告相同的逐工具统计。对照 `tool_call_rounds` 与调用总数，检查待配对调用和 `orphan_tool_results`，再通过 **Tokens and tools by request** 定位带回各工具结果的请求。 |
+
+  上游省略缓存或推理 token 数时，中转层会将其补为零。因此缓存占比为零也可能是上游没有提供缓存明细。
+
+  请求明细超过保留上限后，会话统计仍会保留，最慢请求的序号可能已经没有对应的明细行。`DELETE /middle/analyze` 会同时清空两者。
 
   ### 说明与限制
   - token 估算使用语言感知字符启发式（ASCII ≈ 4 字符/token，CJK ≈ 1 字符/token，混合 ≈ 3.5 字符/token），不是分词器精确值；计费/配额请参考 `upstream_usage`。

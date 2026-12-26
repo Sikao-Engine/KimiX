@@ -284,7 +284,23 @@ Streaming responses use `Content-Type: text/event-stream; charset=utf-8`, `Cache
     - When both apply, `llm_schema_error` wins.
   - **reasoning**: `blocks` (assistant response blocks with non-empty reasoning/thinking), `estimated_tokens`, `usage_reasoning_tokens`.
   - **other**: `orphan_tool_results` (tool results with no matching call, e.g. attaching mid-session), `providers_used`, `sessions` count.
-  - **sessions**: per-session aggregates (requests, agent loops, tool calls/success/failure, reasoning blocks, pending calls). Session keys follow the pin rules (`body.user` → session headers → xxhash of system + first user message); only a hash digest is stored in reports.
+
+  ### Reading a session
+
+  Start with **Sessions** in Markdown or `sessions[session_id]` in JSON. Each request row carries the same hashed ID. For separate benchmark runs that start with identical prompts, send a distinct `x-kimix-session` header per run and keep it stable across turns. If you set `body.user`, that value takes precedence over session headers. Without either, the relay groups requests by the system and first user messages.
+
+  | Question | What to check |
+  |---|---|
+  | Did the requests finish? | `request_stats` counts successful, failed, in-flight, streamed and non-streamed requests. The success rate excludes in-flight requests. Check `finish_reasons` for `length` or `content_filter` even on successful responses. |
+  | Which provider answered? | `models` counts requested aliases, including `auto`. `providers_used` counts successful responses. `fallback_successes` in `request_stats` counts successes after a failed or skipped provider. `error_providers`, `error_kinds` and `error_statuses` describe terminal errors where those details are available. |
+  | Where did time go? | `duration_ms` spans the first request to the latest request start or completion, including gaps. `latency_ms` covers completed requests, including failures. `first_output_ms` measures time to the first streamed content, reasoning or tool call. Both timing summaries include sample count, total, minimum, mean, maximum and `slowest_request_index`. |
+  | How much usage was reported? | Compare `tokens.responses_with_usage` with `request_stats.ok`. For example, 2 of 5 means the provider totals cover only two responses. `cached_prompt_fraction` divides cached tokens by prompt tokens. `completion_tokens_per_second` divides reported completion tokens by the summed end-to-end latency of responses with usage. Missing denominators give `null` in JSON and a dash in Markdown. |
+  | Did the prompt grow? | `context` shows first, last and peak estimated prompt tokens, newly observed user messages and history rewrites. A rewrite means the previous input was shortened or changed. Edits and compaction can both cause this. Compare `tokens.estimated.context_total` with `unique_conversation` to see repeated input by category. |
+  | Which tools caused trouble? | `tools` provides the same per-tool breakdown as the run report. Compare `tool_call_rounds` with calls, check pending calls and `orphan_tool_results`, then use **Tokens and tools by request** to locate the request that brought back each result. |
+
+  The relay fills in missing cache and reasoning token counts with zero. A zero cache share can also mean the provider omitted cache details.
+
+  Session totals include requests that have dropped out of the detail table, so the slowest request may no longer have a row. `DELETE /middle/analyze` resets both.
 
   ### Notes and Limits
   - Token estimates use a language-aware character heuristic (ASCII ≈ 4 chars/token, CJK ≈ 1 char/token, mixed ≈ 3.5 chars/token), not an exact tokenizer; use `upstream_usage` for billing/quota.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import orjson
@@ -18,6 +19,7 @@ from middle_helpers import (
     single_response,
 )
 
+import kimix.middle.analyze as analyze_mod
 import kimix.middle.serve as serve_mod
 import kimix.middle.server as server_mod
 from kimix.middle.analyze import (
@@ -461,9 +463,36 @@ async def test_analyze_non_stream_agent_loop_e2e(tmp_path: Path) -> None:
     assert session["tool_failure"] == 2
     assert session["reasoning_blocks"] == 2
     assert session["pending_tool_calls"] == 0
+    assert session["request_stats"]["success_rate"] == 1.0
+    assert session["request_stats"]["non_stream"] == 3
+    assert session["request_stats"]["fallback_successes"] == 0
+    assert session["models"] == session["providers_used"] == {"first_model": 3}
+    assert session["finish_reasons"] == {"tool_calls": 2, "stop": 1}
+    assert session["tokens"] == summary["tokens"]
+    assert session["tokens"]["responses_with_usage"] == 3
+    assert session["tools"] == live_report["tools"]
+    assert session["tool_call_rounds"] == 2
+    session_id = records[0]["session"]
+    detail = md.text.split(f"### {session_id}")[1].split("## Requests")[0]
+    assert "read_file · 1 succeeded, 1 failed (missing_required_argument × 1)" in detail
+    assert "bash · 0 succeeded, 1 failed (tool_error_marker × 1)" in detail
+    assert "600 prompt" in detail
+    assert f"| 3 | {session_id} | first_model | first_model | no | ok | stop |" in md.text
+    assert "read_file (success), read_file (llm_schema_error)" in md.text
+    assert "bash (tool_error)" in md.text
+    assert session["context"] == {
+        "user_messages": 1,
+        "history_rewrites": 0,
+        "first_tokens": records[0]["estimated_input_tokens"],
+        "last_tokens": records[2]["estimated_input_tokens"],
+        "peak_tokens": records[2]["estimated_input_tokens"],
+    }
+    assert session["first_output_ms"]["count"] == 0
+    assert session["first_output_ms"]["avg"] is None
 
     # the persisted file matches the live report summary
     assert report["summary"] == live_report["summary"]
+    assert report["sessions"] == live_report["sessions"]
 
     # DELETE /middle/analyze clears counters and rewrites the report file
     async with middle_client(app) as client:
@@ -474,6 +503,9 @@ async def test_analyze_non_stream_agent_loop_e2e(tmp_path: Path) -> None:
         assert after_clear["summary"]["requests"]["total"] == 0
     cleared_report = orjson.loads(report_path.read_bytes())
     assert cleared_report["summary"]["requests"]["total"] == 0
+    assert cleared_report["sessions"] == {}
+    assert cleared_report["summary"]["tokens"]["responses_with_usage"] == 0
+    assert cleared_report["summary"]["tokens"]["estimated"]["unique_conversation_total"] == 0
 
 
 @pytest.mark.asyncio
@@ -618,6 +650,10 @@ async def test_analyze_stream_reasoning_tool_calls_and_usage(tmp_path: Path) -> 
     assert records[0]["tool_calls"][0]["name"] == "read_file"
     assert records[0]["tool_calls"][0]["schema_ok"] is True
     assert records[1]["tool_results"][0]["outcome"] == "success"
+    session = report["sessions"][records[0]["session"]]
+    assert session["first_output_ms"]["count"] == 2
+    assert all(0 <= row["first_output_ms"] <= row["latency_ms"] for row in records)
+    assert session["tokens"]["upstream_usage"] == usage
 
     assert report_path.exists()
     persisted = orjson.loads(report_path.read_bytes())
@@ -666,7 +702,227 @@ async def test_analyze_records_failed_request(tmp_path: Path) -> None:
     assert record["status"] == "error"
     assert record["error_kind"]
     assert record["error_status"] == r.status_code
+    session = report["sessions"][record["session"]]
+    assert session["request_stats"]["failed"] == 1
+    assert session["request_stats"]["success_rate"] == 0.0
+    assert session["error_kinds"] == {record["error_kind"]: 1}
+    assert session["error_statuses"] == {str(r.status_code): 1}
+    assert session["latency_ms"]["count"] == 1
+    assert session["providers_used"] == {}
+    assert session["error_providers"] == {"first_model": 1}
     assert report_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_session_counts_successful_fallback_once(tmp_path: Path) -> None:
+    fake = FakeUpstream()
+    fake.add("first_model", single_response(500, {"error": {"message": "private error"}}))
+    fake.add("backup", single_response(200, _completion_payload(content="private answer")))
+    _, config = make_middle_config(
+        tmp_path,
+        {alias: make_provider(alias) for alias in ("first_model", "backup")},
+        **default_settings(tmp_path),
+    )
+    app = build_app(config, fake, analyze_output=tmp_path / "report.json")
+    async with middle_client(app) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "auto",
+                "user": "private key",
+                "stream": False,
+                "messages": [{"role": "user", "content": "private prompt"}],
+            },
+        )
+        assert response.status_code == 200
+        report = (await client.get("/middle/analyze")).json()
+        markdown = (await client.get("/middle/analyze?format=markdown")).text
+    session = next(iter(report["sessions"].values()))
+    assert session["models"] == {"auto": 1}
+    assert session["providers_used"] == {"backup": 1}
+    assert session["request_stats"]["fallback_successes"] == 1
+    assert session["request_stats"]["failed"] == 0
+    assert session["error_providers"] == {}
+    assert session["tokens"]["responses_with_usage"] == 0
+    assert "1 succeeded after fallback" in markdown
+    assert "private" not in markdown
+    assert b"private" not in orjson.dumps(report)
+
+
+def test_analyzer_handles_missing_message_data() -> None:
+    assert analyze_mod.reasoning_text(None) == ""
+    assert analyze_mod.extract_tool_calls(None) == []
+    assert analyze_mod.message_fingerprint(None) == analyze_mod._profile_cache_key(None) == ""
+    assert not any(analyze_mod.message_token_profile(None).values())
+
+
+def test_session_metrics_survive_eviction_and_overlapping_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    clock = SimpleNamespace(time=lambda: now, monotonic=lambda: now)
+    monkeypatch.setattr(analyze_mod, "time", clock)
+    analyzer = MiddleAnalyzer(max_requests=1, max_new_messages=1)
+    history = [{"role": "system", "content": "rule"}, {"role": "user", "content": "question"}]
+
+    def begin(request_id: str, session_key: str, *, stream: bool = False) -> str:
+        analyzer.on_request(
+            request_id=request_id,
+            session_key=session_key,
+            stream=stream,
+            model="auto",
+            body={"messages": history},
+        )
+        return analyzer.report()["requests"][0]["session"]
+
+    first = begin("r1", "private-A", stream=True)
+    now += 0.125
+    analyzer.on_chunk(request_id="r1", chunk={"choices": [{"delta": {"role": "assistant"}}]})
+    analyzer.on_chunk(request_id="r1", chunk={"choices": [], "usage": {"total_tokens": 10}})
+    second = begin("r2", "private-B")
+    pending = analyzer.report()["sessions"][first]
+    assert pending["request_stats"]["in_flight"] == 1
+    assert pending["request_stats"]["success_rate"] is None
+    assert pending["first_output_ms"]["count"] == pending["latency_ms"]["count"] == 0
+    assert "No completed requests" in analyzer.render_markdown()
+
+    now += 0.125
+    analyzer.on_chunk(request_id="r1", chunk={"choices": [{"delta": {"reasoning": "private"}}]})
+    analyzer.on_error(request_id="r2", error_kind="timeout", status=504, provider="other")
+    now += 0.25
+    analyzer.on_chunk(request_id="r1", chunk={"choices": [{"delta": {"content": "more"}}]})
+    analyzer.on_response(
+        request_id="r1",
+        message={"role": "assistant", "content": "answer"},
+        provider="backup",
+        finish_reason="length",
+        attempts=1,
+        usage={"prompt_tokens": 80, "completion_tokens": 20, "cached_tokens": 60},
+    )
+    now += 1
+    history.pop(0)
+    assert begin("r3", "private-A") == first
+    now += 1
+    analyzer.on_response(
+        request_id="r3",
+        message={"role": "assistant", "content": "done"},
+        provider="main",
+        finish_reason="stop",
+    )
+    now += 0.25
+    begin("r4", "private-A", stream=True)
+    now += 0.75
+    analyzer.on_error(request_id="r4", error_kind="cancelled")
+    report = analyzer.report()
+    assert [row["index"] for row in report["requests"]] == [4]
+    a, b = report["sessions"][first], report["sessions"][second]
+    assert a["request_stats"] == {
+        "ok": 2,
+        "failed": 1,
+        "stream": 2,
+        "non_stream": 1,
+        "in_flight": 0,
+        "success_rate": 0.6667,
+        "fallback_successes": 1,
+    }
+    assert a["duration_ms"] == 3500
+    assert a["latency_ms"] == {
+        "min": 500,
+        "avg": 750,
+        "max": 1000,
+        "total": 2250,
+        "count": 3,
+        "slowest_request_index": 3,
+    }
+    assert a["first_output_ms"]["count"] == 1
+    assert a["first_output_ms"]["avg"] == 250
+    assert a["providers_used"] == {"backup": 1, "main": 1}
+    assert a["finish_reasons"] == {"length": 1, "stop": 1}
+    assert a["error_kinds"] == {"cancelled": 1}
+    assert a["error_statuses"] == {}
+    assert a["context"]["history_rewrites"] == a["context"]["user_messages"] == 1
+    assert a["context"]["first_tokens"] == a["context"]["peak_tokens"] == 3
+    assert a["context"]["last_tokens"] == 2
+    assert a["tokens"]["estimated"]["context_total_tokens"] == 7
+    assert a["tokens"]["responses_with_usage"] == 1
+    assert a["tokens"]["cached_prompt_fraction"] == 0.75
+    assert a["tokens"]["completion_tokens_per_second"] == 40
+    assert b["requests"] == 1
+    assert b["latency_ms"]["avg"] == 125
+    assert b["error_kinds"] == {"timeout": 1}
+    assert b["tokens"]["responses_with_usage"] == 0
+    assert b["tokens"]["cached_prompt_fraction"] is None
+    assert b["tokens"]["completion_tokens_per_second"] is None
+    assert report["summary"]["tokens"]["estimated"]["context_total_tokens"] == 10
+    assert b"private" not in orjson.dumps(report)
+    markdown = analyzer.render_markdown(report)
+    assert f"| {first} | 3500 | 750.0 | 1000 | 250.0 | 1 / 2 | 100 | 40.0 |" in markdown
+    assert f"| {second} | 125 | 125.0 | 125 | - | 0 / 0 | - | - |" in markdown
+    assert "80 prompt (60 cached, 75.0%)" in markdown
+    assert "**Streams with output** · 1 of 2" in markdown
+    assert "timeout × 1 (HTTP 504 × 1)" in markdown
+    assert "**Errors by provider** · other × 1" in markdown
+    assert "private" not in markdown
+
+
+def test_session_tools_are_isolated_when_call_ids_overlap() -> None:
+    analyzer = MiddleAnalyzer(max_requests=1)
+    call = {"id": "shared", "function": {"name": "read_file", "arguments": "{}"}}
+    assistant = {"role": "assistant", "tool_calls": [call]}
+    result = {"role": "tool", "tool_call_id": "shared", "content": "ERROR: private"}
+    for key, messages in (("a", []), ("b", [assistant, result]), ("c", [result])):
+        analyzer.on_request(
+            request_id=key,
+            session_key=key,
+            stream=False,
+            model="auto",
+            body={"messages": messages},
+        )
+        analyzer.on_response(request_id=key, message=assistant if key == "a" else None)
+    sessions = analyzer.report()["sessions"]
+    a, b, c = (sessions[analyzer._session_id(key, {})] for key in "abc")
+    assert a["tools"]["read_file"]["pending"] == a["pending_tool_calls"] == 1
+    assert a["tool_failure"] == 0
+    assert b["tools"]["read_file"]["result_error_kinds"] == {"tool_error_marker": 1}
+    assert b["pending_tool_calls"] == b["orphan_tool_results"] == 0
+    assert c["tools"] == {}
+    assert c["orphan_tool_results"] == 1
+
+
+def test_session_markdown_escapes_labels_and_handles_zero_latency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(analyze_mod, "time", SimpleNamespace(time=lambda: 0, monotonic=lambda: 0))
+    analyzer = MiddleAnalyzer()
+    analyzer.on_request(
+        request_id="req",
+        session_key="secret",
+        stream=True,
+        model="a|b",
+        body={},
+    )
+    analyzer.on_chunk(request_id="req", chunk={"choices": [{"delta": {"tool_calls": [{}]}}]})
+    analyzer.on_response(
+        request_id="req",
+        provider="provider",
+        usage={"total_tokens": 0},
+        message={
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "one", "function": {"name": "bad|tool\n# header", "arguments": "secret"}},
+            ],
+        },
+    )
+    report = analyzer.report()
+    session = next(iter(report["sessions"].values()))
+    assert session["tokens"]["completion_tokens_per_second"] is None
+    assert session["tokens"]["cached_prompt_fraction"] is None
+    assert session["first_output_ms"]["avg"] == 0
+    text = analyzer.render_markdown(report)
+    assert "a&#124;b" in text
+    assert "bad&#124;tool # header" in text
+    assert "secret" not in text
+    assert "| 0 | 0.0 | 0 | 0.0 | 1 / 1 | 0 | - |" in text
 
 
 @pytest.mark.asyncio

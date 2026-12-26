@@ -11,15 +11,17 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .stream_log import SessionStreamLogger
-
 import orjson
 import regex as re
 import xxhash
+
+from .stream_log import SessionStreamLogger
+from .translate import is_emitted_chunk
 
 logger = logging.getLogger("kimix.middle.analyze")
 
@@ -112,7 +114,7 @@ def flatten_content(value: Any) -> str:
     return str(value)
 
 
-def reasoning_text(message: dict[str, Any]) -> str:
+def reasoning_text(message: object) -> str:
     """Extract reasoning/thinking text from an assistant message."""
     if not isinstance(message, dict):
         return ""
@@ -139,7 +141,7 @@ def reasoning_text(message: dict[str, Any]) -> str:
     return ""
 
 
-def extract_tool_calls(message: dict[str, Any]) -> list[dict[str, str]]:
+def extract_tool_calls(message: object) -> list[dict[str, str]]:
     """Return normalized ``{index, id, name, arguments}`` for an assistant message."""
     if not isinstance(message, dict):
         return []
@@ -178,7 +180,7 @@ def extract_tool_calls(message: dict[str, Any]) -> list[dict[str, str]]:
     return result
 
 
-def message_fingerprint(message: dict[str, Any]) -> str:
+def message_fingerprint(message: object) -> str:
     """Fingerprint a message, ignoring reasoning echo policy differences."""
     if not isinstance(message, dict):
         return ""
@@ -199,7 +201,7 @@ def message_fingerprint(message: dict[str, Any]) -> str:
     return xxhash.xxh3_64(orjson.dumps(payload)).hexdigest()
 
 
-def _profile_cache_key(message: dict[str, Any]) -> str:
+def _profile_cache_key(message: object) -> str:
     if not isinstance(message, dict):
         return ""
     role = message.get("role")
@@ -220,7 +222,7 @@ def _profile_cache_key(message: dict[str, Any]) -> str:
     return xxhash.xxh3_64(orjson.dumps(payload)).hexdigest()
 
 
-def message_token_profile(message: dict[str, Any]) -> dict[str, int]:
+def message_token_profile(message: object) -> dict[str, int]:
     """Estimate tokens in *message* split by semantic category."""
     counts = {category: 0 for category in TOKEN_CATEGORIES}
     if not isinstance(message, dict):
@@ -572,16 +574,119 @@ def _new_tool_stats() -> dict[str, Any]:
     }
 
 
+def _token_counts() -> Counter[str]:
+    return Counter(dict.fromkeys(TOKEN_CATEGORIES, 0))
+
+
+@dataclass
+class _TokenTotals:
+    """Use the same counting rules for the whole run and each session."""
+
+    unique: Counter[str] = field(default_factory=_token_counts)
+    context: Counter[str] = field(default_factory=_token_counts)
+    output: Counter[str] = field(default_factory=_token_counts)
+    usage: Counter[str] = field(
+        default_factory=lambda: Counter(
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=0,
+            cached_tokens=0,
+            reasoning_tokens=0,
+        )
+    )
+    responses_with_usage: int = 0
+    usage_latency_ms: int = 0
+
+    def add_response(
+        self, profile: dict[str, int], usage: dict[str, int] | None, latency_ms: int
+    ) -> None:
+        self.output.update(profile)
+        self.unique.update(profile)
+        if usage is not None:
+            self.usage.update(usage)
+            self.responses_with_usage += 1
+            self.usage_latency_ms += latency_ms
+
+    def report(self) -> dict[str, Any]:
+        return {
+            "upstream_usage": dict(self.usage),
+            "responses_with_usage": self.responses_with_usage,
+            "cached_prompt_fraction": (
+                round(self.usage["cached_tokens"] / self.usage["prompt_tokens"], 4)
+                if self.usage["prompt_tokens"]
+                else None
+            ),
+            "completion_tokens_per_second": (
+                round(1000 * self.usage["completion_tokens"] / self.usage_latency_ms, 2)
+                if self.usage_latency_ms
+                else None
+            ),
+            "estimated": {
+                "unique_conversation": dict(self.unique),
+                "unique_conversation_total": self.unique.total(),
+                "context_total": dict(self.context),
+                "context_total_tokens": self.context.total(),
+                "output_total": dict(self.output),
+                "output_total_tokens": self.output.total(),
+            },
+        }
+
+
+@dataclass
+class _Timing:
+    count: int = 0
+    total: int = 0
+    minimum: int | None = None
+    maximum: int | None = None
+    slowest_request: int | None = None
+
+    def observe(self, ms: int, index: int) -> None:
+        self.count += 1
+        self.total += ms
+        if self.minimum is None or ms < self.minimum:
+            self.minimum = ms
+        if self.maximum is None or ms > self.maximum:
+            self.maximum = ms
+            self.slowest_request = index
+
+    def report(self) -> dict[str, Any]:
+        return {
+            "count": self.count,
+            "total": self.total,
+            "min": self.minimum,
+            "avg": round(self.total / self.count, 2) if self.count else None,
+            "max": self.maximum,
+            "slowest_request_index": self.slowest_request,
+        }
+
+
 @dataclass
 class _SessionState:
     session_id: str
     first_seen: float
     last_seen: float
     requests: int = 0
+    stream_requests: int = 0
+    failed_requests: int = 0
+    fallback_successes: int = 0
+    models: Counter[str] = field(default_factory=Counter)
+    providers_used: Counter[str] = field(default_factory=Counter)
+    error_providers: Counter[str] = field(default_factory=Counter)
+    finish_reasons: Counter[str] = field(default_factory=Counter)
+    error_kinds: Counter[str] = field(default_factory=Counter)
+    error_statuses: Counter[str] = field(default_factory=Counter)
+    latency_ms: _Timing = field(default_factory=_Timing)
+    first_output_ms: _Timing = field(default_factory=_Timing)
+    tokens: _TokenTotals = field(default_factory=_TokenTotals)
+    first_context: int = 0
+    peak_context: int = 0
+    last_context: int = 0
+    history_rewrites: int = 0
+    user_messages: int = 0
     agent_loops: int = 0
-    tool_calls: int = 0
-    tool_success: int = 0
-    tool_failure: int = 0
+    tool_call_rounds: int = 0
+    tools: dict[str, dict[str, Any]] = field(default_factory=lambda: defaultdict(_new_tool_stats))
+    orphan_tool_results: int = 0
     reasoning_blocks: int = 0
     history: list[str] = field(default_factory=list)
     seen_fps: set[str] = field(default_factory=set)
@@ -606,6 +711,7 @@ class _RequestRecord:
     finish_reason: str | None = None
     usage: dict[str, int] | None = None
     latency_ms: int | None = None
+    first_output_ms: int | None = None
     reasoning_blocks: int = 0
     estimated_input: dict[str, int] = field(default_factory=dict)
     estimated_output: dict[str, int] = field(default_factory=dict)
@@ -641,7 +747,7 @@ class MiddleAnalyzer:
 
         self.requests: list[_RequestRecord] = []
         self.sessions: dict[str, _SessionState] = {}
-        self.tools: dict[str, dict[str, Any]] = {}
+        self.tools: dict[str, dict[str, Any]] = defaultdict(_new_tool_stats)
         self._active: dict[str, _RequestRecord] = {}
         self._next_index = 1
         self._call_seq = 0
@@ -664,16 +770,7 @@ class MiddleAnalyzer:
             "reasoning_tokens_estimated": 0,
             "orphan_tool_results": 0,
         }
-        self.usage_totals: dict[str, int] = {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-            "cached_tokens": 0,
-            "reasoning_tokens": 0,
-        }
-        self.unique_tokens: dict[str, int] = {c: 0 for c in TOKEN_CATEGORIES}
-        self.context_tokens: dict[str, int] = {c: 0 for c in TOKEN_CATEGORIES}
-        self.output_tokens: dict[str, int] = {c: 0 for c in TOKEN_CATEGORIES}
+        self.tokens = _TokenTotals()
         self.providers_used: dict[str, int] = {}
 
     # ── public state controls ────────────────────────────────────────────
@@ -691,12 +788,7 @@ class MiddleAnalyzer:
         self._profile_cache.clear()
         for key in self.totals:
             self.totals[key] = 0
-        for key in self.usage_totals:
-            self.usage_totals[key] = 0
-        for category in TOKEN_CATEGORIES:
-            self.unique_tokens[category] = 0
-            self.context_tokens[category] = 0
-            self.output_tokens[category] = 0
+        self.tokens = _TokenTotals()
         self.providers_used.clear()
 
     # ── helpers ──────────────────────────────────────────────────────────
@@ -781,8 +873,10 @@ class MiddleAnalyzer:
             self.sessions[session_id] = session
         session.last_seen = now
         session.requests += 1
+        session.models[model] += 1
         self.totals["requests"] += 1
         if stream:
+            session.stream_requests += 1
             self.totals["requests_stream"] += 1
         else:
             self.totals["requests_non_stream"] += 1
@@ -828,12 +922,18 @@ class MiddleAnalyzer:
         tools_tokens = self._tools_tokens(tools)
         context["tool_definitions"] = tools_tokens
         record.estimated_input = context
-        self._add_categories(self.context_tokens, context)
+        self.tokens.context.update(context)
+        session.tokens.context.update(context)
+        session.last_context = _category_total(context)
+        if session.requests == 1:
+            session.first_context = session.last_context
+        session.peak_context = max(session.peak_context, session.last_context)
 
         tools_sig = self._tools_signature(tools)
         if tools_tokens and tools_sig not in session.tool_sigs:
             session.tool_sigs.add(tools_sig)
-            self.unique_tokens["tool_definitions"] += tools_tokens
+            self.tokens.unique["tool_definitions"] += tools_tokens
+            session.tokens.unique["tool_definitions"] += tools_tokens
 
         self._ingest_history(session, record, messages)
 
@@ -855,6 +955,8 @@ class MiddleAnalyzer:
         while lcp < limit and history[lcp] == fingerprints[lcp]:
             lcp += 1
         rewritten = lcp < len(history)
+        if rewritten:
+            session.history_rewrites += 1
 
         for message, fingerprint in entries[lcp:]:
             if fingerprint in session.synthesized:
@@ -874,7 +976,8 @@ class MiddleAnalyzer:
         fingerprint: str,
     ) -> None:
         profile = self._profile(message)
-        self._add_categories(self.unique_tokens, profile)
+        self.tokens.unique.update(profile)
+        session.tokens.unique.update(profile)
         role = message.get("role")
         role_name = role if isinstance(role, str) else "other"
         if len(record.new_messages) < self.max_new_messages:
@@ -888,7 +991,9 @@ class MiddleAnalyzer:
         else:
             record.new_messages_truncated = True
 
-        if role == "assistant":
+        if role == "user":
+            session.user_messages += 1
+        elif role == "assistant":
             for call in extract_tool_calls(message):
                 self._register_tool_call(
                     session, record, call, source="history"
@@ -912,11 +1017,11 @@ class MiddleAnalyzer:
         schema_ok, schema_error = validate_tool_call(
             call["name"], call["arguments"], record.tool_index
         )
-        stats = self.tools.setdefault(name, _new_tool_stats())
-        stats["calls"] += 1
-        stats["argument_tokens_estimated"] += estimate_tokens(call["arguments"])
+        argument_tokens = estimate_tokens(call["arguments"])
+        for stats in (self.tools[name], session.tools[name]):
+            stats["calls"] += 1
+            stats["argument_tokens_estimated"] += argument_tokens
         self.totals["tool_calls"] += 1
-        session.tool_calls += 1
         call_id = call["id"]
         if not call_id:
             self._call_seq += 1
@@ -934,7 +1039,7 @@ class MiddleAnalyzer:
             "schema_ok": schema_ok,
             "schema_error": schema_error,
             "source": source,
-            "arguments_tokens": estimate_tokens(call["arguments"]),
+            "arguments_tokens": argument_tokens,
         }
         return summary
 
@@ -947,39 +1052,34 @@ class MiddleAnalyzer:
         pending = session.pending_calls.pop(tool_call_id, None)
         if pending is None:
             self.totals["orphan_tool_results"] += 1
+            session.orphan_tool_results += 1
             return None
         name = pending["name"]
-        stats = self.tools.setdefault(name, _new_tool_stats())
-        stats["completed"] += 1
         result_text = flatten_content(message.get("content"))
-        stats["result_tokens_estimated"] += estimate_tokens(result_text)
+        result_tokens = estimate_tokens(result_text)
         error_kind = detect_tool_result_error(result_text)
 
         if not pending["schema_ok"]:
-            outcome = "failure"
             cause = "llm_schema_error"
-            stats["failure_causes"]["llm_schema_error"] += 1
-            code = pending["schema_error"] or "invalid_arguments"
-            stats["schema_errors"][code] = stats["schema_errors"].get(code, 0) + 1
-            stats["failure"] += 1
-            session.tool_failure += 1
-            self.totals["tool_failure"] += 1
         elif error_kind is not None:
-            outcome = "failure"
             cause = "tool_error"
-            stats["failure_causes"]["tool_error"] += 1
-            stats["result_error_kinds"][error_kind] = (
-                stats["result_error_kinds"].get(error_kind, 0) + 1
-            )
-            stats["failure"] += 1
-            session.tool_failure += 1
-            self.totals["tool_failure"] += 1
         else:
-            outcome = "success"
             cause = None
-            stats["success"] += 1
-            session.tool_success += 1
-            self.totals["tool_success"] += 1
+        outcome = "failure" if cause else "success"
+        self.totals[f"tool_{outcome}"] += 1
+        for stats in (self.tools[name], session.tools[name]):
+            stats["completed"] += 1
+            stats["result_tokens_estimated"] += result_tokens
+            stats[outcome] += 1
+            if cause:
+                stats["failure_causes"][cause] += 1
+                if cause == "llm_schema_error":
+                    errors = stats["schema_errors"]
+                    code = pending["schema_error"] or "invalid_arguments"
+                else:
+                    errors = stats["result_error_kinds"]
+                    code = error_kind
+                errors[code] = errors.get(code, 0) + 1
 
         return {
             "id": tool_call_id,
@@ -994,6 +1094,18 @@ class MiddleAnalyzer:
 
     def on_chunk(self, *, request_id: str, chunk: Any) -> None:
         """Record one translated stream chunk emitted toward the client."""
+        record = self._active.get(request_id)
+        if (
+            record is not None
+            and record.stream
+            and record.first_output_ms is None
+            and isinstance(chunk, dict)
+            and is_emitted_chunk(chunk)
+        ):
+            record.first_output_ms = int((time.monotonic() - record.started_monotonic) * 1000)
+            self.sessions[record.session_id].first_output_ms.observe(
+                record.first_output_ms, record.index
+            )
         if self.stream_logger is not None:
             self.stream_logger.record_chunk(request_id=request_id, chunk=chunk)
 
@@ -1001,6 +1113,18 @@ class MiddleAnalyzer:
         """Close stream log handles (called on shutdown)."""
         if self.stream_logger is not None:
             self.stream_logger.close()
+
+    def _finish_request(
+        self, record: _RequestRecord, status: str, provider: str | None, attempts: int | None
+    ) -> _SessionState:
+        session = self.sessions[record.session_id]
+        self.updated_at = session.last_seen = time.time()
+        record.status = status
+        record.provider = provider
+        record.attempts = attempts or 0
+        record.latency_ms = int((time.monotonic() - record.started_monotonic) * 1000)
+        session.latency_ms.observe(record.latency_ms, record.index)
+        return session
 
     def on_response(
         self,
@@ -1025,30 +1149,19 @@ class MiddleAnalyzer:
         record = self._active.pop(request_id, None)
         if record is None:
             return
-        now = time.time()
-        self.updated_at = now
-        record.status = "ok"
-        record.provider = provider
+        session = self._finish_request(record, "ok", provider, attempts)
         record.finish_reason = finish_reason
-        if attempts is not None:
-            record.attempts = attempts
-        record.latency_ms = int((time.monotonic() - record.started_monotonic) * 1000)
         self.totals["requests_ok"] += 1
         if provider:
             self.providers_used[provider] = self.providers_used.get(provider, 0) + 1
+            session.providers_used[provider] += 1
+        if finish_reason:
+            session.finish_reasons[finish_reason] += 1
+        # The relay records only failed/skipped candidates in ctx.attempts.
+        if record.attempts:
+            session.fallback_successes += 1
 
-        normalized_usage = normalize_usage(usage)
-        if normalized_usage is not None:
-            record.usage = normalized_usage
-            for key, value in normalized_usage.items():
-                self.usage_totals[key] = self.usage_totals.get(key, 0) + value
-
-        session = self.sessions.get(record.session_id)
-        if session is None:
-            session = _SessionState(
-                session_id=record.session_id, first_seen=now, last_seen=now
-            )
-            self.sessions[record.session_id] = session
+        record.usage = normalize_usage(usage)
         session.agent_loops += 1
         self.totals["agent_loops"] += 1
 
@@ -1060,8 +1173,8 @@ class MiddleAnalyzer:
 
         profile = self._profile(message)
         record.estimated_output = profile
-        self._add_categories(self.output_tokens, profile)
-        self._add_categories(self.unique_tokens, profile)
+        for tokens in (self.tokens, session.tokens):
+            tokens.add_response(profile, record.usage, record.latency_ms or 0)
 
         reasoning_body = reasoning if reasoning is not None else reasoning_text(message)
         blocks = 1 if reasoning_body.strip() else 0
@@ -1074,13 +1187,13 @@ class MiddleAnalyzer:
         calls = extract_tool_calls(message)
         if calls:
             self.totals["tool_call_rounds"] += 1
+            session.tool_call_rounds += 1
         for call in calls:
             self._register_tool_call(session, record, call, source="response")
 
         fingerprint = message_fingerprint(message)
         session.synthesized.add(fingerprint)
         session.seen_fps.add(fingerprint)
-        session.last_seen = now
         self.write()
 
     def on_error(
@@ -1103,31 +1216,32 @@ class MiddleAnalyzer:
         record = self._active.pop(request_id, None)
         if record is None:
             return
-        now = time.time()
-        self.updated_at = now
-        record.status = "error"
+        session = self._finish_request(record, "error", provider, attempts)
         record.error_kind = error_kind
         record.error_status = status
-        record.provider = provider
-        if attempts is not None:
-            record.attempts = attempts
-        record.latency_ms = int((time.monotonic() - record.started_monotonic) * 1000)
         self.totals["requests_failed"] += 1
-        session = self.sessions.get(record.session_id)
-        if session is not None:
-            session.last_seen = now
+        session.failed_requests += 1
+        if provider:
+            session.error_providers[provider] += 1
+        if error_kind:
+            session.error_kinds[error_kind] += 1
+        if status is not None:
+            session.error_statuses[str(status)] += 1
         self.write()
 
     # ── report / output ──────────────────────────────────────────────────
 
-    def _tools_report(self) -> tuple[dict[str, Any], dict[str, Any]]:
+    @staticmethod
+    def _tools_report(
+        tools: dict[str, dict[str, Any]],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         tools_out: dict[str, Any] = {}
         total_calls = 0
         total_completed = 0
         total_success = 0
         total_failure = 0
         causes = {"tool_error": 0, "llm_schema_error": 0}
-        for name, stats in sorted(self.tools.items()):
+        for name, stats in sorted(tools.items()):
             calls = int(stats["calls"])
             completed = int(stats["completed"])
             success = int(stats["success"])
@@ -1164,8 +1278,52 @@ class MiddleAnalyzer:
         }
         return tools_out, summary
 
+    def _session_report(self, session: _SessionState) -> dict[str, Any]:
+        tools, tool_summary = self._tools_report(session.tools)
+        completed = session.agent_loops + session.failed_requests
+        return {
+            "requests": session.requests,
+            "agent_loops": session.agent_loops,
+            "tool_calls": tool_summary["total_calls"],
+            "tool_success": tool_summary["success"],
+            "tool_failure": tool_summary["failure"],
+            "reasoning_blocks": session.reasoning_blocks,
+            "pending_tool_calls": len(session.pending_calls),
+            "first_seen": round(session.first_seen, 3),
+            "last_seen": round(session.last_seen, 3),
+            "duration_ms": max(0, round((session.last_seen - session.first_seen) * 1000)),
+            "request_stats": {
+                "ok": session.agent_loops,
+                "failed": session.failed_requests,
+                "in_flight": session.requests - completed,
+                "stream": session.stream_requests,
+                "non_stream": session.requests - session.stream_requests,
+                "success_rate": round(session.agent_loops / completed, 4) if completed else None,
+                "fallback_successes": session.fallback_successes,
+            },
+            "models": dict(session.models),
+            "providers_used": dict(session.providers_used),
+            "error_providers": dict(session.error_providers),
+            "finish_reasons": dict(session.finish_reasons),
+            "error_kinds": dict(session.error_kinds),
+            "error_statuses": dict(session.error_statuses),
+            "latency_ms": session.latency_ms.report(),
+            "first_output_ms": session.first_output_ms.report(),
+            "tokens": session.tokens.report(),
+            "context": {
+                "first_tokens": session.first_context,
+                "last_tokens": session.last_context,
+                "peak_tokens": session.peak_context,
+                "history_rewrites": session.history_rewrites,
+                "user_messages": session.user_messages,
+            },
+            "tool_call_rounds": session.tool_call_rounds,
+            "orphan_tool_results": session.orphan_tool_results,
+            "tools": tools,
+        }
+
     def report(self) -> dict[str, Any]:
-        tools_out, tools_summary = self._tools_report()
+        tools_out, tools_summary = self._tools_report(self.tools)
         agent_loops = int(self.totals["agent_loops"])
         requests = []
         for record in self.requests:
@@ -1182,6 +1340,7 @@ class MiddleAnalyzer:
                     "error_status": record.error_status,
                     "finish_reason": record.finish_reason,
                     "latency_ms": record.latency_ms,
+                    "first_output_ms": record.first_output_ms,
                     "attempts": record.attempts,
                     "session": record.session_id,
                     "usage": record.usage,
@@ -1196,22 +1355,10 @@ class MiddleAnalyzer:
                     "new_messages_truncated": record.new_messages_truncated,
                 }
             )
-        sessions = {}
-        for session_id, session in sorted(self.sessions.items()):
-            sessions[session_id] = {
-                "requests": session.requests,
-                "agent_loops": session.agent_loops,
-                "tool_calls": session.tool_calls,
-                "tool_success": session.tool_success,
-                "tool_failure": session.tool_failure,
-                "reasoning_blocks": session.reasoning_blocks,
-                "pending_tool_calls": len(session.pending_calls),
-                "first_seen": round(session.first_seen, 3),
-                "last_seen": round(session.last_seen, 3),
-            }
-        unique_total = _category_total(self.unique_tokens)
-        context_total = _category_total(self.context_tokens)
-        output_total = _category_total(self.output_tokens)
+        sessions = {
+            session_id: self._session_report(session)
+            for session_id, session in sorted(self.sessions.items())
+        }
         return {
             "schema": ANALYZE_SCHEMA,
             "kind": "kimix-middle-analyze",
@@ -1229,7 +1376,26 @@ class MiddleAnalyzer:
                 "unique_conversation": "each distinct conversation message counted once per session",
                 "context_total": "per-request full prompt context summed over all requests",
                 "output_total": "per-response generated output summed over all responses",
-                "upstream_usage": "provider-reported usage; absent when upstream omits it",
+                "upstream_usage": (
+                    "Only responses with usage contribute to provider totals. Missing "
+                    "cache and reasoning counts default to zero."
+                ),
+                "completion_tokens_per_second": (
+                    "Reported completion tokens divided by the summed request time of "
+                    "responses with usage."
+                ),
+                "latency_ms": (
+                    "Includes successful and failed requests. Duration spans the first "
+                    "to last observed request or completion, including gaps."
+                ),
+                "first_output_ms": (
+                    "Time to the first stream chunk with content, reasoning or tool calls. "
+                    "Missing samples are excluded."
+                ),
+                "history_rewrites": (
+                    "Requests that replace or shorten input history, including edits "
+                    "and possible compaction."
+                ),
                 "requests_retained": self.max_requests,
             },
             "summary": {
@@ -1252,22 +1418,12 @@ class MiddleAnalyzer:
                         else 0.0
                     ),
                 },
-                "tokens": {
-                    "upstream_usage": dict(self.usage_totals),
-                    "estimated": {
-                        "unique_conversation": dict(self.unique_tokens),
-                        "unique_conversation_total": unique_total,
-                        "context_total": dict(self.context_tokens),
-                        "context_total_tokens": context_total,
-                        "output_total": dict(self.output_tokens),
-                        "output_total_tokens": output_total,
-                    },
-                },
+                "tokens": self.tokens.report(),
                 "tools": tools_summary,
                 "reasoning": {
                     "blocks": int(self.totals["reasoning_blocks"]),
                     "estimated_tokens": int(self.totals["reasoning_tokens_estimated"]),
-                    "usage_reasoning_tokens": int(self.usage_totals["reasoning_tokens"]),
+                    "usage_reasoning_tokens": self.tokens.usage["reasoning_tokens"],
                 },
                 "other": {
                     "orphan_tool_results": int(self.totals["orphan_tool_results"]),
@@ -1326,6 +1482,11 @@ class MiddleAnalyzer:
         lines.append("")
         lines.append("### Upstream-reported usage")
         lines.append("")
+        lines.append(
+            f"Usage reported for {summary['tokens']['responses_with_usage']} "
+            f"of {req['ok']} successful responses."
+        )
+        lines.append("")
         lines.append("| prompt_tokens | completion_tokens | total_tokens | reasoning_tokens | cached_tokens |")
         lines.append("|---:|---:|---:|---:|---:|")
         lines.append(
@@ -1373,7 +1534,7 @@ class MiddleAnalyzer:
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
         for name, stats in data["tools"].items():
             lines.append(
-                f"| {name} | {stats['calls']} | {stats['success']} | {stats['failure']} | "
+                f"| {_md_label(name)} | {stats['calls']} | {stats['success']} | {stats['failure']} | "
                 f"{stats['pending']} | {_format_rate(stats['success_rate'])} | "
                 f"{_format_rate(stats['failure_rate'])} | "
                 f"{stats['failure_causes'].get('tool_error', 0)} | "
@@ -1381,7 +1542,7 @@ class MiddleAnalyzer:
             )
         lines.append("")
 
-        if data["tools"]:
+        if tools["failure"]:
             lines.append("### Tool failure detail")
             lines.append("")
             for name, stats in data["tools"].items():
@@ -1394,7 +1555,7 @@ class MiddleAnalyzer:
                     details.append(f"schema_error:{code}={count}")
                 for kind, count in sorted(result_errors.items()):
                     details.append(f"result_error:{kind}={count}")
-                lines.append(f"- **{name}**: {', '.join(details)}")
+                lines.append(f"- **{_md_label(name)}**: {', '.join(details)}")
             lines.append("")
 
         lines.append("## Reasoning")
@@ -1410,31 +1571,80 @@ class MiddleAnalyzer:
 
         lines.append("## Sessions")
         lines.append("")
-        lines.append("| Session | Requests | Agent loops | Tool calls | Tool success | Tool failure | Reasoning blocks |")
-        lines.append("|---|---:|---:|---:|---:|---:|---:|")
+        lines.append(
+            "| Session | Requests | Failed | In flight | Agent loops | Tool calls | "
+            "Tool success | Tool failure | Reasoning blocks |"
+        )
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
         for session_id, session in data["sessions"].items():
+            counts = session["request_stats"]
             lines.append(
-                f"| {session_id} | {session['requests']} | {session['agent_loops']} | "
+                f"| {session_id} | {session['requests']} | {counts['failed']} | "
+                f"{counts['in_flight']} | {session['agent_loops']} | "
                 f"{session['tool_calls']} | {session['tool_success']} | "
                 f"{session['tool_failure']} | {session['reasoning_blocks']} |"
             )
         lines.append("")
+        if data["sessions"]:
+            lines.append("### Timing and usage")
+            lines.append("")
+            lines.append(
+                "| Session | Duration ms | Avg latency ms | Max latency ms | "
+                "Avg first output ms | Responses with usage / OK | Reported tokens | Completion tok/s |"
+            )
+            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+            for session_id, session in data["sessions"].items():
+                latency = session["latency_ms"]
+                tokens = session["tokens"]
+                covered = tokens["responses_with_usage"]
+                total = tokens["upstream_usage"]["total_tokens"] if covered else "-"
+                lines.append(
+                    f"| {session_id} | {session['duration_ms']} | {_value(latency['avg'])} | "
+                    f"{_value(latency['max'])} | {_value(session['first_output_ms']['avg'])} | "
+                    f"{covered} / {session['agent_loops']} | {total} | "
+                    f"{_value(tokens['completion_tokens_per_second'])} |"
+                )
+            lines.append("")
+            for session_id, session in data["sessions"].items():
+                lines.extend(_session_markdown(session_id, session))
 
         lines.append("## Requests")
         lines.append("")
-        lines.append("| # | Model | Provider | Stream | Status | Latency ms | Prompt tok | Completion tok | Reasoning tok | Reasoning blocks | Tool calls |")
-        lines.append("|---:|---|---|---|---|---:|---:|---:|---:|---:|---:|")
+        lines.append(
+            "| # | Session | Model | Provider | Stream | Status | Finish or error | "
+            "Latency ms | First output ms |"
+        )
+        lines.append("|---:|---|---|---|---|---|---|---:|---:|")
+        for record in data["requests"]:
+            reason = record["finish_reason"] or record["error_kind"] or "-"
+            lines.append(
+                f"| {record['index']} | {record['session']} | {_md_label(record['model'])} | "
+                f"{_md_label(record['provider'] or '-')} | "
+                f"{'yes' if record['stream'] else 'no'} | {record['status']} | "
+                f"{_md_label(reason)} | {_value(record['latency_ms'])} | "
+                f"{_value(record['first_output_ms'])} |"
+            )
+        lines.append("")
+        lines.append("### Tokens and tools by request")
+        lines.append("")
+        lines.append(
+            "| # | Session | Prompt tok | Completion tok | Reasoning tok | "
+            "Reasoning blocks | Tool calls | Tool results |"
+        )
+        lines.append("|---:|---|---:|---:|---:|---:|---|---|")
         for record in data["requests"]:
             usage_row = record.get("usage") or {}
-            tool_names = ", ".join(call["name"] for call in record.get("tool_calls", []))
+            tool_names = ", ".join(_md_label(call["name"]) for call in record["tool_calls"])
+            results = ", ".join(
+                f"{_md_label(result['tool'])} ({result['cause'] or result['outcome']})"
+                for result in record["tool_results"]
+            )
             lines.append(
-                f"| {record['index']} | {record['model']} | {record.get('provider') or '-'} | "
-                f"{'yes' if record['stream'] else 'no'} | {record['status']} | "
-                f"{record.get('latency_ms') if record.get('latency_ms') is not None else '-'} | "
+                f"| {record['index']} | {record['session']} | "
                 f"{usage_row.get('prompt_tokens', '-')} | "
                 f"{usage_row.get('completion_tokens', '-')} | "
                 f"{usage_row.get('reasoning_tokens', '-')} | "
-                f"{record.get('reasoning_blocks', 0)} | {tool_names or '-'} |"
+                f"{record['reasoning_blocks']} | {tool_names or '-'} | {results or '-'} |"
             )
         lines.append("")
 
@@ -1465,6 +1675,96 @@ class MiddleAnalyzer:
                 logger.warning(
                     "middle analyze report write failed for %s: %s", self.output_path, exc
                 )
+
+
+def _md_label(value: str) -> str:
+    """Keep model, provider and tool names inside one Markdown cell."""
+    return " ".join(value.splitlines()).replace("|", "&#124;").replace("<", "&lt;")
+
+
+def _value(value: int | float | None) -> str:
+    return str(value) if value is not None else "-"
+
+
+def _counts(counts: dict[str, int]) -> str:
+    return ", ".join(f"{_md_label(k)} × {v}" for k, v in sorted(counts.items())) or "-"
+
+
+def _session_markdown(session_id: str, session: dict[str, Any]) -> list[str]:
+    req = session["request_stats"]
+    tokens = session["tokens"]
+    estimated = tokens["estimated"]
+    ctx = session["context"]
+    outcome = (
+        f"{_format_rate(req['success_rate'])} success"
+        if req["success_rate"] is not None
+        else "No completed requests"
+    )
+    lines = [
+        f"### {session_id}",
+        "",
+        f"- **Requests** · {outcome}, {req['stream']} streamed, "
+        f"{req['non_stream']} non-streamed, {req['fallback_successes']} succeeded after fallback",
+        f"- **Requested models** · {_counts(session['models'])}",
+    ]
+    if session["providers_used"]:
+        lines.append(
+            f"- **Successful responses by provider** · {_counts(session['providers_used'])}"
+        )
+    if session["finish_reasons"]:
+        lines.append(f"- **Finish reasons** · {_counts(session['finish_reasons'])}")
+    if req["failed"]:
+        statuses = session["error_statuses"]
+        http = f" (HTTP {_counts(statuses)})" if statuses else ""
+        lines.append(f"- **Request errors** · {_counts(session['error_kinds'])}{http}")
+        if session["error_providers"]:
+            lines.append(f"- **Errors by provider** · {_counts(session['error_providers'])}")
+    latency = session["latency_ms"]
+    if latency["count"]:
+        lines.append(
+            f"- **Slowest request** · #{latency['slowest_request_index']} ({latency['max']} ms)"
+        )
+    if req["stream"]:
+        lines.append(
+            f"- **Streams with output** · {session['first_output_ms']['count']} of {req['stream']}"
+        )
+    if tokens["responses_with_usage"]:
+        usage = tokens["upstream_usage"]
+        fraction = tokens["cached_prompt_fraction"]
+        cache = _format_rate(fraction) if fraction is not None else "-"
+        lines.append(
+            f"- **Reported tokens** · {usage['prompt_tokens']} prompt "
+            f"({usage['cached_tokens']} cached, {cache}), "
+            f"{usage['completion_tokens']} completion ({usage['reasoning_tokens']} reasoning)"
+        )
+    lines.append(
+        f"- **Context** · User messages {ctx['user_messages']}, "
+        f"history rewrites {ctx['history_rewrites']}. Estimated prompt tokens "
+        f"{ctx['first_tokens']} first, {ctx['last_tokens']} last, {ctx['peak_tokens']} peak."
+    )
+    lines.append(
+        f"- **Estimated tokens** · {estimated['unique_conversation_total']} unique, "
+        f"{estimated['context_total_tokens']} cumulative input, "
+        f"{estimated['output_total_tokens']} output "
+        f"({estimated['output_total']['reasoning']} reasoning)"
+    )
+    if session["tools"] or session["orphan_tool_results"]:
+        lines.append(
+            f"- **Tools** · Rounds {session['tool_call_rounds']}, "
+            f"pending calls {session['pending_tool_calls']}, "
+            f"unmatched results {session['orphan_tool_results']}"
+        )
+        for name, stats in session["tools"].items():
+            failures = {**stats["schema_errors"], **stats["result_error_kinds"]}
+            detail = f" ({_counts(failures)})" if failures else ""
+            lines.append(
+                f"  - {_md_label(name)} · {stats['success']} succeeded, "
+                f"{stats['failure']} failed{detail}, {stats['pending']} pending. "
+                f"Estimated tokens {stats['argument_tokens_estimated']} in arguments, "
+                f"{stats['result_tokens_estimated']} in results."
+            )
+    lines.append("")
+    return lines
 
 
 def _format_rate(value: Any) -> str:
