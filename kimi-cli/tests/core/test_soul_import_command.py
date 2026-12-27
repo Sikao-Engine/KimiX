@@ -114,3 +114,34 @@ async def test_import_env_file_sends_warning(tmp_path: Path, monkeypatch) -> Non
     assert len(captured) == 2
     assert "Imported context" in captured[0].text
     assert "secrets" in captured[1].text.lower()
+
+
+async def test_perform_import_preserves_pending_tokens_and_uses_model(tmp_path: Path) -> None:
+    from kimi_cli.soul.context import Context
+    from kimi_cli.soul.compaction import estimate_text_tokens
+    from kimi_cli.utils.export import build_import_message, perform_import
+
+    ctx = Context(file_backend=tmp_path / "ctx.jsonl", model_name="gpt-4")
+    await ctx.append_message(Message(role="user", content=[TextPart(text="prior pending " * 20)]))
+    await ctx.update_token_count(1000)
+    pending_msg = Message(role="user", content=[TextPart(text="new pending " * 50)])
+    await ctx.append_message(pending_msg)
+    pending_before = ctx.token_count_with_pending
+    assert pending_before > ctx.token_count
+
+    source = tmp_path / "import.md"
+    content = "imported content " * 30
+    source.write_text(content, encoding="utf-8")
+
+    result = await perform_import(
+        target=str(source),
+        current_session_id="s1",
+        work_dir=tmp_path,
+        context=ctx,
+        max_context_size=100_000,
+    )
+    assert isinstance(result, tuple)
+    imported_msg = build_import_message(content, result[0])
+    expected_total = pending_before + estimate_text_tokens([imported_msg], model="gpt-4")
+    assert ctx.token_count == expected_total
+    await ctx.close()

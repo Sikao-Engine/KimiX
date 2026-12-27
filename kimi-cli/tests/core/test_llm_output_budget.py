@@ -282,6 +282,20 @@ class TestSoulRequestOutputClamp:
         assert estimated == expected
         assert estimated > count_message_tokens(history, model=soul.model_name)
 
+    def test_request_input_tokens_adds_extra_pending_without_overhead_baseline(self):
+        provider = _ClonableProvider(generation_kwargs={"max_tokens": 8_000})
+        soul = self._soul(200_000, provider, 8_000)
+        soul._context = SimpleNamespace(
+            token_count=50_000,
+            token_count_with_pending=52_000,
+        )
+        soul._last_request_overhead_tokens = None
+        history = [Message(role="user", content=[TextPart(text="hello")])]
+        estimated = soul._estimate_request_input_tokens(
+            history, "system prompt", [], extra_pending_tokens=750
+        )
+        assert estimated == 52_750
+
 
 class TestPostCompactionEstimate:
     """The rebuilt-context estimate must include the non-history request parts."""

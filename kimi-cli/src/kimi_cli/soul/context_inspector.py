@@ -289,11 +289,24 @@ def collect_context_report(soul: Any) -> dict[str, Any]:
         request_overhead = system_tokens + active_tool_tokens
     computed_total = estimated_messages + request_overhead
     reported_tokens = 0
+    base_tokens = 0
     if context is not None:
+        raw_base = _safe(lambda: context.token_count, 0)
+        if isinstance(raw_base, (int, float)) and not isinstance(raw_base, bool):
+            base_tokens = int(raw_base)
         raw = _safe(lambda: context.token_count_with_pending, 0)
         if isinstance(raw, (int, float)) and not isinstance(raw, bool):
             reported_tokens = int(raw)
-    total_tokens = reported_tokens if reported_tokens > 0 else computed_total
+    if base_tokens > 0 and reported_tokens > 0:
+        last_overhead = getattr(soul, "_last_request_overhead_tokens", None)
+        overhead_delta = (
+            max(0, request_overhead - int(last_overhead))
+            if isinstance(last_overhead, (int, float)) and not isinstance(last_overhead, bool)
+            else 0
+        )
+        total_tokens = reported_tokens + overhead_delta
+    else:
+        total_tokens = computed_total
     window = _llm_window(soul)
     usage_ratio = (total_tokens / window) if window > 0 else 0.0
     compaction_trigger = 0

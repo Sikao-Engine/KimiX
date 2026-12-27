@@ -366,6 +366,17 @@ class TestCountToolTokens:
 
         assert count_tool_tokens([Broken()]) > 0
 
+    def test_single_broken_tool_preserves_other_tool_schemas(self):
+        class Broken:
+            name = "broken-tool"
+
+            def model_dump(self, **kwargs):
+                raise TypeError("boom")
+
+        valid = _tool("valid-tool", description="x" * 4_000)
+        combined = count_tool_tokens([Broken(), valid])
+        assert combined > count_tool_tokens([valid])
+
 
 class TestEstimateRequestOverhead:
     """The non-history part of a request: system prompt + tool schemas."""

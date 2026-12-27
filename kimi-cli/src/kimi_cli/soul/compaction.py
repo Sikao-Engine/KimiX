@@ -980,7 +980,7 @@ class SimpleCompaction:
                         ),
                         shadowed_tokens=shadowed_tokens,
                         summary_tokens=0,
-                        preserved_tokens=count_message_tokens(to_preserve),
+                        preserved_tokens=count_message_tokens(to_preserve, model=model_name),
                         shrank=False,
                     )
                 )

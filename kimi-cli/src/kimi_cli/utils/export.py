@@ -767,11 +767,19 @@ async def perform_import(
     message = build_import_message(content, source_desc)
 
     # Token budget check — reject before mutating context.
-    estimated = estimate_text_tokens([message])
-    if error := _validate_import_token_budget(estimated, context.token_count, max_context_size):
+    raw_pending = getattr(context, "token_count_with_pending", None)
+    current_tokens = (
+        raw_pending
+        if isinstance(raw_pending, int) and not isinstance(raw_pending, bool)
+        else context.token_count
+    )
+    raw_model = getattr(context, "model_name", None)
+    model_name = raw_model if isinstance(raw_model, str) and raw_model else None
+    estimated = estimate_text_tokens([message], model=model_name)
+    if error := _validate_import_token_budget(estimated, current_tokens, max_context_size):
         return error
 
     await context.append_message(message)
-    await context.update_token_count(context.token_count + estimated)
+    await context.update_token_count(current_tokens + estimated)
 
     return (source_desc, len(content))

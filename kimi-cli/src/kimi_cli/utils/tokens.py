@@ -223,7 +223,22 @@ def count_tool_tokens(tools: Sequence[Tool], model: str | None = None) -> int:
     try:
         payload = orjson.dumps([tool.model_dump(exclude_none=True) for tool in tools]).decode()
     except Exception:  # noqa: BLE001 - counting must never break the caller
-        payload = " ".join(str(getattr(tool, "name", "")) for tool in tools)
+        dumped: list[object] = []
+        for tool in tools:
+            try:
+                dumped.append(tool.model_dump(exclude_none=True))
+            except Exception:  # noqa: BLE001
+                dumped.append(
+                    {
+                        "name": str(getattr(tool, "name", "")),
+                        "description": str(getattr(tool, "description", "")),
+                        "parameters": getattr(tool, "parameters", None),
+                    }
+                )
+        try:
+            payload = orjson.dumps(dumped).decode()
+        except Exception:  # noqa: BLE001
+            payload = " ".join(str(getattr(tool, "name", "")) for tool in tools)
     return count_tokens(payload, model=model)
 
 

@@ -501,7 +501,7 @@ def _tier_a_candidates(
             latest_snapshot = max(snapshot_indices)
             for idx in snapshot_indices:
                 if idx != latest_snapshot:
-                    tokens = len(_join_text_parts(history[idx].content)) // 4
+                    tokens = count_message_tokens([history[idx]])
                     candidates.append((idx, max(tokens, 1)))
 
     # Add all other ephemeral messages (notifications, dmail, etc.)
@@ -509,7 +509,7 @@ def _tier_a_candidates(
         if _is_active_task_snapshot_message(history[idx]):
             continue  # handled above
         # Estimate token savings
-        tokens = len(_join_text_parts(history[idx].content)) // 4
+        tokens = count_message_tokens([history[idx]])
         candidates.append((idx, max(tokens, 1)))
 
     return candidates
@@ -1861,7 +1861,7 @@ class ContextPruner:
                     else:
                         restored_messages.append(msg)
                 kept_elided = [rec for rec in result.elided if rec.role != "assistant"]
-                freed = sum(max(len(rec.original_text) // 4, 1) for rec in kept_elided)
+                freed = sum(max(count_tokens(rec.original_text), 1) for rec in kept_elided)
                 earliest = min({rec.index for rec in kept_elided}) if kept_elided else None
                 return PruningResult(
                     messages=restored_messages,

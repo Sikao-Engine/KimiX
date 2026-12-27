@@ -1203,3 +1203,26 @@ class TestCacheDepthFloor:
         )
         # Legacy: the tiny notification is dropped despite a large cache loss.
         assert result.earliest_removed_index == 5
+
+
+class TestEphemeralTokenAccounting:
+    def test_ephemeral_candidates_count_non_text_and_cjk(self):
+        from kimi_cli.soul.context_pruning import _tier_a_candidates
+        from kimi_cli.utils.tokens import count_message_tokens
+        from kimi_cli.wire.types import ThinkPart
+
+        notif = _notification("你好世界" * 20)
+        candidates = _tier_a_candidates([notif], set())
+        assert len(candidates) == 1
+        idx, tokens = candidates[0]
+        assert idx == 0
+        assert tokens == count_message_tokens([notif])
+        assert tokens > len(notif.content[0].text) // 4  # type: ignore[union-attr]
+
+        notif_with_think = Message(
+            role="user",
+            content=[*notif.content, ThinkPart(think="reasoning " * 50)],
+        )
+        candidates_think = _tier_a_candidates([notif_with_think], set())
+        if candidates_think:
+            assert candidates_think[0][1] == count_message_tokens([notif_with_think])

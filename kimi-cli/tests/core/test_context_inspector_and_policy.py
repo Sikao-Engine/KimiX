@@ -461,3 +461,36 @@ async def test_swarm_enforces_policy_max_subagents_default_16(tmp_path: Path) ->
             items=[f"x-{i}" for i in range(129)],
         )
     clear_policy_cache()
+
+
+@pytest.mark.asyncio
+async def test_context_inspector_counts_overhead_before_first_usage_and_overhead_delta(
+    runtime: Runtime, tmp_path: Path
+) -> None:
+    from kimi_cli.soul.context_inspector import collect_context_report
+
+    toolset = KimiToolset()
+    toolset.add(_FakeTool("read", "Read a file from disk. " * 40), source="builtin")
+    soul = _build_soul(runtime, tmp_path, toolset)
+    try:
+        msg = Message(role="user", content="hello world")
+        await soul.context.append_message(msg)
+        # Before the first LLM usage report, token_count is 0 while pending > 0.
+        assert soul.context.token_count == 0
+        assert soul.context.token_count_with_pending > 0
+
+        report = collect_context_report(soul)
+        assert report["context"]["total_tokens"] == report["context"]["computed_tokens"]
+        assert report["context"]["total_tokens"] > soul.context.token_count_with_pending
+
+        # Once a provider usage baseline is recorded, overhead growth is added.
+        await soul.context.update_token_count(1000)
+        soul._last_request_overhead_tokens = 100
+        report_after = collect_context_report(soul)
+        bd = report_after["breakdown"]
+        expected_overhead = (
+            bd["system_prompt"]["tokens"] + bd["tool_schemas"]["tokens"]
+        )
+        assert report_after["context"]["total_tokens"] >= 1000 + max(0, expected_overhead - 100)
+    finally:
+        await soul.close()

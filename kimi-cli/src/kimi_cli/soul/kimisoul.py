@@ -2257,7 +2257,7 @@ class KimiSoul:
         # New/cleared session: provider usage has not reported the non-history
         # overhead yet, so count it explicitly for an accurate output clamp.
         estimated = estimate_text_tokens(effective_history, model=model) + overhead_now
-        return max(tokens, estimated)
+        return max(tokens + max(0, extra_pending_tokens), estimated)
 
     def _effective_max_output_tokens(self, chat_provider: Any | None = None) -> int | None:
         """Return the completion-token cap the next request will actually use.
@@ -4318,10 +4318,16 @@ class KimiSoul:
                     # (input + max output must fit the window; the ratio alone is not
                     # enough).
                     model_name = llm.chat_provider.model_name if llm else None
+                    max_context = self._runtime.llm.max_context_size
+                    prune_context_usage = (
+                        tokens_now / max_context
+                        if max_context > 0
+                        else self.status.context_usage
+                    )
                     estimated = self._pruner.estimate_after_prune(
                         self._context.history,
-                        context_usage=self.status.context_usage,
-                        max_context_size=self._runtime.llm.max_context_size,
+                        context_usage=prune_context_usage,
+                        max_context_size=max_context,
                         current_step=self._global_step_no,
                         current_turn_index=self._current_turn_index_for(
                             list(self._context.history)
@@ -4884,10 +4890,15 @@ class KimiSoul:
             llm = self._runtime.llm
             max_context = llm.max_context_size if llm else 128_000
             model_name = llm.chat_provider.model_name if llm else None
+            prune_context_usage = (
+                self._context.token_count_with_pending / max_context
+                if llm and max_context > 0
+                else self.status.context_usage
+            )
             prune_result = self._pruner.prune(
                 history_for_llm,
                 current_step=self._global_step_no,
-                context_usage=self.status.context_usage,
+                context_usage=prune_context_usage,
                 max_context_size=max_context,
                 model=model_name,
                 current_turn_index=self._current_turn_index_for(history_for_llm),
