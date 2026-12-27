@@ -47,7 +47,7 @@
 | **代码执行** | `Run`, `Python`, `Bash`, `pwsh` | 执行可执行文件、bash / powershell 命令或 Python 代码 |
 | **进程管理** | `job_output` | 读取、列出、导出或终止后台任务 |
 | **搜索与信息** | `fetch_url`, `web_search` | 获取网页内容、执行网络搜索 |
-| **状态、记忆与上下文** | `todo_list`, `compact`, `repomem_query`, `repomem_mutate` | 读取/写入/编辑任务计划、压缩上下文、读写 Git 锚定记忆（二类工具，见下文） |
+| **状态、记忆与上下文** | `todo_list`, `compact`, `repomem_query`, `repomem_mutate` | 读取/写入/编辑任务计划、压缩上下文、读写 Git 锚定记忆（其中 `compact`、`repomem_query`、`repomem_mutate` 为二类工具，见下文） |
 | **子代理与并行** | `subagent`, `list_agents`, `interrupt_agent`, `workflow` | 创建/列出/关闭子代理，并行分发同质任务 |
 
 ---
@@ -156,7 +156,7 @@ edit —— 精准替换
 ### 四、状态、记忆与上下文管理
 
 #### `todo_list`
-- **功能**：唯一的待办工具——读取、写入与修改整棵任务树。状态：`pending`、`in_progress`、`done`，每条待办可携带 `notes`（备注）。
+- **功能**：唯一的待办工具（一类工具，直接加载无需 `tool_search`）——读取、写入与修改整棵任务树。状态：`pending`、`in_progress`、`done`，每条待办以必填的 `title` 作为标识。
 - **要点**：省略 `todos` 即读取当前计划；`mode='merge'`（默认）按标题 upsert——已有标题就地修改（未提供的字段保持原值），没有的标题新建；`mode='replace'` 用传入列表整体替换任务树；`mode='clear'` 清空。嵌套子任务用 `parent=...`（或顶层 `scope`）定位；`complete=True` 一次完成整个子树；`rename_to` 重命名。与已有标题仅差编号、标点、大小写或词序的条目按同一任务处理，默认拒绝并给出应改发的 `title`（`on_conflict='reuse'`/`'append'` 可显式改写或确实新建）。边界情况（重开已完成条目、忽略全完成校验）用 `force=True`。
 - **示例场景**：重构大型模块时拆分为"调研依赖 → 修改接口 → 更新测试 → 验证编译"并逐步更新状态。
 

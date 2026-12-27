@@ -253,24 +253,33 @@ def test_prompt_api_exposes_show_thinking_stream() -> None:
     assert "show_thinking_stream" in inspect.signature(prompt_mod.prompt_path).parameters
 
 
-async def test_prompt_async_forwards_show_thinking_stream(monkeypatch: Any) -> None:
+@pytest.mark.parametrize("thinking_stream", [True, False, None])
+@pytest.mark.parametrize("goal", [False, True])
+async def test_prompt_async_forwards_show_thinking_stream(
+    monkeypatch: Any, thinking_stream: bool | None, goal: bool
+) -> None:
     _capture_stream(monkeypatch)
-    captured: dict[str, Any] = {}
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
     async def fake_run_single_prompt(*args: Any, **kwargs: Any) -> bool:
-        captured.update(kwargs)
+        calls.append((args, kwargs))
         return True
 
     monkeypatch.setattr(prompt_mod, "_run_single_prompt", fake_run_single_prompt)
+    session = FakeSession([])
     await prompt_mod.prompt_async(
         "hi",
-        FakeSession([]),
+        session,
         info_print=False,
-        ensure_todo_finished=False,
-        show_thinking_stream=True,
+        show_thinking_stream=thinking_stream,
+        goal=goal,
     )
 
-    assert captured["show_thinking_stream"] is True
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args[0] is session
+    assert args[1] == "hi"
+    assert kwargs["show_thinking_stream"] is thinking_stream
 
 
 async def test_run_single_prompt_forwards_show_thinking_stream(monkeypatch: Any) -> None:

@@ -272,7 +272,7 @@ printf '/context\nSummarize the current task\n' | kimix --connect=12345
 | `/context` | 打印当前上下文的使用情况 |
 | `/fix:<command>` | 运行一条命令，如果出错则自动尝试修复 |
 | `/txt`（或 `/t`） | 进入多行文本输入模式（以 `/end` 或 `/e` 结束，`/cancel` 或 `/cl` 取消），内容加入输入队列，可随后批量发送 |
-| `/goal` | 在当前会话中输入一个需要验证的多行任务。以 `/end` 或 `/e` 结束，用 `/cancel` 或 `/cl` 取消。 |
+| `/goal`（或 `/g`） | 在当前会话中输入一个需要验证的多行任务。以 `/end` 或 `/e` 结束，用 `/cancel` 或 `/cl` 取消。 |
 | `/init` | 交互式初始化默认 LLM 配置文件（执行后会重置当前会话） |
 | `/compact` | 压缩当前会话的对话上下文 |
 | `/distill[:dry-run\|draft\|active\|base=<rev>\|<focus>]` | 把当前对话与 Git 证据蒸馏为 RepoMem 中按版本锚定的记忆（默认以 `draft` 保存，需手动提升为 `active`）。仅在 Git 仓库中可用，详见 [教程 9](9_repomem.md) |

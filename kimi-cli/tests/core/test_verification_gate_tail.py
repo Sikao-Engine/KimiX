@@ -214,8 +214,9 @@ async def test_goal_then_regular_turn_on_same_session(
     monkeypatch.setattr(prompting, "_run_single_prompt", submit)
     for goal in (False, True, False, True):
         await prompting.prompt_async(
-            f"edit number {len(histories)}", session=session, goal=goal, ensure_todo_finished=False
+            f"edit number {len(histories)}", session=session, goal=goal
         )
+        assert cli_goal_mode.get() is None
     assert [len(history) for history in histories] == [2, 4, 2, 4]
     assert retry == [False, True, False, True]
     for regular, goal_history in zip(histories[::2], histories[1::2], strict=True):

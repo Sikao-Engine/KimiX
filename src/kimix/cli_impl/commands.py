@@ -2751,7 +2751,7 @@ def _prompt_todo_list(ctx: _ReflectionContext) -> _PromptBody:
 Todo list tool (**the engine to review**):
 - `{tool_path}` — `TodoList(CallableTool2[Params])`, `name = "todo_list"`,
   `Params` (`todos` + 8 aliases, `mode`, `scope`/`parent`, `on_conflict`,
-  `fuzzy`, `force`, `auto_fix`), `Todo` (title aliases, `status`, `notes`,
+  `fuzzy`, `force`, `auto_fix`), `Todo` (title aliases, `status`,
   `children`, `parent`, `rename_to`, `complete`, `fuzzy`, `force`),
   `normalize_title`, `_merge_upsert`, `_write_todos`, `_finalize`,
   `_read_todos`, `_enforce_single_in_progress`, `_auto_fix_in_progress`,
@@ -2787,7 +2787,7 @@ an actionable hint instead of a crash.
    `_write_todos`.
 3. `_merge_upsert`: no-op detection -> `_build_noop_response`; duplicate titles
    via `_find_duplicate_titles`; total-node cap `_MAX_TODOS` (4096);
-   `_derived_title_warnings`; advisory `_detect_fuzzy_warnings`.
+   advisory `_detect_fuzzy_warnings`.
 4. Per item: `_effective_item` -> `_upsert_one` -> `_apply_one_update` /
    `_resolve_scope_path` / `_upsert_in_container` / `_find_conflict`
    (`normalize_title` + rapidfuzz for the nearest-title hint).
@@ -3405,8 +3405,7 @@ parent context; the parent only sees the tool result plus the file path.
    abandons only the freshly created session; effective `close_session`
    defaults to `True`.
 5. `_execute`: closed-session gate -> `_AgentConversationCollector` ->
-   `utils.prompt_async(..., ensure_todo_finished=False,
-   merge_wire_messages=True, format_output=True)` ->
+   `utils.prompt_async(..., merge_wire_messages=True, format_output=True)` ->
    `_write_subagent_output` -> `_output_message` ("Output saved to ...\\
    Session ID: ...") -> `_build_extras` -> `_update_store` -> `ToolOk`.
 6. Error branch: close the child (`close_session_async` + `store.close` +
@@ -4330,6 +4329,7 @@ _command_map.update(_REFLECTION_COMMANDS)
 # dispatch, /txt parsing and Tab completion all recognize them.
 _command_aliases: dict[str, str] = {
  't': 'txt',
+ 'g': 'goal',
  'super': 'supervisor',
  'cpt': 'compact',
  'clr': 'clear',

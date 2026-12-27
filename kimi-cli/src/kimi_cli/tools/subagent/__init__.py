@@ -1211,14 +1211,7 @@ class Agent(CallableTool2):
                     info_print=False,
                     merge_wire_messages=True,
                     format_output=True,
-                    # This run's outcome is reported by *this* tool, so the child
-                    # must not swallow its own failure: with the default
-                    # ``ensure_todo_finished=True`` a broken prompt becomes a
-                    # silent "(no text output)" success plus the confusing
-                    # "Prompt error (gracefully handled)" / "prompt failed."
-                    # pair on the shared console.  Let the error through and
-                    # turn it into a real tool error below.
-                    ensure_todo_finished=False,
+                    # Prompt failures propagate and become a real tool error below.
                     # The child prints on this session's console, so it follows
                     # the *main* agent's reasoning-display setting instead of
                     # its own fresh session default (the source of truth for the

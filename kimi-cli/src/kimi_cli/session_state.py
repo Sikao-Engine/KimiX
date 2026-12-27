@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import orjson
 from pydantic import BaseModel, Field, ValidationError
@@ -22,33 +22,31 @@ class ApprovalStateData(BaseModel):
     auto_approve_actions: set[str] = Field(default_factory=set)
 
 
+# Pre-simplification persisted todo keys ignored when loading old state files.
+_LEGACY_PERSISTED_TODO_KEYS = frozenset(
+    {"notes", "criteria_id", "evidence", "supersedes_reason"}
+)
+
+
+def strip_legacy_todo_fields(value: Any) -> Any:
+    """Drop removed todo fields from on-disk state dicts before validating as Todo."""
+    if isinstance(value, dict):
+        return {
+            k: strip_legacy_todo_fields(v)
+            for k, v in value.items()
+            if k not in _LEGACY_PERSISTED_TODO_KEYS
+        }
+    if isinstance(value, list):
+        return [strip_legacy_todo_fields(v) for v in value]
+    return value
+
+
 class TodoItemState(BaseModel):
     """A single todo item stored in session or subagent state."""
 
     title: str
     status: TodoStatus
-    notes: str | None = None
     # Sub todos (children). Default empty so old state files stay valid.
-    children: list[TodoItemState] = Field(default_factory=list)
-    # Evidence-linked plan fields (all optional, so old state
-    # files keep validating unchanged).
-    criteria_id: str | None = None
-    evidence: str | None = None
-    supersedes_reason: str | None = None
-
-
-class SupersededTodoRecord(BaseModel):
-    """Audit record of a plan item that was superseded by a revision."""
-
-    title: str
-    status: TodoStatus = "pending"
-    notes: str | None = None
-    criteria_id: str | None = None
-    evidence: str | None = None
-    supersedes_reason: str | None = None
-    reason: str = ""
-    superseded_by: str | None = None
-    superseded_at: float | None = None
     children: list[TodoItemState] = Field(default_factory=list)
 
 
@@ -205,8 +203,6 @@ class SessionState(BaseModel):
     # Todo list state
     todos: list[TodoItemState] = Field(default_factory=list)  # pyright: ignore[reportUnknownVariableType]
     archived_todos: list[TodoItemState] = Field(default_factory=list)  # pyright: ignore[reportUnknownVariableType]
-    # Audit trail of superseded plan items.
-    superseded_todos: list[SupersededTodoRecord] = Field(default_factory=list)  # pyright: ignore[reportUnknownVariableType]
     # todo_stack: legacy stack breadcrumb from the removed todo_push/todo_pop
     # tools. Kept for backward compatibility with old state files; the todo
     # tools no longer read or write it (always root scope).

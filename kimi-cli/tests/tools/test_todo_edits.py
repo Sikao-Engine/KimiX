@@ -110,23 +110,31 @@ class TestTodoUpdateBasics:
         update = TodoList(runtime)
         await lst(Params(todos=[Todo(content="Task A", status="in_progress")]))
 
-        res = await update(Params(title="Task A", notes="new note"))
+        res = await update(Params(title="Task A"))
         assert not res.is_error
         todo = _find_todo(update, "Task A")
         assert todo.status == "in_progress"
-        assert todo.notes == "new note"
 
-    async def test_update_notes_blank_keeps_existing(self, runtime: Runtime) -> None:
+    async def test_update_notes_field_is_rejected(self, runtime: Runtime) -> None:
         lst = TodoList(runtime)
         update = TodoList(runtime)
-        await lst(Params(todos=[Todo(content="Task A", status="pending", notes="old")]))
+        await lst(Params(todos=[Todo(content="Task A", status="pending")]))
 
-        res = await update(Params(title="Task A", notes=""))
-        assert not res.is_error
-        todo = _find_todo(update, "Task A")
-        # Non-destructive default: an omitted or blank `notes` keeps what is
-        # stored, because models send "" to mean "nothing to add".
-        assert todo.notes == "old"
+        # Top-level `notes` is not folded into the single-item edit shape.
+        with pytest.raises(ValidationError) as excinfo:
+            Params(title="Task A", notes="new note")
+        assert any(
+            err["loc"] == ("notes",) and err["type"] == "extra_forbidden"
+            for err in excinfo.value.errors()
+        )
+
+        # Item-level `notes` is rejected by item validation and leaves state untouched.
+        res = await update.call(
+            {"todos": [{"title": "Task A", "status": "done", "notes": "new note"}]}
+        )
+        assert res.is_error
+        assert "unexpected field 'notes'" in res.message
+        assert _find_todo(update, "Task A").status == "pending"
 
 
 class TestTodoUpdateRename:
@@ -688,7 +696,7 @@ class TestTodoUpdateBatchStringForms:
 
 class TestTodoUpdateContentAlias:
     """`content` is accepted as an alias for `title` so items written with
-    the retired {content, status, notes} shape can still be reused — single and batch."""
+    the retired {content, status} shape can still be reused — single and batch."""
 
     async def test_single_top_level_content_alias(self, runtime: Runtime) -> None:
         lst = TodoList(runtime)
@@ -702,20 +710,28 @@ class TestTodoUpdateContentAlias:
         assert 'Updated "Task A" (status=done)' in res.output
         assert _find_todo(update, "Task A").status == "done"
 
-    async def test_single_top_level_content_alias_with_notes(self, runtime: Runtime) -> None:
+    async def test_single_top_level_content_alias_with_notes_rejected(
+        self, runtime: Runtime
+    ) -> None:
         lst = TodoList(runtime)
         update = TodoList(runtime)
         await lst(Params(todos=[Todo(content="Task A", status="pending")]))
 
-        res = await update(
+        with pytest.raises(ValidationError) as excinfo:
             Params.model_validate(
                 {"content": "Task A", "notes": "from content-shape"}
             )
+        assert any(
+            err["loc"] == ("notes",) and err["type"] == "extra_forbidden"
+            for err in excinfo.value.errors()
         )
-        assert not res.is_error
-        todo = _find_todo(update, "Task A")
-        assert todo.notes == "from content-shape"
-        assert todo.status == "pending"
+
+        res = await update.call(
+            {"todos": [{"content": "Task A", "notes": "from content-shape"}]}
+        )
+        assert res.is_error
+        assert "unexpected field 'notes'" in res.message
+        assert _find_todo(update, "Task A").status == "pending"
 
     async def test_updates_accept_content_shape_items(self, runtime: Runtime) -> None:
         lst = TodoList(runtime)

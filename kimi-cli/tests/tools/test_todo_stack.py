@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import orjson
 import orjson
+import pytest
+from pydantic import ValidationError
 
 from kimi_cli.session_state import (
     TODO_INJECTION_HEADER,
@@ -59,7 +61,7 @@ def _find_todo(tool: TodoList, title: str) -> Todo:
 class TestTreeCreation:
     async def test_create_root_item_with_empty_parent(self, runtime: Runtime) -> None:
         update = TodoList(runtime)
-        res = await update(Params(parent="", title="Root item", notes="notes"))
+        res = await update(Params(parent="", title="Root item"))
         assert not res.is_error
         assert 'Created "Root item" under "root".' in res.output
         assert res.message == 'Created "Root item" under "root".'
@@ -68,7 +70,8 @@ class TestTreeCreation:
         assert len(todos) == 1
         assert todos[0].title == "Root item"
         assert todos[0].status == "pending"
-        assert todos[0].notes == "notes"
+        persisted = load_session_state(runtime.session.dir).todos[0]
+        assert set(persisted.model_dump()) == {"title", "status", "children"}
 
     async def test_create_children_under_parent(self, runtime: Runtime) -> None:
         lst = TodoList(runtime)
@@ -135,35 +138,33 @@ class TestTreeCreation:
 
 
 class TestTreeEdits:
-    async def test_same_title_update_keeps_old_notes_when_empty(
+    async def test_same_title_update_without_status_keeps_status(
         self, runtime: Runtime
     ) -> None:
         lst = TodoList(runtime)
         update = TodoList(runtime)
         await lst(Params(todos=[Todo(content="Parent", status="pending")]))
-        await update(Params(parent="Parent", title="child", notes="keep me"))
+        await update(Params(parent="Parent", title="child", status="in_progress"))
 
-        res = await update(Params(parent="Parent", title="child", status="in_progress"))
+        res = await update(Params(parent="Parent", title="child"))
+        assert not res.is_error
+        child = _read_root_todo(update, "Parent").children[0]
+        assert child.status == "in_progress"
+
+    async def test_same_title_update_with_status_updates_status(
+        self, runtime: Runtime
+    ) -> None:
+        lst = TodoList(runtime)
+        update = TodoList(runtime)
+        await lst(Params(todos=[Todo(content="Parent", status="pending")]))
+        await update(Params(parent="Parent", title="child", status="pending"))
+
+        res = await update(
+            Params(parent="Parent", title="child", status="in_progress")
+        )
         assert not res.is_error
         assert 'Updated "child" (status=in_progress' in res.output
         child = _read_root_todo(update, "Parent").children[0]
-        assert child.status == "in_progress"
-        assert child.notes == "keep me"
-
-    async def test_same_title_update_replaces_nonempty_notes(
-        self, runtime: Runtime
-    ) -> None:
-        lst = TodoList(runtime)
-        update = TodoList(runtime)
-        await lst(Params(todos=[Todo(content="Parent", status="pending")]))
-        await update(Params(parent="Parent", title="child", notes="old"))
-
-        res = await update(
-            Params(parent="Parent", title="child", status="in_progress", notes="new")
-        )
-        assert not res.is_error
-        child = _read_root_todo(update, "Parent").children[0]
-        assert child.notes == "new"
         assert child.status == "in_progress"
 
     async def test_rename_edits_title(self, runtime: Runtime) -> None:
@@ -567,11 +568,111 @@ class TestPersistenceRoundTrip:
         # Root session is untouched.
         assert runtime.session.state.todos == []
 
-    async def test_create_persists_notes_field(self, runtime: Runtime) -> None:
+    async def test_create_persists_only_title_status_children(
+        self, runtime: Runtime
+    ) -> None:
         update = TodoList(runtime)
-        res = await update(Params(parent="", title="P", notes="hello"))
-        assert not res.is_error
-        assert _read_root_todo(update, "P").notes == "hello"
+        await update(Params(parent="", title="P"))
+        await update(Params(parent="P", title="c", status="in_progress"))
+
+        disk = load_session_state(runtime.session.dir)
+        assert len(disk.todos) == 1
+        assert set(disk.todos[0].model_dump()) == {"title", "status", "children"}
+        assert set(disk.todos[0].children[0].model_dump()) == {
+            "title",
+            "status",
+            "children",
+        }
+
+        root_raw = orjson.loads((runtime.session.dir / "state.json").read_bytes())
+        assert set(root_raw["todos"][0]) == {"title", "status", "children"}
+        assert set(root_raw["todos"][0]["children"][0]) == {
+            "title",
+            "status",
+            "children",
+        }
+
+        sub_runtime = runtime.copy_for_subagent(
+            agent_id="sub-keys", subagent_type="coder"
+        )
+        assert sub_runtime.subagent_store is not None
+        sub_runtime.subagent_store.instance_dir("sub-keys", create=True)
+        sub_update = TodoList(sub_runtime)
+        await sub_update(Params(parent="", title="S"))
+        await sub_update(Params(parent="S", title="c", status="in_progress"))
+
+        state_file = sub_runtime.subagent_store.instance_dir("sub-keys") / "state.json"
+        data = orjson.loads(state_file.read_bytes())
+        assert set(data["todos"][0]) == {"title", "status", "children"}
+        assert set(data["todos"][0]["children"][0]) == {"title", "status", "children"}
+        assert TodoItemState.model_validate(data["todos"][0]).model_dump() == data["todos"][0]
+
+    async def test_legacy_subagent_state_removed_fields_stripped_on_load(
+        self, runtime: Runtime
+    ) -> None:
+        sub_runtime = runtime.copy_for_subagent(
+            agent_id="sub-legacy", subagent_type="coder"
+        )
+        assert sub_runtime.subagent_store is not None
+        instance_dir = sub_runtime.subagent_store.instance_dir("sub-legacy", create=True)
+        state_file = instance_dir / "state.json"
+
+        legacy_item = {
+            "title": "Legacy parent",
+            "status": "in_progress",
+            "notes": "old note",
+            "criteria_id": "crit-1",
+            "evidence": "log line",
+            "supersedes_reason": "old reason",
+            "children": [
+                {
+                    "title": "Legacy child",
+                    "status": "pending",
+                    "notes": "child note",
+                    "evidence": ["e1"],
+                }
+            ],
+        }
+        # Tool/model validation forbids these keys...
+        with pytest.raises(ValidationError):
+            Todo.model_validate(legacy_item)
+
+        # ...but pre-existing subagent state.json files on disk still load.
+        state_file.write_bytes(
+            orjson.dumps(
+                {
+                    "todos": [legacy_item],
+                    "archived_todos": [
+                        {"title": "Old done", "status": "done", "notes": "archived note"}
+                    ],
+                }
+            )
+        )
+        tool = TodoList(sub_runtime)
+        loaded = tool._load_todos()
+        assert len(loaded) == 1
+        assert loaded[0].title == "Legacy parent"
+        assert loaded[0].status == "in_progress"
+        assert [c.title for c in loaded[0].children] == ["Legacy child"]
+        assert [a.title for a in tool._load_archived_todos()] == ["Old done"]
+
+        read = await tool(Params())
+        assert not read.is_error
+        assert "Legacy parent" in read.output
+        assert "Notes:" not in read.output
+
+        # Re-saving after an edit persists only the clean 3-key node shape.
+        res = await tool(Params(todos=[Todo(title="Legacy parent", status="done")]))
+        assert not res.is_error, res.output
+        saved = orjson.loads(state_file.read_bytes())
+
+        def _assert_clean(node):
+            assert set(node) == {"title", "status", "children"}
+            for child in node["children"]:
+                _assert_clean(child)
+
+        for item in saved["todos"] + saved["archived_todos"]:
+            _assert_clean(item)
 
     async def test_todolist_same_title_update_keeps_children(self, runtime: Runtime) -> None:
         """todo_list merge on the same root title must not destroy the tree."""

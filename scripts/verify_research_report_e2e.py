@@ -145,7 +145,6 @@ async def _run(
         info_print=verbose,
         merge_wire_messages=True,
         format_output=True,
-        ensure_todo_finished=False,
         timeout=float(timeout),
     )
     print(f"  prompt finished in {time.monotonic() - started:.1f}s")

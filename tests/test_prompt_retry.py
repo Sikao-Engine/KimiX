@@ -98,7 +98,7 @@ async def test_run_single_prompt_propagates_non_retryable_400(monkeypatch: Any) 
 
 
 # ---------------------------------------------------------------------------
-# A closed session is a cancellation, not a "gracefully handled" prompt error
+# prompt_async propagates prompt failures without swallowing or reminder loops
 # ---------------------------------------------------------------------------
 
 
@@ -122,24 +122,34 @@ class _ClosedSession(FakeSession):
 async def test_prompt_async_does_not_report_a_closed_session_as_an_error(
     monkeypatch: Any,
 ) -> None:
-    """No "Prompt error (gracefully handled)" / "prompt failed." for a close.
+    """A closed-session exception propagates without "Prompt error" / "prompt failed." spam.
 
-    Those two red lines describe a prompt that *failed*, but a session closed
-    underneath the prompt (``interrupt_agent``, a parent-close cascade, CLI
-    shutdown) is simply a cancelled conversation — printing them made an
-    ordinary teardown look like an agent failure.
+    ``prompt_async`` no longer swallows prompt exceptions into red console lines;
+    the error reaches the caller once while ``finally`` cleanup and ContextVar
+    restoration still run.
     """
+    from kimi_agent_sdk import SessionStateError
+    from kimi_cli.config import cli_goal_mode
+
     printed = _suppress_output(monkeypatch)
     session = _ClosedSession()
+    cleared: list[Any] = []
 
-    # It must not raise either: ``close_session_after_prompt`` teardown and the
-    # caller's own handling still run.
-    await prompt_mod.prompt_async(
-        prompt_str="hi",
-        session=session,
-        info_print=False,
-    )
+    async def _fake_clear(s: Any) -> None:
+        cleared.append(s)
 
+    monkeypatch.setattr(prompt_mod, "_clear_session_todos", _fake_clear)
+
+    with pytest.raises(SessionStateError, match="Session is closed"):
+        await prompt_mod.prompt_async(
+            prompt_str="hi",
+            session=session,
+            info_print=False,
+            goal=True,
+        )
+
+    assert cleared == [session]
+    assert cli_goal_mode.get() is None
     joined = "\n".join(str(text) for text in printed)
     assert "Prompt error" not in joined
     assert "prompt failed." not in joined
@@ -147,20 +157,55 @@ async def test_prompt_async_does_not_report_a_closed_session_as_an_error(
 
 
 @pytest.mark.asyncio
-async def test_prompt_async_still_reports_a_live_session_failure(
-    monkeypatch: Any,
-) -> None:
-    """Control probe: a failure on a *live* session is still reported."""
+async def test_prompt_async_propagates_live_session_failure(monkeypatch: Any) -> None:
+    """Control probe: a failure on a *live* session propagates to the caller."""
+    from kimi_cli.config import cli_goal_mode
+
     printed = _suppress_output(monkeypatch)
     session = FakeSession(raises=RuntimeError("provider exploded"))
     session._closed = False
+
+    with pytest.raises(RuntimeError, match="provider exploded"):
+        await prompt_mod.prompt_async(
+            prompt_str="hi",
+            session=session,
+            info_print=False,
+            goal=True,
+        )
+
+    assert cli_goal_mode.get() is None
+    joined = "\n".join(str(text) for text in printed)
+    assert "Prompt error" not in joined
+    assert "prompt failed." not in joined
+
+
+@pytest.mark.asyncio
+async def test_prompt_async_prints_prompt_failed_once_on_false_return_without_reminders(
+    monkeypatch: Any,
+) -> None:
+    """When ``_run_single_prompt`` returns False (not loop-stop), it prints once and stops."""
+    from kimi_cli.config import cli_goal_mode
+
+    printed = _suppress_output(monkeypatch)
+    session = FakeSession()
+    session._closed = False
+    calls: list[str] = []
+
+    async def _fake_single(*args: Any, **kwargs: Any) -> bool:
+        calls.append(str(args[1]))
+        return False
+
+    monkeypatch.setattr(prompt_mod, "_run_single_prompt", _fake_single)
 
     await prompt_mod.prompt_async(
         prompt_str="hi",
         session=session,
         info_print=False,
+        goal=True,
     )
 
+    assert calls == ["hi"]
+    assert cli_goal_mode.get() is None
     joined = "\n".join(str(text) for text in printed)
-    assert "Prompt error (gracefully handled): provider exploded" in joined
-    assert "prompt failed." in joined
+    assert joined.count("prompt failed.") == 1
+    assert "Todo review" not in joined

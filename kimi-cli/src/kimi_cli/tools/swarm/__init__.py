@@ -687,7 +687,6 @@ async def _run_prompt_on_session(
         format_output=True,
         # Let prompt failures surface as real errors instead of a silent
         # "(no text output)" success.
-        ensure_todo_finished=False,
         # Workers print on the parent session's console, so follow the main
         # agent's reasoning-display setting rather than their fresh default.
         show_thinking_stream=_parent_show_thinking_stream(parent_session, config),

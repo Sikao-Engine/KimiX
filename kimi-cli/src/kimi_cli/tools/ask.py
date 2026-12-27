@@ -111,7 +111,6 @@ def _ask_default_session(session: Any, question: str) -> str:
             output_function=output_function,
             info_print=False,
             merge_wire_messages=True,
-            ensure_todo_finished=False,
             format_output=True,
         )
     except Exception as exc:

@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import orjson
 
+from kimi_cli.session_state import TodoItemState
 from kimi_cli.soul.agent import Agent, Runtime
 from kimi_cli.soul.context import Context
 from kimi_cli.soul.kimisoul import KimiSoul
+from kimi_cli.soul.task_plan import AcceptanceCriteriaStore
+from kimi_cli.soul.verification_classifier import analyze_turn_verification
 from kimi_cli.soul.verification_gate import VerificationGate
 from kimi_cli.tools import RETIRED_TODO_TOOL_NAMES
 from kosong.message import Message, TextPart, ToolCall
@@ -18,7 +22,7 @@ from kosong.tooling.empty import EmptyToolset
 
 
 def _todo(title: str, status: str) -> Any:
-    return SimpleNamespace(title=title, status=status, notes=None)
+    return SimpleNamespace(title=title, status=status, children=[])
 
 
 def _make_soul(
@@ -486,3 +490,122 @@ async def test_verification_before_last_edit_does_not_count() -> None:
     msg = await gate.check(soul)
     assert msg is not None
     assert "no verification" in msg
+
+
+# ---------------------------------------------------------------------------
+# Acceptance criteria linkage by linked_todo_ids titles
+# ---------------------------------------------------------------------------
+
+
+def test_criteria_eligible_ids_use_linked_todo_titles(tmp_path: Path) -> None:
+    store = AcceptanceCriteriaStore(tmp_path / "session")
+    c_done = store.add_criterion("Done linked", linked_todo_ids=["task done"])
+    c_open = store.add_criterion("Open linked", linked_todo_ids=["task open"])
+    c_mixed = store.add_criterion(
+        "Mixed linked", linked_todo_ids=["task done", "task nested"]
+    )
+    c_unlinked = store.add_criterion("No links")
+    c_missing = store.add_criterion("Absent title", linked_todo_ids=["not in todo list"])
+    c_waived = store.add_criterion("Waived", linked_todo_ids=[])
+    store.waive(c_waived.id, "out of scope")
+
+    todos: list[Any] = [
+        TodoItemState(title="task done", status="done"),
+        TodoItemState(title="task open", status="pending"),
+        TodoItemState(
+            title="parent",
+            status="in_progress",
+            children=[TodoItemState(title="task nested", status="in_progress")],
+        ),
+        # A legacy criteria_id attribute on an unrelated done todo must NOT
+        # make c_open eligible while its linked-title todo is unfinished.
+        SimpleNamespace(
+            title="unrelated", status="done", criteria_id=c_open.id, children=[]
+        ),
+    ]
+
+    eligible = VerificationGate._criteria_eligible_ids(store, todos)
+    assert eligible == {c_done.id, c_unlinked.id, c_missing.id}
+    assert c_open.id not in eligible
+    assert c_mixed.id not in eligible  # nested child "task nested" is unfinished
+    assert c_waived.id not in eligible
+
+
+async def test_criteria_sync_ignores_todo_criteria_id_and_uses_title_link(
+    tmp_path: Path,
+) -> None:
+    store = AcceptanceCriteriaStore(tmp_path / "session")
+    store.add_criterion("Implement add()", linked_todo_ids=["Implement add"])
+    history = _edit_then(
+        "bash", {"command": "pytest tests/ -q"}, _exit_block(0, "1 passed")
+    )
+    analysis = analyze_turn_verification(history)
+    gate = VerificationGate(max_nudges=2)
+
+    # Linked todo unfinished -> not eligible for objective verification sync,
+    # even if a legacy todo object carries criteria_id="AC-1".
+    gate._gate_turn_id = "t1"
+    gate._sync_criteria_with_turn(
+        store,
+        analysis,
+        [
+            SimpleNamespace(
+                title="Implement add",
+                status="in_progress",
+                criteria_id="AC-1",
+                children=[],
+            )
+        ],
+    )
+    assert store.get("AC-1").status != "verified"
+
+    # Linked-title todo done (without criteria_id) -> eligible and verified.
+    gate._sync_criteria_with_turn(
+        store,
+        analysis,
+        [SimpleNamespace(title="Implement add", status="done", children=[])],
+    )
+    assert store.get("AC-1").status == "verified"
+
+
+async def test_criteria_nudge_does_not_mention_criteria_id(tmp_path: Path) -> None:
+    store = AcceptanceCriteriaStore(tmp_path / "session")
+    store.add_criterion("Implement add()", linked_todo_ids=["Implement add"])
+    gate = VerificationGate(max_nudges=2)
+    soul = _make_soul()
+    analysis = analyze_turn_verification([])
+
+    nudge = await gate._build_criteria_nudge(soul, store, analysis)
+    assert nudge is not None
+    assert "AC-1" in nudge
+    assert "criteria_id" not in nudge
+    assert "todo_list" not in nudge
+    assert nudge.splitlines()[-1] == (
+        "Run targeted verification, record passing evidence, "
+        "or waive/block the criterion with a justification."
+    )
+
+
+def test_kimisoul_load_todo_states_for_reminder_converts_slim_tree(runtime: Runtime) -> None:
+    from kimi_cli.session_state import TodoItemState
+    from kimi_cli.soul.kimisoul import KimiSoul
+
+    runtime.session.state.todos = [
+        TodoItemState(
+            title="Parent",
+            status="in_progress",
+            children=[TodoItemState(title="Child", status="pending")],
+        )
+    ]
+    runtime.session.save_state()
+
+    soul = object.__new__(KimiSoul)
+    soul._runtime = runtime  # type: ignore[attr-defined]
+    loaded = soul._load_todo_states_for_reminder()
+    assert [t.model_dump() for t in loaded] == [
+        {
+            "title": "Parent",
+            "status": "in_progress",
+            "children": [{"title": "Child", "status": "pending", "children": []}],
+        }
+    ]

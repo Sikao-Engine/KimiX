@@ -414,11 +414,6 @@ class VerificationGate:
             if criterion.status in ("waived", "blocked"):
                 continue
             linked = set(criterion.linked_todo_ids)
-            for item in flat:
-                if getattr(item, "criteria_id", None) == criterion.id:
-                    title = getattr(item, "title", None)
-                    if isinstance(title, str) and title:
-                        linked.add(title)
             if not linked:
                 eligible.add(criterion.id)
                 continue
@@ -565,8 +560,8 @@ class VerificationGate:
         if hint:
             lines.append(hint)
         lines.append(
-            "Run targeted verification, record passing evidence (or `todo_list` with "
-            "criteria_id/evidence), or waive/block the criterion with a justification."
+            "Run targeted verification, record passing evidence, "
+            "or waive/block the criterion with a justification."
         )
         return "\n".join(lines)
 

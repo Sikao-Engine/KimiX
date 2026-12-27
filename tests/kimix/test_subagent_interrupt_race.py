@@ -261,10 +261,10 @@ async def test_run_closed_mid_prompt_is_reported_as_an_interruption(
 ) -> None:
     """The child's ``Session is closed`` never reaches the parent verbatim.
 
-    It used to be swallowed by ``prompt_async`` (``ensure_todo_finished=True``),
-    which printed ``Prompt error (gracefully handled): Session is closed`` plus
-    ``prompt failed.`` and handed the parent a bogus ``(no text output)``
-    success.  Now the failure surfaces once, named for what it was.
+    ``prompt_async`` now propagates prompt exceptions directly instead of
+    swallowing them and returning a bogus ``(no text output)`` success.
+    The sub-agent tool catches that failure and reports it once to the
+    parent, named for what it was.
     """
 
     async def closing_prompt(*, session: Any = None, **_kwargs: Any) -> None:
@@ -289,7 +289,8 @@ async def test_run_closed_mid_prompt_is_reported_as_an_interruption(
 
     # The child prompt is driven so its own failures propagate to this tool
     # instead of being turned into a silent success.
-    assert prompt.await_args.kwargs["ensure_todo_finished"] is False
+    prompt.assert_awaited_once()
+    assert prompt.await_args.kwargs["session"] is prepared.session
     assert result.is_error is True
     assert result.brief == "sub-agent task failed"
     assert "was closed while it was running" in result.message

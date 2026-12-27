@@ -170,82 +170,6 @@ def steer_session_sync(session: Session, content: str | list[ContentPart]) -> bo
     return steer.push_sync(content)
 
 
-async def _maybe_build_todo_reminder(session: Session, *, strong: bool = False) -> str | None:
-    cli = getattr(session, "_cli", None)
-    if cli is None:
-        return None
-
-    toolset = getattr(getattr(getattr(cli, "soul", None), "agent", None), "toolset", None)
-    if toolset is None:
-        return None
-
-    try:
-        todo_tool = toolset.find("todo_list")
-    except Exception:
-        return None
-    if todo_tool is None:
-        return None
-    runtime = getattr(cli, "_runtime", None)
-    todos = _get_session_todos(session)
-
-    if not todos:
-        return None
-
-    if all(getattr(todo, "status", None) == "done" for todo in todos):
-        return None
-
-    lines = []
-    # Inject the original user request as context so the agent remembers
-    # what it was working on when it reviews unfinished todos.
-    current_prompt = getattr(runtime, "current_prompt", None) if runtime is not None else None
-    if current_prompt:
-        # Truncate long prompts to avoid flooding the reminder with raw content.
-        if len(current_prompt) > 200:
-            current_prompt = current_prompt[:100] + "..." + current_prompt[-100:]
-        lines.append(f"Original request: {current_prompt}")
-        lines.append("")
-    if strong:
-        lines.append(
-            "CRITICAL: Unfinished todo items remain. Mark every remaining item `completed` with `todo_list` (mode='merge') before ending this session. Do not declare completion or run final verification until the todo list is empty or all entries show `[completed]`."
-        )
-    else:
-        lines.append(
-            "You have unfinished todo items. Update statuses with `todo_list` (mode='merge') and mark every pending/in-progress item `completed` before finishing."
-        )
-
-    def _render_todo(item: Any, indent: int = 0) -> None:
-        title = getattr(item, "title", "") if not isinstance(item, dict) else item.get("title", "")
-        status = getattr(item, "status", "") if not isinstance(item, dict) else item.get("status", "")
-        # Skip todos already marked as done
-        if status == "done":
-            return
-        notes = getattr(item, "notes", None) if not isinstance(item, dict) else item.get("notes", None)
-        prefix = "  " * indent
-        if notes:
-            lines.append(f"{prefix}- [{status}] {title}  Notes: {notes}")
-        else:
-            lines.append(f"{prefix}- [{status}] {title}")
-        # Render children recursively (skip done children)
-        children = getattr(item, "children", None) if not isinstance(item, dict) else item.get("children", None)
-        for child in children or []:
-            _render_todo(child, indent + 1)
-
-    for todo in todos:
-        _render_todo(todo)
-    return "\n".join(lines)
-
-
-def _get_cli_closing_reminder_rounds(session: Session) -> int:
-    """Allow bounded todo follow-ups only for the explicit goal prompt."""
-    if not cli_goal_mode.get():
-        return 0
-    cli = getattr(session, "_cli", None)
-    soul = getattr(cli, "soul", None) if cli is not None else None
-    loop_control = getattr(soul, "_loop_control", None)
-    rounds = getattr(loop_control, "cli_closing_reminder_rounds", None)
-    return rounds if isinstance(rounds, int) and rounds > 0 else 1
-
-
 async def _clear_session_todos(session: Session) -> None:
     """Clear both in-memory and persisted todo content for the session."""
     cli = getattr(session, "_cli", None)
@@ -311,15 +235,6 @@ async def _export_session_todos(session: Session, path: Path) -> None:
         path.write_text(orjson.dumps(export_data).decode("utf-8"), encoding="utf-8")
     except Exception as exc:
         base.print_error(f"Failed to export todo list to {path}: {exc}")
-
-
-def _session_closed(session: Any) -> bool:
-    """True when *session* was closed (its conversation no longer exists).
-
-    ``_closed`` is compared with ``is True`` so a test double answering every
-    attribute with a truthy mock is not mistaken for a closed session.
-    """
-    return getattr(session, "_closed", False) is True
 
 
 def _provider_key(provider_dict: dict[str, Any]) -> tuple:
@@ -1283,7 +1198,6 @@ async def prompt_async(
     cancel_callable: Callable[[], bool] | None = None,
     close_session_after_prompt: bool = False,
     merge_wire_messages: bool | None = None,
-    ensure_todo_finished: bool = True,
     export_todo_list_path: Path | None = None,
     format_output: bool = False,
     timeout: float | None = None,
@@ -1294,8 +1208,9 @@ async def prompt_async(
 ) -> None:
     """Send *prompt_str* to *session* and print the turn to the CLI.
 
-    ``goal=True`` enables verification and todo follow-ups for this prompt
-    only, including its retries. Regular prompts end when the model stops.
+    ``goal=True`` scopes verification (including VerificationGate) to this
+    prompt only, including its retries. Regular prompts end when the model
+    stops, with no closing reminder turns.
 
     ``show_thinking_stream`` decides whether this prompt prints the model's
     reasoning content to the CLI: True streams the raw thinking text, False
@@ -1322,102 +1237,34 @@ async def prompt_async(
         merge_wire_messages = output_function is not None
 
     # Store the (possibly transformed) prompt_str on the runtime so that
-    # todo tool and _maybe_build_todo_reminder can inject it into their
-    # ALL_DONE_REMINDER / reminder messages.
+    # the todo tool can inject it into its ALL_DONE_REMINDER message.
     cli = getattr(session, "_cli", None)
     if cli is not None:
         runtime = getattr(cli, "_runtime", None)
         if runtime is not None:
             runtime.current_prompt = prompt_str
 
-    # A prompt that stopped because its session was closed (``interrupt_agent``,
-    # a parent-close cascade, CLI shutdown) is a *cancellation* of a
-    # conversation that no longer exists, not a prompt that failed: reporting it
-    # as one produced the confusing "Prompt error (gracefully handled): Session
-    # is closed" + "prompt failed." pair, which looks like an agent failure
-    # while the agent has simply been torn down.  Set below and honoured by the
-    # final branch, so nothing is printed for it.
-    cancelled_by_close = False
     goal_token = cli_goal_mode.set(goal)
     try:
-        if ensure_todo_finished:
-            # When ensure_todo_finished=True, catch ALL exceptions from the
-            # main prompt so the caller never sees an unhandled exception.
-            # Errors are logged, and the todo-reminder loop still runs to
-            # salvage any unfinished items before graceful return.
-            try:
-                prompt_success = await _run_single_prompt(
-                    session,
-                    prompt_str,
-                    output_function,
-                    cancel_callable,
-                    merge_wire_messages,
-                    info_print,
-                    label="Start...",
-                    format_output=format_output,
-                    timeout=timeout,
-                    show_thinking_stream=show_thinking_stream,
-                )
-            except Exception as exc:
-                if _session_closed(session):
-                    cancelled_by_close = True
-                    prompt_success = False
-                else:
-                    base._stream.colorful_print_word(
-                        f"Prompt error (gracefully handled): {exc}",
-                        fg=Color.BRIGHT_RED,
-                        styles=[Style.BOLD],
-                        require_new_line=True,
-                    )
-                    prompt_success = False
-        else:
-            prompt_success = await _run_single_prompt(
-                session,
-                prompt_str,
-                output_function,
-                cancel_callable,
-                merge_wire_messages,
-                info_print,
-                label="Start...",
-                format_output=format_output,
-                timeout=timeout,
-                show_thinking_stream=show_thinking_stream,
-            )
-        if prompt_success and ensure_todo_finished:
-            closing_rounds = _get_cli_closing_reminder_rounds(session)
-            max_todo_attempts = closing_rounds
-            for attempt in range(max_todo_attempts):
-                todo_reminder = await _maybe_build_todo_reminder(session, strong=(attempt > 0))
-                if todo_reminder is None:
-                    break
-                label = "Todo review..." if attempt == 0 else "Final todo review..."
-                try:
-                    await _run_single_prompt(
-                        session,
-                        todo_reminder,
-                        output_function,
-                        cancel_callable,
-                        merge_wire_messages,
-                        info_print,
-                        label=label,
-                        format_output=True,
-                        show_thinking_stream=show_thinking_stream,
-                    )
-                except Exception as reminder_exc:
-                    base._stream.colorful_print_word(
-                        f"Todo reminder failed: {reminder_exc}",
-                        fg=Color.BRIGHT_RED,
-                        styles=[Style.BOLD],
-                        require_new_line=True,
-                    )
-                    break
-        elif (
+        prompt_success = await _run_single_prompt(
+            session,
+            prompt_str,
+            output_function,
+            cancel_callable,
+            merge_wire_messages,
+            info_print,
+            label="Start...",
+            format_output=format_output,
+            timeout=timeout,
+            show_thinking_stream=show_thinking_stream,
+        )
+        if (
             not prompt_success
-            and not cancelled_by_close
             and not getattr(session, "loop_stopped", False)
             and not getattr(session, "_loop_stopped", False)
         ):
             base._stream.colorful_print_word("prompt failed.", fg=Color.BRIGHT_RED, styles=[Style.BOLD], require_new_line=True)
+
 
     finally:
         cli_goal_mode.reset(goal_token)
@@ -1452,7 +1299,6 @@ def prompt(
     cancel_callable: Callable[[], bool] | None = None,
     close_session_after_prompt: bool = False,
     merge_wire_messages: bool | None = None,
-    ensure_todo_finished: bool = True,
     export_todo_list_path: Path | None = None,
     format_output: bool = False,
     timeout: float | None = None,
@@ -1465,8 +1311,8 @@ def prompt(
 
     ``show_thinking_stream`` decides whether the model's reasoning content is
     printed to the CLI (True: raw stream, False: collapsed ``thinking...``
-    indicator, None: resolved from *session*).  It is forwarded to every turn
-    this call runs, including the todo-review reminders.
+    indicator, None: resolved from *session*).  It is forwarded to the prompt
+    turn this call runs.
     """
     # Run on the process event loop instead of a throw-away ``asyncio.run`` loop:
     # the session keeps living across conversations, so closing the loop after
@@ -1482,7 +1328,6 @@ def prompt(
             cancel_callable,
             close_session_after_prompt,
             merge_wire_messages=merge_wire_messages,
-            ensure_todo_finished=ensure_todo_finished,
             export_todo_list_path=export_todo_list_path,
             format_output=format_output,
             timeout=timeout,
@@ -2000,8 +1845,7 @@ async def prompt_plan_async(
         await prompt_async(
             impl_prompt,
             session=regular_session,
-            ensure_todo_finished=False,
-            format_output=True
+                format_output=True
         )
         completed_cleanly = True
     except Exception as exc:

@@ -143,6 +143,7 @@ class TestItemShape:
     async def test_title_synonyms_all_validate(self, key: str) -> None:
         item = Todo.model_validate({key: "Only a synonym", "status": "pending"})
         assert item.title == "Only a synonym"
+        assert "title" in item.model_fields_set
 
     async def test_title_is_the_canonical_required_key(self) -> None:
         schema = _parameters_schema(Params)
@@ -188,22 +189,60 @@ class TestItemShape:
         assert not res.is_error
         assert _titles(tool) == ["A"]
 
-    async def test_description_is_carried_as_notes(self, runtime: Runtime) -> None:
+    async def test_description_key_is_rejected_not_carried(self, runtime: Runtime) -> None:
         tool = TodoList(runtime)
-        await tool(Params.model_validate({"todos": [{"title": "A", "description": "detail"}]}))
-        assert tool._load_todos()[0].notes == "detail"
+        with pytest.raises(ValidationError) as excinfo:
+            Params.model_validate({"todos": [{"title": "A", "description": "detail"}]})
+        assert "unexpected field 'description'" in str(excinfo.value)
+
+        # `description` alone is not a title alias either.
+        with pytest.raises(ValidationError) as exc_missing:
+            Params.model_validate({"todos": [{"description": "detail"}]})
+        text = str(exc_missing.value)
+        assert "missing required field 'title'" in text
+        assert "unexpected field 'description'" in text
+        assert tool._load_todos() == []
 
     async def test_status_alias_completed_normalizes_to_done(self, runtime: Runtime) -> None:
         tool = TodoList(runtime)
         await tool(Params.model_validate({"todos": [{"title": "A", "status": "completed"}]}))
         assert _statuses(tool)["A"] == "done"
 
-    async def test_blank_notes_keeps_stored_notes(self, runtime: Runtime) -> None:
-        tool = TodoList(runtime)
-        await tool(Params(todos=[Todo(title="A", notes="kept")]))
-        res = await tool(Params(todos=[Todo(title="A", status="done", notes="")]))
-        assert not res.is_error
-        assert tool._load_todos()[0].notes == "kept"
+    @pytest.mark.parametrize(
+        "field", ["notes", "criteria_id", "evidence", "supersedes_reason"]
+    )
+    def test_removed_item_fields_are_forbidden(self, field: str) -> None:
+        with pytest.raises(ValidationError) as exc_todo:
+            Todo(title="A", **{field: "x"})
+        assert any(
+            err["loc"] == (field,) and err["type"] == "extra_forbidden"
+            for err in exc_todo.value.errors()
+        )
+        assert field in str(exc_todo.value)
+
+        with pytest.raises(ValidationError) as exc_params:
+            Params(todos=[{"title": "A", field: "x"}])
+        assert f"unexpected field '{field}' (not in this item's shape)" in str(
+            exc_params.value
+        )
+
+    def test_notes_only_item_error_names_title_and_aliases(self) -> None:
+        with pytest.raises(ValidationError) as excinfo:
+            Params(todos=[{"notes": "only notes", "status": "done"}])
+        text = str(excinfo.value)
+        assert "missing required field 'title'" in text
+        assert "unexpected field 'notes'" in text
+        for alias in ("content", "task", "todo", "item", "name"):
+            assert alias in text
+        assert "Keys received for this item: [notes, status]" in text
+
+        with pytest.raises(ValidationError) as exc_todo:
+            Todo(notes="only notes")
+        errors = exc_todo.value.errors()
+        assert any(e["loc"] == ("title",) and e["type"] == "missing" for e in errors)
+        assert any(
+            e["loc"] == ("notes",) and e["type"] == "extra_forbidden" for e in errors
+        )
 
 
 class TestEditKeys:
@@ -239,13 +278,12 @@ class TestEditKeys:
         assert res.is_error
         assert 'No parent todo matching "Nope" found.' in res.output
 
-    async def test_rename_to_moves_the_title_and_keeps_notes(self, runtime: Runtime) -> None:
+    async def test_rename_to_moves_the_title_and_keeps_status(self, runtime: Runtime) -> None:
         tool = TodoList(runtime)
-        await tool(Params(todos=[Todo(title="old", notes="n", status="in_progress")]))
+        await tool(Params(todos=[Todo(title="old", status="in_progress")]))
         res = await tool(Params(todos=[Todo(title="old", rename_to="new")]))
         assert not res.is_error
         assert _titles(tool) == ["new"]
-        assert tool._load_todos()[0].notes == "n"
         assert _statuses(tool)["new"] == "in_progress"
 
     async def test_complete_finishes_a_subtree(self, runtime: Runtime) -> None:

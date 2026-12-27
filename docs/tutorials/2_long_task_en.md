@@ -84,9 +84,9 @@ Prompts exceeding **65536 chars** are exported to a temp file and replaced with 
 
 ---
 
-### TODO Reminder
+### Goal Verification (VerificationGate)
 
-Regular prompts finish without a todo follow-up. With `/goal` (`goal=True` in Python) and `ensure_todo_finished=True`, the CLI checks for unfinished items after a successful prompt. It sends one follow-up if needed. Set `loop_control.cli_closing_reminder_rounds` to a higher value for up to five rounds. The default value of zero allows one round in goal mode and none in regular mode.
+Regular prompts finish with no closing todo reminders. With `/goal` (`goal=True` in Python), closing checks run solely in the soul-layer `VerificationGate`: it checks unfinished todos, missing passing verification after code edits, and unmet acceptance criteria, sending bounded nudges only in goal mode. `loop_control.cli_closing_reminder_rounds` is a deprecated no-op kept only for config compatibility. On exit (including errors), session todos are exported when `export_todo_list_path` is set and then cleared.
 
 ---
 

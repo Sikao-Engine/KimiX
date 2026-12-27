@@ -122,18 +122,16 @@ class TestSingleToolShape:
         assert set(Todo.model_fields) == {
             "title",
             "status",
-            "notes",
             "children",
             "parent",
             "rename_to",
             "complete",
             "fuzzy",
             "force",
-            # Evidence-linked plan revision fields (Phase 4).
-            "criteria_id",
-            "evidence",
-            "supersedes_reason",
         }
+        # Removed evidence/supersede fields are not canonical Todo keys.
+        for removed in ("criteria_id", "evidence", "supersedes_reason", "notes"):
+            assert removed not in Todo.model_fields
         assert set(Params.model_fields) == {
             "todos",
             "mode",

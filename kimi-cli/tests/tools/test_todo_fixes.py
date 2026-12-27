@@ -45,14 +45,13 @@ class TestTodoUpdateStatusPreservationAndRegression:
         lst = TodoList(runtime)
         update = TodoList(runtime)
         await lst(Params(todos=[Todo(content="Parent", status="pending")]))
-        await update(Params(parent="Parent", title="child", status="in_progress", notes="keep"))
+        await update(Params(parent="Parent", title="child", status="in_progress"))
 
         # Bare same-title call (no status) must NOT reset to pending.
         res = await update(Params(parent="Parent", title="child"))
         assert not res.is_error
         child = _read_root_todo(update, "Parent").children[0]
         assert child.status == "in_progress"
-        assert child.notes == "keep"
 
     async def test_bare_same_title_call_on_done_preserves_done(self, runtime: Runtime) -> None:
         lst = TodoList(runtime)

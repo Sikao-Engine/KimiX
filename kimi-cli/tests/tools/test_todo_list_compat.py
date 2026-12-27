@@ -77,18 +77,28 @@ class TestLegacyPayloadShapes:
 
     def test_top_level_single_edit_becomes_one_merge_item(self) -> None:
         params = Params.model_validate(
-            {"title": "A", "status": "in_progress", "notes": "n", "parent": "P"}
+            {"title": "A", "status": "in_progress", "parent": "P"}
         )
         assert params.todos is not None
         assert len(params.todos) == 1
         item = params.todos[0]
-        assert (item.title, item.status, item.notes, item.parent) == (
+        assert (item.title, item.status, item.parent) == (
             "A",
             "in_progress",
-            "n",
             "P",
         )
         assert "title" not in params.model_dump()  # consumed into the item
+        assert "status" not in params.model_dump()
+
+    def test_top_level_notes_is_not_folded_into_the_item(self) -> None:
+        with pytest.raises(ValidationError) as excinfo:
+            Params.model_validate(
+                {"title": "A", "status": "in_progress", "notes": "n", "parent": "P"}
+            )
+        assert any(
+            err["loc"] == ("notes",) and err["type"] == "extra_forbidden"
+            for err in excinfo.value.errors()
+        )
 
     @pytest.mark.parametrize(
         "spelling", ["force_overwrite", "force_replace", "force", "forceoverride"]

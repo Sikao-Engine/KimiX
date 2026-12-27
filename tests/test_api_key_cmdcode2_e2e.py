@@ -140,7 +140,6 @@ async def _run_turn(
                 session=session,
                 info_print=False,
                 merge_wire_messages=True,
-                ensure_todo_finished=False,
             )
         outcome["text"] = "OK"
     except BaseException as exc:  # noqa: BLE001 - surfaced to the caller as data

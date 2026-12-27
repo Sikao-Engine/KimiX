@@ -542,7 +542,6 @@ def _run_planning(state: SupervisorState, directory: Path, default_session: Any)
             state.requirement, plan_directory, retry=state.plan_attempts > 1
         ),
         session=default_session,
-        ensure_todo_finished=False,
         format_output=True,
     )
     if not _plan_text_files(plan_directory):
@@ -581,7 +580,6 @@ def _run_implementation(
             output_function=recorder,
             info_print=False,
             merge_wire_messages=True,
-            ensure_todo_finished=False,
             format_output=True,
             # The Student prints on the supervisor's console, so it follows
             # the main session's reasoning-display setting (mirroring the
@@ -655,7 +653,6 @@ def _run_review(
             specialist_review=specialist_section,
         ),
         session=default_session,
-        ensure_todo_finished=False,
         format_output=True,
     )
     state.stage = "done"

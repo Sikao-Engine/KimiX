@@ -12,11 +12,16 @@ import orjson
 import pytest
 from kosong.chat_provider import TokenUsage
 from kosong.message import Message, TextPart, ToolCall
+from pydantic import ValidationError
 
-from kimi_cli.session_state import SessionState, load_session_state, save_session_state
+from kimi_cli.session_state import (
+    SessionState,
+    TodoItemState,
+    load_session_state,
+    save_session_state,
+)
 from kimi_cli.soul.task_plan import (
     AcceptanceCriteriaStore,
-    CheckEvidence,
     build_completion_report,
     classify_task_profile,
     clear_plan_resume_state,
@@ -33,16 +38,8 @@ from kimi_cli.tools.todo import Params, Todo, TodoList
 # ---------------------------------------------------------------------------
 
 
-def _todo(title: str, status: str, *, criteria_id: str | None = None) -> Any:
-    return SimpleNamespace(
-        title=title,
-        status=status,
-        notes=None,
-        children=[],
-        criteria_id=criteria_id,
-        evidence=None,
-        supersedes_reason=None,
-    )
+def _todo(title: str, status: str) -> Any:
+    return SimpleNamespace(title=title, status=status, children=[])
 
 
 def _make_soul(
@@ -319,132 +316,92 @@ class TestAcceptanceCriteriaStore:
 
 
 # ---------------------------------------------------------------------------
-# 3. todo_list evidence-linked fields + supersede audit
+# 3. todo_list item shape, legacy state compatibility + archiving
 # ---------------------------------------------------------------------------
 
 
-class TestTodoEvidenceFields:
-    async def test_fields_persist_and_render(self, runtime: Any) -> None:
-        tool = TodoList(runtime)
-        res = await tool(
-            Params.model_validate(
+class TestTodoStateContract:
+    @pytest.mark.parametrize("field", ["criteria_id", "evidence", "supersedes_reason", "notes"])
+    def test_todo_rejects_removed_fields(self, field: str) -> None:
+        with pytest.raises(ValidationError) as exc_info:
+            Todo.model_validate({"title": "Task", field: "x"})
+        assert any(err["type"] == "extra_forbidden" for err in exc_info.value.errors())
+
+        # Nested inside Params.todos: rejected by Todo item validation.
+        with pytest.raises(ValidationError) as params_exc:
+            Params.model_validate({"todos": [{"title": "Task", field: "x"}]})
+        assert field in str(params_exc.value)
+
+        # Single top-level edit form: removed fields are not consumed into Todo.
+        with pytest.raises(ValidationError) as top_exc:
+            Params.model_validate({"title": "Task", "status": "done", field: "x"})
+        assert any(
+            err["type"] == "extra_forbidden" and err["loc"] == (field,)
+            for err in top_exc.value.errors()
+        )
+
+    def test_todo_item_state_and_session_state_shapes(self) -> None:
+        import kimi_cli.session_state as session_state_module
+
+        assert set(TodoItemState.model_fields) == {"title", "status", "children"}
+        assert TodoItemState(title="Step", status="pending").model_dump() == {
+            "title": "Step",
+            "status": "pending",
+            "children": [],
+        }
+        assert "superseded_todos" not in SessionState.model_fields
+        assert not hasattr(session_state_module, "SupersededTodoRecord")
+
+    def test_session_state_ignores_legacy_removed_fields(self, tmp_path: Path) -> None:
+        legacy = {
+            "version": 1,
+            "superseded_todos": [
+                {"title": "Old plan", "reason": "revised", "notes": "legacy notes"}
+            ],
+            "todos": [
                 {
-                    "todos": [
-                        {
-                            "title": "Implement add",
-                            "status": "in_progress",
-                            "criteria_id": "AC-1",
-                            "evidence": "pytest tests/test_calc.py -q",
-                        }
-                    ]
-                }
-            )
-        )
-        assert not res.is_error, res.output
-        item = tool._load_todos()[0]
-        assert item.criteria_id == "AC-1"
-        assert item.evidence == "pytest tests/test_calc.py -q"
-
-        # Persisted in session state.json (survives a restart).
-        disk = load_session_state(runtime.session.dir)
-        assert disk.todos[0].criteria_id == "AC-1"
-        assert disk.todos[0].evidence == "pytest tests/test_calc.py -q"
-
-        read = await tool(Params())
-        assert "criteria: AC-1" in read.output
-        assert "Evidence: pytest tests/test_calc.py -q" in read.output
-
-    async def test_top_level_single_edit_form_accepts_criteria_id(self, runtime: Any) -> None:
-        tool = TodoList(runtime)
-        await tool(Params(todos=[Todo(title="Task A")]))
-        res = await tool(
-            Params.model_validate(
-                {"title": "Task A", "status": "done", "criteria_id": "AC-2", "evidence": "pytest -q"}
-            )
-        )
-        assert not res.is_error, res.output
-        item = tool._load_todos()[0]
-        assert item.status == "done"
-        assert item.criteria_id == "AC-2"
-        assert item.evidence == "pytest -q"
-
-    async def test_supersedes_reason_retains_old_version_in_audit(self, runtime: Any) -> None:
-        tool = TodoList(runtime)
-        await tool(
-            Params(
-                todos=[
-                    Todo(
-                        title="Write parser",
-                        status="in_progress",
-                        notes="first attempt",
-                        criteria_id="AC-1",
-                    )
-                ]
-            )
-        )
-        res = await tool(
-            Params(
-                todos=[
-                    Todo(
-                        title="Write parser",
-                        status="in_progress",
-                        notes="second attempt",
-                        criteria_id="AC-1",
-                        supersedes_reason="First approach failed on streaming input",
-                    )
-                ]
-            )
-        )
-        assert not res.is_error, res.output
-        current = tool._load_todos()[0]
-        assert current.notes == "second attempt"
-        assert current.supersedes_reason == "First approach failed on streaming input"
-
-        disk = load_session_state(runtime.session.dir)
-        assert len(disk.superseded_todos) == 1
-        record = disk.superseded_todos[0]
-        assert record.title == "Write parser"
-        assert record.notes == "first attempt"
-        assert record.reason == "First approach failed on streaming input"
-        assert record.superseded_by == "Write parser"
-        assert record.criteria_id == "AC-1"
-
-        read = await tool(Params())
-        assert "Superseded: 1 earlier plan item(s) retained for audit." in read.output
-
-    async def test_replace_with_supersedes_keeps_dropped_items_in_audit(
-        self, runtime: Any
-    ) -> None:
-        tool = TodoList(runtime)
-        await tool(
-            Params(todos=[Todo(title="Old plan step", status="pending", criteria_id="AC-1")])
-        )
-        res = await tool(
-            Params.model_validate(
-                {
-                    "todos": [
-                        {
-                            "title": "New plan step",
-                            "status": "pending",
-                            "criteria_id": "AC-1",
-                            "supersedes_reason": "Plan revised after investigation",
-                        }
+                    "title": "Current step",
+                    "status": "in_progress",
+                    "notes": "legacy note",
+                    "criteria_id": "AC-1",
+                    "evidence": "pytest -q",
+                    "supersedes_reason": "legacy reason",
+                    "children": [
+                        {"title": "Child step", "status": "pending", "notes": "child note"}
                     ],
-                    "mode": "replace",
-                    "force": True,
                 }
-            )
-        )
-        assert not res.is_error, res.output
-        disk = load_session_state(runtime.session.dir)
-        assert [t.title for t in disk.todos] == ["New plan step"]
-        assert len(disk.superseded_todos) == 1
-        assert disk.superseded_todos[0].title == "Old plan step"
-        assert disk.superseded_todos[0].reason == "Plan revised after investigation"
+            ],
+            "archived_todos": [
+                {"title": "Finished step", "status": "done", "criteria_id": "AC-0"}
+            ],
+        }
+        state = SessionState.model_validate(legacy)
+        assert not hasattr(state, "superseded_todos")
+        assert "superseded_todos" not in state.model_dump()
+        assert state.todos[0].model_dump() == {
+            "title": "Current step",
+            "status": "in_progress",
+            "children": [
+                {"title": "Child step", "status": "pending", "children": []}
+            ],
+        }
+        assert state.archived_todos[0].model_dump() == {
+            "title": "Finished step",
+            "status": "done",
+            "children": [],
+        }
 
-    async def test_backward_compatibility_old_shape_unchanged(self, runtime: Any) -> None:
+        # The same legacy state.json on disk loads cleanly.
+        session_dir = tmp_path / "session"
+        session_dir.mkdir()
+        (session_dir / "state.json").write_bytes(orjson.dumps(legacy))
+        loaded = load_session_state(session_dir)
+        assert not hasattr(loaded, "superseded_todos")
+        assert [t.title for t in loaded.todos] == ["Current step"]
+        assert set(loaded.todos[0].model_dump()) == {"title", "status", "children"}
+
+    async def test_basic_shape_unchanged_and_unknown_keys_rejected(self, runtime: Any) -> None:
         tool = TodoList(runtime)
-        # Old items (no new fields) validate, render byte-identically and persist.
         res = await tool(Params(todos=[Todo(title="Legacy task", status="pending")]))
         assert not res.is_error
         read = await tool(Params())
@@ -452,18 +409,70 @@ class TestTodoEvidenceFields:
         assert "criteria:" not in read.output
         assert "Superseded" not in read.output
         disk = load_session_state(runtime.session.dir)
-        assert disk.todos[0].criteria_id is None
-        assert disk.todos[0].evidence is None
-        assert disk.todos[0].supersedes_reason is None
+        assert disk.todos[0].model_dump() == {
+            "title": "Legacy task",
+            "status": "pending",
+            "children": [],
+        }
         # Unknown keys are still rejected.
-        with pytest.raises(Exception):
+        with pytest.raises(ValidationError):
             Params.model_validate({"todos": [{"title": "x", "bogus_key": 1}]})
-        # Old state.json without new fields still loads.
         old_state = SessionState.model_validate(
             {"version": 1, "todos": [{"title": "Old", "status": "pending"}]}
         )
-        assert old_state.superseded_todos == []
         assert old_state.plan_resume is None
+
+    async def test_replace_archives_dropped_done_todos(self, runtime: Any) -> None:
+        tool = TodoList(runtime)
+        res = await tool(
+            Params(
+                todos=[
+                    Todo(title="Done step", status="done"),
+                    Todo(title="Kept", status="in_progress"),
+                ]
+            )
+        )
+        assert not res.is_error, res.output
+
+        # Replace drops "Done step" (done -> archived); "Kept" stays active.
+        res = await tool(
+            Params(
+                mode="replace",
+                force=True,
+                todos=[
+                    Todo(title="Kept", status="in_progress"),
+                    Todo(title="New step", status="pending"),
+                ],
+            )
+        )
+        assert not res.is_error, res.output
+        disk = load_session_state(runtime.session.dir)
+        assert [t.title for t in disk.todos] == ["Kept", "New step"]
+        assert [t.title for t in disk.archived_todos] == ["Done step"]
+        assert disk.archived_todos[0].model_dump() == {
+            "title": "Done step",
+            "status": "done",
+            "children": [],
+        }
+
+        # Force-replacing away an unfinished item does not archive it.
+        res = await tool(
+            Params(
+                mode="replace",
+                force=True,
+                todos=[Todo(title="Kept", status="done")],
+            )
+        )
+        assert not res.is_error, res.output
+        disk = load_session_state(runtime.session.dir)
+        assert [t.title for t in disk.archived_todos] == ["Done step"]
+
+        # Merge preserves the existing archive without dropping active items.
+        res = await tool(Params(todos=[Todo(title="Merged step", status="pending")]))
+        assert not res.is_error, res.output
+        disk = load_session_state(runtime.session.dir)
+        assert {t.title for t in disk.todos} == {"Kept", "Merged step"}
+        assert [t.title for t in disk.archived_todos] == ["Done step"]
 
 
 # ---------------------------------------------------------------------------
@@ -479,7 +488,7 @@ class TestVerificationGateCriteria:
         session_dir = tmp_path / "session"
         store = AcceptanceCriteriaStore(session_dir)
         store.add_criterion("Implement add()", linked_todo_ids=["Implement add"])
-        todos = [_todo("Implement add", "done", criteria_id="AC-1")]
+        todos = [_todo("Implement add", "done")]
         history = [
             _user("implement add"),
             _assistant_call(
@@ -518,7 +527,7 @@ class TestVerificationGateCriteria:
         session_dir = tmp_path / "session"
         store = AcceptanceCriteriaStore(session_dir)
         store.add_criterion("Implement add()", linked_todo_ids=["Implement add"])
-        todos = [_todo("Implement add", "done", criteria_id="AC-1")]
+        todos = [_todo("Implement add", "done")]
         history = [
             _user("implement add"),
             _assistant_call(
@@ -582,7 +591,7 @@ class TestVerificationGateCriteria:
         session_dir = tmp_path / "session"
         store = AcceptanceCriteriaStore(session_dir)
         store.add_criterion("Implement add()", linked_todo_ids=["Implement add"])
-        todos = [_todo("Implement add", "in_progress", criteria_id="AC-1")]
+        todos = [_todo("Implement add", "in_progress")]
         history = [
             _user("implement add"),
             _assistant_call(

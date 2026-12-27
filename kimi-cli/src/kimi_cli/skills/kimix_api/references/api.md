@@ -157,7 +157,6 @@ prompt(
     close_session_after_prompt=False,  # Optional: close session after prompt completes
     merge_wire_messages=None,          # Optional: merge wire messages for output_function (defaults to True when output_function is set)
     goal=False,                        # Enable verification for this prompt like /goal in the CLI
-    ensure_todo_finished=True,         # Allow closing todo reminders in goal mode
     export_todo_list_path=None,        # Optional: Path ending in .json — export the session's todos there after the prompt
     format_output=False,               # Optional: render text chunks as formatted markdown (used by prompt_plan)
     timeout=None,                      # Optional: max seconds for the whole prompt incl. retries; raises TimeoutError when reached
@@ -177,7 +176,7 @@ session = await _create_default_session_async(resume=True)
 - When `output_function` is provided, `merge_wire_messages` defaults to `True`.
 - **Retries:** non-API exceptions are retried up to 3 times with a 1s sleep (`APIStatusError` and timeouts are raised immediately). HTTP API errors are also retried with exponential backoff at the underlying chat-provider/soul layer.
 - **Timeout:** when `timeout` is set, `asyncio.wait_for` guards each prompt attempt and `TimeoutError` propagates immediately (not retried); the session is cancelled.
-- **Todo reminders** run only when both `goal=True` and `ensure_todo_finished=True`. After a successful prompt, unfinished items trigger one follow-up by default. A positive `cli_closing_reminder_rounds` sets the maximum number of rounds.
+- **Goal verification:** closing checks run only in the soul-layer `VerificationGate` when `goal=True` (or `/goal`). Regular prompts have no closing reminders (`cli_closing_reminder_rounds` is deprecated and ignored). Prompt exceptions propagate to the caller.
 - **Cleanup:** on finish the session's todos are cleared (`_clear_session_todos`, persisted to `SessionState` or the subagent `state.json`), optionally exported to `export_todo_list_path` (must end in `.json`), and the session is closed when `close_session_after_prompt=True`.
 
 ### Cancel Prompt
@@ -530,7 +529,7 @@ await prompt_plan_async("Build a web application", plan_file=Path("plan.md"))
 3. Asks the planner to generate a comprehensive plan and save it via the `write_plan` tool — up to 3 attempts, retrying when the plan file is not produced.
 4. Opens the generated plan with the system default application.
 5. Interactively asks whether to implement the plan; `y` proceeds, otherwise the user gives revision feedback (fed back to the planner via `write_plan`/`edit_plan` and the plan is re-opened), or `/quit` aborts.
-6. Closes the planner session and runs the implementation in the default Worker session (`ensure_todo_finished=False`, `format_output=True`). Large plans (>100 KiB) are referenced by file path instead of inlined.
+6. Closes the planner session and runs the implementation in the default Worker session (`format_output=True`). Large plans (>100 KiB) are referenced by file path instead of inlined.
 7. Sends a follow-up review prompt to verify all tasks are completed.
 
 **Parameters:**

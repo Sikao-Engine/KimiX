@@ -86,7 +86,7 @@ Fetch web content as Markdown via headless browser. Use for docs, API references
 ## State & Tracking
 
 #### `todo_list`
-The one todo tool. Omit `todos` to read the plan; `mode='merge'` (default) upserts the items you send — an existing title is patched in place (omitted fields keep their value) and an unknown title is created; `mode='replace'` makes the list the whole tree; `mode='clear'` empties it. States: `pending`, `in_progress`, `done`, each item with optional `notes`.
+The one todo tool (first-class: loaded directly, no `tool_search` needed). Omit `todos` to read the plan; `mode='merge'` (default) upserts the items you send — an existing title is patched in place (omitted fields keep their value) and an unknown title is created; `mode='replace'` makes the list the whole tree; `mode='clear'` empties it. States: `pending`, `in_progress`, `done`, each item identified by its required `title`.
 
 Use `parent=`/`scope=` to work inside a sub-tree, `complete=true` to finish a subtree in one call, and `rename_to` to rename. A title that differs from an existing one only in numbering, punctuation, case or word order is treated as the same task and refused — `on_conflict='reuse'` patches it, `'append'` really adds a second item.
 

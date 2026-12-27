@@ -20,20 +20,44 @@ def submit(monkeypatch: pytest.MonkeyPatch) -> Mock:
 
 
 @pytest.mark.parametrize("end", ["/end", "/e"])
+@pytest.mark.parametrize("command", ["goal", "g"])
 def test_goal_submits_one_multiline_prompt(
-    monkeypatch: pytest.MonkeyPatch, submit: Mock, end: str
+    monkeypatch: pytest.MonkeyPatch, submit: Mock, end: str, command: str
 ) -> None:
     assert "/goal" in constants.HELP_STR
     assert "goal" in commands._command_map_keys
+    assert "g" in commands._command_map_keys
     lines = ["Make a change", "", "  then verify it", end]
     monkeypatch.setattr(commands, "_input", lambda *_: lines.pop(0))
-    assert commands._command_map["goal"](["goal"], []) == (None, False)
+    assert commands._command_map[command]([command], []) == (None, False)
     submit.assert_called_once_with(
         prompt_str="Make a change\n\n  then verify it",
         session="current",
         format_output=True,
         goal=True,
     )
+
+
+def test_txt_queues_goals_started_with_alias(
+    monkeypatch: pytest.MonkeyPatch, submit: Mock
+) -> None:
+    lines = ["/g", "first", "/goal", "second", "/g", "third", "/e"]
+    monkeypatch.setattr(commands, "_input", lambda *_: lines.pop(0))
+    queue: list[str] = []
+    commands._cmd_txt(["txt"], queue)
+    assert queue == [
+        "/g", "first", "/end",
+        "/goal", "second", "/end",
+        "/g", "third", "/end",
+    ]
+    for _ in range(3):
+        cmd = queue.pop(0)
+        assert commands._command_map[cmd[1:]]([cmd[1:]], queue) == (None, False)
+    assert queue == []
+    assert submit.call_args_list == [
+        call(prompt_str=text, session="current", format_output=True, goal=True)
+        for text in ("first", "second", "third")
+    ]
 
 
 @pytest.mark.parametrize("lines", [["draft", "/cancel"], ["draft", "/cl"], [" ", "/end"]])
@@ -77,7 +101,7 @@ def test_interrupted_goal_releases_terminal(monkeypatch: pytest.MonkeyPatch, sub
     assert server.set_busy.call_args_list == [call(True), call(False)]
 
 
-def test_goal_scope_covers_reminders_and_ends_before_next_prompt(
+def test_goal_scope_applies_to_goal_only_and_ends_before_next_prompt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     session = SimpleNamespace(
@@ -95,15 +119,11 @@ def test_goal_scope_covers_reminders_and_ends_before_next_prompt(
         observed.append((text, cli_goal_mode.get()))
         return True
 
-    async def unfinished(*args, **kwargs):
-        return "review pending work"
-
     monkeypatch.setattr(prompting, "_run_single_prompt", submit)
-    monkeypatch.setattr(prompting, "_maybe_build_todo_reminder", unfinished)
     commands._cmd_goal(["goal"], ["checked", "/end"])
     assert cli_goal_mode.get() is None
     prompting.prompt("ordinary", session=session)
-    assert observed == [("checked", True), ("review pending work", True), ("ordinary", False)]
+    assert observed == [("checked", True), ("ordinary", False)]
     assert cli_goal_mode.get() is None
 
 
@@ -130,15 +150,13 @@ async def test_cancelled_goal_does_not_affect_concurrent_regular_prompt(
 
     async def run_goal():
         with pytest.raises(asyncio.CancelledError):
-            await prompting.prompt_async(
-                "checked", session=Mock(), goal=True, ensure_todo_finished=False
-            )
+            await prompting.prompt_async("checked", session=Mock(), goal=True)
         assert cli_goal_mode.get() is None
 
     await asyncio.wait_for(
         asyncio.gather(
             run_goal(),
-            prompting.prompt_async("regular", session=Mock(), ensure_todo_finished=False),
+            prompting.prompt_async("regular", session=Mock()),
         ),
         timeout=5,
     )

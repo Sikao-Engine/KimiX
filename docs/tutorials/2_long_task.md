@@ -104,15 +104,11 @@
 
 此外可通过 `timeout` 参数为整个提示（含重试）设置最长执行时间，超时后抛出 `TimeoutError`。
 
-### 待办提醒（ensure_todo_finished）
+### 目标验证（VerificationGate）
 
-普通提示不会自动追加待办提醒。使用 `/goal`（Python API 中为 `goal=True`）且保留 `ensure_todo_finished=True` 时，主提示成功后会检查未完成的待办。
+普通提示结束后不会追加任何待办提醒，直接结束。使用 `/goal`（Python API 中为 `goal=True`）时，收尾检查仅由 soul 层的 `VerificationGate` 执行：检查未完成的待办、代码修改后缺少通过的客观验证、以及未满足的验收标准，并只在目标模式下给出有次数上限的提醒。`loop_control.cli_closing_reminder_rounds` 已废弃（保留仅为兼容旧配置，不再生效）。
 
-1. **待办提醒轮次** 由 `loop_control.cli_closing_reminder_rounds` 控制（默认 `0`，范围 0–5）。目标模式下，若配置为 `0`，则使用一轮提醒。每轮检查会话中未完成的 `todos`（含子待办与备注，并带上截断后的原始请求作为上下文）。
-   - 第 1 轮以「Todo review...」提示；后续轮次（`strong=True`）以「Final todo review...」发出 CRITICAL 强提醒，要求先把所有待办标记为 `done` 再结束。
-   - 若所有待办均已完成，则无需提醒。
-2. **收尾清理**：全部结束后清除会话中的待办（`_clear_session_todos`）；若指定了 `export_todo_list_path`（须以 `.json` 结尾），会先把待办列表导出为 JSON 再清理；若 `close_session_after_prompt=True` 还会关闭会话。
-该机制与 `todo_list` 工具配合，确保长任务不会遗漏中间步骤。
+- **收尾清理**：提示结束后（包括异常退出时）会清除会话中的待办（`_clear_session_todos`）；若指定了 `export_todo_list_path`（须以 `.json` 结尾），会先把待办列表导出为 JSON 再清理；若 `close_session_after_prompt=True` 还会关闭会话。
 
 ---
 
@@ -133,7 +129,6 @@
 class Todo:
     title: str # 待办事项标题
     status: str # 状态："pending" | "in_progress" | "done"
-    notes: str | None # 备注（可选）
 class Params:
     todos: list[Todo] | Todo | None  # 省略或 null 时读取；提供时写入（也接受别名 items）
 ```

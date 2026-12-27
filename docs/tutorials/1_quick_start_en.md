@@ -189,7 +189,7 @@ Discovery accepts only live Python/Kimix processes registered for the current pr
 | `/context` | Print context usage |
 | `/fix:<command>` | Run command, auto-retry on error |
 | `/txt` (or `/t`) | Multi-line text mode (end with `/end` or `/e`, cancel with `/cancel` or `/cl`) |
-| `/goal` | Run one multiline request with verification in the current session. Finish with `/end` or `/e`. Cancel with `/cancel` or `/cl`. |
+| `/goal` (or `/g`) | Run one multiline request with verification in the current session. Finish with `/end` or `/e`. Cancel with `/cancel` or `/cl`. |
 | `/init` | Interactive LLM config initialization (resets session) |
 | `/compact` | Compact the current session's conversation context |
 | `/distill[:dry-run\|draft\|active\|base=<rev>\|<focus>]` | Distill the current conversation plus Git evidence into revision-anchored RepoMem memories (saved as `draft` by default — promote to `active` to serve them to the agent). Git repositories only; see [tutorial 9](9_repomem_en.md) |

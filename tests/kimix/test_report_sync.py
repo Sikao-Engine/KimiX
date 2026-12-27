@@ -141,8 +141,9 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
         "class": "TodoList",
         "canonical": ["todos"],
         "aliases": {"items": "todos"},
-        "desc_lead": "Read or write the todo plan",
-        "param_desc": {"todos": "The items to write; omit to READ the tree."},
+        # Descriptions intentionally shortened with the slim first-class todo_list.
+        "desc_lead": "Read or update the todo list.",
+        "param_desc": {"todos": "Items to write (`title` required); omit to read."},
     },
     "workflow": {
         "class": "AgentSwarm",

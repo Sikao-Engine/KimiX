@@ -102,7 +102,6 @@ def test_supervisor_runs_all_stages_and_cleans_up(
     prompts: dict[str, str] = {}
 
     def fake_prompt(prompt_str: str, session: Any, **kwargs: Any) -> None:
-        assert kwargs["ensure_todo_finished"] is False
         if session is worker_session:
             # The compaction was submitted before the implementation step and
             # is really running on another thread by the time it starts.
@@ -869,7 +868,6 @@ def test_student_ask_tool_reaches_the_supervisor_while_compaction_runs(
             thread_ids["answer"] = threading.get_ident()
             log.add("answer")
             assert session is default_session
-            assert kwargs["ensure_todo_finished"] is False
             assert kwargs["info_print"] is False
             assert kwargs["merge_wire_messages"] is True
             kwargs["output_function"]("`kimix/utils/supervisor.py`", MessageType.Text)

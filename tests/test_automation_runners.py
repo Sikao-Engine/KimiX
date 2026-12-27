@@ -60,11 +60,9 @@ def test_runner_prompts_exports_logs_and_closes(
         prompt_text: str,
         *,
         session: FakeSession,
-        ensure_todo_finished: bool,
         format_output: bool,
     ) -> None:
         assert session is not None
-        assert ensure_todo_finished is False
         assert format_output is True
         prompts.append(prompt_text)
         events.append("prompt")

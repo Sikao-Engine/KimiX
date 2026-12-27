@@ -15,10 +15,10 @@ async def test_concurrent_todo_merge_calls_keep_both(
     r1, r2 = await asyncio.wait_for(
         asyncio.gather(
             todo_list_tool(
-                Params(todos=[Todo(content="Alpha task", status="pending", notes="")])
+                Params(todos=[Todo(content="Alpha task", status="pending")])
             ),
             todo_list_tool(
-                Params(todos=[Todo(content="Beta task", status="pending", notes="")])
+                Params(todos=[Todo(content="Beta task", status="pending")])
             ),
         ),
         timeout=10,

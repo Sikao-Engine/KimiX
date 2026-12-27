@@ -1,4 +1,4 @@
-"""Tests for the short slash-command aliases /t, /e, /super and /cl."""
+"""Tests for the short slash-command aliases /t, /g, /e, /super and /cl."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from kimix.utils import supervisor
     ('alias', 'canonical'),
     [
         ('t', 'txt'),
+        ('g', 'goal'),
         ('super', 'supervisor'),
         ('cpt', 'compact'),
         ('clr', 'clear'),
@@ -138,6 +139,7 @@ def test_txt_split_recognizes_alias_commands() -> None:
 def test_help_documents_short_aliases() -> None:
     help_text = constants.HELP_STR
     assert '/txt (or /t)' in help_text
+    assert '/goal (or /g)' in help_text
     assert '/supervisor[:<name>] (or /super[:<name>])' in help_text
     assert '/end or /e' in help_text
     assert 'cancel with /cancel or /cl' in help_text

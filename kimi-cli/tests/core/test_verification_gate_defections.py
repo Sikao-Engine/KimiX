@@ -257,14 +257,6 @@ class TestNonInteractiveSuppression:
 
         assert LoopControl().non_interactive is False
 
-    def test_cli_closing_reminder_rounds_zero_when_non_interactive(self) -> None:
-        from kimix.utils.prompting import _get_cli_closing_reminder_rounds
-
-        lc = SimpleNamespace(cli_closing_reminder_rounds=2, non_interactive=True)
-        soul = SimpleNamespace(_loop_control=lc)
-        session = SimpleNamespace(_cli=SimpleNamespace(soul=soul))
-        assert _get_cli_closing_reminder_rounds(session) == 0
-
     def test_blocker_report_not_injected_when_non_interactive(self) -> None:
         from kimi_cli.soul.kimisoul import KimiSoul
 

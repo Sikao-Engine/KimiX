@@ -278,10 +278,7 @@ class Research(CallableTool2):
                     info_print=False,
                     merge_wire_messages=True,
                     format_output=True,
-                    # The outcome is reported by this tool, so the child must
-                    # not swallow its own failure (same rationale as
-                    # ``subagent``).
-                    ensure_todo_finished=False,
+                    # Prompt failures propagate and are reported as tool errors below.
                 )
             except asyncio.CancelledError:
                 raise

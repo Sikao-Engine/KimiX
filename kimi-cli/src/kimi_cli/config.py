@@ -470,10 +470,9 @@ follow-ups. /goal requests a summary for an empty response."""
     (agent_readonly.json) reviewer agent for the targeted checklists.
     Failure-isolated. Default false."""
     cli_closing_reminder_rounds: int = Field(default=0, ge=0, le=5)
-    """Number of CLI-layer closing reminder rounds (todo checks) after a
-    successful prompt. The soul-layer verification gate is the primary
-    mechanism. Regular prompts run zero rounds. /goal runs one round
-    unless a higher limit is configured."""
+    """Deprecated no-op. CLI-layer closing reminders were removed; closing
+    checks run exclusively via the soul-layer VerificationGate in /goal mode.
+    Kept so existing config files continue to validate."""
     tool_loop_guard_enabled: bool = Field(default=True)
     """Detect repeated tool calls, cycles and identical failures in every mode.
     A repetition limit triggers bounded recovery. Enabled by default."""

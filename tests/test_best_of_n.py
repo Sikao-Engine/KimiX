@@ -528,7 +528,6 @@ async def test_parallel_sample_readonly_selector_and_isolated_worker_dirs(
     assert all(c.get("anonymous") is True for c in sample_kwargs)
     assert selector_kwargs[0].get("anonymous") is True
     assert len(prompt_calls) == 3
-    assert all(call.get("ensure_todo_finished") is False for call in prompt_calls)
     assert all("show_thinking_stream" in call for call in prompt_calls)
     sample_dirs = [Path(str(c["work_dir"])) for c in sample_kwargs]
     assert all(d != tmp_path and d.name.startswith("best_of_n_") for d in sample_dirs)

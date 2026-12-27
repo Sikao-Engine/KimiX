@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
 from kimi_cli.soul.agent import Runtime
 from kimi_cli.tools.todo import Params, Todo, TodoList
@@ -28,9 +29,9 @@ class TestTodoListOutputNotEmpty:
         so the model gets meaningful feedback (not just 'Todo list updated')."""
         params = Params(
             todos=[
-                Todo(content="Analyze code", status="pending", notes=""),
-                Todo(content="Write tests", status="in_progress", notes=""),
-                Todo(content="Read requirements", status="done", notes=""),
+                Todo(content="Analyze code", status="pending"),
+                Todo(content="Write tests", status="in_progress"),
+                Todo(content="Read requirements", status="done"),
             ]
         )
         result = await todo_list_tool(params)
@@ -48,8 +49,8 @@ class TestTodoListOutputNotEmpty:
         # First write some todos
         write_params = Params(
             todos=[
-                Todo(content="Task A", status="pending", notes=""),
-                Todo(content="Task B", status="done", notes=""),
+                Todo(content="Task A", status="pending"),
+                Todo(content="Task B", status="done"),
             ]
         )
         await todo_list_tool(write_params)
@@ -72,10 +73,10 @@ class TestTodoListOutputNotEmpty:
 
     async def test_default_mode_is_append(self, todo_list_tool: TodoList):
         """Calling Params(todos=[...]) without mode should merge (append behavior)."""
-        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending")]))
 
         result = await todo_list_tool(
-            Params(todos=[Todo(content="Old task", status="done", notes="")])
+            Params(todos=[Todo(content="Old task", status="done")])
         )
         assert not result.is_error
         assert "mode='overwrite'" not in result.message
@@ -85,10 +86,10 @@ class TestTodoListOutputNotEmpty:
 
     async def test_explicit_append_mode_merges(self, todo_list_tool: TodoList):
         """Calling Params(todos=[...], mode='append') should merge into existing list."""
-        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending")]))
 
         result = await todo_list_tool(
-            Params(todos=[Todo(content="Old task", status="done", notes="")], mode="append")
+            Params(todos=[Todo(content="Old task", status="done")], mode="append")
         )
         assert not result.is_error
         assert "mode='overwrite'" not in result.message
@@ -99,7 +100,7 @@ class TestTodoListOutputNotEmpty:
     async def test_write_empty_list_replaces_with_force(self, todo_list_tool: TodoList):
         """Passing an empty list [] with mode='replace' + force=True clears all todos."""
         # Write some todos first
-        write_params = Params(todos=[Todo(content="Task A", status="pending", notes="")])
+        write_params = Params(todos=[Todo(content="Task A", status="pending")])
         await todo_list_tool(write_params)
 
         # Clear with empty list + replace mode + force
@@ -120,7 +121,7 @@ class TestTodoListOutputNotEmpty:
     async def test_write_empty_list_default_mode_is_noop(self, todo_list_tool: TodoList):
         """Passing an empty list [] with default mode (append) is a no-op: the
         list is left unchanged. Emptying the list now requires mode='clear'."""
-        write_params = Params(todos=[Todo(content="Task A", status="pending", notes="")])
+        write_params = Params(todos=[Todo(content="Task A", status="pending")])
         await todo_list_tool(write_params)
 
         noop_params = Params(todos=[])
@@ -136,11 +137,11 @@ class TestTodoListOutputNotEmpty:
 
     async def test_replace_without_force_when_old_not_done_errors(self, todo_list_tool: TodoList):
         """mode='replace' when old todos are not all done errors."""
-        write_params = Params(todos=[Todo(content="Task A", status="pending", notes="")])
+        write_params = Params(todos=[Todo(content="Task A", status="pending")])
         await todo_list_tool(write_params)
 
         replace_params = Params(
-            todos=[Todo(content="New task", status="pending", notes="")], mode="replace"
+            todos=[Todo(content="New task", status="pending")], mode="replace"
         )
         result = await todo_list_tool(replace_params)
         assert result.is_error
@@ -151,11 +152,11 @@ class TestTodoListOutputNotEmpty:
         self, todo_list_tool: TodoList
     ):
         """mode='replace' succeeds when all old todos are done."""
-        write_params = Params(todos=[Todo(content="Task A", status="done", notes="")])
+        write_params = Params(todos=[Todo(content="Task A", status="done")])
         await todo_list_tool(write_params)
 
         replace_params = Params(
-            todos=[Todo(content="New task", status="pending", notes="")], mode="replace"
+            todos=[Todo(content="New task", status="pending")], mode="replace"
         )
         result = await todo_list_tool(replace_params)
         assert not result.is_error
@@ -164,7 +165,7 @@ class TestTodoListOutputNotEmpty:
 
     async def test_write_empty_list_when_all_done_clears(self, todo_list_tool: TodoList):
         """mode='clear' with an empty list when all old todos are done clears."""
-        write_params = Params(todos=[Todo(content="Task A", status="done", notes="")])
+        write_params = Params(todos=[Todo(content="Task A", status="done")])
         await todo_list_tool(write_params)
 
         clear_params = Params(todos=[], mode="clear")
@@ -182,8 +183,8 @@ class TestTodoListOutputNotEmpty:
 
         params = Params(
             todos=[
-                Todo(content="Disk task", status="in_progress", notes=""),
-                Todo(content="Another task", status="done", notes=""),
+                Todo(content="Disk task", status="in_progress"),
+                Todo(content="Another task", status="done"),
             ]
         )
         await todo_list_tool(params)
@@ -200,7 +201,7 @@ class TestTodoListOutputNotEmpty:
         """Write mode should still produce TodoDisplayBlock for UI rendering."""
         from kimi_cli.tools.display import TodoDisplayBlock
 
-        params = Params(todos=[Todo(content="UI task", status="pending", notes="")])
+        params = Params(todos=[Todo(content="UI task", status="pending")])
         result = await todo_list_tool(params)
         assert len(result.display) == 1
         assert isinstance(result.display[0], TodoDisplayBlock)
@@ -220,9 +221,9 @@ class TestTodoListActiveSummary:
         """Successful writes list pending and in_progress todos in output."""
         params = Params(
             todos=[
-                Todo(content="Pending task", status="pending", notes=""),
-                Todo(content="In progress task", status="in_progress", notes=""),
-                Todo(content="Done task", status="done", notes=""),
+                Todo(content="Pending task", status="pending"),
+                Todo(content="In progress task", status="in_progress"),
+                Todo(content="Done task", status="done"),
             ]
         )
         result = await todo_list_tool(params)
@@ -233,7 +234,7 @@ class TestTodoListActiveSummary:
 
     async def test_write_summary_omits_done_items(self, todo_list_tool: TodoList):
         """When all todos are done, no active summary is emitted but all-done reminder appears."""
-        params = Params(todos=[Todo(content="Only done", status="done", notes="")])
+        params = Params(todos=[Todo(content="Only done", status="done")])
         result = await todo_list_tool(params)
         assert not result.is_error
         assert result.output.startswith(
@@ -247,8 +248,8 @@ class TestTodoListActiveSummary:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="Active A", status="pending", notes=""),
-                    Todo(content="Active B", status="in_progress", notes=""),
+                    Todo(content="Active A", status="pending"),
+                    Todo(content="Active B", status="in_progress"),
                 ]
             )
         )
@@ -256,8 +257,8 @@ class TestTodoListActiveSummary:
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="Active A", status="done", notes=""),
-                    Todo(content="Active B", status="done", notes=""),
+                    Todo(content="Active A", status="done"),
+                    Todo(content="Active B", status="done"),
                 ]
             )
         )
@@ -270,11 +271,11 @@ class TestTodoListActiveSummary:
 
     async def test_write_summary_with_force_warning(self, todo_list_tool: TodoList):
         """Warning from force=True is in message; active summary is in output."""
-        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending")]))
         params = Params(
             todos=[
-                Todo(content="Forced pending", status="pending", notes=""),
-                Todo(content="Forced in progress", status="in_progress", notes=""),
+                Todo(content="Forced pending", status="pending"),
+                Todo(content="Forced in progress", status="in_progress"),
             ],
             mode="replace",
             force=True,
@@ -291,11 +292,11 @@ class TestTodoListActiveSummary:
         """Active todos are listed in the exact order they appear after the write."""
         params = Params(
             todos=[
-                Todo(content="First", status="pending", notes=""),
-                Todo(content="Second", status="in_progress", notes=""),
-                Todo(content="Third", status="pending", notes=""),
-                Todo(content="Fourth", status="done", notes=""),
-                Todo(content="Fifth", status="pending", notes=""),
+                Todo(content="First", status="pending"),
+                Todo(content="Second", status="in_progress"),
+                Todo(content="Third", status="pending"),
+                Todo(content="Fourth", status="done"),
+                Todo(content="Fifth", status="pending"),
             ]
         )
         result = await todo_list_tool(params)
@@ -318,7 +319,7 @@ class TestTodoListActiveSummary:
         runtime.current_prompt = "Implement Task A"
         with cli_goal_mode.set(goal):
             write = await todo_list_tool(
-                Params(todos=[Todo(content="Task A", status="done", notes="")])
+                Params(todos=[Todo(content="Task A", status="done")])
             )
             read = await todo_list_tool(Params(todos=None))
         for result in (write, read):
@@ -331,7 +332,7 @@ class TestTodoListActiveSummary:
     async def test_write_mode_all_done_shows_reminder(self, todo_list_tool: TodoList):
         """Write mode when all todos are done shows all-done reminder."""
         result = await todo_list_tool(
-            Params(todos=[Todo(content="Single done", status="done", notes="")])
+            Params(todos=[Todo(content="Single done", status="done")])
         )
         assert not result.is_error
         assert "All todos are done." in result.output
@@ -342,8 +343,8 @@ class TestTodoListActiveSummary:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="Pending task", status="pending", notes=""),
-                    Todo(content="Done task", status="done", notes=""),
+                    Todo(content="Pending task", status="pending"),
+                    Todo(content="Done task", status="done"),
                 ]
             )
         )
@@ -361,9 +362,9 @@ class TestTodoListIncrementalUpdate:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="pending", notes=""),
-                    Todo(content="B", status="in_progress", notes=""),
-                    Todo(content="C", status="pending", notes=""),
+                    Todo(content="A", status="pending"),
+                    Todo(content="B", status="in_progress"),
+                    Todo(content="C", status="pending"),
                 ]
             )
         )
@@ -372,8 +373,8 @@ class TestTodoListIncrementalUpdate:
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="B", status="done", notes=""),
-                    Todo(content="C", status="in_progress", notes=""),
+                    Todo(content="B", status="done"),
+                    Todo(content="C", status="in_progress"),
                 ]
             )
         )
@@ -390,9 +391,9 @@ class TestTodoListIncrementalUpdate:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="First", status="pending", notes=""),
-                    Todo(content="Second", status="pending", notes=""),
-                    Todo(content="Third", status="pending", notes=""),
+                    Todo(content="First", status="pending"),
+                    Todo(content="Second", status="pending"),
+                    Todo(content="Third", status="pending"),
                 ]
             )
         )
@@ -401,8 +402,8 @@ class TestTodoListIncrementalUpdate:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="Third", status="done", notes=""),
-                    Todo(content="First", status="done", notes=""),
+                    Todo(content="Third", status="done"),
+                    Todo(content="First", status="done"),
                 ]
             )
         )
@@ -418,14 +419,14 @@ class TestTodoListIncrementalUpdate:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="pending", notes=""),
-                    Todo(content="B", status="pending", notes=""),
+                    Todo(content="A", status="pending"),
+                    Todo(content="B", status="pending"),
                 ]
             )
         )
 
         # Pass single Todo, not a list
-        result = await todo_list_tool(Params(todos=Todo(content="B", status="done", notes="")))
+        result = await todo_list_tool(Params(todos=Todo(content="B", status="done")))
         assert not result.is_error
 
         read_result = await todo_list_tool(Params(todos=None))
@@ -440,9 +441,9 @@ class TestTodoListValidation:
         """Duplicate titles in new todos should return an error."""
         params = Params(
             todos=[
-                Todo(content="Task A", status="pending", notes=""),
-                Todo(content="Task B", status="in_progress", notes=""),
-                Todo(content="Task A", status="done", notes=""),
+                Todo(content="Task A", status="pending"),
+                Todo(content="Task B", status="in_progress"),
+                Todo(content="Task A", status="done"),
             ]
         )
         result = await todo_list_tool(params)
@@ -452,7 +453,7 @@ class TestTodoListValidation:
 
     async def test_todo_count_limit(self, todo_list_tool: TodoList):
         """More than 4096 todos should return an error."""
-        todos = [Todo(content=f"Task {i}", status="pending", notes="") for i in range(4097)]
+        todos = [Todo(content=f"Task {i}", status="pending") for i in range(4097)]
         params = Params(todos=todos)
         result = await todo_list_tool(params)
         assert result.is_error
@@ -460,9 +461,9 @@ class TestTodoListValidation:
 
     async def test_replace_with_force_outputs_warning(self, todo_list_tool: TodoList):
         """force=True on mode='replace' should include a warning in the message."""
-        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending")]))
         params = Params(
-            todos=[Todo(content="Task", status="pending", notes="")], mode="replace", force=True
+            todos=[Todo(content="Task", status="pending")], mode="replace", force=True
         )
         result = await todo_list_tool(params)
         assert not result.is_error
@@ -473,8 +474,8 @@ class TestTodoListValidation:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="pending", notes=""),
-                    Todo(content="B", status="done", notes=""),
+                    Todo(content="A", status="pending"),
+                    Todo(content="B", status="done"),
                 ]
             )
         )
@@ -482,8 +483,8 @@ class TestTodoListValidation:
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="done", notes=""),
-                    Todo(content="B", status="pending", notes=""),
+                    Todo(content="A", status="done"),
+                    Todo(content="B", status="pending"),
                 ]
             )
         )
@@ -501,10 +502,10 @@ class TestTodoListNewListValidation:
 
     async def test_new_todo_with_old_incomplete_appends(self, todo_list_tool: TodoList):
         """Append mode adds brand-new titles to the end of the existing list."""
-        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending")]))
 
         result = await todo_list_tool(
-            Params(todos=[Todo(content="New task", status="pending", notes="")])
+            Params(todos=[Todo(content="New task", status="pending")])
         )
         assert not result.is_error
 
@@ -514,10 +515,10 @@ class TestTodoListNewListValidation:
 
     async def test_new_todo_when_all_old_done_appends(self, todo_list_tool: TodoList):
         """Append mode keeps existing done items and appends new titles."""
-        await todo_list_tool(Params(todos=[Todo(content="Old task", status="done", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Old task", status="done")]))
 
         result = await todo_list_tool(
-            Params(todos=[Todo(content="New task", status="pending", notes="")])
+            Params(todos=[Todo(content="New task", status="pending")])
         )
         assert not result.is_error
 
@@ -530,15 +531,15 @@ class TestTodoListNewListValidation:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="Old task", status="pending", notes=""),
-                    Todo(content="Another old", status="in_progress", notes=""),
+                    Todo(content="Old task", status="pending"),
+                    Todo(content="Another old", status="in_progress"),
                 ]
             )
         )
 
         result = await todo_list_tool(
             Params(
-                todos=[Todo(content="New task", status="done", notes="")],
+                todos=[Todo(content="New task", status="done")],
                 mode="replace",
                 force=True,
             )
@@ -551,13 +552,13 @@ class TestTodoListNewListValidation:
 
     async def test_new_todo_mixed_with_old_titles_merges(self, todo_list_tool: TodoList):
         """Overlapping titles merge instead of erroring."""
-        await todo_list_tool(Params(todos=[Todo(content="Keep me", status="pending", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Keep me", status="pending")]))
 
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="Keep me", status="done", notes=""),
-                    Todo(content="Brand new", status="pending", notes=""),
+                    Todo(content="Keep me", status="done"),
+                    Todo(content="Brand new", status="pending"),
                 ]
             )
         )
@@ -570,19 +571,19 @@ class TestTodoListNewListValidation:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="pending", notes=""),
-                    Todo(content="B", status="pending", notes=""),
+                    Todo(content="A", status="pending"),
+                    Todo(content="B", status="pending"),
                 ]
             )
         )
 
-        result = await todo_list_tool(Params(todos=[Todo(content="A", status="done", notes="")]))
+        result = await todo_list_tool(Params(todos=[Todo(content="A", status="done")]))
         assert not result.is_error
 
     async def test_new_todo_when_old_empty_succeeds(self, todo_list_tool: TodoList):
         """Writing new todos when old list is empty should never error."""
         result = await todo_list_tool(
-            Params(todos=[Todo(content="New task", status="pending", notes="")])
+            Params(todos=[Todo(content="New task", status="pending")])
         )
         assert not result.is_error
 
@@ -594,7 +595,7 @@ class TestTodoListNewListValidation:
     async def test_single_todo_when_old_empty_succeeds(self, todo_list_tool: TodoList):
         """Writing a single Todo when old list is empty should succeed."""
         result = await todo_list_tool(
-            Params(todos=Todo(content="Only task", status="in_progress", notes=""))
+            Params(todos=Todo(content="Only task", status="in_progress"))
         )
         assert not result.is_error
 
@@ -606,7 +607,7 @@ class TestTodoListSubagent:
         """Subagent todos should be stored independently from root agent."""
         # Create root tool and set a todo
         root_tool = TodoList(runtime)
-        await root_tool(Params(todos=[Todo(content="Root task", status="pending", notes="")]))
+        await root_tool(Params(todos=[Todo(content="Root task", status="pending")]))
 
         # Create a subagent runtime
         subagent_runtime = runtime.copy_for_subagent(
@@ -625,7 +626,7 @@ class TestTodoListSubagent:
         assert "empty" in result.output.lower() or "Root task" not in result.output
 
         # Subagent writes its own todo
-        await sub_tool(Params(todos=[Todo(content="Sub task", status="in_progress", notes="")]))
+        await sub_tool(Params(todos=[Todo(content="Sub task", status="in_progress")]))
         result = await sub_tool(Params(todos=None))
         assert "Sub task" in result.output
 
@@ -647,7 +648,7 @@ class TestTodoListSubagent:
         tool = TodoList(subagent_runtime)
 
         # Write should return error since state file is unavailable
-        result = await tool(Params(todos=[Todo(content="Ghost task", status="pending", notes="")]))
+        result = await tool(Params(todos=[Todo(content="Ghost task", status="pending")]))
         assert result.is_error
         assert "Unable to save subagent todos" in result.output
 
@@ -679,7 +680,7 @@ class TestTodoListSubagent:
         assert "empty" in result.output.lower()
 
         # Write should overwrite the corrupted file successfully
-        result = await tool(Params(todos=[Todo(content="Recovery task", status="pending", notes="")]))
+        result = await tool(Params(todos=[Todo(content="Recovery task", status="pending")]))
         assert not result.is_error
 
         # Verify recovery
@@ -733,14 +734,14 @@ class TestTodoListSubagent:
         await tool(
             Params(
                 todos=[
-                    Todo(content="Sub A", status="pending", notes=""),
-                    Todo(content="Sub B", status="pending", notes=""),
+                    Todo(content="Sub A", status="pending"),
+                    Todo(content="Sub B", status="pending"),
                 ]
             )
         )
 
         # Incremental update
-        result = await tool(Params(todos=[Todo(content="Sub A", status="done", notes="")]))
+        result = await tool(Params(todos=[Todo(content="Sub A", status="done")]))
         assert not result.is_error
 
         read_result = await tool(Params(todos=None))
@@ -757,9 +758,9 @@ class TestTodoListSubagent:
         subagent_runtime.subagent_store.instance_dir("test-sub-err", create=True)
 
         tool = TodoList(subagent_runtime)
-        await tool(Params(todos=[Todo(content="Sub task", status="in_progress", notes="")]))
+        await tool(Params(todos=[Todo(content="Sub task", status="in_progress")]))
 
-        result = await tool(Params(todos=[Todo(content="New sub task", status="pending", notes="")]))
+        result = await tool(Params(todos=[Todo(content="New sub task", status="pending")]))
         assert not result.is_error
 
         read_result = await tool(Params(todos=None))
@@ -776,11 +777,11 @@ class TestTodoListFuzzyMatching:
     async def test_new_todo_typo_returns_nonblocking_warning(self, todo_list_tool: TodoList):
         """A typo in a new todo title warns but still appends the new title."""
         await todo_list_tool(
-            Params(todos=[Todo(content="Implement feature", status="pending", notes="")])
+            Params(todos=[Todo(content="Implement feature", status="pending")])
         )
 
         result = await todo_list_tool(
-            Params(todos=[Todo(content="Implement featuer", status="pending", notes="")])
+            Params(todos=[Todo(content="Implement featuer", status="pending")])
         )
         assert not result.is_error
         assert "looks like existing" in result.message
@@ -793,10 +794,10 @@ class TestTodoListFuzzyMatching:
 
     async def test_new_todo_no_match_appends_without_warning(self, todo_list_tool: TodoList):
         """A completely unrelated title appends cleanly with no warning."""
-        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending")]))
 
         result = await todo_list_tool(
-            Params(todos=[Todo(content="Completely unrelated", status="pending", notes="")])
+            Params(todos=[Todo(content="Completely unrelated", status="pending")])
         )
         assert not result.is_error
         assert "looks like existing" not in result.message
@@ -872,9 +873,9 @@ class TestTodoListFuzzyMatching:
         subagent_runtime.subagent_store.instance_dir("test-sub-fuzzy", create=True)
 
         tool = TodoList(subagent_runtime)
-        await tool(Params(todos=[Todo(content="Sub task", status="in_progress", notes="")]))
+        await tool(Params(todos=[Todo(content="Sub task", status="in_progress")]))
 
-        result = await tool(Params(todos=[Todo(content="Sub taks", status="pending", notes="")]))
+        result = await tool(Params(todos=[Todo(content="Sub taks", status="pending")]))
         assert not result.is_error
         assert "looks like existing" in result.message
         assert "Sub taks" in result.message
@@ -891,11 +892,11 @@ class TestTodoListFuzzyAppendWarning:
     async def test_typo_in_append_mode_returns_warning(self, todo_list_tool: TodoList):
         """A minor typo warns, but the exact original stays and the typo is appended."""
         await todo_list_tool(
-            Params(todos=[Todo(content="Implement feature", status="pending", notes="")])
+            Params(todos=[Todo(content="Implement feature", status="pending")])
         )
 
         result = await todo_list_tool(
-            Params(todos=[Todo(content="Implement featuer", status="done", notes="")])
+            Params(todos=[Todo(content="Implement featuer", status="done")])
         )
         assert not result.is_error
         assert "looks like existing" in result.message
@@ -908,9 +909,9 @@ class TestTodoListFuzzyAppendWarning:
 
     async def test_word_reorder_is_a_conflict_not_a_duplicate(self, todo_list_tool: TodoList):
         """The same words in a new order is the same task: refuse, don't append."""
-        await todo_list_tool(Params(todos=[Todo(content="Fix bug", status="pending", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Fix bug", status="pending")]))
         result = await todo_list_tool(
-            Params(todos=[Todo(content="Bug fix", status="done", notes="")])
+            Params(todos=[Todo(content="Bug fix", status="done")])
         )
         assert result.is_error
         assert 'near-duplicate of the existing "Fix bug"' in result.output
@@ -921,7 +922,7 @@ class TestTodoListFuzzyAppendWarning:
 
     async def test_word_reorder_with_on_conflict_append(self, todo_list_tool: TodoList):
         """The escape hatch really does add the second item."""
-        await todo_list_tool(Params(todos=[Todo(content="Fix bug", status="pending", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Fix bug", status="pending")]))
         added = await todo_list_tool.call(
             {"todos": [{"title": "Bug fix", "status": "done"}], "on_conflict": "append"}
         )
@@ -933,10 +934,10 @@ class TestTodoListFuzzyAppendWarning:
     async def test_case_only_difference_is_a_conflict(self, todo_list_tool: TodoList):
         """A case-only difference is the same item; on_conflict decides."""
         await todo_list_tool(
-            Params(todos=[Todo(content="Implement Feature", status="pending", notes="")])
+            Params(todos=[Todo(content="Implement Feature", status="pending")])
         )
         result = await todo_list_tool(
-            Params(todos=[Todo(content="implement feature", status="done", notes="")])
+            Params(todos=[Todo(content="implement feature", status="done")])
         )
         assert result.is_error
         assert "near-duplicate" in result.output
@@ -956,8 +957,8 @@ class TestTodoListFuzzyAppendWarning:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="Exact match", status="pending", notes=""),
-                    Todo(content="Fuzzy match", status="pending", notes=""),
+                    Todo(content="Exact match", status="pending"),
+                    Todo(content="Fuzzy match", status="pending"),
                 ]
             )
         )
@@ -965,8 +966,8 @@ class TestTodoListFuzzyAppendWarning:
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="Exact match", status="done", notes=""),
-                    Todo(content="Fuzzy macth", status="done", notes=""),
+                    Todo(content="Exact match", status="done"),
+                    Todo(content="Fuzzy macth", status="done"),
                 ]
             )
         )
@@ -982,10 +983,10 @@ class TestTodoListFuzzyAppendWarning:
 
     async def test_unrelated_title_appends_cleanly(self, todo_list_tool: TodoList):
         """A clearly unrelated title appends without any warning."""
-        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending")]))
 
         result = await todo_list_tool(
-            Params(todos=[Todo(content="Completely unrelated", status="pending", notes="")])
+            Params(todos=[Todo(content="Completely unrelated", status="pending")])
         )
         assert not result.is_error
         assert "looks like existing" not in result.message
@@ -995,48 +996,77 @@ class TestTodoListFuzzyAppendWarning:
         assert "[pending] Completely unrelated" in read.output
 
 
-class TestTodoListNotes:
-    """Tests for notes behavior and mode synonyms."""
+class TestTodoListRenderingContract:
+    """Rendering and item-shape contract after notes/metadata removal."""
 
-
-    async def test_in_progress_output_includes_notes(self, todo_list_tool: TodoList):
+    async def test_write_and_read_render_only_status_and_title(
+        self, todo_list_tool: TodoList
+    ):
         params = Params(
             todos=[
-                Todo(content="Pending task", status="pending", notes=""),
-                Todo(content="Active task", status="in_progress", notes="Working on tests"),
-                Todo(content="Done task", status="done", notes=""),
+                Todo(content="Pending task", status="pending"),
+                Todo(content="Active task", status="in_progress"),
+                Todo(content="Done task", status="done"),
             ]
         )
         result = await todo_list_tool(params)
         assert not result.is_error
         assert "- [in progress] Active task" in result.output
-        assert "Notes: Working on tests" in result.output
-        assert "Notes:" not in result.output.split("- [pending]")[1].split("\n")[0]
-
-    async def test_in_progress_without_notes_omits_notes_line(self, todo_list_tool: TodoList):
-        params = Params(todos=[Todo(content="Active task", status="in_progress", notes="")])
-        result = await todo_list_tool(params)
-        assert not result.is_error
-        assert "- [in progress] Active task" in result.output
         assert "Notes:" not in result.output
+        assert "criteria:" not in result.output
+        assert "Evidence:" not in result.output
 
-    async def test_read_mode_includes_in_progress_notes(self, todo_list_tool: TodoList):
-        await todo_list_tool(
-            Params(todos=[Todo(content="Active task", status="in_progress", notes="Details here")])
-        )
-        result = await todo_list_tool(Params(todos=None))
-        assert "Notes: Details here" in result.output
+        read = await todo_list_tool(Params(todos=None))
+        assert not read.is_error
+        assert "- [in_progress] Active task" in read.output
+        assert "Notes:" not in read.output
 
-    async def test_merge_preserves_old_notes_when_new_notes_empty(self, todo_list_tool: TodoList):
+    async def test_format_todos_has_no_notes_suffix(self, todo_list_tool: TodoList):
         await todo_list_tool(
-            Params(todos=[Todo(content="Task A", status="pending", notes="Keep me")])
+            Params(todos=[Todo(content="Active task", status="in_progress")])
         )
+        summary = todo_list_tool._format_todos(todo_list_tool._load_todos())
+        assert summary == "- [in progress] Active task"
+
+    async def test_display_block_items_have_notes_none(self, todo_list_tool: TodoList):
         result = await todo_list_tool(
-            Params(todos=[Todo(content="Task A", status="in_progress", notes="")])
+            Params(todos=[Todo(content="UI task", status="in_progress")])
         )
         assert not result.is_error
-        read = await todo_list_tool(Params(todos=None))
-        assert "Notes: Keep me" in read.output
+        items = result.display[0].items
+        assert [(i.title, i.status) for i in items] == [("UI task", "in_progress")]
+        assert all(i.notes is None for i in items)
+
+    async def test_tool_call_rejects_notes_without_changing_state(
+        self, todo_list_tool: TodoList
+    ):
+        await todo_list_tool(
+            Params(todos=[Todo(title="Existing", status="in_progress")])
+        )
+        res = await todo_list_tool.call(
+            {"todos": [{"title": "Existing", "status": "done", "notes": "n"}]}
+        )
+        assert res.is_error
+        assert "unexpected field 'notes'" in res.message
+        assert todo_list_tool._load_todos()[0].status == "in_progress"
+
+    def test_todo_model_shape_is_exact(self):
+        item = Todo(content="Task A")
+        assert item.model_fields_set == {"title"}
+        assert set(item.model_dump()) == {
+            "title",
+            "status",
+            "children",
+            "parent",
+            "rename_to",
+            "complete",
+            "fuzzy",
+            "force",
+        }
+        with pytest.raises(ValidationError):
+            Todo(title="Task A", notes="not allowed")
+        with pytest.raises(ValidationError):
+            Params(todos=[{"title": "Task A", "notes": "not allowed"}])
 
 
 class TestTodoListInternals:
@@ -1048,62 +1078,66 @@ class TestTodoListInternals:
 
         assert TodoList._find_duplicate_titles([]) is None
         assert (
-            TodoList._find_duplicate_titles([Todo(content="A", status="pending", notes="")]) is None
+            TodoList._find_duplicate_titles([Todo(content="A", status="pending")]) is None
         )
         assert (
             TodoList._find_duplicate_titles(
                 [
-                    Todo(content="A", status="pending", notes=""),
-                    Todo(content="B", status="done", notes=""),
+                    Todo(content="A", status="pending"),
+                    Todo(content="B", status="done"),
                 ]
             )
             is None
         )
         assert TodoList._find_duplicate_titles(
             [
-                Todo(content="A", status="pending", notes=""),
-                Todo(content="B", status="done", notes=""),
-                Todo(content="A", status="in_progress", notes=""),
+                Todo(content="A", status="pending"),
+                Todo(content="B", status="done"),
+                Todo(content="A", status="in_progress"),
             ]
         ) == ["A"]
         assert TodoList._find_duplicate_titles(
             [
-                Todo(content="A", status="pending", notes=""),
-                Todo(content="B", status="done", notes=""),
-                Todo(content="A", status="in_progress", notes=""),
-                Todo(content="B", status="pending", notes=""),
+                Todo(content="A", status="pending"),
+                Todo(content="B", status="done"),
+                Todo(content="A", status="in_progress"),
+                Todo(content="B", status="pending"),
             ]
         ) == ["A", "B"]
 
-    def test_merge_node_updates_notes_when_filled_and_different(self) -> None:
-        """An upsert replaces filled-in notes and applies the sent status."""
+    def test_merge_node_updates_sent_status(self) -> None:
+        """An upsert applies the sent status and keeps the title."""
         tool = TodoList.__new__(TodoList)
-        old = Todo(title="A", status="pending", notes="old notes")
-        new = Todo.model_validate({"title": "A", "status": "done", "notes": "new notes"})
+        old = Todo(title="A", status="pending")
+        new = Todo.model_validate({"title": "A", "status": "done"})
         merged = tool._merge_node(old, new, Params(), [])
         assert isinstance(merged, Todo)
-        assert (merged.title, merged.status, merged.notes) == ("A", "done", "new notes")
+        assert (merged.title, merged.status) == ("A", "done")
 
-    def test_merge_node_keeps_old_notes_when_new_none_or_empty(self) -> None:
-        """Omitted or blank notes keep what is stored (non-destructive upsert)."""
+    def test_merge_node_keeps_unsent_status_and_children(self) -> None:
+        """Non-destructive upsert: fields omitted from the item stay untouched."""
         tool = TodoList.__new__(TodoList)
-        old = Todo(title="A", status="pending", notes="old notes")
-        for payload in ({"title": "A", "status": "done"}, {"title": "A", "notes": ""}):
+        old = Todo(
+            title="A",
+            status="done",
+            children=[Todo(title="c1", status="in_progress")],
+        )
+        for payload in ({"title": "A"}, {"title": "A", "parent": None}):
             merged = tool._merge_node(old, Todo.model_validate(payload), Params(), [])
             assert isinstance(merged, Todo)
-            assert merged.notes == "old notes"
+            assert merged == old
 
     def test_merge_node_keeps_status_when_not_sent(self) -> None:
         """An upsert that omits `status` must not reset progress."""
         tool = TodoList.__new__(TodoList)
-        old = Todo(title="A", status="done", notes="n")
-        merged = tool._merge_node(old, Todo.model_validate({"title": "A", "notes": "x"}), Params(), [])
+        old = Todo(title="A", status="done")
+        merged = tool._merge_node(old, Todo.model_validate({"title": "A"}), Params(), [])
         assert isinstance(merged, Todo)
         assert merged.status == "done"
 
     def test_upsert_in_container_updates_existing_and_appends_new(self) -> None:
         tool = TodoList.__new__(TodoList)
-        container = [Todo(title="A", status="pending", notes="")]
+        container = [Todo(title="A", status="pending")]
         out, summary = tool._upsert_in_container(
             container, Todo.model_validate({"title": "A", "status": "done"}), Params(), [], where="todos[0]"
         )
@@ -1120,7 +1154,7 @@ class TestTodoListInternals:
     def test_upsert_rejects_near_duplicate_titles_by_default(self) -> None:
         """Same words, different numbering = the same task re-declared."""
         tool = TodoList.__new__(TodoList)
-        container = [Todo(title="1. README lines 55-63", status="pending", notes="")]
+        container = [Todo(title="1. README lines 55-63", status="pending")]
         out, _ = tool._upsert_in_container(
             container,
             Todo.model_validate({"title": "README: lines 55-63", "status": "done"}),
@@ -1134,7 +1168,7 @@ class TestTodoListInternals:
     def test_upsert_allows_numbered_siblings(self) -> None:
         """"Task 10" is not "Task 0": different words, no conflict."""
         tool = TodoList.__new__(TodoList)
-        container = [Todo(title="Task 0", status="pending", notes="")]
+        container = [Todo(title="Task 0", status="pending")]
         out, _ = tool._upsert_in_container(
             container, Todo.model_validate({"title": "Task 10"}), Params(), [], where="todos[1]"
         )
@@ -1143,7 +1177,7 @@ class TestTodoListInternals:
 
     def test_find_conflict_matches_reordered_words_only(self) -> None:
         tool = TodoList.__new__(TodoList)
-        container = [Todo(title="Fix login bug in auth", status="pending", notes="")]
+        container = [Todo(title="Fix login bug in auth", status="pending")]
         probe = lambda t: tool._find_conflict(t, container)  # noqa: E731
         assert probe("auth fix login bug in") == "Fix login bug in auth"
         assert probe("1. Fix login bug in auth") == "Fix login bug in auth"
@@ -1159,8 +1193,8 @@ class TestTodoListRegression:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="pending", notes=""),
-                    Todo(content="B", status="done", notes=""),
+                    Todo(content="A", status="pending"),
+                    Todo(content="B", status="done"),
                 ]
             )
         )
@@ -1168,8 +1202,8 @@ class TestTodoListRegression:
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="done", notes=""),
-                    Todo(content="B", status="pending", notes=""),
+                    Todo(content="A", status="done"),
+                    Todo(content="B", status="pending"),
                 ],
                 mode="replace",
                 force=True,
@@ -1186,11 +1220,11 @@ class TestTodoListRegression:
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="pending", notes=""),
-                    Todo(content="B", status="pending", notes=""),
-                    Todo(content="C", status="pending", notes=""),
-                    Todo(content="B", status="done", notes=""),
-                    Todo(content="D", status="pending", notes=""),
+                    Todo(content="A", status="pending"),
+                    Todo(content="B", status="pending"),
+                    Todo(content="C", status="pending"),
+                    Todo(content="B", status="done"),
+                    Todo(content="D", status="pending"),
                 ]
             )
         )
@@ -1202,8 +1236,8 @@ class TestTodoListRegression:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="Old A", status="done", notes=""),
-                    Todo(content="Old B", status="done", notes=""),
+                    Todo(content="Old A", status="done"),
+                    Todo(content="Old B", status="done"),
                 ]
             )
         )
@@ -1212,8 +1246,8 @@ class TestTodoListRegression:
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="Old A", status="done", notes=""),
-                    Todo(content="New C", status="in_progress", notes=""),
+                    Todo(content="Old A", status="done"),
+                    Todo(content="New C", status="in_progress"),
                 ]
             )
         )
@@ -1231,8 +1265,8 @@ class TestTodoListRegression:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="pending", notes=""),
-                    Todo(content="B", status="done", notes=""),
+                    Todo(content="A", status="pending"),
+                    Todo(content="B", status="done"),
                 ]
             )
         )
@@ -1240,8 +1274,8 @@ class TestTodoListRegression:
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="done", notes=""),
-                    Todo(content="B", status="pending", notes=""),
+                    Todo(content="A", status="done"),
+                    Todo(content="B", status="pending"),
                 ]
             )
         )
@@ -1257,8 +1291,8 @@ class TestTodoListRegression:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="pending", notes=""),
-                    Todo(content="B", status="in_progress", notes=""),
+                    Todo(content="A", status="pending"),
+                    Todo(content="B", status="in_progress"),
                 ]
             )
         )
@@ -1267,15 +1301,15 @@ class TestTodoListRegression:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="done", notes=""),
-                    Todo(content="B", status="done", notes=""),
+                    Todo(content="A", status="done"),
+                    Todo(content="B", status="done"),
                 ]
             )
         )
 
         # Replace with new list using replace (all old todos are done)
         result = await todo_list_tool(
-            Params(todos=[Todo(content="C", status="pending", notes="")], mode="replace")
+            Params(todos=[Todo(content="C", status="pending")], mode="replace")
         )
         assert not result.is_error
 
@@ -1291,10 +1325,10 @@ class TestTodoListReplaceForceMode:
     """Test the replace write mode and its force flag (incl. legacy spellings)."""
 
     async def test_replace_with_force_replaces_incomplete_todos(self, todo_list_tool: TodoList):
-        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending")]))
         result = await todo_list_tool(
             Params(
-                todos=[Todo(content="New task", status="done", notes="")],
+                todos=[Todo(content="New task", status="done")],
                 mode="replace",
                 force=True,
             )
@@ -1309,7 +1343,7 @@ class TestTodoListReplaceForceMode:
         """When the existing todo list is empty, a force replace should not warn."""
         result = await todo_list_tool(
             Params(
-                todos=[Todo(content="New task", status="pending", notes="")],
+                todos=[Todo(content="New task", status="pending")],
                 mode="replace",
                 force=True,
             )
@@ -1321,9 +1355,9 @@ class TestTodoListReplaceForceMode:
 
     async def test_legacy_force_overwrite_mode_still_accepted(self, todo_list_tool: TodoList):
         """Legacy mode='force_overwrite' maps to mode='replace' + force=True."""
-        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending")]))
         result = await todo_list_tool(
-            Params(todos=[Todo(content="New task", status="done", notes="")], mode="force_overwrite")
+            Params(todos=[Todo(content="New task", status="done")], mode="force_overwrite")
         )
         assert not result.is_error
         assert "force=True" in result.message
@@ -1334,9 +1368,9 @@ class TestTodoListReplaceForceMode:
     async def test_legacy_overwrite_mode_maps_to_replace(self, todo_list_tool: TodoList):
         """Legacy mode='overwrite' maps to replace (all-done guard preserved)."""
         # Unfinished old todos block the legacy overwrite spelling.
-        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Old task", status="pending")]))
         result = await todo_list_tool(
-            Params(todos=[Todo(content="New task", status="done", notes="")], mode="overwrite")
+            Params(todos=[Todo(content="New task", status="done")], mode="overwrite")
         )
         assert result.is_error
         assert "Cannot replace todos" in result.output
@@ -1447,10 +1481,10 @@ class TestTodoListProgressCounters:
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="done", notes=""),
-                    Todo(content="B", status="in_progress", notes=""),
-                    Todo(content="C", status="pending", notes=""),
-                    Todo(content="D", status="pending", notes=""),
+                    Todo(content="A", status="done"),
+                    Todo(content="B", status="in_progress"),
+                    Todo(content="C", status="pending"),
+                    Todo(content="D", status="pending"),
                 ]
             )
         )
@@ -1463,16 +1497,16 @@ class TestTodoListProgressCounters:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="pending", notes=""),
-                    Todo(content="B", status="pending", notes=""),
+                    Todo(content="A", status="pending"),
+                    Todo(content="B", status="pending"),
                 ]
             )
         )
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="done", notes=""),
-                    Todo(content="C", status="in_progress", notes=""),
+                    Todo(content="A", status="done"),
+                    Todo(content="C", status="in_progress"),
                 ]
             )
         )
@@ -1490,9 +1524,9 @@ class TestTodoListInProgressConstraint:
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="in_progress", notes=""),
-                    Todo(content="B", status="in_progress", notes=""),
-                    Todo(content="C", status="in_progress", notes=""),
+                    Todo(content="A", status="in_progress"),
+                    Todo(content="B", status="in_progress"),
+                    Todo(content="C", status="in_progress"),
                 ],
                 auto_fix=False,
             )
@@ -1509,8 +1543,8 @@ class TestTodoListInProgressConstraint:
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="in_progress", notes=""),
-                    Todo(content="B", status="in_progress", notes=""),
+                    Todo(content="A", status="in_progress"),
+                    Todo(content="B", status="in_progress"),
                 ],
                 auto_fix=True,
             )
@@ -1534,12 +1568,12 @@ class TestTodoListInProgressConstraint:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="Phase 1 — Baseline", status="done", notes=""),
-                    Todo(content="Phase 2 — File I/O", status="in_progress", notes=""),
-                    Todo(content="Phase 3 — Shell", status="done", notes=""),
-                    Todo(content="Phase 4 — Cross-cutting", status="pending", notes=""),
-                    Todo(content="Phase 5 — Tests", status="pending", notes=""),
-                    Todo(content="Phase 6 — Verification", status="pending", notes=""),
+                    Todo(content="Phase 1 — Baseline", status="done"),
+                    Todo(content="Phase 2 — File I/O", status="in_progress"),
+                    Todo(content="Phase 3 — Shell", status="done"),
+                    Todo(content="Phase 4 — Cross-cutting", status="pending"),
+                    Todo(content="Phase 5 — Tests", status="pending"),
+                    Todo(content="Phase 6 — Verification", status="pending"),
                 ],
                 mode="replace",
                 force=True,
@@ -1550,12 +1584,12 @@ class TestTodoListInProgressConstraint:
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="Phase 1 — Baseline", status="done", notes=""),
-                    Todo(content="Phase 2 — File I/O", status="in_progress", notes=""),
-                    Todo(content="Phase 3 — Shell", status="done", notes=""),
-                    Todo(content="Phase 4 — Cross-cutting", status="in_progress", notes=""),
-                    Todo(content="Phase 5 — Tests", status="pending", notes=""),
-                    Todo(content="Phase 6 — Verification", status="pending", notes=""),
+                    Todo(content="Phase 1 — Baseline", status="done"),
+                    Todo(content="Phase 2 — File I/O", status="in_progress"),
+                    Todo(content="Phase 3 — Shell", status="done"),
+                    Todo(content="Phase 4 — Cross-cutting", status="in_progress"),
+                    Todo(content="Phase 5 — Tests", status="pending"),
+                    Todo(content="Phase 6 — Verification", status="pending"),
                 ]
             )
         )
@@ -1572,12 +1606,12 @@ class TestTodoListInProgressConstraint:
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="Phase 1 — Baseline", status="done", notes=""),
-                    Todo(content="Phase 2 — File I/O", status="done", notes=""),
-                    Todo(content="Phase 3 — Shell", status="done", notes=""),
-                    Todo(content="Phase 4 — Cross-cutting", status="in_progress", notes=""),
-                    Todo(content="Phase 5 — Tests", status="pending", notes=""),
-                    Todo(content="Phase 6 — Verification", status="pending", notes=""),
+                    Todo(content="Phase 1 — Baseline", status="done"),
+                    Todo(content="Phase 2 — File I/O", status="done"),
+                    Todo(content="Phase 3 — Shell", status="done"),
+                    Todo(content="Phase 4 — Cross-cutting", status="in_progress"),
+                    Todo(content="Phase 5 — Tests", status="pending"),
+                    Todo(content="Phase 6 — Verification", status="pending"),
                 ]
             )
         )
@@ -1593,10 +1627,10 @@ class TestTodoListInProgressConstraint:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="Parent", status="in_progress", notes="", children=[
-                        Todo(content="Child", status="in_progress", notes=""),
+                    Todo(content="Parent", status="in_progress", children=[
+                        Todo(content="Child", status="in_progress"),
                     ]),
-                    Todo(content="Sibling", status="in_progress", notes=""),
+                    Todo(content="Sibling", status="in_progress"),
                 ]
             )
         )
@@ -1613,8 +1647,8 @@ class TestTodoListInProgressConstraint:
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="A", status="in_progress", notes=""),
-                    Todo(content="B", status="pending", notes=""),
+                    Todo(content="A", status="in_progress"),
+                    Todo(content="B", status="pending"),
                 ]
             )
         )
@@ -1625,8 +1659,8 @@ class TestTodoListInProgressConstraint:
         result = await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="X", status="in_progress", notes=""),
-                    Todo(content="Y", status="in_progress", notes=""),
+                    Todo(content="X", status="in_progress"),
+                    Todo(content="Y", status="in_progress"),
                 ],
                 mode="replace",
                 force=True,
@@ -1639,10 +1673,10 @@ class TestTodoListActionableErrors:
     """Tests for next-step hints appended to blocking errors."""
 
     async def test_regression_error_contains_next_step(self, todo_list_tool: TodoList):
-        await todo_list_tool(Params(todos=[Todo(content="B", status="done", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="B", status="done")]))
 
         result = await todo_list_tool(
-            Params(todos=[Todo(content="B", status="pending", notes="")])
+            Params(todos=[Todo(content="B", status="pending")])
         )
         assert result.is_error
         assert "Cannot regress completed todos" in result.output
@@ -1650,7 +1684,7 @@ class TestTodoListActionableErrors:
         assert "force=True" in result.output
 
     async def test_clear_error_contains_next_step(self, todo_list_tool: TodoList):
-        await todo_list_tool(Params(todos=[Todo(content="A", status="pending", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="A", status="pending")]))
 
         result = await todo_list_tool(Params(todos=[], mode="clear"))
         assert result.is_error
@@ -1663,7 +1697,7 @@ class TestTodoListReadTruncation:
     """Tests for read-mode output truncation on very long lists."""
 
     async def test_read_truncates_after_100_items(self, todo_list_tool: TodoList):
-        todos = [Todo(content=f"Task {i:03d}", status="pending", notes="") for i in range(150)]
+        todos = [Todo(content=f"Task {i:03d}", status="pending") for i in range(150)]
         await todo_list_tool(Params(todos=todos, mode="replace", force=True))
 
         result = await todo_list_tool(Params(todos=None))
@@ -1675,7 +1709,7 @@ class TestTodoListReadTruncation:
         assert "... and 50 more (150 pending, 0 in_progress, 0 done total)" in result.output
 
     async def test_read_no_truncation_at_100_items(self, todo_list_tool: TodoList):
-        todos = [Todo(content=f"Task {i:03d}", status="pending", notes="") for i in range(100)]
+        todos = [Todo(content=f"Task {i:03d}", status="pending") for i in range(100)]
         await todo_list_tool(Params(todos=todos, mode="replace", force=True))
 
         result = await todo_list_tool(Params(todos=None))
@@ -1692,14 +1726,14 @@ class TestTodoListArchive:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="Done A", status="done", notes=""),
-                    Todo(content="Done B", status="done", notes=""),
+                    Todo(content="Done A", status="done"),
+                    Todo(content="Done B", status="done"),
                 ]
             )
         )
 
         result = await todo_list_tool(
-            Params(todos=[Todo(content="Fresh", status="pending", notes="")], mode="replace")
+            Params(todos=[Todo(content="Fresh", status="pending")], mode="replace")
         )
         assert not result.is_error
 
@@ -1708,7 +1742,7 @@ class TestTodoListArchive:
         assert "Archived: 2 completed todo(s)." in read.output
 
     async def test_clear_archives_done_todos(self, todo_list_tool: TodoList):
-        await todo_list_tool(Params(todos=[Todo(content="Done A", status="done", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Done A", status="done")]))
 
         result = await todo_list_tool(Params(todos=[], mode="clear"))
         assert not result.is_error
@@ -1723,16 +1757,16 @@ class TestTodoListArchive:
         await todo_list_tool(
             Params(
                 todos=[
-                    Todo(content="Done kept", status="done", notes=""),
-                    Todo(content="Done dropped", status="done", notes=""),
-                    Todo(content="Pending dropped", status="pending", notes=""),
+                    Todo(content="Done kept", status="done"),
+                    Todo(content="Done dropped", status="done"),
+                    Todo(content="Pending dropped", status="pending"),
                 ]
             )
         )
 
         result = await todo_list_tool(
             Params(
-                todos=[Todo(content="Done kept", status="pending", notes="")],
+                todos=[Todo(content="Done kept", status="pending")],
                 mode="replace",
                 force=True,
             )
@@ -1744,10 +1778,10 @@ class TestTodoListArchive:
         assert "Archived: 1 completed todo(s)." in read.output
 
     async def test_append_merge_does_not_archive(self, todo_list_tool: TodoList):
-        await todo_list_tool(Params(todos=[Todo(content="Done A", status="done", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Done A", status="done")]))
 
         result = await todo_list_tool(
-            Params(todos=[Todo(content="New B", status="pending", notes="")])
+            Params(todos=[Todo(content="New B", status="pending")])
         )
         assert not result.is_error
 
@@ -1755,11 +1789,11 @@ class TestTodoListArchive:
         assert "Archived:" not in read.output
 
     async def test_archive_capped_at_500(self, todo_list_tool: TodoList):
-        todos = [Todo(content=f"Old {i}", status="done", notes="") for i in range(550)]
+        todos = [Todo(content=f"Old {i}", status="done") for i in range(550)]
         await todo_list_tool(Params(todos=todos, mode="replace", force=True))
 
         result = await todo_list_tool(
-            Params(todos=[Todo(content="Fresh", status="pending", notes="")], mode="replace")
+            Params(todos=[Todo(content="Fresh", status="pending")], mode="replace")
         )
         assert not result.is_error
 
@@ -1769,9 +1803,9 @@ class TestTodoListArchive:
     async def test_archive_persisted_to_disk(self, todo_list_tool: TodoList, runtime: Runtime):
         from kimi_cli.session_state import load_session_state
 
-        await todo_list_tool(Params(todos=[Todo(content="Done A", status="done", notes="")]))
+        await todo_list_tool(Params(todos=[Todo(content="Done A", status="done")]))
         await todo_list_tool(
-            Params(todos=[Todo(content="Fresh", status="pending", notes="")], mode="overwrite")
+            Params(todos=[Todo(content="Fresh", status="pending")], mode="overwrite")
         )
 
         disk_state = load_session_state(runtime.session.dir)
@@ -1788,9 +1822,9 @@ class TestTodoListArchive:
         subagent_runtime.subagent_store.instance_dir("test-sub-archive", create=True)
 
         tool = TodoList(subagent_runtime)
-        await tool(Params(todos=[Todo(content="Sub done", status="done", notes="")]))
+        await tool(Params(todos=[Todo(content="Sub done", status="done")]))
         result = await tool(
-            Params(todos=[Todo(content="Sub fresh", status="pending", notes="")], mode="overwrite")
+            Params(todos=[Todo(content="Sub fresh", status="pending")], mode="overwrite")
         )
         assert not result.is_error
 
@@ -1820,7 +1854,7 @@ class TestTodoListSubagentSaveFailure:
         monkeypatch.setattr(io_utils, "atomic_json_write", _boom)
 
         tool = TodoList(subagent_runtime)
-        result = await tool(Params(todos=[Todo(content="Doomed", status="pending", notes="")]))
+        result = await tool(Params(todos=[Todo(content="Doomed", status="pending")]))
         assert result.is_error
         assert "Failed to save subagent todos" in result.output
         assert "disk full" in result.output
@@ -1860,12 +1894,27 @@ class TestTodoSchemaNotRecursive:
         schema = Params.model_json_schema()
         todo_def = schema["$defs"]["Todo"]
         child_items = todo_def["properties"]["children"]["items"]
-        # Leaf copy carries the todo fields but no nested children property.
-        assert "children" not in child_items["properties"]
-        assert {"title", "status", "notes"} <= set(child_items["properties"])
-        # the edit-only keys make no sense inside a written sub-tree
-        assert not {"rename_to", "complete", "parent"} & set(child_items["properties"])
-        assert "children" not in child_items.get("required", [])
+        # Leaf copy is minimal: only title and status.
+        assert set(child_items["properties"]) == {"title", "status"}
+        assert child_items["required"] == ["title"]
+        assert child_items["additionalProperties"] is False
+        assert child_items["properties"]["title"]["description"] == "Sub-todo title."
+
+    def test_todo_schema_excludes_removed_fields(self) -> None:
+        schema = Params.model_json_schema()
+        todo_def = schema["$defs"]["Todo"]
+        assert todo_def["additionalProperties"] is False
+        assert todo_def["required"] == ["title"]
+        assert set(todo_def["properties"]) == {
+            "title",
+            "status",
+            "children",
+            "parent",
+            "rename_to",
+            "complete",
+            "fuzzy",
+            "force",
+        }
 
     def test_runtime_recursion_still_validates(self) -> None:
         """Schema truncation must not affect runtime nesting depth."""

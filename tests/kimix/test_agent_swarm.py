@@ -512,7 +512,6 @@ async def test_prompt_async_receives_subagent_flags(
 
     assert result.is_error is False
     assert len(seen) == 2
-    assert all(call.get("ensure_todo_finished") is False for call in seen)
     assert all(call.get("show_thinking_stream") is True for call in seen)
 
 

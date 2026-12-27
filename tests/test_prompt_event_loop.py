@@ -84,7 +84,7 @@ def printed(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 def _run(prompt_str: str, session: FakeSession) -> None:
-    prompt_mod.prompt(prompt_str, session=session, ensure_todo_finished=False, info_print=False)
+    prompt_mod.prompt(prompt_str, session=session, info_print=False)
 
 
 # --------------------------------------------------------------------------- #

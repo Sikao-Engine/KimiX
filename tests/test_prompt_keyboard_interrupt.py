@@ -108,7 +108,6 @@ def test_ctrl_c_during_prompt_cancels_turn_and_keeps_session_usable(printed: lis
         prompt_mod.prompt(
             "hello",
             session=session,
-            ensure_todo_finished=False,
             info_print=False,
         )
 
@@ -125,7 +124,6 @@ def test_ctrl_c_during_prompt_cancels_turn_and_keeps_session_usable(printed: lis
     prompt_mod.prompt(
         "again",
         session=session,
-        ensure_todo_finished=False,
         info_print=False,
     )
     assert session.prompt_calls == 2

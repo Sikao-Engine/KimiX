@@ -224,8 +224,8 @@ async def test_prompt_async_skips_todo_reminders_and_failure_spam_after_loop(
     printed = _suppress_output(monkeypatch)
     monkeypatch.setattr(prompt_mod, "print_agent_json", AsyncMock())
     monkeypatch.setattr(prompt_mod, "print_agent_json_flush_text", lambda *a, **k: None)
-    reminder_spy = AsyncMock(return_value="Todo review...")
-    monkeypatch.setattr(prompt_mod, "_maybe_build_todo_reminder", reminder_spy)
+    run_single_spy = AsyncMock(wraps=prompt_mod._run_single_prompt)
+    monkeypatch.setattr(prompt_mod, "_run_single_prompt", run_single_spy)
     monkeypatch.setattr(prompt_mod, "_reset_tried_api_keys", lambda session: None)
     clear_todos = AsyncMock()
     monkeypatch.setattr(prompt_mod, "_clear_session_todos", clear_todos)
@@ -236,15 +236,53 @@ async def test_prompt_async_skips_todo_reminders_and_failure_spam_after_loop(
         "hi",
         session=session,
         info_print=False,
-        ensure_todo_finished=True,
+        goal=True,
     )
 
-    reminder_spy.assert_not_called()
+    run_single_spy.assert_awaited_once()
+    assert run_single_spy.await_args.args[0] is session
+    assert run_single_spy.await_args.args[1] == "hi"
     clear_todos.assert_awaited_once()
     assert not session.cancelled
     assert any("Loop detected" in text for text in printed)
     assert any("session and prior progress are intact" in text for text in printed)
     assert not any("prompt failed." in text for text in printed)
+    assert not any("Todo review" in text for text in printed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loop_stopped", [True, False])
+@pytest.mark.parametrize("goal", [False, True])
+async def test_prompt_async_loop_stopped_flag_controls_failure_print_without_reminders(
+    monkeypatch: Any,
+    loop_stopped: bool,
+    goal: bool,
+) -> None:
+    """A False ``_run_single_prompt`` result never triggers reminder follow-ups;
+    ``_loop_stopped`` alone decides whether ``prompt failed.`` is suppressed.
+    """
+    from unittest.mock import AsyncMock
+
+    from kimi_cli.config import cli_goal_mode
+
+    printed = _suppress_output(monkeypatch)
+    session = FakeSession()
+    if loop_stopped:
+        session._loop_stopped = True
+    run_single = AsyncMock(return_value=False)
+    monkeypatch.setattr(prompt_mod, "_run_single_prompt", run_single)
+    clear_todos = AsyncMock()
+    monkeypatch.setattr(prompt_mod, "_clear_session_todos", clear_todos)
+
+    prior_goal = cli_goal_mode.get()
+    await prompt_mod.prompt_async("hi", session=session, info_print=False, goal=goal)
+
+    run_single.assert_awaited_once()
+    assert run_single.await_args.args[0] is session
+    assert run_single.await_args.args[1] == "hi"
+    assert cli_goal_mode.get() is prior_goal
+    clear_todos.assert_awaited_once()
+    assert sum("prompt failed." in text for text in printed) == (0 if loop_stopped else 1)
     assert not any("Todo review" in text for text in printed)
 
 

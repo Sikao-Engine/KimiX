@@ -138,7 +138,6 @@ class TestPromptCollection:
         assert result.output == "Answer part 1. Answer part 2."
         assert seen["prompt"] == "What does the reviewer expect?"
         assert seen["session"] is default_session
-        assert seen["kwargs"]["ensure_todo_finished"] is False
         assert seen["kwargs"]["info_print"] is False
         assert seen["kwargs"]["merge_wire_messages"] is True
         assert seen["kwargs"]["format_output"] is True

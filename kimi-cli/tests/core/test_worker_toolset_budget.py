@@ -24,7 +24,6 @@ async def test_worker_initial_tool_schema_budget(runtime: Runtime) -> None:
         "skill",
         "compact",
         "fetch_url",
-        "todo_list",
         # `workflow` is a second-class tool (discover via tool_search).
         "workflow",
         # kimix_defection.md K-4: cold tools deferred behind tool_search.
@@ -35,7 +34,7 @@ async def test_worker_initial_tool_schema_budget(runtime: Runtime) -> None:
     # Core coding tools stay first class.
     for core in (
         "read", "edit", "write", "grep", "bash", "tool_search",
-        "job_output", "python", "subagent",
+        "job_output", "python", "subagent", "todo_list",
     ):
         assert core in names, f"missing first-class core tool: {core}"
     # job_output reads jobs started by first-class background shells, so it must
@@ -45,12 +44,15 @@ async def test_worker_initial_tool_schema_budget(runtime: Runtime) -> None:
     assert "subagent" not in toolset.second_class_tools
     assert not toolset.is_second_class("subagent")
     assert not toolset.is_deferred("subagent")
+    assert "todo_list" not in toolset.second_class_tools
+    assert not toolset.is_second_class("todo_list")
+    assert not toolset.is_deferred("todo_list")
     total_chars = len(orjson.dumps([tool.model_dump() for tool in tools]))
-    # Was 18_000 (16.2K body / 17.6K on the wire): the report measured 9 tools /
-    # 17_642 schema chars against the control's 7 tools / 9_236.  `job_output`,
-    # `python` (~2.8K extra schema chars) and `subagent` (~2.9K) are deliberately
-    # first class, so the cap is 13_500.
-    assert total_chars <= 13_500, f"initial tool schema too large: {total_chars} chars"
+    # `job_output`, `python` (~2.8K extra schema chars) and `subagent` (~2.9K)
+    # are deliberately first class. Slimmed first-class `todo_list` adds ~2.3K
+    # chars: measured total is 15,586 chars (the 9 other tools were 13,293),
+    # so the cap is 16_000.
+    assert total_chars <= 16_000, f"initial tool schema too large: {total_chars} chars"
     if sys.platform == "win32" and "bash" in names:
         # Single-primary-shell: pwsh is discoverable but not in the initial list.
         assert "pwsh" not in names
@@ -108,3 +110,14 @@ def test_subagent_declares_first_class_and_worker_manifest_keeps_it() -> None:
     assert tool.is_first_class is True
     spec = load_agent_spec(WORKER_MANIFEST)
     assert "subagent" not in spec.second_class_tools
+
+
+def test_todo_list_declares_first_class_and_worker_manifest_keeps_it() -> None:
+    from types import SimpleNamespace
+
+    from kimi_cli.agentspec import load_agent_spec
+    from kimi_cli.tools.todo import TodoList
+
+    assert TodoList.first_class is True
+    assert TodoList(SimpleNamespace()).is_first_class is True
+    assert "todo_list" not in load_agent_spec(WORKER_MANIFEST).second_class_tools

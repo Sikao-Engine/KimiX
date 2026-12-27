@@ -6,21 +6,18 @@ Reported symptom (real agent traffic)::
       Received: [{"notes":"README lines 55-63 ...","status":"done"}, ...]
       Hint: this value is invalid — check field constraints.
 
-The agent wrote items shaped ``{notes, status}`` with no title.  Every test in
-this file reproduces that class of mistake and pins the fixed behaviour:
+Items shaped ``{notes, status}`` with no title must not fail with a bare
+``Field required`` or be silently rewritten.  These tests pin the contract:
 
-* ``notes``-only items are *recovered* (title derived from the notes) with a
-  non-blocking warning instead of a hard validation error;
-* when nothing can be derived, the error names the missing field (``content``),
-  echoes the keys actually sent, lists the accepted spellings, reports the full
-  path for nested children, and reports *every* bad index in one round trip;
-* validation never mutates the caller's argument dict (the old in-place
-  ``description`` -> ``notes`` rewrite erased the evidence the model needed to
-  fix its own call);
-* the emitted JSON schema keeps ``content``/``status`` required on a single,
-  decoder-visible array path (no ``anyOf`` dilution);
-* descriptions no longer invert the salience of ``content`` (required) and
-  ``notes`` (optional).
+* ``notes``-only and ``description``-only items are rejected with an error that
+  names the missing ``title``, lists accepted aliases, echoes the keys actually
+  sent, and names unexpected fields (``notes``/``description`` are forbidden);
+* removed fields (``notes``, ``criteria_id``, ``evidence``, ``supersedes_reason``)
+  are rejected by ``Todo`` and ``Params`` alike;
+* validation never mutates the caller's argument dict, even on failure;
+* the emitted JSON schema keeps ``title`` required on a single, decoder-visible
+  array path (no ``anyOf`` dilution), with a minimal ``children`` leaf shape and
+  concise descriptions that do not invert salience.
 """
 
 from __future__ import annotations
@@ -29,17 +26,20 @@ import copy
 from typing import Any
 
 import orjson
+import pytest
+from pydantic import ValidationError
 
 from kimi_cli.soul.agent import Runtime
 from kimi_cli.tools.todo import (
     _TODOLIST_DESCRIPTION,
     Params,
+    Todo,
     TodoList,
 )
 from kosong.tooling import _parameters_schema
 
 # The payload shape from the bug report: research citations in `notes`,
-# `status` set, no title at all.
+# `status` set, no title at all. It must now be rejected with a clear error.
 NOTES_ONLY_ITEM: dict[str, Any] = {
     "notes": (
         "README lines 55-63 (Docs/Slides/多维表格边界), line 33 (私人/团队工作区改版), "
@@ -54,23 +54,23 @@ def _item_schema() -> dict[str, Any]:
     return _parameters_schema(Params)["properties"]["todos"]["items"]
 
 
-class TestNotesOnlyItemIsRecovered:
-    """The reported failure must not be a failure any more."""
+class TestNotesOnlyItemIsRejected:
+    """No silent title guessing: bad item shapes fail with actionable errors."""
 
-    async def test_notes_only_item_succeeds_with_warning(self, runtime: Runtime) -> None:
+    async def test_notes_only_item_error_names_title_aliases_and_notes(
+        self, runtime: Runtime
+    ) -> None:
         tool = TodoList(runtime)
         res = await tool.call({"todos": [dict(NOTES_ONLY_ITEM)]})
-        assert not res.is_error, f"reported bug still errors: {res.message}"
-        assert "Warning" in res.message, res.message
+        assert res.is_error, "notes-only item must not silently create a todo"
+        msg = res.message
+        assert "'title'" in msg, msg
+        assert "content" in msg and "task" in msg, msg
+        assert "unexpected field 'notes'" in msg, msg
+        assert "Keys received for this item: [notes, status]" in msg, msg
+        assert tool._load_todos() == []
 
-        saved = tool._load_todos()
-        assert len(saved) == 1
-        # Title derived from the notes; notes preserved verbatim.
-        assert saved[0].title == NOTES_ONLY_ITEM["notes"][:80]
-        assert saved[0].notes == NOTES_ONLY_ITEM["notes"]
-        assert saved[0].status == "done"
-
-    async def test_several_notes_only_items_all_recovered(self, runtime: Runtime) -> None:
+    async def test_several_notes_only_items_are_all_reported(self, runtime: Runtime) -> None:
         tool = TodoList(runtime)
         items = [
             {"notes": "PRD.md §1/§4/§5/§7 + 2026-09-06 工作区增补", "status": "done"},
@@ -78,26 +78,41 @@ class TestNotesOnlyItemIsRecovered:
             {"notes": "TEST_REPORT_CONTENT_WORKSPACE.md 主链/竞态", "status": "pending"},
         ]
         res = await tool.call({"todos": copy.deepcopy(items)})
-        assert not res.is_error, res.message
-        saved = tool._load_todos()
-        assert [t.title for t in saved] == [i["notes"] for i in items]
+        assert res.is_error, res.message
+        msg = res.message
+        assert "3 of 3 todo items are invalid" in msg, msg
+        for idx in range(3):
+            assert f"todos[{idx}]" in msg, msg
+        assert tool._load_todos() == []
 
-    async def test_derived_title_uses_first_line(self, runtime: Runtime) -> None:
+    async def test_description_only_item_is_rejected(self, runtime: Runtime) -> None:
+        """`description` is not a title alias and is not rewritten to title/notes."""
         tool = TodoList(runtime)
         res = await tool.call(
-            {"todos": [{"notes": "Fix the SSE reconnect loop\n  details here", "status": "pending"}]}
+            {"todos": [{"description": "Fix the SSE reconnect loop", "status": "pending"}]}
         )
-        assert not res.is_error, res.message
-        assert tool._load_todos()[0].title == "Fix the SSE reconnect loop"
-
-    async def test_recovery_is_a_warning_not_a_silent_guess(self, runtime: Runtime) -> None:
-        """The warning must teach the model the canonical key for next time."""
-        tool = TodoList(runtime)
-        res = await tool.call({"todos": [dict(NOTES_ONLY_ITEM)]})
-        assert not res.is_error, res.message
+        assert res.is_error, res.message
         msg = res.message
-        assert "`content`" in msg, msg
-        assert "title" in msg, msg
+        assert "'title'" in msg, msg
+        assert "unexpected field 'description'" in msg, msg
+        assert "Keys received for this item: [description, status]" in msg, msg
+
+    @pytest.mark.parametrize(
+        "field", ["notes", "criteria_id", "evidence", "supersedes_reason"]
+    )
+    def test_removed_fields_are_forbidden(self, field: str) -> None:
+        with pytest.raises(ValidationError) as exc_todo:
+            Todo(title="A", **{field: "x"})
+        assert any(
+            err["loc"] == (field,) and err["type"] == "extra_forbidden"
+            for err in exc_todo.value.errors()
+        )
+
+        with pytest.raises(ValidationError) as exc_params:
+            Params(todos=[{"title": "X", field: "y"}])
+        text = str(exc_params.value)
+        assert f"unexpected field '{field}' (not in this item's shape)" in text
+        assert "X" in text
 
 
 class TestValidationErrorNamesTheField:
@@ -180,31 +195,60 @@ class TestValidationErrorNamesTheField:
         # Messages must stay readable: the pydantic text and the key echo are
         # separated by punctuation, not glued together.
         assert "only. Keys received" in res.message, res.message
-    async def test_notes_only_update_recovers_with_a_warning(self, runtime: Runtime) -> None:
-        """One item shape now: a notes-only item recovers to a titled item, loudly."""
+    async def test_notes_only_update_is_rejected_while_bare_forms_still_work(
+        self, runtime: Runtime
+    ) -> None:
+        """One item shape: notes-only updates are refused, titled/bare forms work."""
         tool = TodoList(runtime)
         res = await tool.call({"updates": [{"status": "done", "notes": "did the thing"}]})
-        assert not res.is_error, res.message
-        assert "did the thing" in [t.title for t in tool._load_todos()]
-        assert "Warning:" in res.output or "no title" in res.output
+        assert res.is_error, res.message
+        assert "unexpected field 'notes'" in res.message
+        assert "'title'" in res.message
+        assert "did the thing" not in [t.title for t in tool._load_todos()]
         # A bare title list still works, and `content` is still accepted.
         assert not (await tool.call({"todos": ["third item"]})).is_error
         assert not (await tool.call({"todos": [{"content": "fourth", "status": "done"}]})).is_error
 
 
 class TestArgumentsAreNeverMutated:
-    """The old in-place ``description`` -> ``notes`` rewrite erased evidence."""
+    """``_normalize_item_shape`` copies input dicts and never rewrites caller data."""
 
-    async def test_description_key_survives_the_call(self, runtime: Runtime) -> None:
+    async def test_extra_description_and_notes_survive_failed_call(
+        self, runtime: Runtime
+    ) -> None:
         tool = TodoList(runtime)
         args: dict[str, Any] = {
-            "todos": [{"description": "Wire up SSE reconnect", "status": "done"}]
+            "todos": [
+                {
+                    "title": "Wire up SSE reconnect",
+                    "description": "detail",
+                    "notes": "keep me",
+                    "status": "done",
+                }
+            ]
         }
         snapshot = copy.deepcopy(args)
         res = await tool.call(args)
         assert args == snapshot, f"arguments were mutated in place: {args}"
-        assert not res.is_error, res.message
-        assert tool._load_todos()[0].title == "Wire up SSE reconnect"
+        assert res.is_error, res.message
+        assert "unexpected field 'description'" in res.message, res.message
+        assert "unexpected field 'notes'" in res.message, res.message
+        # The echoed `Received:` payload keeps the caller's original keys/values.
+        assert '"description":"detail"' in res.message, res.message
+        assert '"notes":"keep me"' in res.message, res.message
+
+    def test_direct_model_validate_does_not_mutate_failed_item(self) -> None:
+        sent = {"title": "Wire up SSE reconnect", "description": "d", "notes": "n"}
+        snapshot = copy.deepcopy(sent)
+        with pytest.raises(ValidationError):
+            Todo.model_validate(sent)
+        assert sent == snapshot
+
+        sent_notes_only = {"notes": "did the thing", "status": "done"}
+        snapshot_notes = copy.deepcopy(sent_notes_only)
+        with pytest.raises(ValidationError):
+            Todo.model_validate(sent_notes_only)
+        assert sent_notes_only == snapshot_notes
 
     async def test_legacy_force_mode_survives_the_call(self, runtime: Runtime) -> None:
         tool = TodoList(runtime)
@@ -274,9 +318,18 @@ class TestSchemaShape:
         item = todos["items"]
         assert "title" in item["required"]
         assert "`title`" in todos["description"]
-        assert {"status", "notes", "children", "parent", "rename_to", "complete"} <= set(
-            item["properties"]
-        )
+        assert set(item["properties"]) == {
+            "title",
+            "status",
+            "children",
+            "parent",
+            "rename_to",
+            "complete",
+            "fuzzy",
+            "force",
+        }
+        assert item["additionalProperties"] is False
+        assert item["description"] == "One todo item."
         # `status` is optional on the wire: omitted means keep / default pending.
         assert "status" not in item["required"]
 
@@ -288,20 +341,32 @@ class TestSchemaShape:
 
     def test_item_schema_emitted_once_per_nesting_level(self) -> None:
         schema = _parameters_schema(Params)
-        # content/status/notes must not be duplicated 4x as before.
-        assert str(schema).count("imperative task title") <= 2
+        # Full item title description appears once; children use the slim leaf copy.
+        assert str(schema).count("Short imperative title") == 1
+        assert str(schema).count("Sub-todo title.") == 1
+
+    def test_todo_and_children_leaf_schema_are_concise(self) -> None:
+        schema = Params.model_json_schema()
+        todos = schema["properties"]["todos"]
+        assert "anyOf" not in todos
+        assert todos["items"] == {"$ref": "#/$defs/Todo"}
+
+        todo_def = schema["$defs"]["Todo"]
+        assert todo_def["additionalProperties"] is False
+        assert todo_def["required"] == ["title"]
+        assert "notes" not in todo_def["properties"]
+        assert "description" not in todo_def["properties"]
+
+        leaf = todo_def["properties"]["children"]["items"]
+        assert set(leaf["properties"]) == {"title", "status"}
+        assert leaf["required"] == ["title"]
+        assert leaf["additionalProperties"] is False
+        assert leaf["properties"]["title"]["description"] == "Sub-todo title."
 
     def test_title_description_is_actionable(self) -> None:
         desc = _item_schema()["properties"]["title"]["description"]
         assert "required" in desc.lower(), desc
-        assert "report item shape" not in desc, desc
-        # the retired spelling is documented as an accepted alias
-        assert "content" in desc, desc
-
-    def test_notes_description_does_not_outweigh_required_fields(self) -> None:
-        desc = _item_schema()["properties"]["notes"]["description"]
-        assert "MUST" not in desc, desc
-        assert "optional" in desc.lower(), desc
+        assert desc == "Short imperative title (required; item ID).", desc
 
     def test_tool_description_names_the_title_key(self) -> None:
         assert "`title`" in _TODOLIST_DESCRIPTION, _TODOLIST_DESCRIPTION
@@ -314,8 +379,10 @@ class TestSchemaShape:
 
     def test_status_wording_matches_the_schema(self) -> None:
         desc = _item_schema()["properties"]["status"]["description"]
-        assert "pending, in_progress, done" in desc, desc
-        assert "completed" in desc, desc  # accepted alias, documented
+        assert desc == "pending | in_progress | done.", desc
+        for status in ("pending", "in_progress", "done"):
+            assert status in desc, desc
+        assert "completed" not in desc, desc
 
     def test_single_tool_fits_the_token_budget(self) -> None:
         """One tool must cost clearly less than the two it replaced.

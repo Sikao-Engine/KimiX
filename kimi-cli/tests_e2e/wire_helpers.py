@@ -559,6 +559,9 @@ def _normalize_echo_error_message(value: str) -> str:
     return f"{prefix}: '{raw}'"
 
 
+_VOLATILE_TIMING_FIELDS = ("stream_seconds", "tokens_per_second", "time_to_first_token")
+
+
 def _scrub_volatile_payload(event_type: Any, payload: Any) -> Any:
     """Replace run-volatile payload fields with stable placeholders.
 
@@ -567,6 +570,10 @@ def _scrub_volatile_payload(event_type: Any, payload: Any) -> Any:
     test run.  Their content is covered by dedicated unit tests
     (e.g. ``test_system_prompt_stability.py``), so scrub them here.
 
+    ``StatusUpdate`` carries per-turn timing floats (``stream_seconds``,
+    ``tokens_per_second``, ``time_to_first_token``) that vary every run;
+    replace numeric values with ``"<FLOAT>"`` while preserving ``None``.
+
     The in-flight ``StatusUpdate.mcp_status`` (``loading=True``) is racy: the
     first wire frame may be captured either before or after MCP discovery
     completes, so its tool counts and per-server tool lists / status differ
@@ -574,9 +581,13 @@ def _scrub_volatile_payload(event_type: Any, payload: Any) -> Any:
     ``loading=False`` status is left intact for the assertion to cover.
     """
     if event_type == "StatusUpdate" and isinstance(payload, dict):
-        mcp_status = payload.get("mcp_status")
+        scrubbed = dict(payload)
+        for field in _VOLATILE_TIMING_FIELDS:
+            value = scrubbed.get(field)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                scrubbed[field] = "<FLOAT>"
+        mcp_status = scrubbed.get("mcp_status")
         if isinstance(mcp_status, dict) and mcp_status.get("loading") is True:
-            scrubbed = dict(payload)
             status = dict(mcp_status)
             status["tools"] = "<N>"
             servers = []
@@ -588,8 +599,7 @@ def _scrub_volatile_payload(event_type: Any, payload: Any) -> Any:
                     servers.append(s)
             status["servers"] = servers
             scrubbed["mcp_status"] = status
-            return scrubbed
-        return payload
+        return scrubbed
     if event_type != "LLMRequest" or not isinstance(payload, dict):
         return payload
     scrubbed = dict(payload)

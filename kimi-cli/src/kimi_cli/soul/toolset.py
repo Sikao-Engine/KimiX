@@ -1012,7 +1012,7 @@ def _repair_todo_list_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
             continue
         raw = arguments.pop(key)
         item: dict[str, Any] = {"title": raw} if isinstance(raw, str) else dict(raw)
-        for extra in ("status", "notes", "rename_to", "complete", "parent"):
+        for extra in ("status", "rename_to", "complete", "parent"):
             if extra in arguments and extra not in item:
                 item[extra] = arguments.pop(extra)
         arguments["todos"] = [item]
@@ -1418,7 +1418,6 @@ _LEGACY_ARGUMENT_KEYS: frozenset[str] = frozenset(
         "item",
         "name",
         "status",
-        "notes",
         "rename_to",
         "complete",
         # _repair_todo_list_arguments — retired batch-list keys not already

@@ -92,7 +92,7 @@ def test_session_files_created(tmp_path) -> None:
     assert wire_file.stat().st_size > 0
     # Ignore the ephemeral per-process rtk cache dir (.kimix_cache).
     names = sorted(p.name for p in session_dir.iterdir() if p.name != ".kimix_cache")
-    assert names == snapshot(["context.jsonl", "history.jsonl", "state.json", "wire.jsonl"])
+    assert names == snapshot([".token_ledger.lock", "checkpoints", "context.jsonl", "history.jsonl", "state.json", "token_ledger.jsonl", "wire.jsonl", "working_state.json"])
 
 
 def test_continue_session_appends(tmp_path) -> None:
@@ -228,10 +228,8 @@ def test_clear_context(tmp_path) -> None:
                         "context_usage": 0.0,
                         "context_tokens": 0,
                         "max_context_tokens": 100000,
-                        "token_usage": None,
-                        "message_id": None,
-                        "mcp_status": None,
-                    },
+                        "token_usage": None, "stream_seconds": None, "tokens_per_second": None, "time_to_first_token": None, "message_id": None,
+                        "mcp_status": None, "usage_recorded": None, "budget_tokens_used": None, "budget_tokens_limit": None},
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {}},
             ]
@@ -290,7 +288,7 @@ def test_manual_compact(tmp_path) -> None:
             [
                 {"method": "event", "type": "TurnBegin", "payload": {"user_input": "/compact"}},
                 {"method": "event", "type": "CompactionBegin", "payload": {"compaction_id": "<uuid>", "trigger": "manual", "shadowed_tokens": None}},
-                {"method": "event", "type": "CompactionEnd", "payload": {"compaction_id": "<uuid>", "trigger": "manual", "shadowed_tokens": 0, "estimated_token_count": 10889, "error": None}},
+                {"method": "event", "type": "CompactionEnd", "payload": {"compaction_id": "<uuid>", "trigger": "manual", "shadowed_tokens": 0, "estimated_token_count": 8499, "error": None}},
                 {
                     "method": "event",
                     "type": "ContentPart",
@@ -300,16 +298,15 @@ def test_manual_compact(tmp_path) -> None:
                     "method": "event",
                     "type": "StatusUpdate",
                     "payload": {
-                        "context_usage": 0.10889,
-                        "context_tokens": 10889,
+                        "context_usage": 0.08499,
+                        "context_tokens": 8499,
                         "max_context_tokens": 100000,
                         "token_usage": None,
                         "stream_seconds": None,
                         "tokens_per_second": None,
                         "time_to_first_token": None,
                         "message_id": None,
-                        "mcp_status": None,
-                    },
+                        "mcp_status": None, "usage_recorded": None, "budget_tokens_used": None, "budget_tokens_limit": None},
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {}},
             ]
@@ -466,10 +463,8 @@ def test_replay_streams_wire_history(tmp_path) -> None:
                         "context_usage": None,
                         "context_tokens": None,
                         "max_context_tokens": None,
-                        "token_usage": None,
-                        "message_id": None,
-                        "mcp_status": None,
-                    },
+                        "token_usage": None, "stream_seconds": "<FLOAT>", "tokens_per_second": None, "time_to_first_token": "<FLOAT>", "message_id": None,
+                        "mcp_status": None, "usage_recorded": None, "budget_tokens_used": None, "budget_tokens_limit": None},
                 },
                 {
                     "method": "event",
@@ -479,22 +474,13 @@ def test_replay_streams_wire_history(tmp_path) -> None:
                         "return_value": {
                             "is_error": False,
                             "output": """\
-task_id: bash
-status: completed
 exit_code: 0
-exit_code_meaning: null
-failure_hint: null
 output: |
-  ok
-output_truncated: true
-output_path: null
-wait_matched: null
-elapsed_seconds: null
-original_path: <rtk_tmp>/0.txt\
+  ok\
 """,
-                            "message": "success [original saved to <rtk_tmp>/0.txt]",
+                            "message": "",
                             "display": [{"type": "shell", "language": "shell"}],
-                            "extras": None,
+                            "extras": {"exit_code": 0, "expected_exit_reason": None},
                         },
                     },
                 },
@@ -511,10 +497,8 @@ original_path: <rtk_tmp>/0.txt\
                         "context_usage": None,
                         "context_tokens": None,
                         "max_context_tokens": None,
-                        "token_usage": None,
-                        "message_id": None,
-                        "mcp_status": None,
-                    },
+                        "token_usage": None, "stream_seconds": None, "tokens_per_second": None, "time_to_first_token": "<FLOAT>", "message_id": None,
+                        "mcp_status": None, "usage_recorded": None, "budget_tokens_used": None, "budget_tokens_limit": None},
                 },
                 {"method": "event", "type": "TurnEnd", "payload": {}},
             ]

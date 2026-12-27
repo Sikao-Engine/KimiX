@@ -470,9 +470,6 @@ def _todo_to_dict(todo: Any) -> dict[str, Any]:
         title = getattr(todo, "content", "")
     result["title"] = str(title or "")
     result["status"] = str(getattr(todo, "status", "") or "")
-    notes = getattr(todo, "notes", None)
-    if notes:
-        result["notes"] = str(notes)
     children = getattr(todo, "children", None) or []
     if children:
         result["children"] = [_todo_to_dict(child) for child in children]

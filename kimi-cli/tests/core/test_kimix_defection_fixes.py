@@ -81,23 +81,26 @@ async def test_worker_initial_tool_surface_is_slim(runtime: Runtime) -> None:
     # the whole batch for glob (kimix_defection.md K-4).  job_output and python
     # pair with the first-class shells, and subagent delegation is a primary
     # worker action — all three stay first class.
-    demoted = {"glob", "skill", "compact", "fetch_url", "todo_list"}
+    demoted = {"glob", "skill", "compact", "fetch_url"}
     assert demoted.isdisjoint(names), f"second-class tools leaked: {demoted & names}"
     assert demoted <= set(toolset.second_class_tools)
     # Core coding tools stay first class.
     for core in (
         "read", "edit", "write", "grep", "bash", "tool_search",
-        "job_output", "python", "subagent",
+        "job_output", "python", "subagent", "todo_list",
     ):
         assert core in names, f"missing first-class core tool: {core}"
     assert "job_output" not in toolset.second_class_tools
     assert "python" not in toolset.second_class_tools
     assert "subagent" not in toolset.second_class_tools
+    assert "todo_list" not in toolset.second_class_tools
     assert not toolset.is_deferred("subagent")
-    assert len({name for name in names if name != "pwsh"}) <= 9
+    assert not toolset.is_deferred("todo_list")
+    assert len({name for name in names if name != "pwsh"}) <= 10
     total_chars = len(orjson.dumps([tool.model_dump() for tool in tools]))
-    # 10_500 + the first-class `subagent` schema (~2.9K chars).
-    assert total_chars <= 13_500, f"initial tool schema too large: {total_chars} chars"
+    # Slimmed first-class `todo_list` (~2.3K schema chars): measured total is
+    # 15,586 chars, so the cap is 16_000.
+    assert total_chars <= 16_000, f"initial tool schema too large: {total_chars} chars"
 
 
 def test_tool_search_description_names_every_second_class_tool() -> None:
@@ -633,6 +636,25 @@ def test_interactive_budget_still_re_baselines_each_turn(tmp_path: Path) -> None
     assert guard.check("t1").kind == "soft"
     guard.begin_turn("t2")
     assert guard.check("t2").status.tokens_used == 0
+
+
+def test_budget_guard_todo_to_dict_omits_notes() -> None:
+    from kimi_cli.session_state import TodoItemState
+    from kimi_cli.soul.budget_guard import _todo_to_dict
+
+    parent = TodoItemState(
+        title="Parent",
+        status="in_progress",
+        children=[TodoItemState(title="Child", status="pending")],
+    )
+    assert _todo_to_dict(parent) == {
+        "title": "Parent",
+        "status": "in_progress",
+        "children": [{"title": "Child", "status": "pending"}],
+    }
+    assert "notes" not in _todo_to_dict(
+        SimpleNamespace(title="Legacy", status="pending", notes="ignored", children=[])
+    )
 
 
 def test_prompt_loop_does_not_retry_the_budget_hard_stop() -> None:

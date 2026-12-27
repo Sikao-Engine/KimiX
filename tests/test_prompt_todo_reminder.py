@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
+import pytest
+from kimi_cli.config import cli_goal_mode
 from kimi_cli.wire.types import TextPart
 
 import kimix.utils.prompting as prompt_mod
@@ -144,8 +149,25 @@ def test_long_prompt_preserves_user_instructions(monkeypatch: Any, tmp_path: Pat
         assert session._cli._runtime.current_prompt == request.strip()
 
 
-def test_reminder_injected_when_todos_unfinished(monkeypatch: Any) -> None:
+def _capture_color_prints(monkeypatch: Any) -> list[str]:
     _suppress_stream(monkeypatch)
+    printed: list[str] = []
+
+    def _record(text: Any = "", *args: Any, **kwargs: Any) -> None:
+        printed.append(str(text))
+
+    monkeypatch.setattr(prompt_mod.base._stream, "colorful_print_word", _record)
+    return printed
+
+
+@pytest.mark.parametrize("goal", [False, True])
+@pytest.mark.parametrize("non_interactive", [False, True])
+def test_no_follow_up_reminder_when_todos_unfinished(
+    monkeypatch: Any, goal: bool, non_interactive: bool
+) -> None:
+    """Unfinished todos and legacy closing-reminder config never add CLI turns."""
+    printed = _capture_color_prints(monkeypatch)
+    loop_control = SimpleNamespace(cli_closing_reminder_rounds=5)
     session = FakeSessionWithCLI(
         has_set_todo=True,
         todos=[
@@ -153,32 +175,42 @@ def test_reminder_injected_when_todos_unfinished(monkeypatch: Any) -> None:
             TodoItemState(title="Implement helper", status="in_progress"),
             TodoItemState(title="Run tests", status="done"),
         ],
-        closing_rounds=2,
+        closing_rounds=5,
     )
+    session._loop_control = loop_control
+    session.non_interactive = non_interactive
 
-    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False, goal=True))
+    seen_goal_modes: list[bool] = []
 
-    # The fake session never updates todo statuses, so both the regular and the
-    # strong follow-up reminder are injected before cleanup (2 rounds configured).
-    assert len(session.prompts) == 3
-    assert session.prompts[0] == "hello"
-    reminder = session.prompts[1]
-    assert "You have unfinished todo items" in reminder
-    assert "- [pending] Analyze requirement" in reminder
-    assert "- [in_progress] Implement helper" in reminder
-    # Done todos are excluded from the reminder
-    assert "- [done] Run tests" not in reminder
+    async def fake_run_single_prompt(*args: Any, **kwargs: Any) -> bool:
+        seen_goal_modes.append(cli_goal_mode.get())
+        return True
 
-    strong_reminder = session.prompts[2]
-    assert "CRITICAL" in strong_reminder
-    assert (
-        "Mark every remaining item `completed` with `todo_list`"
-        in strong_reminder
-    )
-    assert "- [pending] Analyze requirement" in strong_reminder
-    assert "- [in_progress] Implement helper" in strong_reminder
-    # Done todos are excluded from strong reminder too
-    assert "- [done] Run tests" not in strong_reminder
+    run_single = AsyncMock(side_effect=fake_run_single_prompt)
+    monkeypatch.setattr(prompt_mod, "_run_single_prompt", run_single)
+
+    outer_goal = cli_goal_mode.get()
+    prior_token = cli_goal_mode.set(not goal)
+    try:
+        asyncio.run(
+            prompt_mod.prompt_async(
+                "hello", session=session, info_print=False, goal=goal
+            )
+        )
+        # Inside the enclosing scope the prior mode is restored once prompt_async exits.
+        assert cli_goal_mode.get() is (not goal)
+    finally:
+        cli_goal_mode.reset(prior_token)
+    assert cli_goal_mode.get() is outer_goal
+
+    run_single.assert_awaited_once()
+    assert seen_goal_modes == [goal]
+    args = run_single.await_args.args
+    assert args[0] is session
+    assert args[1] == "hello"
+    assert run_single.await_args.kwargs["label"] == "Start..."
+    assert session.prompts == []
+    assert not any("unfinished todo" in text for text in printed)
 
 
 def test_no_reminder_when_all_todos_done(monkeypatch: Any) -> None:
@@ -226,72 +258,118 @@ def test_prompt_async_works_without_cli_attribute(monkeypatch: Any) -> None:
     assert session.prompts == ["hello"]
 
 
-def test_reminder_stops_when_todos_marked_done(monkeypatch: Any) -> None:
+def test_prompt_signatures_match_current_contract() -> None:
+    expected = {
+        "prompt_str",
+        "session",
+        "output_function",
+        "info_print",
+        "cancel_callable",
+        "close_session_after_prompt",
+        "merge_wire_messages",
+        "export_todo_list_path",
+        "format_output",
+        "timeout",
+        "sanitize",
+        "show_thinking_stream",
+        "goal",
+    }
+    for fn in (prompt_mod.prompt_async, prompt_mod.prompt):
+        assert set(inspect.signature(fn).parameters) == expected
+
+
+def test_prompt_sync_forwards_goal(monkeypatch: Any) -> None:
+    captured: dict[str, Any] = {}
+
+    async def fake_prompt_async(*args: Any, **kwargs: Any) -> None:
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+
+    def fake_run_on_event_loop(coro: Any) -> Any:
+        return asyncio.run(coro)
+
+    monkeypatch.setattr(prompt_mod, "prompt_async", fake_prompt_async)
+    monkeypatch.setattr(prompt_mod, "run_on_event_loop", fake_run_on_event_loop)
+    session = object()
+
+    prompt_mod.prompt("hello", session=session, info_print=False, goal=True)
+    assert captured["args"][0] == "hello"
+    assert captured["args"][1] is session
+    assert captured["kwargs"]["goal"] is True
+
+    prompt_mod.prompt("hello again", session=session, info_print=False)
+    assert captured["args"][0] == "hello again"
+    assert captured["kwargs"]["goal"] is False
+
+
+def test_no_follow_up_reminder_with_nested_unfinished_todos(monkeypatch: Any) -> None:
     _suppress_stream(monkeypatch)
-    todos = [
-        TodoItemState(title="Analyze requirement", status="pending"),
-    ]
-    session = FakeSessionWithCLI(has_set_todo=True, todos=todos)
-
-    async def mark_done_prompt(self: Any, prompt: str, *, merge_wire_messages: bool = False) -> Any:
-        if "unfinished" in prompt and "todo_list" in prompt:
-            session._cli.session.state.todos[0].status = "done"
-        self.last_prompt = prompt
-        self.prompts.append(prompt)
-        yield TextPart(text="prompt output")
-
-    monkeypatch.setattr(FakeSessionWithCLI, "prompt", mark_done_prompt)
-
-    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False, goal=True))
-
-    assert len(session.prompts) == 2
-    assert session.prompts[0] == "hello"
-    assert "You have unfinished todo items" in session.prompts[1]
-
-
-def test_no_reminder_when_ensure_todo_finished_false(monkeypatch: Any) -> None:
-    _suppress_stream(monkeypatch)
-    session = FakeSessionWithCLI(
-        has_set_todo=True,
-        todos=[
-            TodoItemState(title="Analyze requirement", status="pending"),
-            TodoItemState(title="Implement helper", status="in_progress"),
-        ],
-    )
-
-    asyncio.run(
-        prompt_mod.prompt_async(
-            "hello", session=session, info_print=False, ensure_todo_finished=False, goal=True
-        )
-    )
-
-    assert session.prompts == ["hello"]
-
-
-def test_reminder_includes_children(monkeypatch: Any) -> None:
-    """Child todos appear indented in the reminder output."""
-    _suppress_stream(monkeypatch)
-    from types import SimpleNamespace
-
     todo = SimpleNamespace(
         title="Parent task",
         status="in_progress",
-        notes="",
         children=[
-            SimpleNamespace(title="Sub task A", status="pending", notes=""),
-            SimpleNamespace(title="Sub task B", status="done", notes=""),
+            SimpleNamespace(title="Sub task A", status="pending"),
+            SimpleNamespace(title="Sub task B", status="done"),
         ],
     )
-    session = FakeSessionWithCLI(has_set_todo=True, todos=[todo])
+    session = FakeSessionWithCLI(
+        has_set_todo=True, todos=[todo], closing_rounds=3, current_prompt=None
+    )
+    run_single = AsyncMock(return_value=True)
+    monkeypatch.setattr(prompt_mod, "_run_single_prompt", run_single)
 
-    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False, goal=True))
+    asyncio.run(
+        prompt_mod.prompt_async("hello", session=session, info_print=False, goal=True)
+    )
 
-    assert len(session.prompts) >= 2
-    reminder = session.prompts[1]
-    assert "- [in_progress] Parent task" in reminder
-    assert "  - [pending] Sub task A" in reminder
-    # Done children are excluded from the reminder
-    assert "Sub task B" not in reminder
+    run_single.assert_awaited_once()
+    assert run_single.await_args.args[1] == "hello"
+    assert session.prompts == []
+    assert session._cli.session.state.todos == []
+
+
+@pytest.mark.parametrize("close_after", [False, True])
+@pytest.mark.parametrize("goal", [False, True])
+def test_unfinished_todos_exported_cleared_and_session_closed(
+    monkeypatch: Any, tmp_path: Path, close_after: bool, goal: bool
+) -> None:
+    _suppress_stream(monkeypatch)
+    todos = [
+        TodoItemState(title="Left open", status="pending"),
+        TodoItemState(title="Also open", status="in_progress"),
+    ]
+    session = FakeSessionWithCLI(has_set_todo=True, todos=todos, closing_rounds=4)
+    export_path = tmp_path / "todos.json"
+    run_single = AsyncMock(return_value=True)
+    monkeypatch.setattr(prompt_mod, "_run_single_prompt", run_single)
+    clear_todos = AsyncMock(wraps=prompt_mod._clear_session_todos)
+    monkeypatch.setattr(prompt_mod, "_clear_session_todos", clear_todos)
+    close_session = AsyncMock()
+    monkeypatch.setattr(prompt_mod, "close_session_async", close_session)
+
+    asyncio.run(
+        prompt_mod.prompt_async(
+            "hello",
+            session=session,
+            info_print=False,
+            goal=goal,
+            export_todo_list_path=export_path,
+            close_session_after_prompt=close_after,
+        )
+    )
+
+    run_single.assert_awaited_once()
+    clear_todos.assert_awaited_once_with(session)
+    exported = json.loads(export_path.read_text(encoding="utf-8"))
+    assert exported == [
+        {"title": "Left open", "status": "pending"},
+        {"title": "Also open", "status": "in_progress"},
+    ]
+    assert session._cli.session.state.todos == []
+    if close_after:
+        close_session.assert_awaited_once_with(session)
+    else:
+        close_session.assert_not_awaited()
 
 
 def test_todos_are_cleared_after_prompt_async(monkeypatch: Any) -> None:
@@ -390,25 +468,110 @@ def test_subagent_todos_cleared_from_disk(tmp_path: Path) -> None:
     assert data.get("other") == "data"
 
 
-def test_todos_cleared_even_when_reminder_fails(monkeypatch: Any) -> None:
-    _suppress_stream(monkeypatch)
-
-    async def failing_prompt(self: Any, prompt: str, *, merge_wire_messages: bool = False) -> Any:
-        if "unfinished" in prompt and "todo_list" in prompt:
-            raise RuntimeError("reminder failed")
-        self.last_prompt = prompt
-        self.prompts.append(prompt)
-        yield TextPart(text="prompt output")
-
-    monkeypatch.setattr(FakeSessionWithCLI, "prompt", failing_prompt)
-
-    todos = [
-        TodoItemState(title="Analyze requirement", status="pending"),
-    ]
+def test_prompt_exception_propagates_with_cleanup(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    printed = _capture_color_prints(monkeypatch)
+    todos = [TodoItemState(title="Still pending", status="pending")]
     session = FakeSessionWithCLI(has_set_todo=True, todos=todos)
+    export_path = tmp_path / "todos.json"
 
-    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False, goal=True))
+    run_single = AsyncMock(side_effect=RuntimeError("provider exploded"))
+    monkeypatch.setattr(prompt_mod, "_run_single_prompt", run_single)
+    close_session = AsyncMock()
+    monkeypatch.setattr(prompt_mod, "close_session_async", close_session)
+    clear_todos = AsyncMock(wraps=prompt_mod._clear_session_todos)
+    monkeypatch.setattr(prompt_mod, "_clear_session_todos", clear_todos)
 
+    outer_goal = cli_goal_mode.get()
+    with pytest.raises(RuntimeError, match="provider exploded"):
+        asyncio.run(
+            prompt_mod.prompt_async(
+                "hello",
+                session=session,
+                info_print=False,
+                goal=True,
+                close_session_after_prompt=True,
+                export_todo_list_path=export_path,
+            )
+        )
+
+    assert cli_goal_mode.get() is outer_goal
+    run_single.assert_awaited_once()
+    clear_todos.assert_awaited_once_with(session)
+    close_session.assert_awaited_once_with(session)
+    assert session._cli.session.state.todos == []
+    exported = json.loads(export_path.read_text(encoding="utf-8"))
+    assert exported == [{"title": "Still pending", "status": "pending"}]
+    assert not any("Prompt error" in text for text in printed)
+    assert not any("prompt failed." in text for text in printed)
+
+
+def test_goal_mode_restored_for_next_prompt_after_failure(monkeypatch: Any) -> None:
+    _suppress_stream(monkeypatch)
+    failing_session = FakeSessionWithCLI(
+        todos=[TodoItemState(title="open", status="pending")]
+    )
+    seen_modes: list[bool | None] = []
+
+    async def fail_then_succeed(*args: Any, **kwargs: Any) -> bool:
+        seen_modes.append(cli_goal_mode.get())
+        if len(seen_modes) == 1:
+            raise RuntimeError("boom")
+        return True
+
+    run_single = AsyncMock(side_effect=fail_then_succeed)
+    monkeypatch.setattr(prompt_mod, "_run_single_prompt", run_single)
+
+    token = cli_goal_mode.set(False)
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            asyncio.run(
+                prompt_mod.prompt_async(
+                    "first", session=failing_session, info_print=False, goal=True
+                )
+            )
+        assert cli_goal_mode.get() is False
+
+        next_session = FakeSessionWithCLI()
+        asyncio.run(
+            prompt_mod.prompt_async("second", session=next_session, info_print=False)
+        )
+        assert cli_goal_mode.get() is False
+    finally:
+        cli_goal_mode.reset(token)
+
+    assert run_single.await_count == 2
+    assert seen_modes == [True, False]
+
+
+def test_keyboard_interrupt_propagates_with_cleanup(monkeypatch: Any) -> None:
+    _suppress_stream(monkeypatch)
+    todos = [TodoItemState(title="Interrupted item", status="in_progress")]
+    session = FakeSessionWithCLI(has_set_todo=True, todos=todos)
+    run_single = AsyncMock(side_effect=KeyboardInterrupt())
+    monkeypatch.setattr(prompt_mod, "_run_single_prompt", run_single)
+    close_session = AsyncMock()
+    monkeypatch.setattr(prompt_mod, "close_session_async", close_session)
+
+    token = cli_goal_mode.set(False)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            asyncio.run(
+                prompt_mod.prompt_async(
+                    "hello",
+                    session=session,
+                    info_print=False,
+                    goal=True,
+                    close_session_after_prompt=True,
+                )
+            )
+        assert cli_goal_mode.get() is False
+    finally:
+        cli_goal_mode.reset(token)
+
+    run_single.assert_awaited_once()
+    close_session.assert_awaited_once_with(session)
     assert session._cli.session.state.todos == []
 
 
@@ -423,7 +586,17 @@ class FakeSessionSubagentWithToolset:
         self._cli = FakeCLISubagentWithToolset(state, runtime)
 
 
-def test_subagent_reminder_reads_from_state_file(tmp_path: Path) -> None:
+def test_get_session_todos_root_returns_state_todos() -> None:
+    todos = [TodoItemState(title="Root task", status="pending")]
+    session = FakeSessionWithCLI(has_set_todo=True, todos=todos)
+
+    result = prompt_mod._get_session_todos(session)
+
+    assert result == todos
+    assert result[0].title == "Root task"
+
+
+def test_get_session_todos_reads_subagent_state_file(tmp_path: Path) -> None:
     store = FakeSubagentStore(tmp_path / "subagents")
     runtime = FakeRuntimeSubagent(store, "agent1")
     state = FakeState(todos=[])
@@ -431,18 +604,19 @@ def test_subagent_reminder_reads_from_state_file(tmp_path: Path) -> None:
 
     state_file = store.instance_dir("agent1") / "state.json"
     state_file.write_text(
-        json.dumps({"todos": [{"title": "Subagent task", "status": "pending"}]})
+        json.dumps({"todos": [{"title": "Subagent task", "status": "pending"}]}),
+        encoding="utf-8",
     )
 
-    reminder = asyncio.run(prompt_mod._maybe_build_todo_reminder(session))
+    todos = prompt_mod._get_session_todos(session)
 
-    assert reminder is not None
-    assert "Subagent task" in reminder
-    assert "- [pending] Subagent task" in reminder
+    assert len(todos) == 1
+    assert todos[0].title == "Subagent task"
+    assert todos[0].status == "pending"
+    assert todos[0].children == []
 
 
-def test_subagent_reminder_reads_children_from_state_file(tmp_path: Path) -> None:
-    """Nested children in subagent state files are rendered indented."""
+def test_get_session_todos_reads_subagent_children_from_state_file(tmp_path: Path) -> None:
     store = FakeSubagentStore(tmp_path / "subagents")
     runtime = FakeRuntimeSubagent(store, "agent1")
     state = FakeState(todos=[])
@@ -463,15 +637,19 @@ def test_subagent_reminder_reads_children_from_state_file(tmp_path: Path) -> Non
                     }
                 ]
             }
-        )
+        ),
+        encoding="utf-8",
     )
 
-    reminder = asyncio.run(prompt_mod._maybe_build_todo_reminder(session))
+    todos = prompt_mod._get_session_todos(session)
 
-    assert reminder is not None
-    assert "- [in_progress] Parent" in reminder
-    assert "  - [pending] Child" in reminder
-    assert "Done child" not in reminder
+    assert len(todos) == 1
+    assert todos[0].title == "Parent"
+    assert todos[0].status == "in_progress"
+    assert [(c.title, c.status) for c in todos[0].children] == [
+        ("Child", "pending"),
+        ("Done child", "done"),
+    ]
 
 
 def test_export_todo_list_to_json(tmp_path: Path, monkeypatch: Any) -> None:
@@ -584,34 +762,34 @@ def test_export_todo_list_includes_children(tmp_path: Path, monkeypatch: Any) ->
     ]
 
 
-def test_reminder_renders_nested_children(monkeypatch: Any) -> None:
-    """Multi-level children are rendered with increasing indentation."""
+def test_multilevel_unfinished_todos_do_not_add_turns_and_are_cleared(
+    monkeypatch: Any,
+) -> None:
     _suppress_stream(monkeypatch)
-    from types import SimpleNamespace
-
     todo = SimpleNamespace(
         title="Level 0",
         status="in_progress",
-        notes="",
         children=[
             SimpleNamespace(
                 title="Level 1",
                 status="pending",
-                notes="",
                 children=[
-                    SimpleNamespace(title="Level 2", status="pending", notes=""),
+                    SimpleNamespace(title="Level 2", status="pending"),
                 ],
             ),
         ],
     )
-    session = FakeSessionWithCLI(has_set_todo=True, todos=[todo])
+    session = FakeSessionWithCLI(has_set_todo=True, todos=[todo], closing_rounds=5)
+    run_single = AsyncMock(return_value=True)
+    monkeypatch.setattr(prompt_mod, "_run_single_prompt", run_single)
 
-    asyncio.run(prompt_mod.prompt_async("hello", session=session, info_print=False, goal=True))
+    asyncio.run(
+        prompt_mod.prompt_async("hello", session=session, info_print=False, goal=True)
+    )
 
-    reminder = session.prompts[1]
-    assert "- [in_progress] Level 0" in reminder
-    assert "  - [pending] Level 1" in reminder
-    assert "    - [pending] Level 2" in reminder
+    run_single.assert_awaited_once()
+    assert session.prompts == []
+    assert session._cli.session.state.todos == []
 
 
 class FakePlannerSessionForPlan:
@@ -794,40 +972,58 @@ def test_prompt_plan_async_uses_planner_sub_provider_when_present(tmp_path: Path
     assert provider_dict.get("url") == "http://planner.example.com"
 
 
-class TestCurrentPromptInReminder:
-    """Verify _maybe_build_todo_reminder prepends current_prompt."""
+class TestCurrentPromptOnRuntime:
+    """``runtime.current_prompt`` is stored for the todo tool, never for reminders."""
 
-    def test_reminder_includes_current_prompt(self) -> None:
-        """When runtime.current_prompt is set, it appears in the reminder."""
-        todos = [TodoItemState(title="task", status="pending")]
-        session = FakeSessionWithCLI(todos=todos, current_prompt="user request")
-
-        reminder = asyncio.run(prompt_mod._maybe_build_todo_reminder(session))
-        assert reminder is not None
-        assert "Original request: user request" in reminder
-        assert "You have unfinished" in reminder
-
-    def test_reminder_no_current_prompt_no_prefix(self) -> None:
-        """When runtime has no current_prompt, no prefix is injected."""
+    def test_current_prompt_set_before_prompt_runs(self, monkeypatch: Any) -> None:
+        _suppress_stream(monkeypatch)
         todos = [TodoItemState(title="task", status="pending")]
         session = FakeSessionWithCLI(todos=todos)
+        seen: list[str | None] = []
 
-        reminder = asyncio.run(prompt_mod._maybe_build_todo_reminder(session))
-        assert reminder is not None
-        assert "Original request:" not in reminder
-        assert "You have unfinished" in reminder
+        async def fake_run_single_prompt(*args: Any, **kwargs: Any) -> bool:
+            seen.append(session._cli._runtime.current_prompt)
+            return True
 
-    def test_reminder_no_runtime_no_prefix(self) -> None:
-        """When runtime has no current_prompt attribute, no prefix."""
-        todos = [TodoItemState(title="task", status="pending")]
-        session = FakeSessionWithCLI(todos=todos)
-        # Remove the _runtime attribute to test defensive code path
+        monkeypatch.setattr(
+            prompt_mod, "_run_single_prompt", AsyncMock(side_effect=fake_run_single_prompt)
+        )
+
+        asyncio.run(
+            prompt_mod.prompt_async("my prompt", session=session, info_print=False, goal=True)
+        )
+
+        assert seen == ["my prompt"]
+        assert session._cli._runtime.current_prompt == "my prompt"
+
+    def test_current_prompt_not_truncated_on_runtime(self, monkeypatch: Any) -> None:
+        _suppress_stream(monkeypatch)
+        long_prompt = "A" * 150 + "B" * 150  # 300 chars
+        session = FakeSessionWithCLI(
+            todos=[TodoItemState(title="task", status="pending")],
+            current_prompt="stale prompt",
+        )
+
+        asyncio.run(
+            prompt_mod.prompt_async(long_prompt, session=session, info_print=False, goal=True)
+        )
+
+        assert session._cli._runtime.current_prompt == long_prompt
+        assert session.prompts == [long_prompt]
+
+    def test_prompt_without_runtime_attribute_still_completes(self, monkeypatch: Any) -> None:
+        _suppress_stream(monkeypatch)
+        session = FakeSessionWithCLI(todos=[TodoItemState(title="task", status="pending")])
         del session._cli._runtime
+        run_single = AsyncMock(return_value=True)
+        monkeypatch.setattr(prompt_mod, "_run_single_prompt", run_single)
 
-        reminder = asyncio.run(prompt_mod._maybe_build_todo_reminder(session))
-        assert reminder is not None
-        assert "Original request:" not in reminder
-        assert "You have unfinished" in reminder
+        asyncio.run(
+            prompt_mod.prompt_async("hello", session=session, info_print=False, goal=True)
+        )
+
+        run_single.assert_awaited_once()
+        assert session._cli.session.state.todos == []
 
 
 class TestPromptAsyncSetsCurrentPrompt:
@@ -866,35 +1062,3 @@ class TestPromptAsyncSetsCurrentPrompt:
 
         assert any("my prompt" == cp for cp in captured_prompt_during_run), \
             f"current_prompt should be set before prompt runs, got: {captured_prompt_during_run}"
-
-
-class TestCurrentPromptTruncation:
-    """Verify current_prompt is truncated when too long."""
-
-    def test_short_prompt_not_truncated(self) -> None:
-        """Short prompts are not truncated."""
-        todos = [TodoItemState(title="task", status="pending")]
-        session = FakeSessionWithCLI(todos=todos, current_prompt="short request")
-
-        reminder = asyncio.run(prompt_mod._maybe_build_todo_reminder(session))
-        assert reminder is not None
-        assert "Original request: short request" in reminder
-        assert "..." not in reminder
-
-    def test_long_prompt_truncated(self) -> None:
-        """Long prompts (>200 chars) are truncated with head+tail."""
-        todos = [TodoItemState(title="task", status="pending")]
-        long_prompt = "A" * 150 + "B" * 150  # 300 chars
-        session = FakeSessionWithCLI(todos=todos, current_prompt=long_prompt)
-
-        reminder = asyncio.run(prompt_mod._maybe_build_todo_reminder(session))
-        assert reminder is not None
-        assert "Original request: " in reminder
-        # Should have truncation marker
-        assert "..." in reminder
-        # Should contain head
-        assert "A" * 100 in reminder
-        # Should contain tail
-        assert "B" * 100 in reminder
-        # Should NOT contain the full original
-        assert "A" * 150 not in reminder
