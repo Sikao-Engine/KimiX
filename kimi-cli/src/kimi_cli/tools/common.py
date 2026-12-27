@@ -2547,19 +2547,82 @@ def _local_ansi_codepage() -> str | None:
     return None
 
 
-class SmartStreamDecoder:
-    """Decode child-process bytes: UTF-8 strict first, then the local code page.
+def read_text_auto_encoding(path: Path | str) -> str:
+    """Read a text script file handling BOMs, UTF-8, and local ANSI fallback.
 
-    JVM/native tools on a Chinese Windows print GBK (cp936); decoding their
-    bytes as UTF-8 with ``errors='replace'`` turned every message into U+FFFD
-    (763 replacement chars in T21).  Bytes are buffered per line so a multi-byte
-    character split across reads is never mangled, and each line is decoded as
-    UTF-8 strict, then the local code page, then UTF-8 ``errors='replace'``.
+    Order:
+    1. UTF-32 LE/BE BOM, UTF-16 LE/BE BOM, UTF-8 BOM (BOM stripped).
+    2. UTF-8 strict.
+    3. Local non-UTF-8 ANSI code page (e.g. ``cp936`` on Chinese Windows) strict.
+    Raises ``OSError`` or ``UnicodeDecodeError`` if reading/decoding fails.
     """
+    raw = Path(path).read_bytes()
+    if raw.startswith(codecs.BOM_UTF32_LE):
+        return raw[len(codecs.BOM_UTF32_LE) :].decode("utf-32-le")
+    if raw.startswith(codecs.BOM_UTF32_BE):
+        return raw[len(codecs.BOM_UTF32_BE) :].decode("utf-32-be")
+    if raw.startswith(codecs.BOM_UTF16_LE):
+        return raw[len(codecs.BOM_UTF16_LE) :].decode("utf-16-le")
+    if raw.startswith(codecs.BOM_UTF16_BE):
+        return raw[len(codecs.BOM_UTF16_BE) :].decode("utf-16-be")
+    if raw.startswith(codecs.BOM_UTF8):
+        return raw[len(codecs.BOM_UTF8) :].decode("utf-8")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        fallback = _local_ansi_codepage()
+        if fallback:
+            try:
+                return raw.decode(fallback)
+            except LookupError:
+                pass
+        raise
+
+
+class SmartStreamDecoder:
+    """Decode child-process bytes with BOM detection, UTF-8 strict, and local codepage.
+
+    * Detects UTF-32 LE/BE, UTF-16 LE/BE, and UTF-8 BOMs at stream start (using
+      an incremental decoder so multi-byte code units split across reads are
+      never corrupted and UTF-16 streams are never split on raw ``0x0a`` bytes).
+    * For un-BOMmed streams, buffers bytes per line so multi-byte characters
+      split across reads are never mangled, trying UTF-8 strict, then the
+      machine's local code page (e.g. ``cp936`` on Chinese Windows), then UTF-8
+      ``errors='replace'``.
+    """
+
+    _BOMS: tuple[tuple[bytes, str], ...] = (
+        (codecs.BOM_UTF32_LE, "utf-32-le"),
+        (codecs.BOM_UTF32_BE, "utf-32-be"),
+        (codecs.BOM_UTF16_LE, "utf-16-le"),
+        (codecs.BOM_UTF16_BE, "utf-16-be"),
+        (codecs.BOM_UTF8, "utf-8"),
+    )
 
     def __init__(self) -> None:
         self._buf = b""
         self._fallback = _local_ansi_codepage()
+        self._bom_checked = False
+        self._inc_decoder: codecs.IncrementalDecoder | None = None
+
+    def _detect_bom(self, final: bool) -> bool:
+        """Inspect leading bytes for a BOM. Returns False if more bytes are needed."""
+        if not self._buf:
+            return not final
+        # Wait until we have up to 4 bytes unless EOF has been reached, so a
+        # UTF-32 LE BOM (FF FE 00 00) isn't mistaken for UTF-16 LE (FF FE).
+        if not final and len(self._buf) < 4:
+            if any(bom.startswith(self._buf) for bom, _ in self._BOMS):
+                return False
+        self._bom_checked = True
+        for bom, encoding in self._BOMS:
+            if self._buf.startswith(bom):
+                self._buf = self._buf[len(bom) :]
+                self._inc_decoder = codecs.getincrementaldecoder(encoding)(
+                    errors="replace"
+                )
+                return True
+        return True
 
     def _decode_line(self, raw: bytes) -> str:
         try:
@@ -2576,6 +2639,13 @@ class SmartStreamDecoder:
     def decode(self, data: bytes, final: bool = False) -> str:
         if data:
             self._buf += data
+        if not self._bom_checked:
+            if not self._detect_bom(final):
+                return ""
+        if self._inc_decoder is not None:
+            chunk = self._buf
+            self._buf = b""
+            return self._inc_decoder.decode(chunk, final=final)
         if final:
             text = self._decode_line(self._buf) if self._buf else ""
             self._buf = b""

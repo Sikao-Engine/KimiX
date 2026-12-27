@@ -18,12 +18,16 @@ from kosong.chat_provider import APIStatusError
 CONTEXT_OVERFLOW_MARKERS = (
     "context length",
     "context_length",
+    "context window",
     "max tokens",
     "maximum context",
+    "maximum number of tokens",
     "too many tokens",
+    "exceeds token limit",
     "prompt is too long",
     "input token count",
-    "maximum number of tokens",
+    "range of input length",
+    "too large for the model",
 )
 
 """Substrings (matched case-insensitively) that identify a provider-confirmed

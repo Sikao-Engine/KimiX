@@ -1135,6 +1135,40 @@ class SimpleCompaction:
                             )
                         )
                     combined_parts.extend(visible_chunk)
+                else:
+                    # Never silently drop an entire chunk of conversation
+                    # history when the model returns empty visible text (e.g.
+                    # exhausted output budget on reasoning or emitted a tool
+                    # call). Fall back to a bounded raw excerpt.
+                    logger.warning(
+                        "Compaction chunk {index}/{total} produced empty visible "
+                        "text; inserting bounded fallback excerpt",
+                        index=chunk_index + 1,
+                        total=len(chunks),
+                    )
+                    fallback_parts = _clip_parts_to_token_budget(
+                        chunk_parts, max(16, per_chunk_cap), model=model_name
+                    )
+                    if fallback_parts:
+                        if combined_parts:
+                            combined_parts.append(
+                                TextPart(
+                                    text=(
+                                        f"\n\n## Summary part {chunk_index + 1}"
+                                        f"/{len(chunks)} (fallback excerpt)\n"
+                                    )
+                                )
+                            )
+                        else:
+                            combined_parts.append(
+                                TextPart(
+                                    text=(
+                                        f"## Summary part {chunk_index + 1}"
+                                        f"/{len(chunks)} (fallback excerpt)\n"
+                                    )
+                                )
+                            )
+                        combined_parts.extend(fallback_parts)
             return SimpleNamespace(
                 message=Message(role="assistant", content=combined_parts),
                 usage=total_usage,
@@ -1164,15 +1198,30 @@ class SimpleCompaction:
                 # and append only the instruction (generate, not step — the
                 # instruction forbids tool calls and nothing is dispatched).
                 summarization_input = prepare_result.summarization_input
+                instruction = summarization_input.instruction
+                tools_list = list(aligned_tools or [])
+                if tools_list:
+                    instruction = Message(
+                        role=instruction.role,
+                        content=[
+                            *instruction.content,
+                            TextPart(
+                                text=(
+                                    "\n\n**Output Constraint:**\n"
+                                    "Do NOT call any tools. Respond with plain text summary output only."
+                                )
+                            ),
+                        ],
+                    )
                 history: list[Message] = [
                     *summarization_input.messages,
-                    summarization_input.instruction,
+                    instruction,
                 ]
                 if recorder is not None:
                     recorder.record(
                         llm.chat_provider,
                         aligned_system_prompt,
-                        list(aligned_tools or []),
+                        tools_list,
                         history,
                         kind="compaction",
                         dropped_count=len(messages) - len(to_preserve),
@@ -1180,7 +1229,7 @@ class SimpleCompaction:
                 result = await kosong.generate(
                     chat_provider=filtered_provider,
                     system_prompt=aligned_system_prompt,
-                    tools=list(aligned_tools or []),
+                    tools=tools_list,
                     history=history,
                 )
             else:
@@ -1502,9 +1551,17 @@ class SimpleCompaction:
         # Balanced tool-pairing cuts: snap the boundary left to the nearest
         # balanced cut so the preserved tail never starts mid call/result pair.
         if self.balanced_cuts:
-            preserve_start_index = nearest_balanced_cut_before(
-                history, preserve_start_index
-            )
+            try:
+                preserve_start_index = nearest_balanced_cut_before(
+                    history, preserve_start_index
+                )
+            except ValueError as exc:
+                logger.warning(
+                    "Unbalanced tool history during compaction prepare ({err}); "
+                    "falling back to raw cut index {idx}",
+                    err=exc,
+                    idx=preserve_start_index,
+                )
 
         # When the only candidate is the very first message, primacy
         # preservation leaves nothing to compact (also tolerates corrupt/

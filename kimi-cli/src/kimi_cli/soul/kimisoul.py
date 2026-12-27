@@ -5692,12 +5692,19 @@ class KimiSoul:
             async_compaction.reset_watermark()
 
         # Merge the caller's options (overflow passes
-        # ``preserve_depth_override``) with the session defaults.
+        # ``preserve_depth_override``) with the direct keyword arguments and
+        # session defaults so ``avoid_cascade`` / ``mode`` are never dropped.
         base_options = options if options is not None else CompactionOptions()
+        effective_mode = (
+            mode
+            if options is None
+            or (base_options.mode == CompactMode.BALANCED and mode != CompactMode.BALANCED)
+            else base_options.mode
+        )
         max_ctx_for_cap = self._runtime.llm.max_context_size if self._runtime.llm else 128_000
         compaction_options = CompactionOptions(
-            avoid_cascade=base_options.avoid_cascade,
-            mode=base_options.mode,
+            avoid_cascade=base_options.avoid_cascade or avoid_cascade,
+            mode=effective_mode,
             todos_max_items=(
                 base_options.todos_max_items
                 if base_options.todos_max_items is not None

@@ -40,6 +40,7 @@ from kimi_cli.tools.common import (
     _subprocess_elapsed,
     _summarize_long_output_async,
     _token_filter_output,
+    read_text_auto_encoding,
     resolve_shell_output_limit,
 )
 from kimi_cli.tools.file.output_utils import resolve_max_context_size
@@ -91,6 +92,7 @@ if TYPE_CHECKING:
 _PWSH_CONSOLE_INIT = (
     "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
     "$OutputEncoding=[System.Text.Encoding]::UTF8;"
+    "try{[Console]::InputEncoding=[System.Text.Encoding]::UTF8}catch{};"
     "try{[Console]::TreatControlCAsInput=$true}catch{};"
 )
 
@@ -115,6 +117,8 @@ def _pwsh_major_version(path: str) -> int | None:
             [path, "-NoP", "-NonI", "-C", "$PSVersionTable.PSVersion.Major"],
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=EXECUTABLE_PROBE_TIMEOUT_SECONDS,
         ).strip()
         return int(output)
@@ -386,7 +390,7 @@ class Powershell(CallableTool2[PowershellParams]):
         if not path.is_file():
             return command
         try:
-            return path.read_text(encoding="utf-8")
+            return read_text_auto_encoding(path)
         except (OSError, UnicodeError) as e:
             return ToolError(
                 output="",

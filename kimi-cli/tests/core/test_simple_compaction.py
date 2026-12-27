@@ -1028,13 +1028,14 @@ async def test_compact_kv_aligned_path_calls_generate_with_region_and_instructio
     call = provider.calls[0]
     assert call["system_prompt"] == "SYSTEM PROMPT"
     assert call["tools"] == tools
-    assert call["history"] == [
-        *prepared.summarization_input.messages,
-        prepared.summarization_input.instruction,
-    ]
+    assert call["history"][:-1] == list(prepared.summarization_input.messages)
     instruction = call["history"][-1]
     assert instruction.role == "user"
-    assert prompts.COMPACT in instruction.extract_text(" ")
+    base_instruction = prepared.summarization_input.instruction.extract_text(" ")
+    actual_instruction = instruction.extract_text(" ")
+    assert actual_instruction.startswith(base_instruction)
+    assert "Do NOT call any tools" in actual_instruction
+    assert prompts.COMPACT in actual_instruction
 
     # downstream handling identical to the legacy path
     assert result.messages[0].role == "user"

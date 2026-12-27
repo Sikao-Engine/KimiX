@@ -29,12 +29,18 @@ def hooks_dir(info: GitRepoInfo) -> Path:
 
 
 def _hook_block() -> str:
-    # Uses /bin/sh-safe exec via python launcher resolved from PATH at hook runtime;
-    # never calls an LLM, never blocks git, always exits 0 on internal failure.
+    # Uses /bin/sh-safe exec via the installing Python interpreter (fallback to
+    # python on PATH if moved); never calls an LLM, never blocks git, always
+    # exits 0 on internal failure.
+    import shlex
+
+    py_exe = shlex.quote(sys.executable.replace("\\", "/")) if sys.executable else "python"
     return (
         f"{BEGIN_MARK}\n"
         "# kimix-repomem lightweight snapshot/outbox hook (no LLM calls, always exits 0)\n"
-        "python -m kimix.memory.cli hooks-event \"$0\" \"$@\" >/dev/null 2>&1 || true\n"
+        f"KIMIX_PY={py_exe}\n"
+        'if [ ! -x "$KIMIX_PY" ]; then KIMIX_PY=python; fi\n'
+        '"$KIMIX_PY" -m kimix.memory.cli hooks-event "$0" "$@" >/dev/null 2>&1 || true\n'
         f"{END_MARK}\n"
     )
 

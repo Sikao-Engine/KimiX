@@ -18,6 +18,7 @@ from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 from kimi_cli.tools.concurrency import locked_atomic_write_text
 from kimi_cli.tools.common import (
     ProcessTask,
+    read_text_auto_encoding,
     _append_elapsed,
     _build_session_output_block,
     _create_script_file,
@@ -391,8 +392,8 @@ class python(CallableTool2[Params]):  # noqa: N801
             return None
         if is_file_mode:
             try:
-                source = Path(script_path).read_text(encoding="utf-8")
-            except OSError as e:
+                source = read_text_auto_encoding(script_path)
+            except (OSError, UnicodeError) as e:
                 return ToolError(
                     output="",
                     message=f"Failed to read script for syntax check: {e}",
@@ -494,7 +495,7 @@ class python(CallableTool2[Params]):  # noqa: N801
             from kimi_cli.tools.py.ptc_runtime import check_ptc_sandbox_ast
 
             source_text = (
-                Path(script_path).read_text(encoding="utf-8") if is_file_mode else params.code
+                read_text_auto_encoding(script_path) if is_file_mode else params.code
             )
             ast_err = check_ptc_sandbox_ast(source_text)
             if ast_err is not None:

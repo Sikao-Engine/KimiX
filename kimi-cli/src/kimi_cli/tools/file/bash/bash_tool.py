@@ -39,6 +39,7 @@ from kimi_cli.tools.common import (
     _subprocess_elapsed,
     _summarize_long_output_async,
     _token_filter_output,
+    read_text_auto_encoding,
     resolve_shell_output_limit,
 )
 from kimi_cli.tools.file.bash.bash_fix import bash_compatibility_prelude
@@ -223,6 +224,8 @@ def _bash_runs(bash_path: str) -> bool:
             [bash_path, "--noprofile", "--norc", "-c", _BASH_EXTERNAL_PROGRAM_PROBE],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             # Generous budget: a probe that times out on a slow system is
             # indistinguishable from "no bash" (see the constant's docs).
@@ -256,6 +259,8 @@ def _git_exec_path(git_path: str) -> str | None:
             [git_path, "--exec-path"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=EXECUTABLE_PROBE_TIMEOUT_SECONDS,
         )
@@ -853,7 +858,7 @@ class Bash(CallableTool2[BashParams]):
         if not path.is_file():
             return command
         try:
-            return path.read_text(encoding="utf-8")
+            return read_text_auto_encoding(path)
         except (OSError, UnicodeError) as e:
             return ToolError(
                 output="",
