@@ -4,7 +4,7 @@ import asyncio
 import os
 import time
 from collections.abc import AsyncIterator, Sequence
-from typing import TYPE_CHECKING, Literal, TypeVar
+from typing import TYPE_CHECKING, Literal
 
 import regex as re
 
@@ -188,8 +188,6 @@ def normalize_history(history: Sequence[Message]) -> Sequence[Message]:
     return normalize_tool_call_ids(repair_tool_message_pairing(history))
 
 
-T = TypeVar("T")
-
 _STREAM_ITERATION_TIMEOUT_DEFAULT = 60.0
 _STREAM_ITERATION_TIMEOUT_ENV = "KOSONG_STREAM_ITERATION_TIMEOUT"
 
@@ -261,7 +259,7 @@ class StallWatch:
         return time.monotonic() - self._last_data_ts
 
 
-class _StreamTimeoutIterator(AsyncIterator[T]):
+class _StreamTimeoutIterator[T](AsyncIterator[T]):
     """Wrap an async iterator so a stalled stream surfaces as APITimeoutError.
 
     Each next item is awaited with a per-attempt timeout. When a *watch* is
@@ -368,7 +366,7 @@ class _StreamTimeoutIterator(AsyncIterator[T]):
         if pending is None or pending.done():
             return
         pending.cancel()
-        try:
+        try:  # noqa: SIM105 - keep explicit except with explanatory comment
             await pending
         except BaseException:
             # CancelledError from the cancelled task, or an exception raised

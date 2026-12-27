@@ -23,14 +23,13 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal
 from urllib.parse import quote
 
 import orjson
 from kimi_cli.tools.browser_use.backend import BrowserConfig, BrowserManager
 from kimi_cli.tools.computer_use.windows import WindowsComputerBackend
 
-T = TypeVar("T")
 Suite = Literal["all", "browser", "computer"]
 
 
@@ -50,7 +49,7 @@ def summarize(samples: list[float]) -> dict[str, float | int]:
     }
 
 
-async def measure(
+async def measure[T](
     operation: Callable[[], Awaitable[T]], *, repeat: int, warmup: int = 2
 ) -> tuple[dict[str, float | int], T]:
     """Measure steady-state sequential calls and return the last real result."""

@@ -57,13 +57,10 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
 
 import apsw
 
 from kimi_cli.utils.logging import logger
-
-T = TypeVar("T")
 
 #: Directory under the work dir that holds the shared broadcast database.
 CACHE_DIR_NAME = ".kimix_cache"
@@ -475,7 +472,7 @@ class BroadcastBus:
         cursor = conn.execute(sql, params) if params else conn.execute(sql)
         return cursor.fetchall()
 
-    def _call(self, label: str, operation: Callable[[], T]) -> T:
+    def _call[T](self, label: str, operation: Callable[[], T]) -> T:
         """Run *operation* with busy retries and corrupt-file recovery."""
         delay = _BUSY_BASE_DELAY_S
         quarantined = False
