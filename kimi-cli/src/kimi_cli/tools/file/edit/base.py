@@ -23,10 +23,15 @@ from kimi_cli.tools.file.check_fmt import (
 )
 from kimi_cli.tools.file.session_bridge import after_tool
 from kimi_cli.tools.file.snapshot_store import record_content_snapshot
+from kimi_cli.tools.common import (
+    detect_file_encoding_info,
+    encode_text_preserving_format,
+    looks_like_plausible_text,
+)
 from kimi_cli.tools.concurrency import record_tool_file_write
 from kimi_cli.utils.content_hash import check_expected_version
 from kimi_cli.utils.diff import build_diff_blocks
-from kimi_cli.utils.io import atomic_write_text_async
+from kimi_cli.utils.io import atomic_write_bytes_async, atomic_write_text_async
 from kimi_cli.utils.logging import logger
 from kimi_cli.utils.path import (
     is_within_directory,
@@ -63,6 +68,10 @@ class BaseEditTool:
         # confined to this session's ``.kimix_cache/research/<id>/`` sandbox.
         # Refreshed per call by ``EditFile`` so the flag is never assumed.
         self.cache_only: bool = cache_only_write_enabled(session)
+        # Per-path original text format ``(encoding, has_bom, newline)`` captured
+        # by ``_read_text`` and restored by ``_write_text`` (non-default formats
+        # only; plain UTF-8 without BOM keeps the exact legacy code path).
+        self._text_formats: dict[str, tuple[str, bool, str]] = {}
 
     def _out_prefix(self, is_outside: bool) -> str:
         return "[out of work-dir] " if is_outside else ""
@@ -111,6 +120,31 @@ class BaseEditTool:
         return is_within_workspace(path, self._work_dir, self._additional_dirs)
 
     async def _read_text(self, path: KaosPath) -> str:
+        key = str(path)
+        formats = getattr(self, "_text_formats", None)
+        if formats is None:
+            formats = self._text_formats = {}
+        raw = await path.read_bytes()
+        info = detect_file_encoding_info(raw)
+        if info.has_bom and not info.lossy:
+            # UTF-8 BOM, UTF-16 LE/BE (BOM), UTF-32 LE/BE (BOM): exact format.
+            formats[key] = (info.encoding, True, info.newline)
+            return info.text
+        if info.encoding in ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be") and not info.lossy:
+            # BOM-less UTF-16/UTF-32 verified by NUL-parity heuristic.
+            formats[key] = (info.encoding, False, info.newline)
+            return info.text
+        if (
+            info.encoding != "utf-8"
+            and not info.lossy
+            and looks_like_plausible_text(info.text)
+        ):
+            # Lossless local ANSI (e.g. cp936/GBK) or verified fallback codec.
+            formats[key] = (info.encoding, False, info.newline)
+            return info.text
+        # Plain UTF-8 (or legacy non-UTF-8 byte sequences) keep the historical
+        # UTF-8 errors="replace" read/write contract byte-for-byte.
+        formats.pop(key, None)
         return await path.read_text(errors="replace")
 
     async def _write_text(
@@ -118,24 +152,51 @@ class BaseEditTool:
     ) -> str | None:
         """Atomically publish *content* (local paths), then run ``after_tool``.
 
-        Remote Kaos backends keep their own ``write_text``. The returned
+        Remote Kaos backends keep their own ``write_text``/``write_bytes``.
+        Non-UTF-8 / BOM formats recorded by ``_read_text`` are preserved;
+        unencodable characters fail before touching the file.  The returned
         post-write bridge info (or ``None``) is merged into the edit result by
         the mode executor that called this method.
         """
-        if is_local_kaos():
-            with contextlib.suppress(Exception):
-                from kimi_cli.soul.fs_checkpoint import record_pre_edit_for_session
+        key = str(path)
+        formats = getattr(self, "_text_formats", None)
+        fmt = formats.get(key) if formats is not None else None
+        with contextlib.suppress(Exception):
+            from kimi_cli.soul.fs_checkpoint import record_pre_edit_for_session
 
-                record_pre_edit_for_session(self._session, str(path))
-            await atomic_write_text_async(
-                Path(str(path)), content, encoding="utf-8", errors="replace"
-            )
+            record_pre_edit_for_session(self._session, str(path))
+
+        if fmt is None:
+            if is_local_kaos():
+                await atomic_write_text_async(
+                    Path(str(path)), content, encoding="utf-8", errors="replace"
+                )
+            else:
+                await path.write_text(content, errors="replace")
         else:
-            with contextlib.suppress(Exception):
-                from kimi_cli.soul.fs_checkpoint import record_pre_edit_for_session
-
-                record_pre_edit_for_session(self._session, str(path))
-            await path.write_text(content, errors="replace")
+            enc, has_bom, newline = fmt
+            try:
+                payload = encode_text_preserving_format(
+                    content, enc, has_bom, newline
+                )
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    f"Cannot write edited content in original file encoding "
+                    f"'{enc}': some characters (e.g. {content[exc.start:exc.end]!r}) "
+                    f"cannot be represented in {enc}. Convert the file to UTF-8 "
+                    f"first or adjust the replacement text. ({exc})"
+                ) from exc
+            if not has_bom and is_local_kaos():
+                # Keep atomic_write_text_async (and its monkeypatch hooks) for
+                # BOM-less non-UTF-8 files (e.g. cp936) while writing exact bytes.
+                normalized_text = payload.decode(enc)
+                await atomic_write_text_async(
+                    Path(str(path)), normalized_text, encoding=enc, errors="strict"
+                )
+            elif is_local_kaos():
+                await atomic_write_bytes_async(Path(str(path)), payload)
+            else:
+                await path.write_bytes(payload)
         # Post-write retrieval hooks (read cache, incremental repo-map
         # refresh of ONLY this file, edit telemetry). Failure-isolated.
         try:

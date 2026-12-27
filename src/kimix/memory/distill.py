@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
 import orjson
 import regex as re
+import xxhash
 
 from .errors import NotFoundError, ValidationError
 from .git_env import (
@@ -767,6 +770,318 @@ def apply_distill_bundle(
     }
 
 
+# ---------------------------------------------------------------------------
+# Zero-LLM heuristic draft distillation from WorkingState
+# ---------------------------------------------------------------------------
+
+
+def _ws_mapping(working_state: Any) -> dict[str, Any]:
+    if working_state is None:
+        return {}
+    if isinstance(working_state, Mapping):
+        return dict(working_state)
+    for meth_name in ("to_dict", "snapshot"):
+        meth = getattr(working_state, meth_name, None)
+        if callable(meth):
+            try:
+                val = meth()
+                if isinstance(val, Mapping):
+                    return dict(val)
+            except Exception:
+                continue
+    out: dict[str, Any] = {}
+    for key in (
+        "goal",
+        "changed_files",
+        "checks",
+        "decisions_and_rejections",
+        "session_id",
+    ):
+        if hasattr(working_state, key):
+            out[key] = getattr(working_state, key)
+    return out
+
+
+def _ws_clean(value: Any, max_chars: int) -> str:
+    text = redact_secrets(" ".join(str(value or "").split())).strip()
+    if len(text) > max_chars:
+        return text[: max(1, max_chars - 1)].rstrip() + "…"
+    return text
+
+
+def _ws_norm_title(title: Any) -> str:
+    return " ".join(str(title or "").split()).strip().lower()
+
+
+def _ws_check_passed(check: Any) -> bool:
+    if not isinstance(check, Mapping):
+        return False
+    ec = check.get("exit_code")
+    if isinstance(ec, int) and not isinstance(ec, bool) and ec == 0:
+        return True
+    return check.get("passed") is True
+
+
+def _ws_repo_rel_path(raw: Any, root: Path) -> str | None:
+    try:
+        s = str(raw or "").strip().replace("\\", "/")
+        if not s:
+            return None
+        p = Path(s)
+        root_res = root.resolve()
+        if p.is_absolute():
+            try:
+                s = p.resolve().relative_to(root_res).as_posix()
+            except ValueError:
+                return None
+        norm = normalize_repo_path(s)
+        return norm or None
+    except Exception:
+        return None
+
+
+def distill_working_state_drafts(
+    work_dir: Path | str,
+    working_state: Any,
+    *,
+    session_id: str | None = None,
+    max_drafts: int = 5,
+) -> list[str]:
+    """Zero-LLM heuristic extraction of RepoMem ``draft`` candidates.
+
+    Reads ``changed_files``, ``checks``, ``decisions_and_rejections`` and ``goal``
+    from either a ``WorkingStateStore`` (or snapshot object) or a plain dict.
+
+    * Never calls an LLM and never writes ``lifecycle='active'`` directly.
+    * ``trust_level='test_verified'`` only when a recorded verification check has
+      ``exit_code == 0`` (or ``passed is True``); otherwise ``'agent_inferred'``.
+    * Anchors bind repo-relative ``changed_files`` that exist on disk.
+    * Deduplicates against existing ``active``/``draft`` titles / summary hashes
+      (and deterministic idempotency keys) so repeat calls do not spam.
+    * Never creates a RepoMem DB unless concrete drafts are produced.
+    """
+    max_n = max(0, int(max_drafts))
+    if max_n == 0 or working_state is None:
+        return []
+    created_ids: list[str] = []
+    try:
+        from .store import Store
+
+        try:
+            info = probe_git_repo(work_dir)
+        except Exception:
+            return []
+        env_db = os.environ.get("KIMIX_REPOMEM_DB")
+        db_path = Path(env_db) if env_db else (
+            Path(info.db_path) if info.db_path is not None else info.git_common_dir / "repomem" / "memory.db"
+        )
+        try:
+            db_exists = db_path.is_file() and db_path.stat().st_size > 0
+        except OSError:
+            db_exists = False
+
+        data = _ws_mapping(working_state)
+        root = Path(info.root)
+
+        # 1. Changed files (dict mapping or sequence of strings / {path} objects).
+        cf = data.get("changed_files")
+        raw_cf_items: list[tuple[Any, dict[str, Any]]] = []
+        if isinstance(cf, Mapping):
+            for k, v in cf.items():
+                raw_cf_items.append((k, dict(v) if isinstance(v, Mapping) else {}))
+        elif isinstance(cf, (list, tuple, set)):
+            for item in cf:
+                if isinstance(item, Mapping):
+                    raw_cf_items.append((item.get("path") or item.get("file") or "", dict(item)))
+                else:
+                    raw_cf_items.append((item, {}))
+        raw_cf_items.sort(key=lambda kv: str(kv[0] or ""))
+
+        existing_changed: list[str] = []
+        reasons: list[str] = []
+        entry_by_path: dict[str, dict[str, Any]] = {}
+        for raw_p, entry in raw_cf_items:
+            norm = _ws_repo_rel_path(raw_p, root)
+            if not norm or norm in entry_by_path:
+                continue
+            try:
+                fp = (root / Path(*norm.split("/"))).resolve()
+                fp.relative_to(root.resolve())
+                if not fp.is_file():
+                    continue
+            except Exception:
+                continue
+            entry_by_path[norm] = entry
+            existing_changed.append(norm)
+            rsn = _ws_clean(entry.get("reason"), 200)
+            if rsn and rsn not in reasons:
+                reasons.append(rsn)
+
+        # 2. Verification checks.
+        raw_checks = data.get("checks")
+        checks_list = list(raw_checks) if isinstance(raw_checks, (list, tuple)) else []
+        passing_checks = [c for c in checks_list if _ws_check_passed(c)]
+        trust_level = "test_verified" if passing_checks else "agent_inferred"
+        passed_cmds = [
+            _ws_clean(c.get("cmd") or c.get("command") or "verification check", 160)
+            for c in passing_checks[:5]
+        ]
+        goal = _ws_clean(data.get("goal"), 300)
+
+        # 3. Decision / rejection candidates.
+        raw_decisions = data.get("decisions_and_rejections")
+        decisions_list = (
+            list(raw_decisions) if isinstance(raw_decisions, (list, tuple, set)) else []
+        )
+        decision_candidates: list[dict[str, Any]] = []
+        for item in decisions_list:
+            if isinstance(item, Mapping):
+                text = _ws_clean(item.get("text") or item.get("statement") or "", 300)
+                dkind = str(item.get("kind") or "decision").strip().lower()
+                status = str(item.get("status") or "active").strip().lower()
+                rationale = _ws_clean(item.get("reason") or goal, 300)
+            else:
+                text = _ws_clean(item, 300)
+                dkind = "decision"
+                status = "active"
+                rationale = _ws_clean(goal, 300)
+            if not text or status in ("archived", "superseded", "dismissed"):
+                continue
+            is_rejected = dkind == "rejected" or text.lower().startswith("rejected")
+            decision_candidates.append(
+                {
+                    "kind": "decision",
+                    "title": _ws_clean(text, 140),
+                    "body": {
+                        "statement": text,
+                        "rationale": rationale,
+                        "alternatives_rejected": [text] if is_rejected else [],
+                    },
+                    "anchors": [
+                        {"kind": "file", "path": p, "rel": "applies_to"}
+                        for p in existing_changed[:5]
+                    ],
+                }
+            )
+
+        candidates: list[dict[str, Any]] = []
+        if existing_changed:
+            goal_text = goal or _ws_clean(f"Update {', '.join(existing_changed[:3])}", 200)
+            title = _ws_clean(f"Working state: {goal_text}", 140)
+            approach = _ws_clean("; ".join(reasons[:5]) or goal_text, 300)
+            candidates.append(
+                {
+                    "kind": "task_summary",
+                    "title": title,
+                    "body": {
+                        "goal": goal_text,
+                        "constraints": [],
+                        "approach": approach,
+                        "final_change_summary": _ws_clean(
+                            f"Changed files: {', '.join(existing_changed[:12])}", 400
+                        ),
+                        "failed_attempts": [],
+                        "verification": passed_cmds,
+                        "code_evidence": [f"{p}:1" for p in existing_changed[:6]],
+                    },
+                    "anchors": [
+                        {"kind": "file", "path": p, "rel": "applies_to"}
+                        for p in existing_changed[:6]
+                    ],
+                }
+            )
+        candidates.extend(decision_candidates)
+
+        if not candidates:
+            return []
+        # Only create a fresh DB when we have concrete files/decisions to save.
+        if not db_exists and not (existing_changed or decision_candidates):
+            return []
+
+        eff_session_id = str(session_id or data.get("session_id") or "").strip()
+        with open_repomem(info.root, db_path=db_path) as svc:
+            @contextlib.contextmanager
+            def _read_store() -> Any:
+                if svc.store is not None:
+                    yield svc.store
+                else:
+                    tmp = Store(svc.info.db_path or db_path)
+                    try:
+                        yield tmp
+                    finally:
+                        tmp.close()
+
+            with _read_store() as st:
+                existing_rows = list(
+                    st.conn.execute(
+                        "SELECT title, body_json FROM memories "
+                        "WHERE lifecycle IN ('active', 'draft')"
+                    ).fetchall()
+                )
+            existing_titles = {_ws_norm_title(r[0]) for r in existing_rows}
+            existing_hashes: set[str] = set()
+            for t_raw, bj_raw in existing_rows:
+                try:
+                    body_obj = orjson.loads(bj_raw) if bj_raw else {}
+                except Exception:
+                    body_obj = {}
+                h = xxhash.xxh64_hexdigest(
+                    canonical_json({"title": _ws_norm_title(t_raw), "body": body_obj}).encode("utf-8")
+                )
+                existing_hashes.add(h)
+
+            for cand in candidates:
+                if len(created_ids) >= max_n:
+                    break
+                nt = _ws_norm_title(cand["title"])
+                if not nt:
+                    continue
+                digest = xxhash.xxh64_hexdigest(
+                    canonical_json({"title": nt, "body": cand["body"]}).encode("utf-8")
+                )
+                if nt in existing_titles or digest in existing_hashes:
+                    continue
+                ikey = f"heuristic-draft:{digest}"
+                scope = {"source": "heuristic_distill", "summary_hash": digest}
+                if eff_session_id:
+                    scope["session_id"] = _ws_clean(eff_session_id, 120)
+                try:
+                    res = svc.add(
+                        kind=str(cand["kind"]),
+                        title=str(cand["title"]),
+                        trigger_text=str(cand["title"]),
+                        body=dict(cand["body"]),
+                        keywords=["working-state", "heuristic-draft"],
+                        scope=scope,
+                        lifecycle="draft",
+                        trust_level=trust_level,
+                        importance=0.55,
+                        branch_scope="*",
+                        anchors=list(cand["anchors"]),
+                        idempotency_key=ikey,
+                        actor="agent:distill",
+                        reason="heuristic working-state draft distillation",
+                        dedupe="off",
+                    )
+                except Exception:
+                    continue
+                if not isinstance(res, Mapping) or res.get("created") is False:
+                    existing_titles.add(nt)
+                    existing_hashes.add(digest)
+                    continue
+                mem = res.get("memory") or {}
+                if str(mem.get("lifecycle")) != "draft":
+                    continue
+                mid = str(mem.get("id") or "")
+                if mid:
+                    created_ids.append(mid)
+                    existing_titles.add(nt)
+                    existing_hashes.add(digest)
+            return created_ids
+    except Exception:
+        return created_ids
+
+
 def extract_last_assistant_text(session: Any) -> str:
     """Best-effort extraction of the last assistant message text from session history."""
     try:
@@ -809,6 +1124,7 @@ __all__ = [
     "build_distill_prompt",
     "parse_distill_bundle",
     "apply_distill_bundle",
+    "distill_working_state_drafts",
     "open_repomem",
     "probe_git_repo",
 ]

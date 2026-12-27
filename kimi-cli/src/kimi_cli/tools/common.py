@@ -9,10 +9,11 @@ import signal
 import sys
 import textwrap
 import time
+import unicodedata
 import uuid
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import orjson
 import regex as re
@@ -2547,13 +2548,392 @@ def _local_ansi_codepage() -> str | None:
     return None
 
 
+class TextEncodingInfo(NamedTuple):
+    """Full encoding detection result for a byte buffer.
+
+    ``encoding`` is always a valid Python codec name usable with ``str.encode``
+    (``has_bom`` records whether a BOM was stripped from the input and must be
+    re-applied via :func:`encode_text_preserving_format`).  ``lossy`` is True
+    only when the final UTF-8 ``errors="replace"`` fallback was needed (or a
+    BOM-marked stream contained invalid sequences that had to be replaced).
+    """
+
+    text: str
+    encoding: str
+    has_bom: bool
+    lossy: bool
+    newline: str
+
+
+_UNICODE_BOM_LIST: tuple[tuple[bytes, str], ...] = (
+    (codecs.BOM_UTF32_LE, "utf-32-le"),
+    (codecs.BOM_UTF32_BE, "utf-32-be"),
+    (codecs.BOM_UTF16_LE, "utf-16-le"),
+    (codecs.BOM_UTF16_BE, "utf-16-be"),
+    (codecs.BOM_UTF8, "utf-8"),
+)
+
+_ENCODING_BOM_MAP: dict[str, tuple[str, bytes]] = {
+    "utf-8": ("utf-8", codecs.BOM_UTF8),
+    "utf8": ("utf-8", codecs.BOM_UTF8),
+    "utf-8-sig": ("utf-8", codecs.BOM_UTF8),
+    "utf-16-le": ("utf-16-le", codecs.BOM_UTF16_LE),
+    "utf-16-be": ("utf-16-be", codecs.BOM_UTF16_BE),
+    "utf-32-le": ("utf-32-le", codecs.BOM_UTF32_LE),
+    "utf-32-be": ("utf-32-be", codecs.BOM_UTF32_BE),
+    "utf-16": (
+        "utf-16-le" if sys.byteorder == "little" else "utf-16-be",
+        codecs.BOM_UTF16_LE if sys.byteorder == "little" else codecs.BOM_UTF16_BE,
+    ),
+    "utf-32": (
+        "utf-32-le" if sys.byteorder == "little" else "utf-32-be",
+        codecs.BOM_UTF32_LE if sys.byteorder == "little" else codecs.BOM_UTF32_BE,
+    ),
+}
+
+
+
+def detect_newline_style(text: str) -> str:
+    """Return the dominant line ending of *text* (``"\\r\\n"``, ``"\\n"``, or ``"\\r"``).
+
+    Defaults to ``"\\n"`` when no line breaks are present.  Ties break toward
+    CRLF then LF so Windows files with an occasional LF stay CRLF.
+    """
+    crlf = text.count("\r\n")
+    lf = text.count("\n") - crlf
+    cr = text.count("\r") - crlf
+    if crlf == 0 and lf == 0 and cr == 0:
+        return "\n"
+    if crlf > 0 and crlf >= lf and crlf >= cr:
+        return "\r\n"
+    if lf >= cr and lf > 0:
+        return "\n"
+    return "\r"
+
+
+
+def looks_like_plausible_text(text: str) -> bool:
+    """Return True when decoded *text* looks like text rather than binary noise.
+
+    Rejects embedded NUL characters, non-text control characters outside
+    ``\\t``/``\\r``/``\\n`` (including C1 controls U+007F..U+009F), and unassigned
+    or surrogate code points at rates >= 5%.
+    """
+    if not text:
+        return True
+    if "\x00" in text:
+        return False
+    bad = 0
+    for ch in text:
+        if ch in "\r\n\t":
+            continue
+        o = ord(ch)
+        if o < 0x20 or 0x7F <= o < 0xA0:
+            bad += 1
+        elif unicodedata.category(ch) in ("Cn", "Cs"):
+            bad += 1
+    return (bad / len(text)) < 0.05
+
+
+
+def _decode_utf16_sample_strict(chunk: bytes, encoding: str) -> str | None:
+    try:
+        return chunk.decode(encoding, errors="strict")
+    except UnicodeDecodeError:
+        # A 4096-byte inspection window can cut a surrogate pair in half.
+        if len(chunk) >= 10:
+            try:
+                return chunk[:-2].decode(encoding, errors="strict")
+            except UnicodeDecodeError:
+                return None
+        return None
+
+
+
+def _detect_bomless_utf16(sample: bytes, min_bytes: int = 16) -> str | None:
+    """Detect BOM-less UTF-16LE/BE from NUL-byte parity and strict decode.
+
+    Returns ``"utf-16-le"``, ``"utf-16-be"``, or ``None``.  Designed to reject
+    binary files (all-zero buffers, PNG/ZIP/ELF headers, random bytes) while
+    catching ASCII/mixed UTF-16 text that lacks a BOM.  ``min_bytes`` defaults
+    to 16 (stream heuristic); file callers pass ``min_bytes=8``.
+    """
+    if not sample or len(sample) < max(8, min_bytes):
+        return None
+    chunk = sample[:4096]
+    if len(chunk) % 2:
+        chunk = chunk[:-1]
+    if len(chunk) < max(8, min_bytes):
+        return None
+
+    even = chunk[0::2]
+    odd = chunk[1::2]
+    pairs = len(even)
+    even_nul = even.count(0) / pairs
+    odd_nul = odd.count(0) / pairs
+
+    candidates: list[str] = []
+    if odd_nul > 0.40 and even_nul < 0.05:
+        candidates.append("utf-16-le")
+    if even_nul > 0.40 and odd_nul < 0.05:
+        candidates.append("utf-16-be")
+
+    for enc in candidates:
+        text = _decode_utf16_sample_strict(chunk, enc)
+        if text is None:
+            continue
+        if looks_like_plausible_text(text):
+            return enc
+    return None
+
+
+
+_CN_TRUSTED_MULTIBYTE = frozenset(
+    {
+        "gb18030",
+        "gbk",
+        "gb2312",
+        "shift_jis",
+        "cp932",
+        "euc_jp",
+        "euc_kr",
+        "cp949",
+        "big5",
+        "cp950",
+    }
+)
+
+_CN_CURATED_SINGLEBYTE = frozenset(
+    {
+        "cp1252",
+        "cp1250",
+        "cp1251",
+        "cp1256",
+        "cp1257",
+        "cp1253",
+        "iso-8859-1",
+        "latin_1",
+        "iso-8859-15",
+        "cp737",
+        "koi8-r",
+        "koi8_r",
+    }
+)
+
+
+
+def _detect_via_charset_normalizer(data: bytes) -> tuple[str, str] | None:
+    """Lazily use ``charset_normalizer`` (only when installed, data >= 32 bytes).
+
+    Bounded to a 64KB sample for detection, then strictly decodes the full
+    buffer and verifies byte-exact re-encoding so write-back is lossless.
+    Never raises.
+    """
+    if len(data) < 32:
+        return None
+    try:
+        from charset_normalizer import from_bytes  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    try:
+        best = from_bytes(data[:65536]).best()
+    except Exception:
+        return None
+    if best is None:
+        return None
+
+    best_enc = str(getattr(best, "encoding", "") or "").lower()
+    if best_enc.replace("-", "_") in ("utf_8", "utf_16", "utf_16_le", "utf_16_be", "utf_32"):
+        # UTF-8 strict already failed, and UTF-16/32 handled by earlier steps.
+        return None
+    try:
+        if float(best.percent_chaos) >= 5.0:
+            return None
+        coherence = float(best.percent_coherence)
+    except Exception:
+        coherence = 0.0
+
+    raw_candidates = [
+        str(c).lower() for c in (getattr(best, "could_be_from_charset", None) or [])
+    ]
+    candidates = raw_candidates + ([best_enc] if best_enc else [])
+
+    chosen: str | None = None
+    if any(c in ("gb18030", "gbk", "gb2312") for c in candidates):
+        # gb18030 is a superset of GBK/GB2312 and round-trips their bytes 1:1.
+        chosen = "gb18030"
+    else:
+        cjk: str | None = best_enc if best_enc in _CN_TRUSTED_MULTIBYTE else None
+        if cjk is None:
+            for c in candidates:
+                if c in _CN_TRUSTED_MULTIBYTE:
+                    cjk = c
+                    break
+        if cjk is not None and (cjk == best_enc or coherence >= 10.0):
+            chosen = "gb18030" if cjk in ("gbk", "gb2312") else cjk
+        else:
+            # Single-byte legacy encodings are only trusted from a curated
+            # allowlist with strong linguistic coherence AND several non-ASCII
+            # bytes — otherwise a handful of stray high bytes in an ASCII file
+            # would be mislabelled as e.g. mac_iceland instead of UTF-8-replace.
+            sb: str | None = (
+                best_enc if best_enc in _CN_CURATED_SINGLEBYTE else None
+            )
+            if sb is None:
+                for c in candidates:
+                    if c in _CN_CURATED_SINGLEBYTE:
+                        sb = c
+                        break
+            non_ascii_count = sum(1 for b in data if b >= 0x80)
+            if sb is None or coherence < 20.0 or non_ascii_count < 4:
+                return None
+            chosen = sb
+
+    if not chosen or chosen.replace("-", "_").startswith(("utf_16", "utf_32")):
+        return None
+    try:
+        text = data.decode(chosen, errors="strict")
+        if text.encode(chosen, errors="strict") != data:
+            return None
+    except (UnicodeDecodeError, UnicodeEncodeError, LookupError):
+        return None
+    if not looks_like_plausible_text(text) or not any(ord(c) > 127 for c in text):
+        return None
+    return text, chosen
+
+
+
+def _decode_bom_payload(payload: bytes, encoding: str) -> tuple[str, bool]:
+    try:
+        return payload.decode(encoding, errors="strict"), False
+    except UnicodeDecodeError:
+        return payload.decode(encoding, errors="replace"), True
+
+
+
+def detect_file_encoding_info(data: bytes) -> TextEncodingInfo:
+    """Detect encoding, BOM, lossiness, and newline style of raw bytes *data*.
+
+    Order:
+      1. BOMs (UTF-32 LE/BE, UTF-16 LE/BE, UTF-8) — stripped, ``has_bom=True``.
+      2. BOM-less UTF-16LE/BE heuristic (``_detect_bomless_utf16``).
+      3. Strict UTF-8.
+      4. Local ANSI code page (``_local_ansi_codepage()``) strict + round-trip.
+      5. Optional lazy ``charset_normalizer`` (>= 32 bytes, lossless verified).
+      6. UTF-8 ``errors="replace"`` with ``lossy=True`` and ``encoding="utf-8"``.
+    """
+    if not data:
+        return TextEncodingInfo("", "utf-8", False, False, "\n")
+
+    for bom, enc in _UNICODE_BOM_LIST:
+        if data.startswith(bom):
+            text, lossy = _decode_bom_payload(data[len(bom) :], enc)
+            return TextEncodingInfo(
+                text, enc, True, lossy, detect_newline_style(text)
+            )
+
+    u16_enc = _detect_bomless_utf16(data, min_bytes=8)
+    if u16_enc is not None:
+        try:
+            text = data.decode(u16_enc, errors="strict")
+            return TextEncodingInfo(
+                text, u16_enc, False, False, detect_newline_style(text)
+            )
+        except UnicodeDecodeError:
+            text = data.decode(u16_enc, errors="replace")
+            return TextEncodingInfo(
+                text, u16_enc, False, True, detect_newline_style(text)
+            )
+
+    try:
+        text = data.decode("utf-8", errors="strict")
+        return TextEncodingInfo(text, "utf-8", False, False, detect_newline_style(text))
+    except UnicodeDecodeError:
+        pass
+
+    ansi = _local_ansi_codepage()
+    if ansi and ansi.lower().replace("-", "") not in ("utf8", "ascii"):
+        try:
+            text = data.decode(ansi, errors="strict")
+            if (
+                text.encode(ansi, errors="strict") == data
+                and looks_like_plausible_text(text)
+            ):
+                return TextEncodingInfo(
+                    text, ansi, False, False, detect_newline_style(text)
+                )
+        except (UnicodeDecodeError, UnicodeEncodeError, LookupError):
+            pass
+
+    cn = _detect_via_charset_normalizer(data)
+    if cn is not None:
+        text, enc = cn
+        return TextEncodingInfo(text, enc, False, False, detect_newline_style(text))
+
+    text = data.decode("utf-8", errors="replace")
+    return TextEncodingInfo(text, "utf-8", False, True, detect_newline_style(text))
+
+
+
+def detect_and_decode_bytes(data: bytes) -> tuple[str, str, bool]:
+    """Decode *data* and return ``(text, encoding, has_bom)``.
+
+    ``encoding`` is always a valid Python codec name (for the lossy fallback it
+    is ``"utf-8"``; use :func:`detect_file_encoding_info` to inspect ``lossy``).
+    """
+    info = detect_file_encoding_info(data)
+    return info.text, info.encoding, info.has_bom
+
+
+
+def encode_text_preserving_format(
+    text: str,
+    encoding: str,
+    has_bom: bool,
+    newline: str | None = None,
+) -> bytes:
+    """Encode *text* preserving original encoding, BOM, and optional newline style.
+
+    Normalizes line endings to *newline* (``"\\r\\n"``, ``"\\n"``, or ``"\\r"``)
+    when given.  Raises ``UnicodeEncodeError`` (strict) if *text* cannot be
+    represented losslessly in *encoding*, and ``LookupError`` for an unknown
+    codec.  Never doubles a BOM.
+    """
+    enc_key = encoding.lower().replace("_", "-")
+    errors = "strict"
+    if enc_key == "utf-8-replace":
+        enc_key = "utf-8"
+        errors = "replace"
+
+    mapped = _ENCODING_BOM_MAP.get(enc_key)
+    if mapped is not None:
+        base_codec, bom = mapped
+    else:
+        # Validate the codec exists up front (raises LookupError if unknown).
+        base_codec = codecs.lookup(encoding).name
+        bom = b""
+
+    normalized = text
+    if newline in ("\r\n", "\n", "\r"):
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        if newline != "\n":
+            normalized = normalized.replace("\n", newline)
+
+    payload = normalized.encode(base_codec, errors=errors)
+    if has_bom and bom and not payload.startswith(bom):
+        return bom + payload
+    return payload
+
+
+
 def read_text_auto_encoding(path: Path | str) -> str:
     """Read a text script file handling BOMs, UTF-8, and local ANSI fallback.
 
     Order:
     1. UTF-32 LE/BE BOM, UTF-16 LE/BE BOM, UTF-8 BOM (BOM stripped).
-    2. UTF-8 strict.
-    3. Local non-UTF-8 ANSI code page (e.g. ``cp936`` on Chinese Windows) strict.
+    2. BOM-less UTF-16 LE/BE heuristic (>= 8 bytes, NUL-parity verified).
+    3. UTF-8 strict.
+    4. Local non-UTF-8 ANSI code page (e.g. ``cp936`` on Chinese Windows) strict.
     Raises ``OSError`` or ``UnicodeDecodeError`` if reading/decoding fails.
     """
     raw = Path(path).read_bytes()
@@ -2567,6 +2947,12 @@ def read_text_auto_encoding(path: Path | str) -> str:
         return raw[len(codecs.BOM_UTF16_BE) :].decode("utf-16-be")
     if raw.startswith(codecs.BOM_UTF8):
         return raw[len(codecs.BOM_UTF8) :].decode("utf-8")
+    u16_enc = _detect_bomless_utf16(raw, min_bytes=8)
+    if u16_enc is not None:
+        try:
+            return raw.decode(u16_enc, errors="strict")
+        except UnicodeDecodeError:
+            pass
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -2579,16 +2965,19 @@ def read_text_auto_encoding(path: Path | str) -> str:
         raise
 
 
+
 class SmartStreamDecoder:
     """Decode child-process bytes with BOM detection, UTF-8 strict, and local codepage.
 
     * Detects UTF-32 LE/BE, UTF-16 LE/BE, and UTF-8 BOMs at stream start (using
       an incremental decoder so multi-byte code units split across reads are
       never corrupted and UTF-16 streams are never split on raw ``0x0a`` bytes).
-    * For un-BOMmed streams, buffers bytes per line so multi-byte characters
-      split across reads are never mangled, trying UTF-8 strict, then the
-      machine's local code page (e.g. ``cp936`` on Chinese Windows), then UTF-8
-      ``errors='replace'``.
+    * Detects BOM-less UTF-16LE/BE from the first 16 bytes (only when NUL bytes
+      are present, so short ASCII lines like ``b"ok\\n"`` are never delayed).
+    * For other un-BOMmed streams, buffers bytes per line so multi-byte
+      characters split across reads are never mangled, trying UTF-8 strict,
+      then the machine's local code page (e.g. ``cp936`` on Chinese Windows),
+      then UTF-8 ``errors='replace'``.
     """
 
     _BOMS: tuple[tuple[bytes, str], ...] = (
@@ -2603,6 +2992,7 @@ class SmartStreamDecoder:
         self._buf = b""
         self._fallback = _local_ansi_codepage()
         self._bom_checked = False
+        self._u16_checked = False
         self._inc_decoder: codecs.IncrementalDecoder | None = None
 
     def _detect_bom(self, final: bool) -> bool:
@@ -2641,6 +3031,28 @@ class SmartStreamDecoder:
             self._buf += data
         if not self._bom_checked:
             if not self._detect_bom(final):
+                return ""
+        if self._inc_decoder is None and not self._u16_checked:
+            if len(self._buf) >= 16 or final:
+                # Enough bytes to decide (or EOF): run the BOM-less UTF-16 check
+                # and commit to either the UTF-16 incremental decoder or normal
+                # line-buffered mode from now on.
+                enc16 = _detect_bomless_utf16(
+                    self._buf, min_bytes=16 if len(self._buf) >= 16 else 8
+                )
+                self._u16_checked = True
+                if enc16 is not None:
+                    self._inc_decoder = codecs.getincrementaldecoder(enc16)(
+                        errors="replace"
+                    )
+            elif b"\x00" not in self._buf and b"\n" in self._buf:
+                # Newline-terminated short line with no NUL bytes: commit to
+                # normal line mode immediately ("ok\n" is never delayed).
+                self._u16_checked = True
+            elif not final:
+                # Hold the < 16-byte prefix briefly (line mode also holds bytes
+                # until a newline anyway, so line-oriented output sees no extra
+                # delay) until we can rule UTF-16 in or out.
                 return ""
         if self._inc_decoder is not None:
             chunk = self._buf

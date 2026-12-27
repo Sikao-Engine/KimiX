@@ -189,6 +189,11 @@ def _bash_subprocess_env() -> dict[str, str]:
     Git for Windows bash honors ``MSYS_NO_PATHCONV`` only, while real
     MSYS2/Cygwin bash honors ``MSYS2_ARG_CONV_EXCL``; ``*`` disables all
     conversion.  ``setdefault`` is used so explicit user settings win.
+
+    On Windows ``PYTHONIOENCODING=utf-8:replace`` is defaulted so Python child
+    processes emit UTF-8.  On POSIX, when neither ``LANG`` nor ``LC_ALL`` is
+    present, ``LANG`` defaults to a UTF-8 locale (never overriding user or
+    locale settings).
     """
     env = _env_with_rg_bin_path()
     if sys.platform == "win32":
@@ -198,7 +203,28 @@ def _bash_subprocess_env() -> dict[str, str]:
         # letting /etc/profile discard it (Git for Windows honors
         # MSYS2_PATH_TYPE=inherit).
         env.setdefault("MSYS2_PATH_TYPE", "inherit")
+        env.setdefault("PYTHONIOENCODING", "utf-8:replace")
+    else:
+        if "LANG" not in env and "LC_ALL" not in env:
+            lc_ctype = env.get("LC_CTYPE", "")
+            if lc_ctype and "utf" in lc_ctype.lower():
+                env.setdefault("LANG", lc_ctype)
+            else:
+                env.setdefault("LANG", _posix_utf8_locale(sys.platform))
     return env
+
+
+@functools.lru_cache(maxsize=4)
+def _posix_utf8_locale(platform_name: str) -> str:
+    """Return a UTF-8 locale name available on *platform_name* (cached per platform).
+
+    ``C.UTF-8`` is universally available on modern Linux/glibc and musl, and
+    ``en_US.UTF-8`` is universally available on macOS.  Spawns no subprocesses
+    and never calls ``locale.setlocale``.
+    """
+    if platform_name == "darwin":
+        return "en_US.UTF-8"
+    return "C.UTF-8"
 
 
 # Probe used to smoke-test a candidate bash: launch *external* MSYS programs,

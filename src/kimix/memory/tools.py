@@ -90,6 +90,15 @@ class RepomemQueryTool(CallableTool2[RepomemQueryParams]):
             with svc:
                 act = p.action
                 out: Any = None
+                if act in ("search", "reverse_lookup", "get"):
+                    # Lightweight throttled outbox/HEAD-change drain before reads;
+                    # strictly failure-isolated so it can never break tool calls.
+                    try:
+                        from .worker import maybe_drain_on_head_change
+
+                        maybe_drain_on_head_change(svc)
+                    except Exception:
+                        pass
                 if act == "status":
                     out = svc.status()
                 elif act == "search":

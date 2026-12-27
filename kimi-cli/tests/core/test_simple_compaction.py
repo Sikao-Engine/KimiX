@@ -1361,10 +1361,12 @@ async def test_compact_with_ledger_never_raises_on_broken_ledger_path(tmp_path):
     )
 
     assert len(result.compaction_id) == 32
-    assert result.messages[0].extract_text(" ") == (
+    summary_text = result.messages[0].extract_text(" ")
+    assert summary_text.startswith(
         "<system>Previous context has been compacted. Here is the compaction output:</system>"
-        " short summary"
     )
+    assert "compaction_generation: 1" in summary_text
+    assert summary_text.endswith(" short summary")
 
 
 async def test_compact_error_ledger_failure_does_not_mask_real_exception(tmp_path):

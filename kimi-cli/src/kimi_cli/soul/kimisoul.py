@@ -1128,6 +1128,15 @@ class KimiSoul:
         # last injected reminder stats for /context).
         self._memory_retrieval_turn_id: str = ""
         self._last_memory_injection: dict[str, Any] | None = None
+        # RepoMem Git-anchored memory convergence (all best-effort, off-loop).
+        from kimi_cli.memory.lifecycle import MemoryProvider
+
+        self._memory_provider: MemoryProvider = MemoryProvider()
+        self._repomem_session_snapshot: str | None = None
+        self._repomem_session_snapshot_computed: bool = False
+        self._repomem_hooks_scheduled: bool = False
+        self._repomem_hooks_task: asyncio.Task[Any] | None = None
+        self._repomem_demote_tasks: set[asyncio.Task[Any]] = set()
         # Cumulative pruning/compaction stats for /context.
         self._prune_stats: dict[str, int] = {
             "dropped": 0,
@@ -2597,6 +2606,8 @@ class KimiSoul:
     def on_context_cleared(self) -> None:
         """Reset prefix-freeze, async compaction, and restored refs after ``/clear``."""
         self._prefix_freeze.reset(reason="clear")
+        self._repomem_session_snapshot = None
+        self._repomem_session_snapshot_computed = False
         self._async_compaction.reset_watermark()
         self._recently_restored_refs.clear()
         self._clear_context_caches()
@@ -2892,6 +2903,14 @@ class KimiSoul:
                     inconclusive=check.inconclusive,
                     test_count=check.test_count,
                 )
+                if verification and not check.passed and not check.inconclusive:
+                    with suppress(Exception):
+                        demote_paths = list(dict.fromkeys([*targets, *versions.keys()]))[:20]
+                        self._schedule_repomem_demotion(
+                            demote_paths,
+                            signal="test_failed",
+                            note=f"Verification check failed: {display_cmd[:160]}",
+                        )
                 if verification and check.passed and store.edit_revision == revision:
                     store.record_fact(
                         f"Verification passed: {display_cmd[:120]}",
@@ -2947,7 +2966,268 @@ class KimiSoul:
                 )
                 if catalog:
                     prompt = f"{prompt}\n\n{catalog}"
+        # Session-start RepoMem snapshot is computed at most once per session
+        # (before prefix freeze) so the frozen system prompt is byte-stable.
+        snapshot = self._get_repomem_session_snapshot_for_prompt()
+        if snapshot and snapshot not in prompt:
+            prompt = f"{prompt}\n\n{snapshot}"
         return prompt
+
+    # ── RepoMem convergence helpers (off-loop, failure-isolated) ──────────
+
+    def _get_memory_provider(self) -> Any:
+        provider = getattr(self, "_memory_provider", None)
+        if provider is None:
+            from kimi_cli.memory.lifecycle import MemoryProvider
+
+            provider = MemoryProvider()
+            self._memory_provider = provider
+        return provider
+
+    def _repomem_work_dir(self) -> Any | None:
+        try:
+            return getattr(getattr(self._runtime, "session", None), "work_dir", None)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _consume_background_task_result(task: asyncio.Task[Any]) -> None:
+        with suppress(Exception):
+            if not task.cancelled():
+                task.exception()
+
+    def _compute_repomem_session_snapshot_sync(self) -> str | None:
+        try:
+            lc = getattr(self, "_loop_control", None)
+            if not bool(getattr(lc, "repomem_session_snapshot_enabled", True)):
+                return None
+            work_dir = self._repomem_work_dir()
+            if self._get_memory_provider().repomem_db_path(work_dir) is None:
+                return None
+            max_tokens = int(
+                getattr(lc, "repomem_session_snapshot_max_tokens", 400) or 400
+            )
+            from kimix.memory.worker import build_session_start_snapshot
+
+            return build_session_start_snapshot(
+                work_dir,
+                max_items=6,
+                max_tokens=max_tokens,
+                drain=True,
+            )
+        except Exception as exc:  # noqa: BLE001 — snapshot is best-effort
+            logger.debug("RepoMem session snapshot failed: {err}", err=exc)
+            return None
+
+    def _run_repomem_auto_hooks_sync(self) -> None:
+        try:
+            work_dir = self._repomem_work_dir()
+            if work_dir is None or not _looks_like_git_repo(work_dir):
+                return
+            from kimix.memory.git_env import probe_git_repo
+            from kimix.memory.hooks import ensure_auto_hooks
+
+            info = probe_git_repo(work_dir)
+            ensure_auto_hooks(info, enabled=True)
+        except Exception as exc:  # noqa: BLE001 — hooks never break sessions
+            logger.debug("RepoMem auto-hooks install skipped: {err}", err=exc)
+
+    async def _run_repomem_auto_hooks_async(self) -> None:
+        try:
+            work_dir = self._repomem_work_dir()
+            if work_dir is None:
+                return
+
+            def _install() -> list[str]:
+                from kimix.memory.git_env import probe_git_repo
+                from kimix.memory.hooks import ensure_auto_hooks
+
+                info = probe_git_repo(work_dir)
+                return ensure_auto_hooks(info, enabled=True)
+
+            await asyncio.wait_for(asyncio.to_thread(_install), timeout=8.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — hooks never break sessions
+            logger.debug("RepoMem auto-hooks task skipped: {err}", err=exc)
+
+    def _maybe_schedule_repomem_auto_hooks(self) -> None:
+        lc = getattr(self, "_loop_control", None)
+        if not bool(getattr(lc, "repomem_auto_hooks", False)):
+            return
+        if getattr(self, "_repomem_hooks_scheduled", False):
+            return
+        work_dir = self._repomem_work_dir()
+        if work_dir is None or not _looks_like_git_repo(work_dir):
+            return
+        self._repomem_hooks_scheduled = True
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self._run_repomem_auto_hooks_sync()
+            return
+        try:
+            task = asyncio.create_task(self._run_repomem_auto_hooks_async())
+            self._repomem_hooks_task = task
+            task.add_done_callback(self._consume_background_task_result)
+        except Exception:
+            pass
+
+    def _get_repomem_session_snapshot_for_prompt(self) -> str | None:
+        if getattr(self, "_repomem_session_snapshot_computed", False):
+            return getattr(self, "_repomem_session_snapshot", None)
+        lc = getattr(self, "_loop_control", None)
+        if not bool(getattr(lc, "repomem_session_snapshot_enabled", True)):
+            return None
+        work_dir = self._repomem_work_dir()
+        try:
+            db_path = self._get_memory_provider().repomem_db_path(work_dir)
+        except Exception:
+            db_path = None
+        if db_path is None:
+            # Pure filesystem pre-check (zero git/SQLite I/O): safe to cache the
+            # negative result until an explicit reset.
+            self._repomem_session_snapshot = None
+            self._repomem_session_snapshot_computed = True
+            return None
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self._maybe_schedule_repomem_auto_hooks()
+            snap = self._compute_repomem_session_snapshot_sync()
+            self._repomem_session_snapshot = snap
+            self._repomem_session_snapshot_computed = True
+            return snap
+        # Running event loop and DB exists: never perform git/SQLite I/O inline.
+        # ``_ensure_repomem_session_snapshot`` is awaited before prefix freeze;
+        # kick a non-blocking background prewarm for direct callers too.
+        if not bool(getattr(getattr(self, "_prefix_freeze", None), "is_frozen", False)):
+            try:
+                task = asyncio.create_task(self._ensure_repomem_session_snapshot())
+                self._repomem_snapshot_prewarm_task = task
+                task.add_done_callback(self._consume_background_task_result)
+            except Exception:
+                pass
+        return getattr(self, "_repomem_session_snapshot", None)
+
+    async def _ensure_repomem_session_snapshot(self) -> None:
+        try:
+            self._maybe_schedule_repomem_auto_hooks()
+            if getattr(self, "_repomem_session_snapshot_computed", False):
+                return
+            lc = getattr(self, "_loop_control", None)
+            if not bool(getattr(lc, "repomem_session_snapshot_enabled", True)):
+                return
+            work_dir = self._repomem_work_dir()
+            if self._get_memory_provider().repomem_db_path(work_dir) is None:
+                self._repomem_session_snapshot = None
+                self._repomem_session_snapshot_computed = True
+                return
+            try:
+                snap = await asyncio.wait_for(
+                    asyncio.to_thread(self._compute_repomem_session_snapshot_sync),
+                    timeout=4.0,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — timeout/failure still freezes cleanly
+                logger.debug("RepoMem snapshot pre-freeze load failed: {err}", err=exc)
+                snap = None
+            self._repomem_session_snapshot = snap
+            self._repomem_session_snapshot_computed = True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — never break a turn over snapshot
+            logger.debug("RepoMem snapshot ensure failed: {err}", err=exc)
+
+    def _recent_repomem_files(self, limit: int = 12) -> list[str]:
+        out: list[str] = []
+        try:
+            ws = getattr(self, "_working_state_store", None)
+            if ws is None:
+                return []
+            cf = getattr(ws, "changed_files", None)
+            candidates: list[Any] = []
+            if isinstance(cf, dict):
+                candidates.extend(cf.keys())
+            elif isinstance(cf, (list, tuple)):
+                for item in cf:
+                    if isinstance(item, dict):
+                        candidates.append(item.get("path"))
+                    else:
+                        candidates.append(item)
+            checks = getattr(ws, "checks", None)
+            if isinstance(checks, list):
+                for chk in reversed(checks[-8:]):
+                    if isinstance(chk, dict):
+                        cov = chk.get("covered_files") or []
+                        if isinstance(cov, (list, tuple)):
+                            candidates.extend(cov)
+            for c in candidates:
+                s = str(c or "").strip()
+                if s and s not in out:
+                    out.append(s)
+        except Exception:
+            pass
+        return out[: max(0, int(limit))]
+
+    async def demote_repomem_memories_for_paths(
+        self,
+        paths: Sequence[str],
+        *,
+        signal: str = "test_failed",
+        note: str = "",
+    ) -> int:
+        """Failure-isolated auto-demotion feedback for failing/corrected paths.
+
+        Offloads to a worker thread with a short timeout via ``MemoryProvider``.
+        Never creates a RepoMem DB and never raises.
+        """
+        try:
+            return int(
+                await self._get_memory_provider().record_negative_feedback(
+                    self._repomem_work_dir(),
+                    paths,
+                    signal=signal,
+                    note=note,
+                    timeout=3.0,
+                )
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — feedback is best-effort
+            logger.debug("RepoMem demote helper failed: {err}", err=exc)
+            return 0
+
+    def _schedule_repomem_demotion(
+        self, paths: Sequence[str], *, signal: str, note: str
+    ) -> None:
+        if not paths:
+            return
+        if self._get_memory_provider().repomem_db_path(self._repomem_work_dir()) is None:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        tasks = getattr(self, "_repomem_demote_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._repomem_demote_tasks = tasks
+
+        async def _run() -> None:
+            await self.demote_repomem_memories_for_paths(
+                paths, signal=signal, note=note
+            )
+
+        task = asyncio.create_task(_run())
+        tasks.add(task)
+
+        def _done(t: asyncio.Task[Any]) -> None:
+            tasks.discard(t)
+            self._consume_background_task_result(t)
+
+        task.add_done_callback(_done)
 
     def _resolve_memory_store(self) -> Any | None:
         """Return the runtime memory store, lazily creating one when needed."""
@@ -3043,132 +3323,249 @@ class KimiSoul:
     ) -> str | None:
         """Build a <=auto_memory_max_tokens ``<system-reminder>`` memory block.
 
-        Only the *existing* runtime memory store is consulted (never lazily
-        opening a default DB from a unit-test runtime with no store attached).
-        Runs off the event loop with a short timeout so a slow DB can never
-        stall a turn.  Never raises.
+        Unifies ``MemoryStore`` (project/global notes & archive; only when
+        ``auto_memory_retrieval_enabled`` is True and a runtime store exists)
+        with RepoMem (Git-anchored anti-rot knowledge when
+        ``repomem_auto_inject != 'off'`` and a RepoMem DB already exists).
+        All DB/git I/O runs off the event loop with short timeouts and full
+        failure isolation.  Never creates a default DB and never raises.
         """
         try:
             if not query or not query.strip():
                 return None
-            if not self._auto_memory_retrieval_enabled():
-                return None
-            store = getattr(self._runtime, "memory_store", None)
-            if store is None:
-                return None
-            from kimi_cli.memory.store import normalize_project_key
-
-            work_dir = getattr(self._runtime.session, "work_dir", None)
-            work_dir_str = str(work_dir) if work_dir is not None else None
-            project_key = normalize_project_key(work_dir_str)
-            top_k = max(1, int(getattr(self._loop_control, "auto_memory_top_k", 5) or 5))
-            min_score = float(getattr(self._loop_control, "auto_memory_min_score", 1.0) or 0.0)
-            max_tokens = max(
-                32, int(getattr(self._loop_control, "auto_memory_max_tokens", 350) or 350)
+            auto_enabled = self._auto_memory_retrieval_enabled()
+            lc = self._loop_control
+            repomem_mode = str(
+                getattr(lc, "repomem_auto_inject", "fresh_only") or "off"
             )
-            history_index = getattr(self, "_history_index", None)
+            work_dir = getattr(self._runtime.session, "work_dir", None)
+            provider = self._get_memory_provider()
+            repomem_db = None
+            if repomem_mode != "off":
+                try:
+                    repomem_db = provider.repomem_db_path(work_dir)
+                except Exception:
+                    repomem_db = None
+            if not auto_enabled and repomem_db is None:
+                return None
 
-            def _query() -> tuple[int, list[Any], list[dict[str, Any]]]:
-                invalidated = 0
-                try:
-                    invalidated = int(store.invalidate_stale(work_dir_str) or 0)
-                except Exception:
+            store = getattr(self._runtime, "memory_store", None)
+            model = self.model_name or None
+            max_tokens = max(
+                32, int(getattr(lc, "auto_memory_max_tokens", 350) or 350)
+            )
+            top_k = max(1, int(getattr(lc, "auto_memory_top_k", 5) or 5))
+
+            ms_reminder: str | None = None
+            ms_invalidated = 0
+            ms_mem_hits_count = 0
+            ms_archive_hits_count = 0
+            ms_kept_count = 0
+
+            if auto_enabled and store is not None:
+                from kimi_cli.memory.store import normalize_project_key
+
+                work_dir_str = str(work_dir) if work_dir is not None else None
+                project_key = normalize_project_key(work_dir_str)
+                min_score = float(getattr(lc, "auto_memory_min_score", 1.0) or 0.0)
+                history_index = getattr(self, "_history_index", None)
+
+                def _query() -> tuple[int, list[Any], list[dict[str, Any]]]:
                     invalidated = 0
-                memory_hits: list[Any] = []
-                try:
-                    memory_hits = list(
-                        store.search(
-                            query,
-                            project_key=project_key or None,
-                            top_k=top_k,
-                        )
-                    )
-                except Exception:
-                    memory_hits = []
-                memory_hits = [
-                    item
-                    for item in memory_hits
-                    if float(getattr(item, "score", 0.0) or 0.0) >= min_score
-                ]
-                archive_hits: list[dict[str, Any]] = []
-                if include_archive and history_index is not None:
                     try:
-                        archive_hits = list(
-                            history_index.search(query, top_k=3, compacted_only=True)
+                        invalidated = int(store.invalidate_stale(work_dir_str) or 0)
+                    except Exception:
+                        invalidated = 0
+                    memory_hits: list[Any] = []
+                    try:
+                        memory_hits = list(
+                            store.search(
+                                query,
+                                project_key=project_key or None,
+                                top_k=top_k,
+                            )
                         )
                     except Exception:
-                        archive_hits = []
-                return invalidated, memory_hits, archive_hits
+                        memory_hits = []
+                    memory_hits = [
+                        item
+                        for item in memory_hits
+                        if float(getattr(item, "score", 0.0) or 0.0) >= min_score
+                    ]
+                    archive_hits: list[dict[str, Any]] = []
+                    if include_archive and history_index is not None:
+                        try:
+                            archive_hits = list(
+                                history_index.search(query, top_k=3, compacted_only=True)
+                            )
+                        except Exception:
+                            archive_hits = []
+                    return invalidated, memory_hits, archive_hits
 
-            try:
-                invalidated, memory_hits, archive_hits = await asyncio.wait_for(
-                    asyncio.to_thread(_query), timeout=1.5
-                )
-            except Exception as exc:  # noqa: BLE001 — retrieval is best-effort
-                logger.debug("Auto memory retrieval failed/timed out: {err}", err=exc)
-                return None
-            if not memory_hits and not archive_hits:
-                return None
-
-            model = self.model_name or None
-            header = (
-                "[auto-memory] Relevant project memories re-surfaced automatically "
-                "(verify before relying; stale facts are invalidated automatically)."
-            )
-            lines: list[str] = []
-            for item in memory_hits[:top_k]:
-                content = " ".join(str(getattr(item, "content", "")).split())
-                if len(content) > 220:
-                    content = content[:219] + "…"
-                tags = getattr(item, "tags", ()) or ()
-                kind_tag = getattr(item, "kind", "note")
-                stale_note = " [stale?]" if getattr(item, "invalidation_reason", "") else ""
-                lines.append(
-                    f"- [{kind_tag}] {content} (score={float(getattr(item, 'score', 0.0)):.2f}"
-                    f"{', tags=' + ','.join(str(t) for t in tags[:3]) if tags else ''}{stale_note})"
-                )
-            for hit in archive_hits[:2]:
-                text = " ".join(str(hit.get("text", "")).split())
-                if len(text) > 160:
-                    text = text[:159] + "…"
-                if text:
-                    lines.append(f"- [archived turn {hit.get('turn_id')}] {text}")
-
-            def _compose(entries: list[str]) -> str:
-                body = "\n".join([header, *entries])
-                return f"<system-reminder>\n{body}\n</system-reminder>"
-
-            kept: list[str] = []
-            for line in lines:
-                candidate = _compose([*kept, line])
-                if count_tokens(candidate, model=model) <= max_tokens:
-                    kept.append(line)
-                    continue
-                if not kept:
-                    trimmed = self._trim_to_token_budget(
-                        _compose([line]), max_tokens, model
+                try:
+                    invalidated, memory_hits, archive_hits = await asyncio.wait_for(
+                        asyncio.to_thread(_query), timeout=1.5
                     )
-                    if trimmed:
-                        kept.append(line[: max(20, len(line) // 2)])
-                break
-            if not kept:
-                return None
-            reminder = _compose(kept)
-            if count_tokens(reminder, model=model) > max_tokens:
-                reminder = self._trim_to_token_budget(reminder, max_tokens, model)
+                except Exception as exc:  # noqa: BLE001 — retrieval is best-effort
+                    logger.debug("Auto memory retrieval failed/timed out: {err}", err=exc)
+                    if repomem_db is None:
+                        return None
+                    invalidated, memory_hits, archive_hits = 0, [], []
+
+                ms_invalidated = invalidated
+                ms_mem_hits_count = len(memory_hits)
+                ms_archive_hits_count = len(archive_hits)
+                if memory_hits or archive_hits:
+                    header = (
+                        "[auto-memory] Relevant project memories re-surfaced automatically "
+                        "(verify before relying; stale facts are invalidated automatically)."
+                    )
+                    lines: list[str] = []
+                    for item in memory_hits[:top_k]:
+                        content = " ".join(str(getattr(item, "content", "")).split())
+                        if len(content) > 220:
+                            content = content[:219] + "…"
+                        tags = getattr(item, "tags", ()) or ()
+                        kind_tag = getattr(item, "kind", "note")
+                        stale_note = " [stale?]" if getattr(item, "invalidation_reason", "") else ""
+                        lines.append(
+                            f"- [{kind_tag}] {content} (score={float(getattr(item, 'score', 0.0)):.2f}"
+                            f"{', tags=' + ','.join(str(t) for t in tags[:3]) if tags else ''}{stale_note})"
+                        )
+                    for hit in archive_hits[:2]:
+                        text = " ".join(str(hit.get("text", "")).split())
+                        if len(text) > 160:
+                            text = text[:159] + "…"
+                        if text:
+                            lines.append(f"- [archived turn {hit.get('turn_id')}] {text}")
+
+                    def _compose(entries: list[str]) -> str:
+                        body = "\n".join([header, *entries])
+                        return f"<system-reminder>\n{body}\n</system-reminder>"
+
+                    kept: list[str] = []
+                    for line in lines:
+                        candidate = _compose([*kept, line])
+                        if count_tokens(candidate, model=model) <= max_tokens:
+                            kept.append(line)
+                            continue
+                        if not kept:
+                            trimmed = self._trim_to_token_budget(
+                                _compose([line]), max_tokens, model
+                            )
+                            if trimmed:
+                                kept.append(line[: max(20, len(line) // 2)])
+                        break
+                    if kept:
+                        ms_reminder = _compose(kept)
+                        if count_tokens(ms_reminder, model=model) > max_tokens:
+                            ms_reminder = self._trim_to_token_budget(
+                                ms_reminder, max_tokens, model
+                            )
+                        ms_kept_count = len(kept)
+
+            if repomem_db is None:
+                if not ms_reminder:
+                    return None
+                with suppress(Exception):
+                    self._last_memory_injection = {
+                        "kind": kind,
+                        "turn_id": getattr(self, "_current_turn_id", "") or "",
+                        "tokens": count_tokens(ms_reminder, model=model),
+                        "count": ms_kept_count,
+                        "memory_hits": ms_mem_hits_count,
+                        "archive_hits": ms_archive_hits_count,
+                        "invalidated": ms_invalidated,
+                    }
+                return ms_reminder
+
+            rm_reminder: str | None = None
             try:
-                self._last_memory_injection = {
-                    "kind": kind,
-                    "turn_id": getattr(self, "_current_turn_id", "") or "",
-                    "tokens": count_tokens(reminder, model=model),
-                    "count": len(kept),
-                    "memory_hits": len(memory_hits),
-                    "archive_hits": len(archive_hits),
-                    "invalidated": invalidated,
-                }
-            except Exception:
-                pass
-            return reminder
+                rm_budget = min(350, max_tokens)
+                rm_reminder = await provider.retrieve_repomem(
+                    work_dir,
+                    query,
+                    recent_files=self._recent_repomem_files(),
+                    mode=repomem_mode,
+                    top_k=top_k,
+                    max_tokens=rm_budget,
+                    timeout=2.0,
+                )
+            except Exception as exc:  # noqa: BLE001 — RepoMem is best-effort
+                logger.debug("RepoMem reminder retrieval failed: {err}", err=exc)
+                rm_reminder = None
+
+            def _record_stats(
+                text: str, *, hits: int, mem_hits: int, arch_hits: int, inval: int, rp_hits: int
+            ) -> None:
+                with suppress(Exception):
+                    self._last_memory_injection = {
+                        "kind": kind,
+                        "turn_id": getattr(self, "_current_turn_id", "") or "",
+                        "tokens": count_tokens(text, model=model),
+                        "count": hits,
+                        "memory_hits": mem_hits,
+                        "archive_hits": arch_hits,
+                        "invalidated": inval,
+                        "repomem_hits": rp_hits,
+                    }
+
+            if ms_reminder and rm_reminder:
+                def _unwrap(tag_text: str) -> str:
+                    s = tag_text.strip()
+                    open_t, close_t = "<system-reminder>", "</system-reminder>"
+                    if s.startswith(open_t) and s.endswith(close_t):
+                        return s[len(open_t) : -len(close_t)].strip()
+                    return s
+
+                combined = (
+                    "<system-reminder>\n"
+                    + _unwrap(ms_reminder)
+                    + "\n\n"
+                    + _unwrap(rm_reminder)
+                    + "\n</system-reminder>"
+                )
+                if count_tokens(combined, model=model) <= max_tokens:
+                    _record_stats(
+                        combined,
+                        hits=ms_kept_count + max(1, rm_reminder.count("\n- ")),
+                        mem_hits=ms_mem_hits_count,
+                        arch_hits=ms_archive_hits_count,
+                        inval=ms_invalidated,
+                        rp_hits=max(1, rm_reminder.count("\n- ")),
+                    )
+                    return combined
+                # Budget cannot fit both -> preserve explicit MemoryStore block.
+                _record_stats(
+                    ms_reminder,
+                    hits=ms_kept_count,
+                    mem_hits=ms_mem_hits_count,
+                    arch_hits=ms_archive_hits_count,
+                    inval=ms_invalidated,
+                    rp_hits=0,
+                )
+                return ms_reminder
+            if rm_reminder:
+                _record_stats(
+                    rm_reminder,
+                    hits=max(1, rm_reminder.count("\n- ")),
+                    mem_hits=max(1, rm_reminder.count("\n- ")),
+                    arch_hits=0,
+                    inval=0,
+                    rp_hits=max(1, rm_reminder.count("\n- ")),
+                )
+                return rm_reminder
+            if ms_reminder:
+                _record_stats(
+                    ms_reminder,
+                    hits=ms_kept_count,
+                    mem_hits=ms_mem_hits_count,
+                    arch_hits=ms_archive_hits_count,
+                    inval=ms_invalidated,
+                    rp_hits=0,
+                )
+                return ms_reminder
+            return None
         except Exception as exc:  # noqa: BLE001 — never break a turn
             logger.debug("Auto memory reminder build failed: {err}", err=exc)
             return None
@@ -3204,7 +3601,15 @@ class KimiSoul:
     async def _inject_post_compaction_memories(self) -> None:
         """Re-surface memories + archived turns once right after compaction."""
         try:
-            if not self._auto_memory_retrieval_enabled():
+            repomem_mode = str(
+                getattr(self._loop_control, "repomem_auto_inject", "fresh_only") or "off"
+            )
+            repomem_ready = (
+                repomem_mode != "off"
+                and self._get_memory_provider().repomem_db_path(self._repomem_work_dir())
+                is not None
+            )
+            if not self._auto_memory_retrieval_enabled() and not repomem_ready:
                 return
             query = (self._current_turn_user_text or "").strip()
             if not query:
@@ -3465,6 +3870,8 @@ class KimiSoul:
         merged_messages, pending = swapped
         pre_compact_snapshot = live_history[: pending.snapshot_len]
 
+        with suppress(Exception):
+            await self._ensure_repomem_session_snapshot()
         system_prompt_text = self._build_live_system_prompt()
         self._history_index.mark_compacted()
         self._history_index.save()
@@ -4051,6 +4458,8 @@ class KimiSoul:
             tracker = get_retrieval_metrics(self._runtime.session)
             if tracker is not None:
                 tracker.begin_turn(self._current_turn_id)
+        with suppress(Exception):
+            await self._ensure_repomem_session_snapshot()
         # Turn-boundary swap-in of completed background async compaction
         if self._async_compaction.has_ready:
             await self._apply_ready_async_compaction()
@@ -4996,6 +5405,8 @@ class KimiSoul:
             if isinstance(self._agent.toolset, KimiToolset):
                 self._agent.toolset.begin_step(self._last_tool_calls)
             # ── 2e.4.2. kosong.step ───────────────────────────────────────────
+            with suppress(Exception):
+                await self._ensure_repomem_session_snapshot()
             live_system_prompt = self._build_live_system_prompt()
             live_tools = (
                 self._agent.toolset.sorted_tools

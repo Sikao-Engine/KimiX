@@ -33,6 +33,10 @@ from kaos.path import KaosPath
 from kimi_cli.session import Session
 from kimi_cli.soul.agent import Runtime
 from kimi_cli.soul.approval import Approval
+from kimi_cli.tools.common import (
+    detect_file_encoding_info,
+    encode_text_preserving_format,
+)
 from kimi_cli.tools.concurrency import file_lock_keys, record_tool_file_write
 from kimi_cli.tools.file import FileActions
 from kimi_cli.tools.file.auto_generated import (
@@ -127,6 +131,10 @@ class _Plan:
     old_text: str = ""
     new_text: str | None = None  # None => delete
     pre_bytes: bytes | None = None
+    new_bytes: bytes | None = None
+    encoding: str = "utf-8"
+    has_bom: bool = False
+    newline: str | None = None
     outcome: str = ""
 
     @property
@@ -557,23 +565,41 @@ class ApplyPatch(CallableTool2[Params]):
                     brief="Path is a directory",
                 )
             old_text = ""
+            plan.pre_bytes = None
             if exists:
                 try:
-                    old_text = await plan.p.read_text(
-                        encoding="utf-8", errors="strict"
-                    )
+                    raw_bytes = await plan.p.read_bytes()
                 except FileNotFoundError:
                     exists = False
-                except UnicodeDecodeError as exc:
-                    return ToolError(
-                        message=f"`{plan.display_path}` is not valid UTF-8: {exc}",
-                        brief="Not UTF-8",
-                    )
+                    raw_bytes = b""
                 except OSError as exc:
                     return ToolError(
                         message=f"Cannot read `{plan.display_path}`: {exc}",
                         brief="Read failed",
                     )
+                if exists:
+                    info = detect_file_encoding_info(raw_bytes)
+                    is_utf16_or_32 = info.encoding in (
+                        "utf-16-le",
+                        "utf-16-be",
+                        "utf-32-le",
+                        "utf-32-be",
+                    )
+                    if (not is_utf16_or_32 and b"\x00" in raw_bytes[:8192]) or info.lossy:
+                        return ToolError(
+                            message=(
+                                f"`{plan.display_path}` could not be decoded losslessly "
+                                "as UTF-8, UTF-16/32, or a known local text encoding "
+                                "(binary or unsupported encoding); convert it to UTF-8 "
+                                "before applying a patch."
+                            ),
+                            brief="Encoding not supported",
+                        )
+                    old_text = info.text.replace("\r\n", "\n").replace("\r", "\n")
+                    plan.pre_bytes = raw_bytes
+                    plan.encoding = info.encoding
+                    plan.has_bom = info.has_bom
+                    plan.newline = info.newline
             if not exists and not section.is_new:
                 return ToolError(
                     message=(
@@ -630,8 +656,26 @@ class ApplyPatch(CallableTool2[Params]):
                         )
                 plan.new_text = new_text
                 plan.outcome = "created" if not exists else "patched"
-            if plan.existed:
-                plan.pre_bytes = old_text.encode("utf-8")
+            # Pre-encode in original format before any file is written so an
+            # unrepresentable character aborts cleanly with zero partial writes.
+            if plan.new_text is not None and not plan.delete:
+                nl = plan.newline if plan.newline in ("\r\n", "\n", "\r") else None
+                try:
+                    plan.new_bytes = encode_text_preserving_format(
+                        plan.new_text, plan.encoding, plan.has_bom, nl
+                    )
+                except UnicodeEncodeError as exc:
+                    bad_chars = plan.new_text[exc.start : exc.end]
+                    return ToolError(
+                        message=(
+                            f"Cannot apply patch to `{plan.display_path}` in original "
+                            f"encoding `{plan.encoding}` without data loss: character(s) "
+                            f"{bad_chars!r} cannot be represented in {plan.encoding}. "
+                            f"Convert the file to UTF-8 first, or adjust the patch to "
+                            f"use characters representable in {plan.encoding}. ({exc})"
+                        ),
+                        brief="Patch encoding error",
+                    )
 
         # ── 2. Approval (all files in one prompt) ─────────────────────────
         if self._approval is not None and plans:
@@ -689,14 +733,18 @@ class ApplyPatch(CallableTool2[Params]):
                     published.append(plan)
                     continue
                 assert plan.new_text is not None
-                data = plan.new_text.encode("utf-8")
+                data = (
+                    plan.new_bytes
+                    if plan.new_bytes is not None
+                    else plan.new_text.encode("utf-8")
+                )
                 if is_local_kaos():
                     target = Path(str(plan.p))
                     if not target.parent.exists():
                         target.parent.mkdir(parents=True, exist_ok=True)
                     await atomic_write_bytes_async(target, data)
                 else:
-                    await plan.p.write_text(plan.new_text, encoding="utf-8")
+                    await plan.p.write_bytes(data)
                 published.append(plan)
         except Exception as exc:
             rolled_back = await self._rollback(published)

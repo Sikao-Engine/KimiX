@@ -233,7 +233,10 @@ class python(CallableTool2[Params]):  # noqa: N801
 
     @staticmethod
     def _build_env(
-        python_exe: str, scrub_env: bool = False, work_dir: Path | None = None
+        python_exe: str,
+        scrub_env: bool = False,
+        work_dir: Path | None = None,
+        force_utf8_io: bool | None = None,
     ) -> dict[str, str] | None:
         """Build a child-process env that pins pip/python to the resolved venv.
 
@@ -247,9 +250,15 @@ class python(CallableTool2[Params]):  # noqa: N801
         were built from the raw ``os.environ`` it would re-introduce every
         variable that ``ProcessTask``'s own base scrubbing removed.
 
-        Returns None when the interpreter is not inside a virtualenv (e.g. the
-        ``sys.executable`` fallback) and the shared ``bin`` directory is already
-        first in PATH, preserving the zero-copy fast path.
+        When ``force_utf8_io`` is True, ``PYTHONUTF8=1`` and
+        ``PYTHONIOENCODING=utf-8:replace`` are added via ``setdefault`` (explicit
+        user values win), and the returned dict is never None so callers that
+        treat None as "inherit parent env" never drop the UTF-8 settings.
+
+        Returns None when ``force_utf8_io`` is not True, the interpreter is not
+        inside a virtualenv (e.g. the ``sys.executable`` fallback), and the
+        shared ``bin`` directory is already first in PATH, preserving the
+        zero-copy fast path.
         """
         from kimi_cli.tools.security import scrub_child_env
 
@@ -293,22 +302,28 @@ class python(CallableTool2[Params]):  # noqa: N801
             env["PYTHONPATH"] = path_sep.join([work_entry] + parts)
             return env
 
+        def _apply_utf8_io(env: dict[str, str]) -> dict[str, str]:
+            if force_utf8_io:
+                env.setdefault("PYTHONUTF8", "1")
+                env.setdefault("PYTHONIOENCODING", "utf-8:replace")
+            return env
+
         if not is_venv:
             # A scrubbed env must never degrade to None: callers interpret None
             # as "inherit the unscrubbed parent environment".
             if scrub_env:
                 env = base_env if already_first else _prepend(base_env)
-                return _add_work_dir(env)
-            if already_first and work_entry is None:
+                return _apply_utf8_io(_add_work_dir(env))
+            if already_first and work_entry is None and not force_utf8_io:
                 return None
             env = dict(base_env) if already_first else _prepend(dict(base_env))
-            return _add_work_dir(env)
+            return _apply_utf8_io(_add_work_dir(env))
         env = base_env
         env["VIRTUAL_ENV"] = str(exe.parent.parent)
         venv_bin_dir = str(exe.parent)
         entries = [e for e in current_path.split(path_sep) if e and e != bin_dir]
         env["PATH"] = path_sep.join([bin_dir, venv_bin_dir] + entries)
-        return _add_work_dir(env)
+        return _apply_utf8_io(_add_work_dir(env))
 
     @staticmethod
     def _module_not_found_hint(
@@ -540,7 +555,12 @@ class python(CallableTool2[Params]):  # noqa: N801
             redact_on = bool(cfg.get("redact_secrets", True))
             ptc_work_dir = None if params.ptc_sandbox else self._workspace_dir()
             base_env = self._build_env(
-                python_exe, scrub_env=scrub_on, work_dir=ptc_work_dir
+                python_exe,
+                scrub_env=scrub_on,
+                work_dir=ptc_work_dir,
+                force_utf8_io=bool(
+                    cfg.get("force_utf8_io", sys.platform == "win32")
+                ),
             )
             if base_env is not None:
                 child_env = dict(base_env)
@@ -669,7 +689,14 @@ class python(CallableTool2[Params]):  # noqa: N801
             python_exe,
             args,
             cwd=str(work_dir) if work_dir.is_dir() else None,
-            env=self._build_env(python_exe, scrub_env=scrub_on, work_dir=work_dir),
+            env=self._build_env(
+                python_exe,
+                scrub_env=scrub_on,
+                work_dir=work_dir,
+                force_utf8_io=bool(
+                    cfg.get("force_utf8_io", sys.platform == "win32")
+                ),
+            ),
             scrub_env=scrub_on,
             redact=redact_on,
             append_newline=True,
@@ -758,7 +785,14 @@ class python(CallableTool2[Params]):  # noqa: N801
             python_exe,
             args,
             cwd=str(work_dir) if work_dir.is_dir() else None,
-            env=self._build_env(python_exe, scrub_env=scrub_on, work_dir=work_dir),
+            env=self._build_env(
+                python_exe,
+                scrub_env=scrub_on,
+                work_dir=work_dir,
+                force_utf8_io=bool(
+                    cfg.get("force_utf8_io", sys.platform == "win32")
+                ),
+            ),
             scrub_env=scrub_on,
             redact=redact_on,
         )

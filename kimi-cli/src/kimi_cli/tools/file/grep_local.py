@@ -65,6 +65,11 @@ from kimi_cli.tools.file.grep_selectors import (
 from kimi_cli.tools.file.micro_compress import (
     MicroCompressConfig,
 )
+from kimi_cli.tools.common import (
+    SmartStreamDecoder,
+    detect_file_encoding_info,
+    looks_like_plausible_text,
+)
 from kimi_cli.tools.file.micro_compress import (
     compress_lines as _mc_compress_lines,
 )
@@ -783,16 +788,32 @@ def _compile_regex_cached(pattern: str, flags: int) -> re.Pattern[str]:
 
 
 def _read_file_text(file_path: Path, vfs: VFS | None = None) -> str | None:
-    """Read a file in a single pass: binary read, null-byte check, then decode."""
+    """Read a file in a single pass: binary read, text-aware binary check, decode.
+
+    BOM UTF-16/UTF-32 and BOM-less UTF-16 files contain NUL bytes on disk but
+    are text; genuine binary files are still skipped.  Non-UTF-8 encodings
+    (GBK/local ANSI, BOM UTF-8) are decoded cleanly via ``detect_file_encoding_info``.
+    """
     if vfs is not None:
         with contextlib.suppress(ValueError):
             file_path = vfs.translate_path(file_path)
     try:
         with open(file_path, "rb") as f:
             data = f.read()
-        if _is_binary(data):
+        if not data:
+            return ""
+        info = detect_file_encoding_info(data)
+        is_utf16_or_utf32 = info.encoding in (
+            "utf-16-le",
+            "utf-16-be",
+            "utf-32-le",
+            "utf-32-be",
+        )
+        if not is_utf16_or_utf32 and _is_binary(data):
             return None
-        return data.decode("utf-8", errors="replace")
+        if info.lossy and not looks_like_plausible_text(info.text):
+            return None
+        return info.text
     except (OSError, UnicodeDecodeError):
         return None
 
@@ -1455,8 +1476,8 @@ class Grep(CallableTool2[Params]):
             # ``ValueError: I/O operation on closed pipe``.
             close_pipe_transports(process)
 
-        output = stdout_buf.decode("utf-8", errors="replace")
-        stderr_str = stderr_buf.decode("utf-8", errors="replace")
+        output = SmartStreamDecoder().decode(bytes(stdout_buf), final=True)
+        stderr_str = SmartStreamDecoder().decode(bytes(stderr_buf), final=True)
         return (
             output,
             stderr_str,

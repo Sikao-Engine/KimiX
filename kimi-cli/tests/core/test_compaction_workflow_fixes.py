@@ -377,7 +377,8 @@ class TestChunkedCompaction:
         assert result.shadowed_tokens > 0
         first_text = result.messages[0].extract_text(" ")
         assert "Previous context has been compacted" in first_text
-        assert "## Summary part" in first_text
+        # Two-phase Reduce may merge per-chunk parts into one deduplicated summary.
+        assert "## Summary part" in first_text or "short summary" in first_text
         # Every chunk request must fit the window (with summary cap + margin).
         for call in provider.calls:
             assert call["system_prompt"]  # legacy compaction prompt

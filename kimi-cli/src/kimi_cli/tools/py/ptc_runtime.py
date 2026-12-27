@@ -179,6 +179,14 @@ _PTC_PORT = int(_os.environ.pop("KIMIX_PTC_PORT"))
 _PTC_TOKEN = _os.environ.pop("KIMIX_PTC_TOKEN")
 _PTC_SCRIPT_PATH = {user_script_path!r}
 
+if _os.environ.get("KIMIX_PTC_NO_UTF8_RECONFIGURE") != "1":
+    for _stream in (_sys.stdin, _sys.stdout, _sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
 
 class ToolCallResult:
     """Structured result returned by ``tools.<name>(...)`` in PTC mode."""

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
+import io
 import os
 from collections.abc import AsyncIterable
 from contextlib import suppress
@@ -14,6 +16,11 @@ from rapidfuzz import fuzz
 from kaos.path import KaosPath
 from kimi_cli.session import Session
 from kimi_cli.soul.agent import Runtime
+from kimi_cli.tools.common import (
+    _detect_bomless_utf16,
+    detect_file_encoding_info,
+    looks_like_plausible_text,
+)
 from kimi_cli.tools.file.session_bridge import before_tool, merge_message
 from kimi_cli.tools.file.utils import MEDIA_SNIFF_BYTES, detect_file_type
 from kimi_cli.tools.file.output_utils import (
@@ -507,6 +514,13 @@ def _similar_names(
     scored = ((_score(choice), choice) for choice in candidates)
     best = sorted((s for s in scored if s[0] >= cutoff), key=lambda t: t[0], reverse=True)
     return [choice for _score, choice in best[:top_n]]
+
+
+async def _aiter_stringio_lines(text: str) -> AsyncIterable[str]:
+    """Yield universal-newline lines from already-decoded text (like readlines)."""
+    stream = io.StringIO(text, newline=None)
+    for line in stream:
+        yield line
 
 
 class ReadFile(CallableTool2[Params]):
@@ -1159,7 +1173,23 @@ class ReadFile(CallableTool2[Params]):
 
                 header = await p.read_bytes(MEDIA_SNIFF_BYTES)
                 file_type = detect_file_type(str(logical_path), header=header)
-                if file_type.kind in ("image", "video"):
+                # UTF-16/UTF-32 files contain NUL bytes and are misclassified as
+                # `unknown` by detect_file_type; recognize them as text here.
+                has_u16_u32_bom = header.startswith(
+                    (
+                        codecs.BOM_UTF32_LE,
+                        codecs.BOM_UTF32_BE,
+                        codecs.BOM_UTF16_LE,
+                        codecs.BOM_UTF16_BE,
+                    )
+                )
+                is_bomless_utf16 = (
+                    not has_u16_u32_bom
+                    and b"\x00" in header
+                    and _detect_bomless_utf16(header, min_bytes=8) is not None
+                )
+                is_wide_unicode_text = has_u16_u32_bom or is_bomless_utf16
+                if file_type.kind in ("image", "video") and not is_wide_unicode_text:
                     return ToolError(
                         message=(
                             f"`{display_path}` is a {file_type.kind} file. "
@@ -1184,7 +1214,7 @@ class ReadFile(CallableTool2[Params]):
                     return rich_result
 
                 if params.outline or params.symbol:
-                    if file_type.kind != "text":
+                    if file_type.kind != "text" and not is_wide_unicode_text:
                         message = fallback_message(
                             display_path, reason=f"file type: {file_type.kind}"
                         )
@@ -1246,11 +1276,11 @@ class ReadFile(CallableTool2[Params]):
                 suffix = Path(str(logical_path)).suffix.lower()
                 if params.render_markdown and (is_markdown_document(path_str) or is_html_document(path_str)):
                     try:
+                        raw_doc = await p.read_bytes()
+                        text = detect_file_encoding_info(raw_doc).text
                         if is_markdown_document(path_str):
-                            text = await p.read_text(errors="replace")
                             converted = markdown_to_text(text)
                         else:
-                            text = await p.read_text(errors="replace")
                             converted = html_to_text(text)
                     except Exception as e:
                         return ToolError(
@@ -1271,12 +1301,13 @@ class ReadFile(CallableTool2[Params]):
                         self._session.file_mtime.clean_file(raw_path)
                     return result
 
-                if file_type.kind == "unknown":
+                if file_type.kind == "unknown" and not is_wide_unicode_text:
                     # Some extensions (e.g. .db, .sqlite, archive suffixes) are
                     # conservatively marked unknown. If the rich-format sniff/open
                     # fell through without explicit params, try reading as plain
                     # text; it may be a misnamed or empty file.
                     if is_sqlite_path(path_str) or is_archive_path(path_str):
+                        dec_text, dec_note = await self._auto_decode_text(p, header)
                         return await self._read_as_text(
                             p,
                             display_path,
@@ -1286,6 +1317,8 @@ class ReadFile(CallableTool2[Params]):
                             max_char,
                             show_line_numbers,
                             raw_path,
+                            decoded_text=dec_text,
+                            note=dec_note,
                         )
                     return ToolError(
                         message=(
@@ -1301,6 +1334,9 @@ class ReadFile(CallableTool2[Params]):
                 assert n_lines >= 1
                 assert line_offset != 0
 
+                dec_text, dec_note = await self._auto_decode_text(
+                    p, header, force_text=is_wide_unicode_text
+                )
                 result, window_lines, window_start = await self._read_window(
                         p,
                         display_path,
@@ -1309,6 +1345,8 @@ class ReadFile(CallableTool2[Params]):
                         show_line_numbers=show_line_numbers,
                         char_offset=char_offset,
                         max_char=max_char,
+                        decoded_text=dec_text,
+                        note=dec_note,
                 )
 
                 result = await self._apply_conflict_footer(
@@ -1565,7 +1603,7 @@ class ReadFile(CallableTool2[Params]):
     ) -> ToolReturnValue:
         """Progressive disclosure: compact outline or exact symbol span read."""
         try:
-            text = await p.read_text(errors="replace")
+            text = detect_file_encoding_info(await p.read_bytes()).text
         except Exception as e:
             return ToolError(
                 message=f"Failed to read {display_path}. Error: {e}",
@@ -1758,7 +1796,7 @@ class ReadFile(CallableTool2[Params]):
         ):
             stat = await p.stat()
             if stat.st_size <= MAX_PROFILE_SUMMARY_BYTES:
-                text = await p.read_text(errors="replace")
+                text = detect_file_encoding_info(await p.read_bytes()).text
                 summary = None
                 if is_cpuprofile_path(path_str):
                     summary = render_cpu_profile(text)
@@ -1816,7 +1854,16 @@ class ReadFile(CallableTool2[Params]):
                 )
             from .read_archive import is_binary_data
 
-            if is_binary_data(data):
+            info = detect_file_encoding_info(data)
+            is_u16_or_32 = info.encoding in (
+                "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"
+            )
+            binary_member = (
+                (not is_u16_or_32 and b"\x00" in data[:1024])
+                or (info.lossy and is_binary_data(data))
+                or (info.lossy and not looks_like_plausible_text(info.text))
+            )
+            if binary_member:
                 return ToolOk(
                     output=(
                         f"[Cannot read binary archive member '{member}' "
@@ -1825,17 +1872,7 @@ class ReadFile(CallableTool2[Params]):
                     message=f"Binary archive member `{member}` skipped. Path: {display_path}",
                     brief="Binary archive member",
                 )
-            try:
-                text = data.decode("utf-8")
-            except UnicodeDecodeError:
-                return ToolOk(
-                    output=(
-                        f"[Cannot read binary archive member '{member}' "
-                        f"({len(data)} bytes); extract it with Bash/Python to inspect further]"
-                    ),
-                    message=f"Binary archive member `{member}` skipped. Path: {display_path}",
-                    brief="Binary archive member",
-                )
+            text = info.text
             result = await self._read_content(
                 text,
                 display_path,
@@ -1847,7 +1884,12 @@ class ReadFile(CallableTool2[Params]):
                 suffix="archive member",
             )
             if isinstance(result, ToolOk):
-                result.message += f" (extracted from archive member `{member}`). Path: {display_path}"
+                enc_note = (
+                    f" Encoding: {info.encoding}{' with BOM' if info.has_bom else ''}."
+                    if info.encoding != "utf-8"
+                    else ""
+                )
+                result.message += f" (extracted from archive member `{member}`).{enc_note} Path: {display_path}"
             return result
 
     async def _similar_file_suggestions(
@@ -2163,6 +2205,61 @@ class ReadFile(CallableTool2[Params]):
             brief="Read file",
         )
 
+    async def _auto_decode_text(
+        self, p: KaosPath, header: bytes, *, force_text: bool = False
+    ) -> tuple[str | None, str]:
+        """Return ``(decoded_text, note)`` for non-UTF-8 text, else ``(None, "")``.
+
+        Plain UTF-8 files (no BOM, no NUL bytes, valid UTF-8 sample) take the
+        fast path ``(None, "")`` so they keep streaming ``read_lines`` with zero
+        extra I/O and zero message/output changes.
+        """
+        if (
+            not force_text
+            and not header.startswith(codecs.BOM_UTF8)
+            and b"\x00" not in header
+        ):
+            try:
+                header.decode("utf-8")
+                return None, ""
+            except UnicodeDecodeError:
+                # A multi-byte UTF-8 character may be cut off at byte 512.
+                for trim in (1, 2, 3):
+                    try:
+                        header[:-trim].decode("utf-8")
+                        return None, ""
+                    except UnicodeDecodeError:
+                        continue
+        try:
+            stat = await p.stat()
+            if stat.st_size > 32 * 1024 * 1024 and not force_text:
+                # Very large non-UTF-8 files: decode via streaming read_lines
+                # is not needed; fall back to legacy streaming to bound memory.
+                return None, ""
+            raw = await p.read_bytes()
+            info = detect_file_encoding_info(raw)
+            if force_text and not info.lossy:
+                note = (
+                    f" (encoding: {info.encoding}{' with BOM' if info.has_bom else ''})"
+                    if info.encoding != "utf-8"
+                    else ""
+                )
+                return info.text, note
+            if info.lossy:
+                if b"\x00" in raw[:8192] and not force_text:
+                    return None, ""
+                return info.text, " (decoded with UTF-8 replacement; non-UTF-8 bytes present)"
+            if info.encoding != "utf-8" or info.has_bom:
+                note = (
+                    f" (encoding: {info.encoding}{' with BOM' if info.has_bom else ''})"
+                    if info.encoding != "utf-8"
+                    else ""
+                )
+                return info.text, note
+        except Exception:
+            return None, ""
+        return None, ""
+
     async def _read_as_text(
         self,
         p: KaosPath,
@@ -2173,6 +2270,9 @@ class ReadFile(CallableTool2[Params]):
         max_char: int,
         show_line_numbers: bool,
         raw_path: str,
+        *,
+        decoded_text: str | None = None,
+        note: str = "",
     ) -> ToolReturnValue:
         """Read an otherwise-unknown file as plain text."""
         try:
@@ -2184,6 +2284,8 @@ class ReadFile(CallableTool2[Params]):
                     show_line_numbers=show_line_numbers,
                     char_offset=char_offset,
                     max_char=max_char,
+                    decoded_text=decoded_text,
+                    note=note,
             )
             result = await self._apply_conflict_footer(
                 result,
@@ -2211,14 +2313,21 @@ class ReadFile(CallableTool2[Params]):
         show_line_numbers: bool = True,
         char_offset: int = 0,
         max_char: int | None = None,
+        decoded_text: str | None = None,
+        note: str = "",
     ) -> tuple[ToolOk, list[str], int]:
         """Read a line window (negative ``line_offset`` reads from the tail)."""
+        if decoded_text is not None:
+            lines: AsyncIterable[str] = _aiter_stringio_lines(decoded_text)
+        else:
+            lines = p.read_lines(errors="replace")
         return await self._render_lines(
-            p.read_lines(errors="replace"),
+            lines,
             display_path,
             line_offset,
             n_lines,
             show_line_numbers=show_line_numbers,
+            note=note,
             char_offset=char_offset,
             max_char=max_char,
         )

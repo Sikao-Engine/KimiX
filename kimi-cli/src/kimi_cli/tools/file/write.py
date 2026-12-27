@@ -11,6 +11,11 @@ from kimi_cli import logger
 from kimi_cli.session import Session
 from kimi_cli.soul.agent import Runtime
 from kimi_cli.soul.approval import Approval
+from kimi_cli.tools.common import (
+    detect_file_encoding_info,
+    encode_text_preserving_format,
+    looks_like_plausible_text,
+)
 from kimi_cli.tools.concurrency import file_lock_keys, record_tool_file_write
 from kimi_cli.tools.display import DiffDisplayBlock
 from kimi_cli.tools.file import FileActions
@@ -81,19 +86,45 @@ _BASE_DESCRIPTION = (
 )
 
 
-async def _atomic_write_kaos_text(p: KaosPath, text: str, *, errors: str = "strict") -> None:
-    """Publish *text* atomically for local paths; remote Kaos keeps write_text.
+async def _atomic_write_kaos_text(
+    p: KaosPath,
+    text: str,
+    *,
+    errors: str = "strict",
+    encoding: str = "utf-8",
+    has_bom: bool = False,
+    newline: str | None = None,
+) -> bytes:
+    """Publish *text* atomically in the target format and return the bytes written.
 
     On the local filesystem the write is a temp sibling + ``os.replace`` (native
     accelerated when available), so a crash or failed replace never truncates
     the target. Non-local Kaos backends (e.g. SSH) keep their own async write.
+    Encoding is validated strictly *before* touching the target file.
     """
+    if encoding == "utf-8" and not has_bom and newline is None:
+        payload = text.encode("utf-8", errors)
+        if is_local_kaos():
+            await atomic_write_text_async(
+                Path(str(p)), text, encoding="utf-8", errors=errors
+            )
+        else:
+            await p.write_text(text, encoding="utf-8", errors=errors)
+        return payload
+
+    payload = encode_text_preserving_format(text, encoding, has_bom, newline)
+    # Re-decoding payload with the BOM-less codec yields the exact string
+    # (including a leading U+FEFF when has_bom=True) that re-encodes to `payload`.
+    # Using atomic_write_text_async keeps the shared atomic publish helper and
+    # its failure-injection seams working for every encoding.
+    text_for_write = payload.decode(encoding)
     if is_local_kaos():
         await atomic_write_text_async(
-            Path(str(p)), text, encoding="utf-8", errors=errors
+            Path(str(p)), text_for_write, encoding=encoding, errors="strict"
         )
     else:
-        await p.write_text(text, encoding="utf-8", errors=errors)
+        await p.write_text(text_for_write, encoding=encoding, errors="strict")
+    return payload
 
 # Fuzzy mode map — maps common synonyms to canonical values
 _MODE_MAP: dict[str, Literal["overwrite", "append"]] = {
@@ -438,11 +469,36 @@ class WriteFile(CallableTool2[Params]):
 
         old_text = ""
         file_existed = False
+        out_encoding = "utf-8"
+        out_has_bom = False
+        out_newline: str | None = None
         try:
-            old_text = await p.read_text(encoding="utf-8", errors="strict")
+            old_raw = await p.read_bytes()
             file_existed = True
         except FileNotFoundError:
-            pass
+            old_raw = b""
+        if file_existed:
+            info = detect_file_encoding_info(old_raw)
+            old_text = info.text.replace("\r\n", "\n").replace("\r", "\n")
+            is_utf16_or_32 = info.encoding in (
+                "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"
+            )
+            has_nul_binary = (not is_utf16_or_32) and b"\x00" in old_raw[:8192]
+            if (
+                not info.lossy
+                and not has_nul_binary
+                and looks_like_plausible_text(info.text)
+            ):
+                out_encoding = info.encoding
+                out_has_bom = info.has_bom
+                if info.encoding == "utf-8" and not info.has_bom:
+                    out_newline = None if params.mode == "overwrite" else info.newline
+                else:
+                    out_newline = (
+                        info.newline
+                        if info.newline in ("\r\n", "\n", "\r")
+                        else None
+                    )
         # Expected-version guard — reject a stale write before
         # any snapshot/approval/mutation when the expected hash mismatches.
         if params.expected_hash or params.expected_sha256:
@@ -477,6 +533,23 @@ class WriteFile(CallableTool2[Params]):
                 )
 
         new_text = params.content if params.mode == "overwrite" else old_text + params.content
+        if out_encoding != "utf-8" or out_has_bom or out_newline is not None:
+            try:
+                encode_text_preserving_format(
+                    new_text, out_encoding, out_has_bom, out_newline
+                )
+            except UnicodeEncodeError as exc:
+                bad_chars = new_text[exc.start : exc.end]
+                return ToolError(
+                    message=(
+                        f"Cannot write `{display_p}` in original file encoding "
+                        f"`{out_encoding}` without data loss: character(s) "
+                        f"{bad_chars!r} cannot be represented in {out_encoding}. "
+                        f"Convert the file to UTF-8 first, or remove/replace the "
+                        f"unsupported character(s). ({exc})"
+                    ),
+                    brief="Encoding error",
+                )
 
         # In-memory format validation & fix (before any write)
         fmt_error = None
@@ -607,7 +680,15 @@ class WriteFile(CallableTool2[Params]):
             from kimi_cli.soul.fs_checkpoint import record_pre_edit_for_session
 
             record_pre_edit_for_session(self._session, str(p))
-        await _atomic_write_kaos_text(p, new_text, errors="strict")
+        written_payload = await _atomic_write_kaos_text(
+            p,
+            new_text,
+            errors="strict",
+            encoding=out_encoding,
+            has_bom=out_has_bom,
+            newline=out_newline,
+        )
+        text_at_write = new_text
         # Opt-in deterministic post-edit formatter (disabled by
         # default). Failure-isolated; when it changed the file, bookkeeping and
         # size verification use the formatted text.
@@ -632,7 +713,14 @@ class WriteFile(CallableTool2[Params]):
         post_write_info = await self._after_write_info(
             p, connect=getattr(params, "connect", True)
         )
-        expected_size = len(new_text.encode("utf-8"))
+        expected_size = len(written_payload)
+        if new_text != text_at_write:
+            with contextlib.suppress(Exception):
+                expected_size = len(
+                    encode_text_preserving_format(
+                        new_text, out_encoding, out_has_bom, out_newline
+                    )
+                )
 
         # Post-write size verification
         try:
@@ -779,6 +867,9 @@ class WriteFile(CallableTool2[Params]):
             message_parts.append(f" {_drift_note}")
         if _repair_diff:
             message_parts.append(" JSON was auto-repaired.")
+        if out_encoding != "utf-8" or out_has_bom:
+            bom_label = " with BOM" if out_has_bom else ""
+            message_parts.append(f" Encoding preserved: {out_encoding}{bom_label}.")
         if fmt_note:
             message_parts.append(f" {fmt_note}")
         if rewrite_warning:
@@ -940,7 +1031,9 @@ class WriteFile(CallableTool2[Params]):
             except ConflictError as e:
                 return ToolError(message=e.message, brief="Token expansion failed")
             try:
-                original_text = await p.read_text(encoding="utf-8", errors="replace")
+                raw_bytes = await p.read_bytes()
+                info = detect_file_encoding_info(raw_bytes)
+                original_text = info.text.replace("\r\n", "\n").replace("\r", "\n")
             except Exception as e:
                 return ToolError(
                     message=f"Cannot read {entry.display_path}: {e}",
@@ -951,7 +1044,14 @@ class WriteFile(CallableTool2[Params]):
             except ConflictError as e:
                 return ToolError(message=e.message, brief="Conflict splice failed")
             try:
-                await _atomic_write_kaos_text(p, splice.text)
+                preserve = not info.lossy and looks_like_plausible_text(info.text)
+                await _atomic_write_kaos_text(
+                    p,
+                    splice.text,
+                    encoding=info.encoding if preserve else "utf-8",
+                    has_bom=info.has_bom if preserve else False,
+                    newline=(info.newline if preserve else "\n") or "\n",
+                )
                 record_tool_file_write(p, splice.text)
             except Exception as e:
                 return ToolError(
@@ -1041,7 +1141,8 @@ class WriteFile(CallableTool2[Params]):
             async with keyed_locks(file_lock_keys(KaosPath(absolute_path))):
                 try:
                     p = KaosPath(absolute_path)
-                    text = await p.read_text(encoding="utf-8", errors="replace")
+                    info = detect_file_encoding_info(await p.read_bytes())
+                    text = info.text.replace("\r\n", "\n").replace("\r", "\n")
                     for entry in file_entries:
                         side = directives.get(entry.id) if directives else None
                         block_content = (
@@ -1051,7 +1152,14 @@ class WriteFile(CallableTool2[Params]):
                         splice = splice_conflict(text, entry, expanded)
                         text = splice.text
                         resolved_ids.append(entry.id)
-                    await _atomic_write_kaos_text(p, text)
+                    preserve = not info.lossy and looks_like_plausible_text(info.text)
+                    await _atomic_write_kaos_text(
+                        p,
+                        text,
+                        encoding=info.encoding if preserve else "utf-8",
+                        has_bom=info.has_bom if preserve else False,
+                        newline=(info.newline if preserve else "\n") or "\n",
+                    )
                     record_tool_file_write(p, text)
                     self._session.file_mtime.clean_file(absolute_path)
                     # Plan 25: same hooks as the regular write success path.
@@ -1086,9 +1194,8 @@ class WriteFile(CallableTool2[Params]):
             disk_texts: dict[str, str] = {}
             for absolute_path in by_path:
                 async with keyed_locks(file_lock_keys(KaosPath(absolute_path))):
-                    disk_texts[absolute_path] = await KaosPath(absolute_path).read_text(
-                        encoding="utf-8", errors="replace"
-                    )
+                    disk_raw = await KaosPath(absolute_path).read_bytes()
+                    disk_texts[absolute_path] = detect_file_encoding_info(disk_raw).text
             for entry in list(history.entries()):
                 disk = disk_texts.get(entry.absolute_path)
                 if disk is None or entry.id in remaining:

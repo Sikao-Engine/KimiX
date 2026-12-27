@@ -41,6 +41,13 @@ class CompactionRecord:
     preserved_tokens: int              # estimated tokens of preserved tail
     shrank: bool                       # summary_tokens < shadowed_tokens
     error: str | None = None           # set on failure (end-of-transaction)
+    generation: int | None = None      # cumulative compaction generation (1-based)
+
+
+def _valid_generation(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return None
 
 
 def _record_to_dict(record: CompactionRecord) -> dict:
@@ -54,6 +61,7 @@ def _record_to_dict(record: CompactionRecord) -> dict:
         "preserved_tokens": record.preserved_tokens,
         "shrank": record.shrank,
         "error": record.error,
+        "generation": _valid_generation(record.generation),
     }
 
 
@@ -69,6 +77,7 @@ def _record_from_dict(data: dict) -> CompactionRecord:
         preserved_tokens=data["preserved_tokens"],
         shrank=data["shrank"],
         error=data.get("error"),
+        generation=_valid_generation(data.get("generation")),
     )
 
 
@@ -214,6 +223,55 @@ class CompactionLedger:
                 err=exc,
             )
             return None
+
+    def max_generation(self) -> int:
+        """Return the highest non-error ``generation`` recorded (0 if none).
+
+        Legacy rows without ``generation`` (or with invalid values) are ignored.
+        Never raises — any I/O or parsing failure degrades to ``0``.
+        """
+        try:
+            if self._path is None:
+                return 0
+            with self._lock:
+                best = 0
+                for rec in self._read_records():
+                    if not isinstance(rec, dict) or rec.get("error"):
+                        continue
+                    gen = _valid_generation(rec.get("generation"))
+                    if gen is not None and gen > best:
+                        best = gen
+                return best
+        except Exception as exc:  # noqa: BLE001 — failure isolation is the contract
+            logger.warning(
+                "Failed to read max compaction generation from ledger {path}: {err}",
+                path=self._path,
+                err=exc,
+            )
+            return 0
+
+    def completed_count(self) -> int:
+        """Return the number of non-error transaction records in the ledger.
+
+        Useful as a cumulative compaction-count fallback when persisted summaries
+        have been pruned from the live context. Never raises.
+        """
+        try:
+            if self._path is None:
+                return 0
+            with self._lock:
+                return sum(
+                    1
+                    for rec in self._read_records()
+                    if isinstance(rec, dict) and not rec.get("error")
+                )
+        except Exception as exc:  # noqa: BLE001 — failure isolation is the contract
+            logger.warning(
+                "Failed to count completed compactions in ledger {path}: {err}",
+                path=self._path,
+                err=exc,
+            )
+            return 0
 
     def _read_records(self) -> list[dict]:
         """Read all records; malformed lines are skipped with a warning."""

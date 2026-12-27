@@ -757,6 +757,26 @@ follow-ups. /goal requests a summary for an empty response."""
     auto_memory_top_k: int = Field(default=5, ge=1, le=20)
     """Maximum number of memory hits injected per retrieval."""
 
+    # RepoMem Git-anchored memory convergence (H0-H4 anti-rot whitelist gated)
+    repomem_session_snapshot_enabled: bool = Field(default=True)
+    """When true and work_dir is a Git repo with an existing RepoMem DB, append a
+    one-shot frozen ``fresh_only`` RepoMem snapshot to the system prompt before
+    prefix freezing (never re-queried per turn)."""
+    repomem_session_snapshot_max_tokens: int = Field(default=400, ge=64, le=1_500)
+    """Token budget for the session-start RepoMem snapshot block."""
+    repomem_auto_inject: Literal["off", "fresh_only", "with_drifted_warning"] = Field(
+        default="fresh_only"
+    )
+    """Turn-start RepoMem ``<system-reminder>`` injection policy. ``fresh_only``
+    injects only fresh active memories; ``with_drifted_warning`` also allows
+    drifted memories tagged with an explicit warning and no stale body preview."""
+    repomem_auto_hooks: bool = Field(default=False)
+    """Opt-in automatic installation of lightweight RepoMem git hooks at session
+    start (still honors ``auto_hooks=false`` in ``.git/repomem/config``)."""
+    repomem_auto_distill_mode: Literal["off", "heuristic"] = Field(default="heuristic")
+    """Session-end RepoMem candidate distillation mode. ``heuristic`` is a
+    zero-LLM deterministic extractor producing ``draft`` memories only."""
+
     # ── Task token budget ────────────────────────────────────────────────
     task_token_budget: int | None = Field(default=None, ge=1)
     """Total input+output tokens allowed per task/turn (root, compaction and

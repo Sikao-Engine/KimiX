@@ -37,6 +37,8 @@ from kimi_cli.utils.logging import logger
 
 __all__ = [
     "SKILL_CANDIDATES_FILENAME",
+    "MemoryProvider",
+    "finalize_repomem_candidates",
     "finalize_session_memories",
     "load_skill_candidates",
     "promote_skill_candidate",
@@ -287,7 +289,207 @@ def _history_signature(
     return (len(history), tail_hash, ws_sig, bool(verified_only), source_session_id or "")
 
 
+def _soul_work_dir(soul: Any, runtime: Any | None = None) -> Any | None:
+    runtime = runtime if runtime is not None else _resolve_runtime(soul)
+    session = getattr(runtime, "session", None) if runtime is not None else None
+    work_dir = getattr(session, "work_dir", None) if session is not None else None
+    if work_dir is None:
+        work_dir = getattr(soul, "work_dir", None)
+    if work_dir is None:
+        s_session = getattr(soul, "session", None) or getattr(soul, "_session", None)
+        work_dir = getattr(s_session, "work_dir", None) if s_session is not None else None
+    return work_dir
+
+
+class MemoryProvider:
+    """Lightweight convergence facade for RepoMem (Git project knowledge) and
+    ``MemoryStore`` (global preferences / archive / non-Git sessions).
+
+    All RepoMem git/SQLite work runs in worker threads with short timeouts and
+    complete failure isolation.  Never creates a RepoMem DB during retrieval.
+    """
+
+    @staticmethod
+    def repomem_db_path(work_dir: Any) -> Path | None:
+        if work_dir is None:
+            return None
+        try:
+            from kimix.memory.worker import existing_repomem_db_path
+
+            return existing_repomem_db_path(work_dir)
+        except Exception:
+            return None
+
+    @staticmethod
+    def resolve_memory_store(runtime: Any) -> Any | None:
+        if runtime is None:
+            return None
+        return getattr(runtime, "memory_store", None)
+
+    async def retrieve_repomem(
+        self,
+        work_dir: Any,
+        query: str,
+        *,
+        recent_files: Sequence[str] | None = None,
+        mode: str = "fresh_only",
+        top_k: int = 5,
+        max_tokens: int = 350,
+        timeout: float = 2.0,
+    ) -> str | None:
+        if mode == "off" or work_dir is None or not query.strip():
+            return None
+        if self.repomem_db_path(work_dir) is None:
+            return None
+        files = list(recent_files or [])
+
+        def _run() -> str | None:
+            from kimix.memory.worker import query_repomem_reminder
+
+            return query_repomem_reminder(
+                work_dir,
+                query,
+                recent_files=files,
+                mode=mode,
+                top_k=top_k,
+                max_tokens=max_tokens,
+            )
+
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(_run), timeout=max(0.05, float(timeout))
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — retrieval is best-effort
+            logger.debug("RepoMem retrieval failed/timed out: {err}", err=exc)
+            return None
+
+    async def record_negative_feedback(
+        self,
+        work_dir: Any,
+        paths: Sequence[str],
+        *,
+        signal: str = "test_failed",
+        note: str = "",
+        timeout: float = 3.0,
+    ) -> int:
+        path_list = [str(p) for p in (paths or []) if str(p or "").strip()]
+        if work_dir is None or not path_list or self.repomem_db_path(work_dir) is None:
+            return 0
+
+        def _run() -> int:
+            from kimix.memory.worker import record_negative_feedback_for_paths
+
+            return int(
+                record_negative_feedback_for_paths(
+                    work_dir, path_list, signal=signal, note=note
+                )
+                or 0
+            )
+
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(_run), timeout=max(0.05, float(timeout))
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — feedback is best-effort
+            logger.debug("RepoMem negative feedback failed/timed out: {err}", err=exc)
+            return 0
+
+
+async def finalize_repomem_candidates(soul: Any, *, timeout: float = 3.0) -> int:
+    """Distill zero-LLM heuristic RepoMem ``draft`` candidates at session end.
+
+    Bounded by ``timeout`` seconds, failure-isolated, and gated by
+    ``loop_control.repomem_auto_distill_mode == "heuristic"``.
+    Returns the number of newly created draft memory IDs (0 on skip/failure).
+    """
+    if soul is None:
+        return 0
+    try:
+        lc = _loop_control_of(soul)
+        mode = (
+            getattr(lc, "repomem_auto_distill_mode", "heuristic")
+            if lc is not None
+            else "heuristic"
+        )
+        if mode != "heuristic":
+            return 0
+        runtime = _resolve_runtime(soul)
+        work_dir = _soul_work_dir(soul, runtime)
+        if work_dir is None:
+            return 0
+        working_state = getattr(soul, "_working_state_store", None)
+        if working_state is None and runtime is not None:
+            working_state = getattr(runtime, "working_state_store", None)
+        session = getattr(runtime, "session", None) if runtime is not None else None
+        session_id = (
+            str(
+                (getattr(session, "id", None) if session is not None else None)
+                or getattr(soul, "session_id", "")
+                or ""
+            )
+            or None
+        )
+
+        def _run() -> list[str]:
+            from kimix.memory.distill import distill_working_state_drafts
+
+            return list(
+                distill_working_state_drafts(
+                    work_dir,
+                    working_state,
+                    session_id=session_id,
+                )
+                or []
+            )
+
+        ids = await asyncio.wait_for(
+            asyncio.to_thread(_run), timeout=max(0.05, float(timeout))
+        )
+        return len(ids)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — never break session close
+        logger.debug("RepoMem candidate finalization failed/timed out: {err}", err=exc)
+        return 0
+
+
 async def finalize_session_memories(
+    soul: Any,
+    *,
+    timeout: float = 4.0,
+    verified_only: bool = False,
+    source_session_id: str | None = None,
+) -> int:
+    """Extract durable memories at session end (failure-isolated, bounded).
+
+    Existing ``MemoryStore`` extraction semantics and return counts are
+    unchanged.  When ``work_dir`` is a Git repo that ALREADY has a RepoMem DB,
+    heuristic RepoMem draft candidates are also finalized failure-isolated
+    without affecting the returned ``MemoryStore`` count.
+    """
+    saved = await _finalize_session_memories_inner(
+        soul,
+        timeout=timeout,
+        verified_only=verified_only,
+        source_session_id=source_session_id,
+    )
+    try:
+        runtime = _resolve_runtime(soul) if soul is not None else None
+        work_dir = _soul_work_dir(soul, runtime) if soul is not None else None
+        if work_dir is not None and MemoryProvider.repomem_db_path(work_dir) is not None:
+            await finalize_repomem_candidates(soul, timeout=min(float(timeout), 2.0))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — never break session close
+        logger.debug("Automatic RepoMem finalization skipped: {err}", err=exc)
+    return saved
+
+
+async def _finalize_session_memories_inner(
     soul: Any,
     *,
     timeout: float = 4.0,

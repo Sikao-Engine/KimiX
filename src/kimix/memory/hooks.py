@@ -127,6 +127,59 @@ def record_hook_event(store: Store, info: GitRepoInfo, hook_name: str, args: lis
     return {"recorded": True, "hook": hook_name}
 
 
+def read_repomem_config(info: GitRepoInfo) -> dict[str, str]:
+    """Read ``<git_common_dir>/repomem/config`` simple ``key=value`` lines.
+
+    Blank lines and ``#`` / ``;`` comments are ignored; keys are lowercased.
+    Missing or unreadable config returns ``{}`` and never raises.
+    """
+    out: dict[str, str] = {}
+    try:
+        cfg_path = Path(info.git_common_dir) / "repomem" / "config"
+        if not cfg_path.is_file():
+            return out
+        text = cfg_path.read_text(encoding="utf-8", errors="replace")
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith(";"):
+                continue
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip().lower()
+            if key:
+                out[key] = value.strip()
+    except Exception:
+        return {}
+    return out
+
+
+def ensure_auto_hooks(info: GitRepoInfo, *, enabled: bool = True) -> list[str]:
+    """Idempotently install lightweight hooks unless disabled.
+
+    Respects ``auto_hooks=false`` (case-insensitive, also ``0``/``no``/``off``)
+    in ``<git_common_dir>/repomem/config`` and the caller's ``enabled`` flag.
+    Existing ``core.hooksPath`` and user hook content are preserved by
+    ``install_hooks``.  Never raises on OS/permission errors.
+    """
+    try:
+        if not enabled:
+            return []
+        cfg = read_repomem_config(info)
+        raw_auto = str(cfg.get("auto_hooks", "")).strip().lower()
+        if raw_auto in ("false", "0", "no", "off"):
+            return []
+        try:
+            status = hooks_status(info)
+        except Exception:
+            return []
+        if all(bool(status.get(name, False)) for name in HOOK_NAMES):
+            return []
+        return install_hooks(info)
+    except Exception:
+        return []
+
+
 def orjson_dump(obj: Any) -> str:
     import orjson
 
@@ -162,6 +215,8 @@ __all__ = [
     "install_hooks",
     "uninstall_hooks",
     "hooks_status",
+    "read_repomem_config",
+    "ensure_auto_hooks",
     "record_hook_event",
     "run_hooks_event_cli",
 ]
