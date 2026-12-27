@@ -30,3 +30,5 @@ tests/output.md
 # Coverage artifacts from `uv run --with pytest-cov`
 .coverage
 .coverage.*
+/*plan*
+kimix-native
