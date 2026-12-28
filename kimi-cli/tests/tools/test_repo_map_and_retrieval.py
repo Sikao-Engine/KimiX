@@ -169,8 +169,8 @@ def test_unified_ignore_policy_combines_all_sources(tmp_path: Path) -> None:
     assert "node_modules" in patterns
 
 
-async def test_grep_and_glob_apply_unified_ignore_policy(
-    grep_tool, glob_tool, session, temp_work_dir: KaosPath
+async def test_grep_applies_unified_ignore_policy(
+    grep_tool, session, temp_work_dir: KaosPath
 ) -> None:
     await (temp_work_dir / "keep.py").write_text("NEEDLE_TOKEN\n", encoding="utf-8")
     # ripgrep only honors .gitignore inside a git repository.
@@ -209,27 +209,6 @@ async def test_grep_and_glob_apply_unified_ignore_policy(
     assert not result_all.is_error
     assert "proto_pb2.py" in result_all.output
 
-    from kimi_cli.tools.file.glob import Params as GlobParams
-
-    glob_result = await glob_tool(GlobParams(pattern="*.py", directory=str(temp_work_dir)))
-    assert not glob_result.is_error
-    assert "keep.py" in glob_result.output
-    assert "proto_pb2.py" not in glob_result.output
-    glob_js = await glob_tool(GlobParams(pattern="*.js", directory=str(temp_work_dir)))
-    assert not glob_js.is_error
-    assert "bundle.min.js" not in glob_js.output
-    glob_lock = await glob_tool(GlobParams(pattern="*.lock", directory=str(temp_work_dir)))
-    assert "uv.lock" not in glob_lock.output
-
-    glob_all = await glob_tool(
-        GlobParams(
-            pattern="*.py",
-            directory=str(temp_work_dir),
-            respect_gitignore=False,
-        )
-    )
-    assert "proto_pb2.py" in glob_all.output
-
     # Unified policy calls still flow into retrieval telemetry.
     tools_seen = {
         r.get("tool")
@@ -237,7 +216,6 @@ async def test_grep_and_glob_apply_unified_ignore_policy(
         if r.get("type") == "retrieval_call"
     }
     assert "grep" in tools_seen
-    assert "glob" in tools_seen
 
 
 # ═══════════════════════════════════════════════════════════════════════════

@@ -1,7 +1,7 @@
 """Retrieval quality telemetry.
 
 Per-session JSONL tracker at ``<session.dir>/retrieval_metrics.jsonl``.
-Records every ``read`` / ``grep`` / ``glob`` / ``code_intel`` call with:
+Records every ``read`` / ``grep`` / ``code_intel`` call with:
 
 * ``bytes_returned``, ``tokens_returned``
 * ``duplicate_read_saved_tokens``

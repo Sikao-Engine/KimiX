@@ -25,7 +25,7 @@ INVENTORY: dict[str, tuple[str, list[str], list[str]]] = {
         "subagent (AgentTool)",
         ["kimi-cli/src/kimi_cli/tools/agent/__init__.py",
          "kimi-cli/src/kimi_cli/tools/agent/description.md"],
-        ["kimi-cli/tests/tools/test_agent_tool.py", "kimi-cli/tests/tools/test_tool_descriptions.py"],
+        ["kimi-cli/tests/tools/test_agent_tool.py"],
     ),
     "C02": (
         "AskUserQuestion",
@@ -59,16 +59,6 @@ INVENTORY: dict[str, tuple[str, list[str], list[str]]] = {
          "kimi-cli/src/kimi_cli/tools/file/read_media_shared.py"],
         ["kimi-cli/tests/tools/test_read_media_file.py",
          "kimi-cli/tests/tools/test_read_media_file_desc.py"],
-    ),
-    "C07": (
-        "glob (Glob)",
-        ["kimi-cli/src/kimi_cli/tools/file/glob.py", "kimi-cli/src/kimi_cli/tools/file/glob.md",
-         "kimi-cli/src/kimi_cli/tools/file/output_utils.py",
-         "kimi-cli/src/kimi_cli/tools/file/fs_cache.py"],
-        ["kimi-cli/tests/tools/test_glob.py", "kimi-cli/tests/tools/test_fs_cache_invalidation.py",
-         "kimi-cli/tests/tools/test_additional_dirs.py",
-         "kimi-cli/tests/tools/test_work_dir_resolution.py",
-         "kimi-cli/tests/tools/test_output_utils.py"],
     ),
     "C08": (
         "grep (Grep)",

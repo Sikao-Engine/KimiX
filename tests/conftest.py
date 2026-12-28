@@ -203,11 +203,6 @@ def edit_file_tool(mock_runtime: MagicMock, mock_approval: MagicMock, mock_sessi
     return EditFile(runtime=mock_runtime, approval=mock_approval, session=mock_session)
 
 
-@pytest.fixture
-def glob_tool(mock_runtime: MagicMock):
-    from kimi_cli.tools.file.glob import Glob
-    return Glob(runtime=mock_runtime)
-
 
 @pytest.fixture
 def grep_tool(mock_runtime: MagicMock):

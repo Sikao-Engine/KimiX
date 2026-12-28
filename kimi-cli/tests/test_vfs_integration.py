@@ -15,8 +15,7 @@ from kaos.local import LocalKaos
 from kaos.path import KaosPath
 
 from kimi_cli.soul.toolset import current_tool_call
-from kimi_cli.tools.file import Glob, Grep, ReadFile, WriteFile
-from kimi_cli.tools.file.glob import Params as GlobParams
+from kimi_cli.tools.file import Grep, ReadFile, WriteFile
 from kimi_cli.tools.file.grep_local import Params as GrepParams
 from kimi_cli.tools.file.read import Params as ReadFileParams
 from kimi_cli.tools.file.write import Params as WriteFileParams
@@ -154,29 +153,6 @@ class TestVFSOverlay:
         assert not result.is_error
         assert "virtual content" in result.output
 
-    async def test_glob_sees_virtual_files(self, vfs_setup):
-        """Glob includes dirty files in results (originals still exist in work_dir)."""
-        work_dir, _, vfs = vfs_setup
-        write_tool = WriteFile(
-            runtime=_mock_runtime(work_dir),
-            approval=_mock_approval(),
-            session=_mock_session(),
-            vfs=vfs,
-        )
-        glob_tool = Glob(runtime=_mock_runtime(work_dir), vfs=vfs)
-
-        subdir = Path(work_dir) / "subdir"
-        subdir.mkdir()
-        (subdir / "new.txt").write_text("original")
-
-        with _tool_call_ctx("WriteFile"):
-            await write_tool(WriteFileParams(path="subdir/new.txt", content="x"))
-        result = await glob_tool(
-            GlobParams(pattern="subdir/*.txt", directory=str(work_dir))
-        )
-
-        assert not result.is_error
-        assert "new.txt" in result.output
 
     async def test_grep_finds_in_virtual_file(self, vfs_setup):
         """Grep searches virtual file content when files are dirty."""

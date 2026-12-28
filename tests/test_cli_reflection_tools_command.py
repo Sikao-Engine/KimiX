@@ -34,7 +34,6 @@ EXPECTED_TOOLS = (
     'edit',
     'subagent',
     'list_agents',
-    'glob',
     'grep',
     'fetch_url',
     'web_search',
@@ -493,7 +492,7 @@ def test_context_paths_point_into_the_repository():
     assert ctx.tools_src == REPO_ROOT / 'kimi-cli' / 'src' / 'kimi_cli' / 'tools'
     assert ctx.tool('file', 'read.py').is_file()
     assert ctx.test('test_cli_reflection_tools_command.py').is_file()
-    assert ctx.cli_test('tools', 'test_glob.py').is_file()
+    assert ctx.cli_test('tools', 'test_grep.py').is_file()
     assert ctx.python_path
 
 

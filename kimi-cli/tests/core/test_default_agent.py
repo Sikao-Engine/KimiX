@@ -135,7 +135,7 @@ Always use tools to implement your code changes:
 
 When working on an existing codebase, you should:
 
-- Understand the codebase by reading it with tools (`read`, `glob`, `grep`) before making changes. Identify the ultimate goal and the most important criteria to achieve the goal.
+- Understand the codebase by reading it with tools (`read`, `grep`) before making changes. Identify the ultimate goal and the most important criteria to achieve the goal.
 
 **Approach by task type**:
 - **Bug fix**: check error logs or failed tests, scan over the codebase to find the root cause, and figure out a fix. If user mentioned any failed tests, you should make sure they pass after the changes.
@@ -260,8 +260,7 @@ At any time, you should be HELPFUL, CONCISE, and ACCURATE. Be thorough in your a
                 (
                     "kimi_cli.tools.file:ReadFile",
                     "kimi_cli.tools.file:ReadMediaFile",
-                    "kimi_cli.tools.file:Glob",
-                    "kimi_cli.tools.file:Grep",
+                          "kimi_cli.tools.file:Grep",
                     "kimi_cli.tools.file:WriteFile",
                     "kimi_cli.tools.file:EditFile",
                     "kimi_cli.tools.file.bash:Bash",
@@ -282,8 +281,7 @@ At any time, you should be HELPFUL, CONCISE, and ACCURATE. Be thorough in your a
                 (
                     "kimi_cli.tools.file:ReadFile",
                     "kimi_cli.tools.file:ReadMediaFile",
-                    "kimi_cli.tools.file:Glob",
-                    "kimi_cli.tools.file:Grep",
+                          "kimi_cli.tools.file:Grep",
                     "kimi_cli.tools.file.bash:Bash",
                     "kimi_cli.tools.file.bash:Powershell",
                     "kimi_cli.tools.web:SearchWeb",

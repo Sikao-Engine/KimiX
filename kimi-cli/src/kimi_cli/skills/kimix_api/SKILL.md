@@ -102,7 +102,7 @@ Tools are registered as `module:name` in the agent JSON (e.g. `kimi_cli.tools.fi
 | `bash` / `pwsh` | `kimi_cli.tools.file.bash` (`Bash` / `Powershell`) |
 | `Run` | `kimi_cli.tools.file.run` (`Run`, disabled by default) |
 | `FindStr` | `kimi_cli.tools.file.find_str` |
-| `read` / `read_image` / `write` / `edit` / `glob` / `grep` | `kimi_cli.tools.file` |
+| `read` / `read_image` / `write` / `edit` / `grep` | `kimi_cli.tools.file` |
 | `HashRead` / `HashEdit` | `kimi_cli.tools.file.hash_line` |
 | `python` | `kimi_cli.tools.py` |
 | `job_output` / `BackgroundStream` | `kimi_cli.tools.background` |
@@ -159,7 +159,7 @@ Tools are registered as `module:name` in the agent JSON (e.g. `kimi_cli.tools.fi
 | `kimix.retrieval` | BM25 retrieval engine, fuzzy search, ranking, query performance prediction |
 | `kimix.server` | Opencode-style HTTP server (FastAPI + SSE) |
 | `kimix.ui` | Terminal printing (`printing`) and wire-message streaming (`stream`) |
-| `kimi_cli.tools` | Built-in agent tools: bash/pwsh/py, file read/write/edit/glob/grep, todo, plan, subagents, web, browser/computer use, background jobs (all under `kimi-cli/src/kimi_cli/tools/`) |
+| `kimi_cli.tools` | Built-in agent tools: bash/pwsh/py, file read/write/edit/grep, todo, plan, subagents, web, browser/computer use, background jobs (all under `kimi-cli/src/kimi_cli/tools/`) |
 | `kimix.utils` | Session management, prompting, plan execution, error fixing, init, prompt string utilities |
 | `kimix.utils.config` | `init`, `_create_config`, `load_config_json`, provider helpers |
 | `kimix.utils.event_loop` | `get_process_event_loop`, `run_on_event_loop`, `close_process_event_loop` |

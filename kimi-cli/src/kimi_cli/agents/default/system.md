@@ -86,7 +86,7 @@ Always use tools to implement your code changes:
 
 When working on an existing codebase, you should:
 
-- Understand the codebase by reading it with tools (`read`, `glob`, `grep`) before making changes. Identify the ultimate goal and the most important criteria to achieve the goal.
+- Understand the codebase by reading it with tools (`read`, `grep`) before making changes. Identify the ultimate goal and the most important criteria to achieve the goal.
 
 **Approach by task type**:
 - **Bug fix**: check error logs or failed tests, scan over the codebase to find the root cause, and figure out a fix. If user mentioned any failed tests, you should make sure they pass after the changes.

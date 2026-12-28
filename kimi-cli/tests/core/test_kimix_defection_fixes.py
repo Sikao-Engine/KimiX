@@ -78,10 +78,9 @@ async def test_worker_initial_tool_surface_is_slim(runtime: Runtime) -> None:
     tools = toolset.sorted_tools
     names = {tool.name for tool in tools}
     # Cold tools are deferred: the report measured 5 calls out of 351 across
-    # the whole batch for glob (kimix_defection.md K-4).  job_output and python
     # pair with the first-class shells, and subagent delegation is a primary
     # worker action — all three stay first class.
-    demoted = {"glob", "skill", "compact", "fetch_url"}
+    demoted = {"skill", "compact", "fetch_url"}
     assert demoted.isdisjoint(names), f"second-class tools leaked: {demoted & names}"
     assert demoted <= set(toolset.second_class_tools)
     # Core coding tools stay first class.
@@ -114,7 +113,6 @@ def test_tool_search_description_names_every_second_class_tool() -> None:
         "compact",
         "computer_use",
         "fetch_url",
-        "glob",
         "list_agents",
         "memory",
         "pwsh",

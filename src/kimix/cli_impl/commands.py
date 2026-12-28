@@ -1587,7 +1587,7 @@ Every builtin tool and the exact file where its implementation lives:
 - Worker tool manifest: `{worker_agent_json}` — the exact tool list for the worker agent
   (`agent.extend=default`): Bash, pwsh, Run, python, job_output, todo_list,
   read, read_image, edit, write, subagent, list_agents, interrupt_agent,
-  workflow, glob, grep, fetch_url, web_search, compact (from `kimi_cli.tools.*`
+  workflow, grep, fetch_url, web_search, compact (from `kimi_cli.tools.*`
   and `kimi_cli.tools.*`).
 - Soul runtime: `{soul_dir}`
   - agent.py — Runtime + BuiltinSystemPromptArgs; loads AGENTS.md, skills, additional dirs
@@ -2043,7 +2043,6 @@ _REFLECTION_TOOL_NAMES: tuple[str, ...] = (
     'edit',
     'subagent',
     'list_agents',
-    'glob',
     'grep',
     'fetch_url',
     'web_search',
@@ -2204,7 +2203,6 @@ _REFLECTION_EXTRAS: dict[str, Callable[[dict[str, Any], str], dict[str, Any]]] =
         'prompts': _item_count(_first_argument(a, 'prompt', 'task')),
         'return_history': bool(a.get('return_history')),
     },
-    'glob': lambda a, o: {'result_lines': o.count('\n') + 1 if o else 0},
     'grep': lambda a, o: {'returned_lines': o.count('\n') + 1 if o else 0},
     'fetch_url': lambda a, o: {'markdown_characters': len(o)},
 }
@@ -3520,105 +3518,6 @@ discoverable so `subagent(session_id=...)` can continue them.
     return _PromptBody(sections=sections, verify=verify)
 
 
-def _prompt_glob(ctx: _ReflectionContext) -> _PromptBody:
-    tool_path = ctx.tool('file', 'glob.py')
-    fs_cache = ctx.tool('file', 'fs_cache.py')
-    micro = ctx.tool('file', 'micro_compress.py')
-    output_utils = ctx.tool('file', 'output_utils.py')
-    file_utils = ctx.tool('file', 'utils.py')
-    desc = ctx.tool('file', 'glob.md')
-    native = ctx.repo_root / 'bin' / 'kimix_native'
-    tests = ', '.join(
-        str(path)
-        for path in (
-            ctx.cli_test('tools', 'test_glob.py'),
-            ctx.test('unit', 'tools', 'test_glob_gitignore_hint.py'),
-            ctx.cli_test('tools', 'test_fs_cache_invalidation.py'),
-        )
-    )
-    sections = f'''## 1. Source of truth — read before changing anything
-
-Glob tool (**the file to review**):
-- `{tool_path}` — `Glob(CallableTool2[Params])`, `name = "glob"`,
-  `Params` (`pattern`, `path`/`directory` alias, `include_dirs`,
-  `respect_gitignore`, `verbose`, `timeout`,
-  `max_results`/`fold` alias), `MAX_MATCHES=1000`, `MAX_BYTES=100 KiB`,
-  `_is_unsafe_recursive_pattern`, `_get_gitignore_rules`, `_parse_gitignore`,
-  `_gitignore_match`, `_is_ignored_by_gitignore`, `_top_dirs_summary`.
-- `{desc}` — the model-facing description (kept in sync with behaviour).
-- `{fs_cache}` — `invalidate_fs_scan_after_write` -> `_bust_gitignore_cache`.
-- `{micro}` — `compress_lines` / `MicroCompressConfig`
-  (`near_dup_collapse=False` for glob).
-- `{output_utils}` — `fold_lines`, `truncate_line`.
-- `{file_utils}` — `resolve_vfs`, `kaos_path_from_tool_input`.
-- `{native}` — the optional native `.gitignore` parser used by `_parse_gitignore`.
-
-Tests: `{tests}` — gitignore negation/ancestor rules, the exclusion hint, fold
-and truncation, the max-results sentinel and cache invalidation.
-
-## 2. Architecture in one paragraph
-A thin async wrapper over `KaosPath.glob` with a `.gitignore` layer cached per
-resolved root.  The cache is self-validating on every call (per-file mtime plus a
-set-diff of discovered `.gitignore` paths) and is invalidated by the FS cache
-after writes/deletes/renames, so a just-created `.gitignore` applies immediately.
-Rules are parsed (native fast path when available) into `_GitignoreRule` and
-evaluated in discovery order so last-match-wins gives negation semantics;
-directory-only rules also match descendants by walking ancestor prefixes.
-Results are path-sorted (lexicographic), not mtime-ordered — mtime only appears in
-`verbose` output.  Budgets apply in a fixed order: collection cap -> line fold ->
-micro-compress -> byte cap, each with its own visible message.
-
-## 3. Workflow of one `glob` tool call
-1. `__call__` -> `_is_unsafe_recursive_pattern` (`**`, `**/*`, ...) ->
-   `ToolError("Unsafe pattern ...")` before any I/O.
-2. `dir_path = kaos_path_from_tool_input(params.path, work_dir)` (else the work
-   dir) -> `resolve_vfs(..., for_write=False)` -> exists / is_dir checks.
-3. Inside `asyncio.timeout(params.timeout)`:
-   `_get_gitignore_rules(resolved_root)` in a thread (failures swallowed).
-4. `async for match in dir_path.glob(pattern)`: skip non-files unless
-   `include_dirs`; `_is_ignored_by_gitignore` on the resolved path, retried on the
-   walked path when `resolve()` escaped the root (junctions, `.venv`); count
-   ignored entries; cap at `MAX_MATCHES` (`truncated=True`).
-5. Sort matches -> relative-path lines (or `(size bytes, kind, mtime)` in
-   `verbose`) -> `MAX_BYTES` budget -> `truncated_by_bytes`.
-6. `fold_lines(output_lines, max_results)` -> micro-compress ->
-   message assembly (`Found N matches`, gitignore hint, fold note +
-   `_top_dirs_summary`, cap/timeout/byte notes) -> `ToolOk`; any exception logs
-   and returns `ToolError`.
-
-## 4. What to review (invariants a correct `glob` result must keep)
-- **Unsafe patterns rejected before I/O**: `**`, `**/*` and backslash variants.
-- **Ignore defaults**: `respect_gitignore` defaults to `True`; the removed
-  `include_ignored=True` alias is normalised to `respect_gitignore=False` by
-  the params validator.
-- **Negation semantics**: `!pattern` un-ignores, including directory-only
-  negations un-ignoring descendants.
-- **Ancestor rules**: a rule matching an ancestor directory must exclude its
-  descendants.
-- **Hint on exclusions**: `ignored_count > 0` must produce the "excluded by
-  .gitignore — pass respect_gitignore=False" hint.
-- **Cache freshness**: mtime change, new file and deletion must all refresh;
-  `invalidate_gitignore_cache` treats the path and its parent as candidates and
-  must never raise.
-- **Hard caps**: 1000 collected matches, 100 KiB output; `max_results=0` means
-  unlimited folding, not unlimited collection.
-- **Timeouts return partial results** with an explicit message — never an empty
-  success.
-- **Symlink/junction escape**: the ignore check runs on both the resolved and the
-  walked path so a junction cannot silently defeat ignore rules.
-- **No mtime ordering**: results are lexicographic; only `verbose` exposes mtime.'''
-    verify = f'''- Reproduce the ignore layer:
-  `{ctx.python_path} -c "from kimi_cli.tools.file.glob import _get_gitignore_rules, _is_ignored_by_gitignore, Params; from pathlib import Path; root=Path('.').resolve(); rules=_get_gitignore_rules(root); print(_is_ignored_by_gitignore((root/'.venv'/'x.py'), rules, root))"`.
-- Replay one recorded call in a temp tree with a `.gitignore` containing a
-  negation and a directory rule; assert the exact file list and the hint text.
-- Add a regression case to `{ctx.cli_test('tools', 'test_glob.py')}` or
-  `{ctx.test('unit', 'tools', 'test_glob_gitignore_hint.py')}`.
-- Run `uv run tools/syntax_check.py <file> [<file> ...]` on every edited Python
-  file, then
-  `uv run pytest {ctx.cli_test('tools', 'test_glob.py')} {ctx.test('unit', 'tools', 'test_glob_gitignore_hint.py')} -x -q`.'''
-    return _PromptBody(sections=sections, verify=verify)
-
-
 def _prompt_grep(ctx: _ReflectionContext) -> _PromptBody:
     tool_path = ctx.tool('file', 'grep_local.py')
     archive = ctx.tool('file', 'grep_archive.py')
@@ -4095,20 +3994,6 @@ _REFLECTION_TOOL_SPECS: dict[str, _ReflectionToolSpec] = {
         ),
         body=_prompt_list_agents,
         slug='reflection_list_agents',
-    ),
-    'glob': _ReflectionToolSpec(
-        tool='glob',
-        title='Glob Tool Reflection Task',
-        entry='kimi_cli.tools.file.glob:Glob',
-        summary=(
-            'Review the `glob` tool against the real searches recorded at the end of\n'
-            'this document: pattern safety, `.gitignore` semantics (negation and\n'
-            'ancestors), cache freshness and the fold/byte budgets decide which files\n'
-            'the model ever sees.'
-        ),
-        body=_prompt_glob,
-        slug='reflection_glob',
-        extras=_REFLECTION_EXTRAS['glob'],
     ),
     'grep': _ReflectionToolSpec(
         tool='grep',

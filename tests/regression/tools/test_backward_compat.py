@@ -82,17 +82,6 @@ class TestFormatToolArgsAliases:
         alias = format_tool_args('{"file_path": "x.py", "text": "hi"}')
         assert canonical == alias == "path:x.py content:hi"
 
-    def test_glob_path_alias_display(self) -> None:
-        """Glob's ``path`` alias (for ``directory``) cannot be canonicalized
-        tool-specifically anymore: the generic formatter is per-tool agnostic
-        and ``path`` means ``path`` for file tools.  The value still displays
-        — under the generic ``path:`` key — and execution-side repair maps
-        it to ``directory`` as before."""
-        from kimix.ui.stream import format_tool_args
-        canonical = format_tool_args('{"pattern": "*.py", "directory": "src"}')
-        alias = format_tool_args('{"pattern": "*.py", "path": "src"}')
-        assert canonical == "pattern:*.py directory:src"
-        assert alias == "pattern:*.py path:src"
 
     def test_grep_context_aliases_display(self) -> None:
         from kimix.ui.stream import format_tool_args

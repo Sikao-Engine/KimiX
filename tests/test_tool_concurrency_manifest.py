@@ -38,7 +38,6 @@ CONCURRENCY_POLICY: dict[str, str] = {
     "subagent": "atomic-only",
     "bash": "atomic-only",
     "pwsh": "atomic-only",
-    "glob": "parallel-safe",
     "grep": "parallel-safe",
     "browser_use": "parallel-safe",
     "todo_list": "parallel-safe",

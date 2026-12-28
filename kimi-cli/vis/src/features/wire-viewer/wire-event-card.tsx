@@ -179,9 +179,6 @@ function getSummary(event: WireEvent): string {
             const cmd = String(args.command ?? "");
             detail = ` ${truncate(cmd, 80)}`;
             if (args.run_in_background) detail += " [bg]";
-          } else if (name === "glob" || name === "Glob") {
-            detail = ` ${args.pattern}`;
-            if (args.directory) detail += ` in ${args.directory}`;
           } else if (name === "grep" || name === "Grep") {
             detail = ` /${args.pattern}/`;
             if (args.path) detail += ` in ${args.path}`;

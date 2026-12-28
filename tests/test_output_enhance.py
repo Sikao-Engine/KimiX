@@ -312,7 +312,7 @@ class TestAnnotateFailure:
         assert annotate_failure("", "ls", 1) is None
 
     def test_missing_path_hint_uses_current_tool_names(self) -> None:
-        """The hint must name the current tools (`glob`/`read`), never the
+        """The hint must name the current tools (`read`), never the
         retired `Glob`/`ReadFile` spellings, on BOTH the native and the
         pure-Python path."""
         legacy = ("`Glob`", "ReadFile", "`Grep`", "`Bash`", "TaskOutput")
@@ -324,7 +324,8 @@ class TestAnnotateFailure:
             with mock.patch.object(mod, "_native_use_native", lambda _k, _n=native: _n):
                 hint = mod.annotate_failure("ls: cannot access 'x': No such file or directory", "ls", 2)
             assert hint is not None
-            assert "`glob`/`read`" in hint
+            assert "`read`" in hint
+            assert "`glob`" not in hint.lower()
             for name in legacy:
                 assert name not in hint, f"legacy tool name {name!r} leaked on native={native}"
 

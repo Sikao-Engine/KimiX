@@ -10,7 +10,7 @@ A coding agent's power comes from efficient interaction with the environment. Th
 
 | Category | Tools | Typical Use |
 |----------|-------|-------------|
-| **File & I/O** | `write`, `read`, `edit`, `glob`, `grep` | Create, read, modify, search files |
+| **File & I/O** | `write`, `read`, `edit`, `grep` | Create, read, modify, search files |
 | **Code Execution** | `Run`, `Python`, `Bash`, `pwsh` | Execute executables, bash / powershell commands, or Python code |
 | **Process Management** | `job_output` | Read, list, export, or kill background tasks |
 | **Search & Info** | `fetch_url` | Fetch web content |
@@ -30,9 +30,6 @@ Read text files by line. Options: `offset`, `limit`, negative offset for tail re
 
 #### `edit`
 String-level replacement in text files. Supports single/multi-line edits and `replace_all`. **Preferred for minimal diffs** — preserves formatting, comments, and blank lines.
-
-#### `glob`
-Wildcard file search (`*`, `?`). Avoid `**` prefix or very large directories.
 
 #### `grep`
 Regex content search (ripgrep-powered). Options: `-i` (case-insensitive), `multiline`, `-B`/`-A`/`-C` (context), `type`/`include` filters.
@@ -130,7 +127,7 @@ Close a specified sub-agent session and release its resources. Use when a sub-ag
 ### 1. Direct Instruction
 Explicitly name tools and their purpose.
 
-> "Use `glob` to find all `.cpp` files under `src/`, then `read` each to check for `deprecated` markers. Write results to `report.md` with `write`."
+> "Use `grep` to find `deprecated` in `src/**/*.cpp`, then `read` each match to confirm the context. Write results to `report.md` with `write`."
 
 ### 2. Goal-Oriented
 Describe the goal, let the agent choose tools.
@@ -148,7 +145,7 @@ Add explicit constraints.
 ### 4. Step-by-Step Workflow
 Break complex tasks into tool-annotated steps.
 
-> "1. **Research**: `glob` + `read` existing CLI commands
+> "1. **Research**: `grep` + `read` existing CLI commands
 > 2. **Implement**: `write` or `edit` for new command
 > 3. **Verify**: `Run` tests
 > 4. **Track**: `todo_list` to mark complete"
@@ -179,7 +176,7 @@ Embed tool guidelines in system prompts.
 4. Loop until complete
 
 **Multi-file feature:**
-1. `glob` + `read` to research existing structure
+1. `grep` + `read` to research existing structure
 2. Draft implementation plan
 3. `edit`/`write` changes
 4. `todo_list` track subtasks
@@ -225,7 +222,7 @@ After invoking the command, type your requirement. End input with `/end`, or can
 
 ## Summary
 
-1. **Observe first**: `read` / `grep` / `glob` before modifying
+1. **Observe first**: `read` / `grep` before modifying
 2. **Minimize changes**: `edit` preferred; `write` only for new files or full rewrites
 3. **Async long tasks**: `Run` timeout → background, manage via `job_output`
 4. **Integrate external info**: `fetch_url` for docs and references

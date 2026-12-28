@@ -4,7 +4,7 @@ Native implementations live in ``runtime_py.glob`` (compiled kernels, GIL
 released). The pure-Python ``_compat`` functions below mirror the reference
 algorithms exactly:
 
-- ``_parse_gitignore`` / ``_gitignore_match`` -- kimi_cli/tools/file/glob.py
+- ``_parse_gitignore`` / ``_gitignore_match`` -- kimi_cli/utils/gitignore.py
 - ``is_ignored`` / ``_parse_ls_files_output`` -- kimi_cli/utils/file_filter.py
 
 Pattern matching mirrors ``fnmatch.fnmatch`` platform semantics: case-

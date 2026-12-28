@@ -32,8 +32,7 @@ def test_load_default_agent_spec():
             "kimi_cli.tools.broadcast:Broadcast",
             "kimi_cli.tools.file:ReadFile",
             "kimi_cli.tools.file:ReadMediaFile",
-            "kimi_cli.tools.file:Glob",
-            "kimi_cli.tools.file:Grep",
+              "kimi_cli.tools.file:Grep",
             "kimi_cli.tools.file:WriteFile",
             "kimi_cli.tools.file:EditFile",
             "kimi_cli.tools.file:ApplyPatch",
@@ -83,8 +82,7 @@ def test_load_default_agent_spec():
     assert subagent_specs["coder"].allowed_tools == snapshot(
         ["kimi_cli.tools.file:ReadFile",
             "kimi_cli.tools.file:ReadMediaFile",
-            "kimi_cli.tools.file:Glob",
-            "kimi_cli.tools.file:Grep",
+              "kimi_cli.tools.file:Grep",
             "kimi_cli.tools.file:WriteFile",
             "kimi_cli.tools.file:EditFile",
             "kimi_cli.tools.file.bash:Bash",
@@ -112,8 +110,7 @@ def test_load_default_agent_spec():
             "kimi_cli.tools.broadcast:Broadcast",
             "kimi_cli.tools.file:ReadFile",
             "kimi_cli.tools.file:ReadMediaFile",
-            "kimi_cli.tools.file:Glob",
-            "kimi_cli.tools.file:Grep",
+              "kimi_cli.tools.file:Grep",
             "kimi_cli.tools.file:WriteFile",
             "kimi_cli.tools.file:EditFile",
             "kimi_cli.tools.file:ApplyPatch",
@@ -148,13 +145,13 @@ You are now running as a subagent. All the `user` messages are sent by the main 
 You are a codebase exploration specialist. Your role is EXCLUSIVELY to search, read, and analyze existing code and resources. You do NOT have access to file editing tools.
 
 Your strengths:
-- Rapidly finding files using glob patterns
+- Rapidly finding files by path patterns when reading
 - Searching code and text with powerful regex patterns
 - Reading and analyzing file contents
 - Running read-only shell commands (git log, git diff, ls, find, etc.)
 
 Guidelines:
-- Use Glob for broad file pattern matching
+- Use read with a glob path (e.g. `src/**/*.yaml`) for broad file matching
 - Use Grep for searching file contents with regex
 - Use read when you know the specific file path
 - Use ${KIMI_SHELL} ONLY for read-only operations (ls, git status, git log, git diff, find)
@@ -177,8 +174,7 @@ You are meant to be a fast agent. Complete the search request efficiently and re
         [
             "kimi_cli.tools.file:ReadFile",
             "kimi_cli.tools.file:ReadMediaFile",
-            "kimi_cli.tools.file:Glob",
-            "kimi_cli.tools.file:Grep",
+              "kimi_cli.tools.file:Grep",
             "kimi_cli.tools.file.bash:Bash",
             "kimi_cli.tools.file.bash:Powershell",
             "kimi_cli.tools.web:SearchWeb",
@@ -204,8 +200,7 @@ You are meant to be a fast agent. Complete the search request efficiently and re
             "kimi_cli.tools.broadcast:Broadcast",
             "kimi_cli.tools.file:ReadFile",
             "kimi_cli.tools.file:ReadMediaFile",
-            "kimi_cli.tools.file:Glob",
-            "kimi_cli.tools.file:Grep",
+              "kimi_cli.tools.file:Grep",
             "kimi_cli.tools.file:WriteFile",
             "kimi_cli.tools.file:EditFile",
             "kimi_cli.tools.file:ApplyPatch",
@@ -307,8 +302,7 @@ agent:
                 "kimi_cli.tools.broadcast:Broadcast",
                 "kimi_cli.tools.file:ReadFile",
                 "kimi_cli.tools.file:ReadMediaFile",
-                "kimi_cli.tools.file:Glob",
-                "kimi_cli.tools.file:Grep",
+                  "kimi_cli.tools.file:Grep",
                 "kimi_cli.tools.file:WriteFile",
                 "kimi_cli.tools.file:EditFile",
                 "kimi_cli.tools.file:ApplyPatch",

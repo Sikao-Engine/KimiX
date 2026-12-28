@@ -284,11 +284,11 @@ async def test_edit_no_snapshot_falls_back_to_error(
 async def test_write_gitignore_invalidates_glob_cache(
     write_file_tool: WriteFile, temp_work_dir: KaosPath
 ):
-    from kimi_cli.tools.file import glob as glob_mod
+    from kimi_cli.utils import gitignore as glob_mod
     from pathlib import Path
 
     root = str(Path(str(temp_work_dir)).resolve())
-    # prime the glob cache for this root
+    # prime the gitignore cache for this root
     gi = temp_work_dir / ".gitignore"
     await gi.write_text("*.log\n")
     glob_mod._get_gitignore_rules(Path(str(temp_work_dir)).resolve())
@@ -336,10 +336,10 @@ async def test_conflict_resolve_records_snapshot(
 async def test_conflict_resolve_invalidates_gitignore_cache(
     read_file_tool, write_file_tool: WriteFile, session: Session, temp_work_dir: KaosPath
 ):
-    """Resolving a conflict inside a .gitignore busts the glob cache (§9 hooks)."""
+    """Resolving a conflict inside a .gitignore busts the gitignore cache (§9 hooks)."""
     from pathlib import Path
 
-    from kimi_cli.tools.file import glob as glob_mod
+    from kimi_cli.utils import gitignore as glob_mod
     from kimi_cli.tools.file.read import Params as ReadParams
 
     root = str(Path(str(temp_work_dir)).resolve())
@@ -530,7 +530,7 @@ async def test_hashedit_invalidates_gitignore_cache(
 ):
     from pathlib import Path
 
-    from kimi_cli.tools.file import glob as glob_mod
+    from kimi_cli.utils import gitignore as glob_mod
 
     root = str(Path(str(temp_work_dir)).resolve())
     gi = temp_work_dir / ".gitignore"

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from kimi_cli.session import Session
-from kimi_cli.tools.file import glob as glob_mod
+from kimi_cli.utils import gitignore as glob_mod
 from kimi_cli.tools.file.fs_cache import (
     _INVALIDATORS,
     invalidate_fs_scan_after_delete,
@@ -206,13 +206,13 @@ def test_write_does_not_touch_snapshot_store(session: Session, tmp_path):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# integration: glob sees fresh gitignore state after an invalidated write
+# integration: gitignore rules refresh after an invalidated write
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-def test_glob_rule_cache_refreshed_after_gitignore_write(tmp_path):
-    """A .gitignore write + invalidation yields fresh rules on next glob."""
-    from kimi_cli.tools.file.glob import _get_gitignore_rules
+def test_gitignore_rule_cache_refreshed_after_gitignore_write(tmp_path):
+    """A .gitignore write + invalidation yields fresh rules on next load."""
+    from kimi_cli.utils.gitignore import _get_gitignore_rules
 
     root = tmp_path.resolve()
     gi = root / ".gitignore"

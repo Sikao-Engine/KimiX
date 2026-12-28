@@ -1,12 +1,12 @@
 """Unified generated-code & scope exclusion policy.
 
 Single source of truth used by the repository map, hybrid retrieval,
-dependency graph, glob and grep (unless the caller explicitly opts into
+dependency graph, read and grep (unless the caller explicitly opts into
 ``include_ignored``).  It combines:
 
 1. ``kimix_native.glob.is_ignored`` (native-accelerated ``_IGNORED_NAMES`` +
    ``_IGNORED_PATTERNS`` — no C++ change required);
-2. ``.gitignore`` (via the cached rule loader in ``tools.file.glob``;
+2. ``.gitignore`` (via the cached rule loader in ``utils.gitignore``;
    explicit negations win over the default native ignores);
 3. ``<work_dir>/.kimix/config.json`` ``retrieval.exclude_globs`` and
    ``protected_read_paths``;
@@ -308,9 +308,9 @@ def _path_matches_protected(
 
 
 def load_gitignore_rules(root: str | Path):
-    """Load cached gitignore rules for *root* via ``tools.file.glob``."""
+    """Load cached gitignore rules for *root* via ``utils.gitignore``."""
     try:
-        from kimi_cli.tools.file.glob import _get_gitignore_rules
+        from kimi_cli.utils.gitignore import _get_gitignore_rules
 
         return _get_gitignore_rules(Path(str(root)).resolve())
     except Exception:
@@ -324,7 +324,7 @@ def _gitignore_status(
     if not rules:
         return "none"
     try:
-        from kimi_cli.tools.file.glob import _gitignore_match, _is_ignored_by_gitignore
+        from kimi_cli.utils.gitignore import _gitignore_match, _is_ignored_by_gitignore
 
         if _is_ignored_by_gitignore(full_path, rules, root):
             return "ignored"
@@ -413,7 +413,7 @@ def ignore_reason(
     if protected_patterns and _path_matches_protected(p, root_path, protected_patterns):
         return "protected_path"
 
-    # .gitignore (rules may be passed in by glob.py to reuse its cache).
+    # .gitignore (rules may be passed in by callers to reuse the cache).
     rules = gitignore_rules
     if rules is None and root_path is not None:
         rules = load_gitignore_rules(root_path)

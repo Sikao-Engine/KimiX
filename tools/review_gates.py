@@ -53,7 +53,6 @@ COV_MODULE: dict[str, str] = {
     "C03": "kimi_cli.tools.todo",
     "C05": "kimi_cli.tools.file.read",
     "C06": "kimi_cli.tools.file.read_media",
-    "C07": "kimi_cli.tools.file.glob",
     "C08": "kimi_cli.tools.file.grep_local",
     "C09": "kimi_cli.tools.file.write",
     "C10": "kimi_cli.tools.file.edit",

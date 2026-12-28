@@ -1,4 +1,4 @@
-"""Schema-level sync tests: the 15 report-synced tools expose the report's
+"""Schema-level sync tests: the report-synced tools expose the report's
 canonical LLM-facing names, params, and descriptions (see report.md), while
 keeping every legacy name working as a validation alias.
 
@@ -51,16 +51,6 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
             "old_string": "Shorthand old text.",
             "new_string": "Shorthand new text.",
             "replace_all": "Shorthand flag.",
-        },
-    },
-    "glob": {
-        "class": "Glob",
-        "canonical": ["pattern", "path"],
-        "aliases": {"directory": "path"},
-        "desc_lead": "Find files by glob",
-        "param_desc": {
-            "pattern": "Glob pattern (e.g. `**/*.ts`).",
-            "path": "Directory (default workspace).",
         },
     },
     "grep": {
@@ -178,7 +168,7 @@ def _fake_runtime() -> mock.MagicMock:
 
 
 def _build_tools() -> dict[str, Any]:
-    """Instantiate the 15 report-synced tools with mocked dependencies."""
+    """Instantiate the report-synced tools with mocked dependencies."""
     session = _FakeSession()
     runtime = _fake_runtime()
     approval = mock.AsyncMock()
@@ -186,7 +176,6 @@ def _build_tools() -> dict[str, Any]:
     from kimi_cli.tools.file.read import ReadFile
     from kimi_cli.tools.file.write import WriteFile
     from kimi_cli.tools.file.replace import EditFile
-    from kimi_cli.tools.file.glob import Glob
     from kimi_cli.tools.file.grep_local import Grep
     from kimi_cli.tools.file.read_media import ReadMediaFile
     from kimi_cli.tools.todo import TodoList
@@ -195,7 +184,6 @@ def _build_tools() -> dict[str, Any]:
         "read": ReadFile(runtime=runtime, session=session),
         "write": WriteFile(runtime=runtime, approval=approval, session=session),
         "edit": EditFile(runtime=runtime, approval=approval, session=session),
-        "glob": Glob(runtime=runtime),
         "grep": Grep(runtime=runtime),
         "read_image": ReadMediaFile(runtime=runtime),
         "todo_list": TodoList(runtime=runtime),
@@ -304,7 +292,6 @@ def test_legacy_tool_names_resolve_via_redirects() -> None:
     }
     legacy_map = {
         "ReadFile": "read", "WriteFile": "write", "EditFile": "edit",
-        "Glob": "glob", "Grep": "grep", "ReadMediaFile": "read_image",
         "SearchWeb": "web_search", "Agent": "subagent",
         "AgentList": "list_agents",
         "AgentClose": "interrupt_agent", "TaskOutput": "job_output",

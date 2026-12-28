@@ -299,8 +299,7 @@ def test_find_tool_class_by_name_resolves_tool_name_strings():
 
     expected = {
         "read_image": "ReadMediaFile",
-        "glob": "Glob",
-        "grep": "Grep",
+          "grep": "Grep",
         "edit": "EditFile",
         "write": "WriteFile",
     }

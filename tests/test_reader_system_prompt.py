@@ -1,8 +1,8 @@
 """Tests for the ``SystemPromptType.Reader`` system prompt.
 
 The Reader prompt drives the research tool's read-only child session, whose
-toolset is fixed by ``src/kimix/agent_readonly.json`` (read, read_image, glob,
-grep, write, edit, fetch_url, web_search, skill). ``write``/``edit`` are the
+toolset is fixed by ``src/kimix/agent_readonly.json`` (read, read_image, grep,
+write, edit, fetch_url, web_search, skill). ``write``/``edit`` are the
 cache-only *report* variant: they accept a plain relative path and save it under
 ``.kimix_cache/``, never in the repository. These tests pin the prompt contract:
 
@@ -59,7 +59,6 @@ class TestReaderToolGuidance:
         for tool in (
             "read",
             "read_image",
-            "glob",
             "grep",
             "write",
             "edit",

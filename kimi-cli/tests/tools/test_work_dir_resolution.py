@@ -22,7 +22,6 @@ from kimi_cli.session_state import SessionState
 from kimi_cli.soul.agent import BuiltinSystemPromptArgs, Runtime
 from kimi_cli.soul.approval import Approval
 from kimi_cli.soul.toolset import current_tool_call
-from kimi_cli.tools.file.glob import Glob, Params as GlobParams
 from kimi_cli.tools.file.grep_local import Grep, Params as GrepParams
 from kimi_cli.tools.file.read import Params as ReadParams
 from kimi_cli.tools.file.read import ReadFile
@@ -164,19 +163,6 @@ async def test_edit_file_relative_to_work_dir(isolated_work_dir):
 
     assert await (work_dir / "edit.txt").read_text() == "hello work_dir\n"
     assert not (cwd / "edit.txt").exists()
-
-
-async def test_glob_relative_to_work_dir(isolated_work_dir):
-    """Glob resolves a relative pattern against Session.work_dir, not process cwd."""
-    work_dir, cwd = isolated_work_dir
-    await (work_dir / "find_me.py").write_text("# work_dir file")
-    assert not (cwd / "find_me.py").exists()
-
-    runtime = _make_runtime(work_dir)
-    tool = Glob(runtime)
-    result = await tool(GlobParams(pattern="*.py"))
-    assert not result.is_error
-    assert "find_me.py" in result.output
 
 
 async def test_grep_relative_to_work_dir(isolated_work_dir):

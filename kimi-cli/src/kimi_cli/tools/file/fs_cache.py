@@ -1,10 +1,9 @@
 """FS-cache invalidation after write/delete/rename (plan 25).
 
 Port of oh-my-pi ``tools/fs-cache-invalidation.ts``.  This repo has no native
-directory-scan cache (glob re-walks the tree every call), so each call routes
-to the caches that actually exist:
+directory-scan cache, so each call routes to the caches that actually exist:
 
-* the glob gitignore rule cache (``glob._GITIGNORE_CACHE``) — busted when a
+* the gitignore rule cache (``utils.gitignore._GITIGNORE_CACHE``) — busted when a
   ``.gitignore`` could have changed;
 * registered scan-cache invalidators (:data:`_INVALIDATORS`) — the registry
   seam so future scan caches (native glob dir scan, grep file recorders) can
@@ -56,7 +55,7 @@ def _canonical(path: str) -> str:
 
 def _bust_gitignore_cache(path: str) -> None:
     try:
-        from kimi_cli.tools.file.glob import invalidate_gitignore_cache
+        from kimi_cli.utils.gitignore import invalidate_gitignore_cache
 
         invalidate_gitignore_cache(path)
     except Exception:
@@ -127,7 +126,7 @@ def invalidate_fs_scan_after_delete(path: str, session: Any | None = None) -> No
     """Bust scan caches after deleting *path*.
 
     A deleted directory may have held ``.gitignore`` files, so every
-    affected glob cache entry is dropped unconditionally; the snapshot-store
+    affected gitignore cache entry is dropped unconditionally; the snapshot-store
     entry for the canonical path is invalidated.
     """
     _bust_gitignore_cache(path)

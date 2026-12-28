@@ -360,11 +360,9 @@ def test_other_tools_dead_params_removed_from_schema() -> None:
       sandbox-widening code path.
     * ``list_agents.scope`` — both accepted values returned the same list.
     * ``job_output.kill`` — boolean alias of ``action='kill'``.
-    * ``glob.include_ignored`` — boolean alias of ``respect_gitignore=False``.
     """
     from kimi_cli.tools.background import TaskOutputParams
     from kimi_cli.tools.file.edit.params import EditParams
-    from kimi_cli.tools.file.glob import Params as GlobParams
     from kimi_cli.tools.file.read_media import Params as ReadMediaParams
     from kimi_cli.tools.file.write import Params as WriteParams
     from kimi_cli.tools.subagent import AgentListParams
@@ -375,7 +373,6 @@ def test_other_tools_dead_params_removed_from_schema() -> None:
         EditParams: ("sandbox_permissions",),
         AgentListParams: ("scope",),
         TaskOutputParams: ("kill",),
-        GlobParams: ("include_ignored",),
     }
     for model, gone in removed.items():
         props = model.model_json_schema()["properties"]
@@ -392,8 +389,6 @@ def test_other_tools_dead_params_removed_from_schema() -> None:
     # The two deprecated duplicates still normalise to their canonical field.
     assert TaskOutputParams(kill=True).action == "stop"
     assert TaskOutputParams(kill=True, action="get").action == "stop"
-    assert GlobParams(pattern="*.log", include_ignored=True).respect_gitignore is False
-    assert GlobParams(pattern="*.log").respect_gitignore is True
 
 
 def test_pwsh_legacy_timeout_ms_converts_to_seconds() -> None:

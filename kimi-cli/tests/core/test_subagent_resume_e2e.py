@@ -154,7 +154,7 @@ async def test_resume_preserves_identity(agent_tool, runtime, monkeypatch):
             name="explore",
             description="Read-only exploration.",
             agent_file=runtime.subagent_store.root / "explore.yaml",
-            tool_policy=ToolPolicy(mode="allowlist", tools=("Glob", "Grep")),
+            tool_policy=ToolPolicy(mode="allowlist", tools=("Grep",)),
         )
     )
 

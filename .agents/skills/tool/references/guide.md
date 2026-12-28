@@ -275,8 +275,8 @@ At startup, `KimiToolset.load_tools()` (in `kimi-cli/src/kimi_cli/soul/toolset.p
 | File | Purpose |
 |------|---------|
 | `agent_worker.json` | Default worker agent (default agent file) |
-| `agent_boss.json` | Boss agent with read/glob/grep/fetch_url/web_search/Note plans |
-| `agent_subagent.json` | Sub-agent with bash/pwsh/Run/python/job_output tools/read/read_image/edit/write/glob/grep/fetch_url/web_search (no todo tools) |
+| `agent_boss.json` | Boss agent with read/grep/fetch_url/web_search/Note plans |
+| `agent_subagent.json` | Sub-agent with bash/pwsh/Run/python/job_output tools/read/read_image/edit/write/grep/fetch_url/web_search (no todo tools) |
 
 **kimi-cli base agents** (in `kimi-cli/src/kimi_cli/agents/default/`):
 
@@ -314,7 +314,7 @@ All kimix agent YAML files use `extend: default`, which resolves to `kimi-cli/sr
 
 | Prefix | Source |
 |--------|--------|
-| `kimi_cli.tools.*` | Built-in kimi-cli tools (read, write, edit, glob, grep, todo_list, plus the relocated `file.bash` / `file.run` / `file.find_str` / `background` / `common` / `security` / `prompt_common` infra) |
+| `kimi_cli.tools.*` | Built-in kimi-cli tools (read, write, edit, grep, todo_list, plus the relocated `file.bash` / `file.run` / `file.find_str` / `background` / `common` / `security` / `prompt_common` infra) |
 | `kimi_cli.tools.*` | Kimix-extended tools (fetch_url, subagent, python, note, workflow, context-compact, parser) — relocated into `kimi-cli/src/kimi_cli/tools/` |
 
 Use `kimi_cli.tools.*` for new tools created under `kimi-cli/src/kimi_cli/tools/`. The shell / process / background-task

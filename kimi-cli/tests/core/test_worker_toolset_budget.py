@@ -26,8 +26,6 @@ async def test_worker_initial_tool_schema_budget(runtime: Runtime) -> None:
         "fetch_url",
         # `workflow` is a second-class tool (discover via tool_search).
         "workflow",
-        # kimix_defection.md K-4: cold tools deferred behind tool_search.
-        "glob",
     }
     assert demoted.isdisjoint(names), f"second-class tools leaked: {demoted & names}"
     assert demoted <= set(toolset.second_class_tools)
@@ -90,13 +88,12 @@ def test_build_tool_search_description_stays_concise() -> None:
             "subagent",
             "todo_list",
             "pwsh",
-            "glob",
         ]
     )
     assert len(desc) < 700
     assert "skill" in desc and "pwsh" in desc
     # Deferred core tools must still be discoverable by name.
-    assert "`glob`" in desc
+    assert "`skill`" in desc
 
 
 def test_subagent_declares_first_class_and_worker_manifest_keeps_it() -> None:

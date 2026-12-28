@@ -522,7 +522,7 @@ async def cmd_add_dir(soul: KimiSoul, args: str):
     system_message = system(
         f"The user has added an additional directory to the workspace: `{path}`\n\n"
         f"Directory listing:\n```\n{ls_output}\n```\n\n"
-        "You can now read, write, search, and glob files in this directory "
+        "You can now read, write, and search files in this directory "
         "as if it were part of the working directory."
     )
     await soul.context.append_message(Message(role="user", content=[system_message]))

@@ -15,7 +15,6 @@ class FileActions(StrEnum):
 
 lazy from .apply_patch import ApplyPatch  # noqa: E402
 lazy from .edit import EditFile  # noqa: E402
-lazy from .glob import Glob  # noqa: E402
 lazy from .grep_local import Grep  # noqa: E402
 lazy from .hash_line import HashEdit, HashLine, HashRead  # noqa: E402
 lazy from .read import ReadFile  # noqa: E402
@@ -25,7 +24,6 @@ lazy from .write import WriteFile  # noqa: E402
 _TOOL_CLASS_BY_NAME: dict[str, str] = {
     "read": "ReadFile",
     "read_image": "ReadMediaFile",
-    "glob": "Glob",
     "grep": "Grep",
     "write": "WriteFile",
     "edit": "EditFile",
@@ -38,7 +36,6 @@ _TOOL_CLASS_BY_NAME: dict[str, str] = {
 __all__ = (
     "ReadFile",
     "ReadMediaFile",
-    "Glob",
     "Grep",
     "WriteFile",
     "EditFile",

@@ -16,7 +16,6 @@
       "kimi_cli.tools.subagent:list_agents",
       "kimi_cli.tools.broadcast:Broadcast",
       "kimi_cli.tools.swarm:workflow",
-      "kimi_cli.tools.file:glob",
       "kimi_cli.tools.file:grep",
       "kimi_cli.tools.web.kimix_fetch:fetch_url",
       "kimi_cli.tools.web:web_search",
@@ -39,7 +38,6 @@
     "second_class_tools": [
       "compact",
       "fetch_url",
-      "glob",
       "read_image",
       "skill",
       "web_search",

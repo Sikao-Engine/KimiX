@@ -460,8 +460,6 @@ FIELD_ALIASES_FILE: dict[str, str] = {
     # glob / filter
     "filter": "glob",
     "file_pattern": "glob",
-    # directory (Glob)
-    "path": "directory",
     # pages (read)
     "page": "pages",
     "page_range": "pages",
@@ -1680,7 +1678,6 @@ TOOL_NAME_REDIRECTS: dict[str, str] = {
     "ReadFile": "read",
     "WriteFile": "write",
     "EditFile": "edit",
-    "Glob": "glob",
     "Grep": "grep",
     "ReadMediaFile": "read_image",
     "SearchWeb": "web_search",
@@ -1711,22 +1708,6 @@ TOOL_NAME_REDIRECTS: dict[str, str] = {
     "Inspect": "read",
     "Peek": "read",
     "ReadLines": "read",
-    # ── Glob hallucinations ──
-    "ListFiles": "glob",
-    "FindFiles": "glob",
-    "SearchFiles": "glob",
-    "FileGlob": "glob",
-    "Ls": "glob",
-    "Dir": "glob",
-    "Walk": "glob",
-    "FileSearch": "glob",
-    "FileList": "glob",
-    "ListDir": "glob",
-    "ListDirectory": "glob",
-    "DirectoryList": "glob",
-    "GlobFiles": "glob",
-    "MatchFiles": "glob",
-    "Wildcard": "glob",
     # ── Grep hallucinations ──
     # NOTE: ``Search`` is intentionally redirected in the SearchWeb section
     # below (web_search wins over this earlier grep entry).

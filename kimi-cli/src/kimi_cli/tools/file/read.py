@@ -78,7 +78,7 @@ lazy from .read_cache import (
 from kimi_cli.repo.metrics import (
     record_retrieval_result,
 )
-lazy from .glob import (
+lazy from kimi_cli.utils.gitignore import (
     _get_gitignore_rules,
     _is_ignored_by_gitignore,
     _is_unsafe_recursive_pattern,
@@ -609,7 +609,7 @@ class ReadFile(CallableTool2[Params]):
         base_str, pattern = _split_glob_path(raw_path)
 
         # Reject unsafe all-wildcard recursive patterns (e.g. `**`, `**/*`),
-        # matching Glob's safety rule. `src/**/*.ts` etc. are allowed.
+        # matching the shared safety rule. `src/**/*.ts` etc. are allowed.
         if _is_unsafe_recursive_pattern(raw_path):
             return [], ToolError(
                 message=(

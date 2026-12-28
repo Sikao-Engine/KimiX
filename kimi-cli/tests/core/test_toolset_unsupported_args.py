@@ -370,21 +370,16 @@ def test_legacy_background_flags_not_reported() -> None:
     assert "run_in_background" not in PyParams.model_fields
 
 
-def test_legacy_kill_and_include_ignored_not_reported() -> None:
+def test_legacy_kill_not_reported() -> None:
     """Deprecated boolean aliases stay accepted (before-validators) and silent."""
     # ``TaskOutputParams`` is already imported at module level; the others are
     # local because the module-level import list does not include them.
-    from kimi_cli.tools.file.glob import Params as GlobParams
     from kimi_cli.tools.file.write import Params as WriteParams
     from kimi_cli.tools.subagent import AgentListParams
 
     assert _unsupported_argument_keys(TaskOutputParams, {"job_id": "j1", "kill": True}) == []
-    assert _unsupported_argument_keys(
-        GlobParams, {"pattern": "*.py", "include_ignored": True}
-    ) == []
     # They are legacy-only: never declared, never advertised back.
     assert "kill" not in TaskOutputParams.model_fields
-    assert "include_ignored" not in GlobParams.model_fields
     # Removed dead fields are NOT legacy aliases: they are still reported.
     assert _unsupported_argument_keys(
         WriteParams, {"file_path": "a.txt", "content": "x", "sandbox_permissions": "x"}

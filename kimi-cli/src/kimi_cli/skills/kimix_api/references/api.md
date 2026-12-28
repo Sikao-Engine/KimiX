@@ -991,7 +991,6 @@ Every tool is a `CallableTool2` subclass registered in an agent JSON as `module:
 | `read_image` | `kimi_cli.tools.file.read_media` | `ReadMediaFile` |
 | `write` | `kimi_cli.tools.file.write` | `WriteFile` |
 | `edit` | `kimi_cli.tools.file.edit` | `EditFile` |
-| `glob` | `kimi_cli.tools.file.glob` | `Glob` |
 | `grep` | `kimi_cli.tools.file.grep_local` | `Grep` |
 | `FindStr` | `kimi_cli.tools.file.find_str` | `FindStr` |
 | `HashRead` / `HashEdit` | `kimi_cli.tools.file.hash_line` | `HashRead` / `HashEdit` |
@@ -1223,7 +1222,7 @@ Each prune pass logs:
 | `kimix.retrieval` | BM25 retrieval engine, fuzzy search, ranking, and query performance prediction |
 | `kimix.server` | Opencode-style HTTP server with FastAPI + SSE (`create_app`, `KimixAsyncClient`, `SessionManager`, `EventBus`) |
 | `kimix.ui` | Terminal printing (`printing`) and wire-message streaming (`stream`) — re-exported by `kimix.base` |
-| `kimi_cli.tools` | Built-in agent tools: bash/pwsh/py, file read/write/edit/glob/grep (PDF/DOCX extraction lives inside `read`), todo, plan, sub-agents, workflow, web, browser/computer use, background jobs (all under `kimi-cli/src/kimi_cli/tools/`) |
+| `kimi_cli.tools` | Built-in agent tools: bash/pwsh/py, file read/write/edit/grep (PDF/DOCX extraction lives inside `read`), todo, plan, sub-agents, workflow, web, browser/computer use, background jobs (all under `kimi-cli/src/kimi_cli/tools/`) |
 | `kimix.utils` | High-level session management, prompting, plan execution, error fixing, initialization, and prompt string utilities |
 | `kimix.utils._globals` | Module-level session state: `_default_session`, `_should_print_usage`, and the `_cli_sessions` cache with `_add/_remove/_refresh` accessors |
 | `kimix.utils.config` | Kimix global initialization (`init`) and `Config` construction from provider dicts (`_create_config`) |

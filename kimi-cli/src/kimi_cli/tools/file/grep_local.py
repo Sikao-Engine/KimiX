@@ -892,7 +892,7 @@ async def _resolve_selector_specs(
 
     Paths outside the workspace are allowed: grep is read-only, so a search
     target is never rejected for living outside the work directory (matching
-    ``glob``, which dropped the same restriction).
+    like the other read-only tools).
     """
     cwd = local_path_for_cwd(work_dir)
     specs: list[GrepPathSpec] = []
@@ -1329,7 +1329,7 @@ class Grep(CallableTool2[Params]):
 
             # Paths outside the workspace are allowed: grep is read-only, so a
             # search target is never rejected for living outside the work
-            # directory (matching `glob`, which dropped the same restriction).
+            # directory (the other read-only tools share this policy).
             logger.debug("Grep search path: {path}", path=str(search_path))
 
             logger.debug("Using ripgrep binary: {rg_bin}", rg_bin=rg_path)

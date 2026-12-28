@@ -1042,7 +1042,7 @@ def _compat_annotate_failure(output: str, command: str, exit_code: int | None) -
     if "no such file or directory" in lowered:
         return (
             "A file or directory referenced by the command does not exist. "
-            "Verify the path with `glob`/`read`."
+            "Verify the path with `read`."
         )
     module_match = re.search(
         r"modulenotfounderror:\s*no module named '([^']+)'", sample, re.IGNORECASE
@@ -1359,13 +1359,32 @@ def is_expected_exit(command: str, exit_code: int | None) -> bool:
     return classify_exit(command, exit_code)[0] is not None
 
 
+_LEGACY_MISSING_FILE_HINT = (
+    "A file or directory referenced by the command does not exist. "
+    "Verify the path with `glob`/`read`."
+)
+_MISSING_FILE_HINT = (
+    "A file or directory referenced by the command does not exist. "
+    "Verify the path with `read`."
+)
+
+
+def _normalize_annotate_failure_hint(hint: str | None) -> str | None:
+    """Rewrite the removed ``glob`` tool hint from older native builds."""
+    if hint == _LEGACY_MISSING_FILE_HINT:
+        return _MISSING_FILE_HINT
+    return hint
+
+
 def annotate_failure(output: str, command: str, exit_code: int | None) -> str | None:
     """Single actionable hint for common failure signatures, else None."""
     if use_native("TOOLS") and _native is not None and output.isascii():
         shell = _get_builtin_shell()
         if shell:
-            return shell.annotate_failure(output, command, exit_code)
-        return _native.tools.annotate_failure(output, command, exit_code)
+            hint = shell.annotate_failure(output, command, exit_code)
+        else:
+            hint = _native.tools.annotate_failure(output, command, exit_code)
+        return _normalize_annotate_failure_hint(hint)
     return _compat_annotate_failure(output, command, exit_code)
 
 
@@ -2038,7 +2057,7 @@ def match_path_pattern(pattern: str, rel_path: str, case_insensitive: bool = Tru
 
 
 def _compat_is_unsafe_recursive_pattern(pattern: str) -> bool:
-    """kimi_cli/tools/file/glob.py:46-67 (port of the kernel)."""
+    """kimi_cli/utils/gitignore.py (port of the kernel)."""
     normalized = pattern.replace("\\", "/").lstrip("./")
     parts = normalized.split("/")
     if "**" not in parts:

@@ -176,7 +176,6 @@ _TOOL_KINDS: dict[str, str] = {
     "fetchurl": "prose",
     "fetch": "prose",
     "grep": "log",
-    "glob": "log",
 }
 
 
@@ -978,7 +977,7 @@ def compress_lines(
     lines.  Returns ``(compressed_lines, saved_bytes)`` where
     *saved_bytes* is the character reduction achieved.
 
-    This is the primary integration point for tools (Grep, Glob) that work
+    This is the primary integration point for tools (Grep) that work
     with ``list[str]`` rather than a single text blob.
     """
     if not lines:

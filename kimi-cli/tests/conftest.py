@@ -33,7 +33,6 @@ from kimi_cli.soul.denwarenji import DenwaRenji
 from kimi_cli.soul.toolset import KimiToolset
 from kimi_cli.subagents import AgentTypeDefinition, ToolPolicy
 from kimi_cli.tools.agent import Agent as AgentTool
-from kimi_cli.tools.file.glob import Glob
 from kimi_cli.tools.file.grep_local import Grep
 from kimi_cli.tools.file.hash_line import HashEdit, HashLine, HashRead
 from kimi_cli.tools.file.read import ReadFile
@@ -329,11 +328,6 @@ def read_media_file_tool(runtime: Runtime) -> ReadMediaFile:
     """Create a ReadMediaFile tool instance."""
     return ReadMediaFile(runtime)
 
-
-@pytest.fixture
-def glob_tool(runtime: Runtime) -> Glob:
-    """Create a Glob tool instance."""
-    return Glob(runtime)
 
 
 @pytest_asyncio.fixture

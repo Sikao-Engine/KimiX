@@ -1,4 +1,4 @@
-"""Pure, dependency-free helpers for taming Grep/Glob tool output.
+"""Pure, dependency-free helpers for taming Grep tool output.
 
 These helpers are intentionally standalone: they never touch a Runtime, the
 filesystem, or any third-party library, so they can be unit-tested in

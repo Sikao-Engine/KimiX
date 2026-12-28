@@ -34,7 +34,7 @@ Kimi-CLI-X is a deep optimization of the original Kimi-CLI, focusing on **prompt
 ### Optimizations
 
 1. **Lean system prompts** — Compressed initial prompts and tool descriptions down to ~2000 tokens while covering nearly all built-in tools.
-2. **Hardened permissions & validation** — Properly handles Shell, Glob, and other tool validations to reduce retry loops from failures.
+2. **Hardened permissions & validation** — Properly handles Shell and other tool validations to reduce retry loops from failures.
 3. **Better subprocess output** — Redirects large outputs to temp files and filters redundant logs for easier backend retrieval.
 4. **Simpler concurrency** — Streamlined design for subprocesses, sub-agents, and background tasks.
 5. **Programmable prompts** — Allows custom system prompt injection at the upper layer for flexible scenarios.

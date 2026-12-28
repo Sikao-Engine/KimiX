@@ -345,7 +345,7 @@ def close_session(session: Session) -> None:
     except KeyboardInterrupt:
         # Ctrl+C can land while the event loop is being driven (e.g.
         # ProactorEventLoop's socketpair() on Windows),
-        # especially when a background tool (like a glob) was running.
+        # especially when a background tool was running.
         # The session is being torn down anyway; swallow the interrupt so
         # shutdown completes cleanly.
         pass

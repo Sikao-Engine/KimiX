@@ -671,14 +671,6 @@ def _build_platform_redirects() -> dict[str, str]:
         "FileEdit": "edit",
         "Patch": "edit",
         "Modify": "edit",
-        "Glob": "glob",
-        "FindFiles": "glob",
-        "ListFiles": "glob",
-        "FileGlob": "glob",
-        "GlobFiles": "glob",
-        "FindFile": "glob",
-        "Ls": "glob",
-        "Dir": "glob",
         "Grep": "grep",
         "SearchCode": "grep",
         "SearchText": "grep",
@@ -1401,10 +1393,6 @@ _LEGACY_ARGUMENT_KEYS: frozenset[str] = frozenset(
         # TaskOutputParams._normalize_legacy — deprecated boolean alias of
         # action='kill' (the `kill` field was removed from the schema).
         "kill",
-        # glob Params._normalize_legacy — deprecated boolean alias of
-        # respect_gitignore=False (the `include_ignored` field was removed from
-        # glob's schema; grep's real `include_ignored` field is unaffected).
-        "include_ignored",
         # EditParams._normalize_single_edit — single-edit shorthand.
         "old_string",
         "new_string",

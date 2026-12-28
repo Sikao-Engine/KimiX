@@ -3,7 +3,7 @@
 The workspace gate was removed from ``kimi_cli/tools/file/grep_local.py``:
 grep is read-only, so a target that resolves outside the session work
 directory (a relative ``../`` escape or an absolute path) is searched as
-given.  ``glob`` dropped the same restriction earlier, and the read/write
+given.  The read/write
 family only requires *absolute* paths outside the work dir.
 
 These tests pin the removal on every entry point of the tool:

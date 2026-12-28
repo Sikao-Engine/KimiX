@@ -54,8 +54,7 @@ class TestResearcherDefaultAgentFile:
         assert set(tools) == {
             "kimi_cli.tools.file:read",
             "kimi_cli.tools.file:read_image",
-            "kimi_cli.tools.file:glob",
-            "kimi_cli.tools.file:grep",
+              "kimi_cli.tools.file:grep",
             "kimi_cli.tools.file:write",
             "kimi_cli.tools.file:edit",
             "kimi_cli.tools.web.kimix_fetch:fetch_url",

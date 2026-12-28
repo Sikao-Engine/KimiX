@@ -33,7 +33,7 @@ class FakeStatus:
 _DEFAULT_TOOL_NAMES = (
     "write", "write_plan", "read", "read_plan", "edit", "edit_plan",
     "python", "subagent", "list_agents", "interrupt_agent", "Run", "pwsh",
-    "bash", "grep", "glob", "fetch_url", "todo_list", "job_output",
+    "bash", "grep", "fetch_url", "todo_list", "job_output",
     "compact",
 )
 
@@ -1078,12 +1078,12 @@ async def test_tool_header_not_reprinted_for_in_flight_call_on_earlier_results(
 
     # Proxy-style stream: header with empty args, then a single full-args part.
     await base.print_agent_json(
-        ToolCall(id="call-1", function=ToolCall.FunctionBody(name="glob", arguments="")),
+        ToolCall(id="call-1", function=ToolCall.FunctionBody(name="grep", arguments="")),
         session,
     )
     await base.print_agent_json(ToolCallPart(arguments_part='{"pattern": "*.a"}'), session)
     await base.print_agent_json(
-        ToolCall(id="call-2", function=ToolCall.FunctionBody(name="glob", arguments="")),
+        ToolCall(id="call-2", function=ToolCall.FunctionBody(name="grep", arguments="")),
         session,
     )
     await base.print_agent_json(ToolCallPart(arguments_part='{"pattern": "*.b"}'), session)
@@ -1105,9 +1105,9 @@ async def test_tool_header_not_reprinted_for_in_flight_call_on_earlier_results(
     await base.print_agent_json(TextPart(text="next step"), session)
 
     plain = _plain(chunks)
-    assert plain.count("⚡ glob") == 2
-    # Each tracked result renders as `✓ glob` header + dim `  ok` line.
-    assert plain.count("✓ glob") == 2
+    assert plain.count("⚡ grep") == 2
+    # Each tracked result renders as `✓ grep` header + dim `  ok` line.
+    assert plain.count("✓ grep") == 2
     assert plain.count("\n  ok") == 2
 
 
@@ -1293,7 +1293,7 @@ async def test_fragmented_compact_header_flushes(monkeypatch: Any) -> None:
 
     # Empty-args header + one fragment that completes the JSON.
     await base.print_agent_json(
-        ToolCall(id="call-1", function=ToolCall.FunctionBody(name="glob", arguments="")),
+        ToolCall(id="call-1", function=ToolCall.FunctionBody(name="grep", arguments="")),
         session,
     )
     await base.print_agent_json(
@@ -1302,7 +1302,7 @@ async def test_fragmented_compact_header_flushes(monkeypatch: Any) -> None:
     )
 
     plain = _plain(chunks)
-    assert "\u26a1 glob" in plain
+    assert "\u26a1 grep" in plain
     assert any(flush_flags), (
         "No flush=True found — fragmented compact header did not flush"
     )

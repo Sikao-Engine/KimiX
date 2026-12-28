@@ -34,18 +34,11 @@ FULL_BASELINE = ROOT / "tools" / "baseline_tool_prompts_full.json"
 # ── --full: kimi-cli description .md files + default template substitutions ─
 # The ${...} vars are substituted with the same default values the owning
 # tools pass to ``load_desc`` (read.py: MAX_LINE_LENGTH=4000, MAX_LINES=5000,
-# MAX_BYTES=102400, MAX_FILES=32; glob.py: WINDOWS_PATH_HINT; read_media.py:
-# MAX_MEDIA_MEGABYTES=100).
-_WINDOWS_PATH_HINT = (
-    "Windows: `directory` accepts native (`C:\\Users\\foo`) and POSIX-style "
-    "(`/c/Users/foo`) paths. Results use backslashes — convert to forward "
-    "slashes for shell commands."
-)
+# MAX_BYTES=102400, MAX_FILES=32; read_media.py: MAX_MEDIA_MEGABYTES=100).
 
 FULL_DESC_FILES: list[tuple[str, Path, dict[str, str]]] = [
     ("agent/description.md", ROOT / "kimi-cli/src/kimi_cli/tools/agent/description.md", {}),
     ("ask_user/description.md", ROOT / "kimi-cli/src/kimi_cli/tools/ask_user/description.md", {}),
-    ("file/glob.md", ROOT / "kimi-cli/src/kimi_cli/tools/file/glob.md", {"WINDOWS_PATH_HINT": _WINDOWS_PATH_HINT}),
     ("file/read.md", ROOT / "kimi-cli/src/kimi_cli/tools/file/read.md",
      {"MAX_LINE_LENGTH": "4000", "MAX_LINES": "5000", "MAX_BYTES": "102400", "MAX_FILES": "32"}),
     ("file/read_media.md", ROOT / "kimi-cli/src/kimi_cli/tools/file/read_media.md",

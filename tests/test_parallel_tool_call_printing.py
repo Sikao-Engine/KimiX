@@ -49,7 +49,7 @@ from kosong.tooling import ToolReturnValue
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
-_TOOL_NAMES = ("bash", "pwsh", "write", "glob", "read", "todo_list")
+_TOOL_NAMES = ("bash", "pwsh", "write", "grep", "read", "todo_list")
 
 
 def _plain(chunks: list[str]) -> str:
@@ -340,13 +340,13 @@ def test_tool_result_resolves_its_own_call(
     session = FakeSession()
     _send(
         session,
-        _call("call-0", name="glob"),
+        _call("call-0", name="grep"),
         _call("call-1", name="bash"),
         ToolCallPart(arguments_part='{"pattern": "*.py"}'),
         _result("call-0"),
     )
     plain = _plain(chunks)
-    assert "✓ glob" in plain, plain
+    assert "✓ grep" in plain, plain
     # The in-flight bash call must not be mistaken for the finished one.
     assert "✓ bash" not in plain, plain
 

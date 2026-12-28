@@ -132,7 +132,7 @@ class TestKimiToolsetReadOnlyBlocking:
                 ts.add(_make_dummy_tool(name))
 
             # Also register some allowed tools
-            for name in ("read", "glob", "grep", "fetch_url"):
+            for name in ("read", "grep", "fetch_url"):
                 ts.add(_make_dummy_tool(name))
 
             return ts

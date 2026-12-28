@@ -10,7 +10,6 @@ from kaos.path import KaosPath
 
 from kimi_cli.soul.agent import Runtime
 from kimi_cli.tools.common import _maybe_export_output, resolve_shell_output_limit
-from kimi_cli.tools.file.glob import Glob
 from kimi_cli.tools.file.grep_local import Grep
 from kimi_cli.tools.file.hash_line import HashRead
 from kimi_cli.tools.file.output_utils import (
@@ -108,14 +107,11 @@ async def test_hash_limits_scale_with_context(runtime: Runtime, session):
     assert small_hash._max_chars < large_hash._max_chars
 
 
-def test_grep_and_glob_keep_fixed_limits():
-    """Grep/Glob keep their fixed inline caps to avoid flooding context."""
-    from kimi_cli.tools.file.glob import MAX_BYTES as GLOB_MAX_BYTES
+def test_grep_keeps_fixed_limits():
+    """Grep keeps its fixed inline cap to avoid flooding context."""
     from kimi_cli.tools.file.grep_local import MAX_BYTES as GREP_MAX_BYTES
 
     assert GREP_MAX_BYTES == 100 << 10
-    assert GLOB_MAX_BYTES == 100 << 10
-    assert not hasattr(Glob, "_max_bytes")
 
 
 async def test_grep_saves_folded_results_to_temp_file(
@@ -158,44 +154,6 @@ async def test_grep_saves_folded_results_to_temp_file(
         assert any("needle item 119" in ln for ln in saved_lines)
         # Inline output stays folded (small), not the full 120+ matches.
         assert result.output.count("needle item") < 120
-    finally:
-        saved_file.unlink(missing_ok=True)
-
-
-async def test_glob_saves_folded_results_to_temp_file(
-    glob_tool: Glob,
-    runtime: Runtime,
-    temp_work_dir: KaosPath,
-):
-    """Huge glob results stay folded inline and the full file list is saved."""
-    from pathlib import Path
-
-    from kimi_cli.tools.file.glob import Params as GlobParams
-
-    assert runtime.llm is not None
-    runtime.llm.max_context_size = 1_000_000
-
-    for i in range(80):
-        await (temp_work_dir / f"mod_{i:03d}.py").write_text("pass\n", encoding="utf-8")
-
-    result = await glob_tool(
-        GlobParams(pattern="*.py", directory=str(temp_work_dir), max_results=10)
-    )
-    assert not result.is_error
-    assert "Showing 10 of 80 (head+tail fold)" in result.message
-    assert "Full results saved to `" in result.message
-
-    saved_path = result.message.split("Full results saved to `", 1)[1].split("`", 1)[0]
-    saved_file = Path(saved_path)
-    try:
-        assert saved_file.is_file()
-        saved_text = saved_file.read_text(encoding="utf-8")
-        saved_lines = saved_text.splitlines()
-        assert len(saved_lines) == 80
-        for i in range(80):
-            assert f"mod_{i:03d}.py" in saved_text
-        # Inline output is still folded (far fewer than 80 paths).
-        assert result.output.count(".py") < 30
     finally:
         saved_file.unlink(missing_ok=True)
 

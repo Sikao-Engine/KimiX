@@ -30,7 +30,7 @@ def test_q2_flags_schema_redundant_range() -> None:
 
 def test_q3_flags_boilerplate() -> None:
     violations = _check_description(
-        "glob", "This tool is a tool that finds files. Use it to search."
+        "grep", "This tool is a tool that searches files. Use it to search."
     )
     assert any(v.startswith("Q3:") for v in violations)
 

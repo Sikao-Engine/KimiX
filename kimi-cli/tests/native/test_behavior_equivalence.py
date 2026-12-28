@@ -170,7 +170,7 @@ GITIGNORE_CONTENTS = [
 
 @pytest.mark.parametrize("content", GITIGNORE_CONTENTS)
 def test_parse_gitignore_equivalence(content, tmp_path):
-    import kimi_cli.tools.file.glob as mod
+    import kimi_cli.utils.gitignore as mod
 
     source_dir = tmp_path
     restore = _native_on(mod, True)
@@ -218,7 +218,7 @@ GITIGNORE_MATCH_CASES = [
 
 @pytest.mark.parametrize("content,rel_path,is_dir,expected", GITIGNORE_MATCH_CASES)
 def test_is_ignored_by_gitignore_equivalence(content, rel_path, is_dir, expected, tmp_path):
-    import kimi_cli.tools.file.glob as mod
+    import kimi_cli.utils.gitignore as mod
 
     def evaluate(native: bool):
         restore = _native_on(mod, native)
@@ -243,7 +243,7 @@ def test_is_ignored_by_gitignore_case_sensitivity_equivalence(tmp_path):
     therefore delegates matching to native only on case-sensitive platforms,
     so both paths must still agree everywhere.
     """
-    import kimi_cli.tools.file.glob as mod
+    import kimi_cli.utils.gitignore as mod
 
     content = "*.PYC\n"
     rel_path = "foo.pyc"
@@ -267,7 +267,7 @@ def test_is_ignored_by_gitignore_multi_source_dir_equivalence(tmp_path):
 
     Both native-on and native-off must still agree.
     """
-    import kimi_cli.tools.file.glob as mod
+    import kimi_cli.utils.gitignore as mod
 
     (tmp_path / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
     sub = tmp_path / "sub"
@@ -435,7 +435,7 @@ ACP_ARGS_STREAM = [
     ('{"command": "git status", "work_dir": "/repo"}', "Bash", "/repo"),
     ('{"description": "Fix the bug", "plan": "step1"}', "Agent", None),
     ('{"query": "how to sort in python"}', "WebSearch", None),
-    ('{"pattern": "*.py", "path": "./src"}', "Glob", "./src"),
+    ('{"pattern": "*.py", "path": "./src"}', "Grep", "./src"),
     ('{"url": "https://example.com", "depth": 2}', "Fetch", None),
     ('{"name": "alice", "age": 30, "tags": ["a", "b"]}', "UnknownTool", None),
     ('{"key": "partial', "Read", None),  # incomplete JSON

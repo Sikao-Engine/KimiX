@@ -488,56 +488,6 @@ def test_mcp_tool_call(tmp_path) -> None:
                 },
             },
             {
-                "name": "glob",
-                "description": """\
-Find files by glob (no "/" matches basename at any depth). Returns file paths in mtime order, up to 100 (full list saved elsewhere).
-Use `read` to open matches (up to 1000; omitted count in `message`).
-Windows: `path` accepts native (`C:/Users/foo`) and POSIX-style (`/c/Users/foo`) paths. Results use backslashes — convert to forward slashes for shell commands.
-""",
-                "parameters": {
-                    "properties": {
-                        "pattern": {
-                            "description": "Glob pattern (e.g. `**/*.ts`).",
-                            "type": "string",
-                        },
-                        "path": {
-                            "anyOf": [{"type": "string"}, {"type": "null"}],
-                            "default": None,
-                            "description": "Directory (default workspace).",
-                        },
-                        "include_dirs": {
-                            "default": False,
-                            "description": "Include directories.",
-                            "type": "boolean",
-                        },
-                        "respect_gitignore": {
-                            "default": True,
-                            "description": "Skip ignored files (default true).",
-                            "type": "boolean",
-                        },
-                        "verbose": {
-                            "default": False,
-                            "description": "Verbose metadata.",
-                            "type": "boolean",
-                        },
-                        "timeout": {
-                            "default": 10,
-                            "description": "Timeout seconds.",
-                            "minimum": 1,
-                            "type": "integer",
-                        },
-                        "fold": {
-                            "default": 500,
-                            "description": "Max lines (0 = unlimited).",
-                            "minimum": 0,
-                            "type": "integer",
-                        },
-                    },
-                    "required": ["pattern"],
-                    "type": "object",
-                },
-            },
-            {
                 "name": "grep",
                 "description": "Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Use read on a matched file for surrounding context. Multiline patterns match across line boundaries.",
                 "parameters": {

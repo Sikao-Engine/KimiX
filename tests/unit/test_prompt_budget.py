@@ -81,8 +81,7 @@ class TestToolDescriptionBudget:
             "file/read.md": 1_480,
             "file/read_media.md": 1_450,
             "file/write.md": 900,
-            "file/glob.md": 400,
-            "agent/description.md": 600,
+                "agent/description.md": 600,
             "ask_user/description.md": 400,
         }
         for name, budget in budgets.items():

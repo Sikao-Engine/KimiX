@@ -390,7 +390,7 @@ class ErrorKind(str, Enum):
 
 # Common suggested actions for frequent error scenarios.
 _SUGGESTED_ACTIONS: dict[str, str] = {
-    "file_not_found": "Check the file path with `glob` or verify with `bash ls -la`.",
+    "file_not_found": "Check the file path with `read` or verify with `bash ls -la`.",
     "timeout": "Increase the `timeout` parameter or simplify the command/query.",
     "permission_denied": "Check file permissions with `bash ls -la`.",
     "network_error": "Check network connectivity and try again. The server may be unreachable.",
@@ -1190,7 +1190,7 @@ async def _export_truncated_list_results(
 ) -> str:
     """Save full list results to a temp file when inline output dropped items.
 
-    Grep/Glob keep their fixed inline fold/byte limits, but never silently lose
+    Grep keeps its fixed inline fold/byte limit, but never silently loses
     oversized result sets: when inline output is folded or byte-capped, persist
     the complete result lines to a temp (or durable artifact) file first and
     return a model-facing pointer telling the model to page through it with

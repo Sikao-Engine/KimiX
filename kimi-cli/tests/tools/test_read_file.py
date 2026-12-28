@@ -1497,7 +1497,7 @@ class TestReadFileGlob:
         assert result.brief == "Unsafe glob pattern"
 
     async def test_read_glob_recursive_src_double_star(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
-        """`src/**/*.ts` reads files recursively (aligned with Glob)."""
+        """`src/**/*.ts` reads files recursively."""
         src = temp_work_dir / "src"
         await src.mkdir()
         nested = src / "nested"

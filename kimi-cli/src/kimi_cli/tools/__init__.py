@@ -144,10 +144,6 @@ def extract_key_argument(
             key_argument = _normalize_path(str(raw_read_path), work_dir)
         case "read_image":
             pass
-        case "glob":
-            if not isinstance(curr_args, dict) or not curr_args.get("pattern"):
-                return None
-            key_argument = str(curr_args["pattern"])
         case "grep":
             if not isinstance(curr_args, dict) or not curr_args.get("pattern"):
                 return None

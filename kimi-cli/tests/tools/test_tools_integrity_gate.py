@@ -33,7 +33,6 @@ _ALL_MODULES = [
     "kimi_cli.tools.file.conflict_detect",
     "kimi_cli.tools.file.read_media",
     "kimi_cli.tools.file.read",
-    "kimi_cli.tools.file.glob",
     "kimi_cli.tools.file.grep_local",
     "kimi_cli.tools.file.edit",
     "kimi_cli.tools.file.write",

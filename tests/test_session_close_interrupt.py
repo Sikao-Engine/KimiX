@@ -3,7 +3,7 @@
 On Windows, Ctrl+C can land inside ``asyncio.run()`` while it is creating
 the ProactorEventLoop (specifically ``socket.socketpair()`` used for the
 self-pipe). This happens at session teardown when a background tool (e.g.
-a running glob) delivered the interrupt. ``close_session`` must swallow it
+a running grep) delivered the interrupt. ``close_session`` must swallow it
 so interpreter shutdown completes, and ``_shutdown_all_sessions`` must never
 let it escape either.
 """
