@@ -1344,6 +1344,8 @@ def _get_config_recognized_keys() -> set[str]:
             "_source_path",
             "_source_root",
             "port",
+            # Legacy alias for ``custom_provider_feature: "opencode"``.
+            "opencode",
         }
     )
 
@@ -1501,6 +1503,8 @@ def _create_config(provider_dict: dict[str, Any] | None = None) -> tuple[Config,
             for key, value in provider_dict.items()
             if key in Config.model_fields and key not in provider_flat_keys
         }
+        if "custom_provider_feature" not in config_data and "opencode" in provider_dict:
+            config_data["opencode"] = provider_dict["opencode"]
         config_data["model"] = _build_llm_model(provider_dict)
         config_data["provider"] = _build_llm_provider(provider_dict)
 

@@ -8,6 +8,7 @@ from collections import Counter, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast, get_args
 
@@ -1186,6 +1187,13 @@ def augment_provider_with_env_vars(provider: LLMProvider, model: LLMModel) -> di
     return applied
 
 
+class CustomProviderFeature(StrEnum):
+    """Provider-specific request/header profiles for custom API relays."""
+
+    OPENCODE = "opencode"
+    COMMAND_CODE = "command_code"
+
+
 # Hermes Agent attribution and session affinity headers for OpenCode Zen/Go
 # (reference: NousResearch/hermes-agent PR #101864 and opencode-zen/go profiles).
 OPENCODE_SESSION_HEADER = "x-opencode-session"
@@ -1193,14 +1201,28 @@ HERMES_OPENCODE_HTTP_REFERER = "https://hermes-agent.nousresearch.com"
 HERMES_OPENCODE_X_TITLE = "Hermes Agent"
 HERMES_OPENCODE_USER_AGENT = "HermesAgent/0.23.0"
 
+# Command Code Provider API session header
+# (reference: https://commandcode.ai/docs/provider#session-id).
+COMMAND_CODE_SESSION_HEADER = "CommandCode-Session-Id"
 
-def _resolve_opencode_session_id(session_id: str | None) -> str:
-    """Return a non-empty per-conversation session ID for ``x-opencode-session``.
+
+def _normalize_custom_provider_feature(
+    feature: CustomProviderFeature | str | None,
+) -> CustomProviderFeature | None:
+    if feature is None:
+        return None
+    if isinstance(feature, CustomProviderFeature):
+        return feature
+    return CustomProviderFeature(feature)
+
+
+def _resolve_session_header_id(session_id: str | None) -> str:
+    """Return a non-empty per-conversation session ID for provider session headers.
 
     Uses *session_id* when provided so every turn (and resumed/cloned LLM) of
-    the same conversation pins to the same upstream backend for prompt caching.
-    Falls back to an ephemeral ``oneshot-<hex16>`` ID when no session ID is
-    available (matching Hermes Agent's stateless fallback, #105841).
+    the same conversation pins to the same upstream session. Falls back to an
+    ephemeral ``oneshot-<hex16>`` ID when no session ID is available (matching
+    Hermes Agent's stateless fallback, #105841).
     """
     cleaned = (session_id or "").strip()
     if cleaned:
@@ -1208,31 +1230,58 @@ def _resolve_opencode_session_id(session_id: str | None) -> str:
     return f"oneshot-{uuid.uuid4().hex[:16]}"
 
 
+def _merge_custom_headers(
+    headers: dict[str, str], custom_headers: dict[str, str] | None
+) -> dict[str, str]:
+    """Merge user-supplied *custom_headers* on top of *headers* (case-insensitive)."""
+    if not custom_headers:
+        return headers
+    for key, value in custom_headers.items():
+        lowered = key.lower()
+        for existing in list(headers):
+            if existing.lower() == lowered:
+                del headers[existing]
+        headers[key] = value
+    return headers
+
+
+def _custom_provider_feature_headers(
+    feature: CustomProviderFeature,
+    session_id: str | None = None,
+) -> dict[str, str]:
+    """Build default HTTP headers required by a :class:`CustomProviderFeature`."""
+    resolved_session = _resolve_session_header_id(session_id)
+    match feature:
+        case CustomProviderFeature.OPENCODE:
+            return {
+                "HTTP-Referer": HERMES_OPENCODE_HTTP_REFERER,
+                "X-Title": HERMES_OPENCODE_X_TITLE,
+                "User-Agent": HERMES_OPENCODE_USER_AGENT,
+                OPENCODE_SESSION_HEADER: resolved_session,
+            }
+        case CustomProviderFeature.COMMAND_CODE:
+            return {
+                COMMAND_CODE_SESSION_HEADER: resolved_session,
+            }
+
+
 def _kimi_default_headers(
     provider: LLMProvider,
     oauth: OAuthManager | None,
     *,
-    opencode: bool = False,
+    custom_provider_feature: CustomProviderFeature | str | None = None,
     session_id: str | None = None,
 ) -> dict[str, str]:
-    if opencode:
-        headers: dict[str, str] = {
-            "HTTP-Referer": HERMES_OPENCODE_HTTP_REFERER,
-            "X-Title": HERMES_OPENCODE_X_TITLE,
-            "User-Agent": HERMES_OPENCODE_USER_AGENT,
-            OPENCODE_SESSION_HEADER: _resolve_opencode_session_id(session_id),
-        }
-        if provider.custom_headers:
-            headers.update(provider.custom_headers)
-        return headers
+    feature = _normalize_custom_provider_feature(custom_provider_feature)
+    if feature is not None:
+        headers = _custom_provider_feature_headers(feature, session_id=session_id)
+        return _merge_custom_headers(headers, provider.custom_headers)
 
     user_agent = get_user_agent() if provider.type in {"kimi", "_chaos"} else None
     headers = {"User-Agent": user_agent} if user_agent else dict()
     if oauth:
         headers.update(oauth.common_headers())
-    if provider.custom_headers:
-        headers.update(provider.custom_headers)
-    return headers
+    return _merge_custom_headers(headers, provider.custom_headers)
 
 LEGAL_THINKING_EFFORT = frozenset({"off", "low", "medium", "high", "xhigh", "max"})
 # ---------------------------------------------------------------------------
@@ -1285,7 +1334,7 @@ def create_llm(
     top_p: float | None = None,
     top_k: int | None = None,
     thinking_effort: str | None = None,
-    opencode: bool = False,
+    custom_provider_feature: CustomProviderFeature | str | None = None,
 ) -> LLM | None:
     if provider.type not in {"_echo", "_scripted_echo"} and (
         not provider.base_url or not model.model
@@ -1317,10 +1366,11 @@ def create_llm(
     thinking_on = "always_thinking" in capabilities or (
         thinking is True and "thinking" in capabilities
     )
+    feature = _normalize_custom_provider_feature(custom_provider_feature)
     default_headers = _kimi_default_headers(
         provider,
         oauth,
-        opencode=opencode,
+        custom_provider_feature=feature,
         session_id=session_id,
     )
 
@@ -1411,9 +1461,9 @@ def create_llm(
                 gen_kwargs["top_p"] = float(top_p)
             # Per-request session identity: the Chat Completions API has no
             # server-side session; `user` is the standard identity field.
-            # When OpenCode mode is active, session affinity travels in the
-            # `x-opencode-session` header instead (matching Hermes Agent).
-            if session_id and not opencode:
+            # When a custom provider feature is active (e.g. OpenCode or
+            # Command Code), session affinity travels in its HTTP header instead.
+            if session_id and feature is None:
                 gen_kwargs["user"] = session_id
             if gen_kwargs:
                 chat_provider = chat_provider.with_generation_kwargs(**gen_kwargs)
@@ -1436,7 +1486,7 @@ def create_llm(
                 # Responses API uses `max_output_tokens`; `max_tokens` is a
                 # Chat Completions parameter and must not be sent here.
                 gen_kwargs["max_output_tokens"] = int(max_tokens)
-            if session_id and not opencode:
+            if session_id and feature is None:
                 gen_kwargs["user"] = session_id
             if gen_kwargs:
                 chat_provider = chat_provider.with_generation_kwargs(**gen_kwargs)
@@ -1454,7 +1504,7 @@ def create_llm(
             gen_kwargs: XAI.GenerationKwargs = {}
             if max_tokens is not None:
                 gen_kwargs["max_output_tokens"] = int(max_tokens)
-            if session_id and not opencode:
+            if session_id and feature is None:
                 gen_kwargs["user"] = session_id
             if gen_kwargs:
                 chat_provider = chat_provider.with_generation_kwargs(**gen_kwargs)
@@ -1572,7 +1622,7 @@ def create_llm(
                 if provider.type == "openrouter":
                     # OpenRouter sticky routing key lives in extra_body.session_id.
                     gen_kwargs["session_id"] = session_id
-                elif not opencode:
+                elif feature is None:
                     gen_kwargs["user"] = session_id
             if gen_kwargs:
                 chat_provider = chat_provider.with_generation_kwargs(**gen_kwargs)
@@ -1616,7 +1666,7 @@ def create_llm(
             gen_kwargs: OpenAIResponses.GenerationKwargs = {}
             if max_tokens is not None:
                 gen_kwargs["max_output_tokens"] = int(max_tokens)
-            if session_id and not opencode:
+            if session_id and feature is None:
                 gen_kwargs["user"] = session_id
             if gen_kwargs:
                 chat_provider = chat_provider.with_generation_kwargs(**gen_kwargs)
@@ -1792,7 +1842,7 @@ def clone_llm_with_model_alias(
         top_p=config.top_p,
         top_k=config.top_k,
         thinking_effort=config.thinking_effort,
-        opencode=config.opencode,
+        custom_provider_feature=config.custom_provider_feature,
     )
 
 

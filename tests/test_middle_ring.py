@@ -211,6 +211,10 @@ def test_session_key_extraction_order_and_hashing() -> None:
         extract_session_key({}, {"x-opencode-session": "session-h"})
         == expected_header
     )
+    assert (
+        extract_session_key({}, {"CommandCode-Session-Id": "session-h"})
+        == expected_header
+    )
     assert extract_session_key({}, {}) is None
 
     messages = [

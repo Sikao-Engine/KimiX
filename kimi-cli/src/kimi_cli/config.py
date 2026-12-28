@@ -26,7 +26,7 @@ from tomlkit.exceptions import TOMLKitError
 
 from kimi_cli.exception import ConfigError
 from kimi_cli.hooks.config import HookDef
-from kimi_cli.llm import ModelCapability, ProviderType
+from kimi_cli.llm import CustomProviderFeature, ModelCapability, ProviderType
 from kimi_cli.share import get_share_dir
 from kimi_cli.utils.logging import logger
 
@@ -961,12 +961,15 @@ class Config(BaseModel):
         default=True,
         description="Whether subagent tools are enabled for this session",
     )
-    opencode: bool = Field(
-        default=False,
+    custom_provider_feature: CustomProviderFeature | None = Field(
+        default=None,
         description=(
-            "If true, identify the session like Hermes Agent on OpenCode Zen/Go "
+            "Provider-specific request/header profile for custom relays. "
+            "'opencode': identify the session like Hermes Agent on OpenCode Zen/Go "
             "relays (sending Hermes Agent attribution headers and a stable "
-            "x-opencode-session header, and omitting Kimi CLI headers)."
+            "x-opencode-session header, and omitting Kimi CLI headers). "
+            "'command_code': send a stable per-conversation CommandCode-Session-Id "
+            "header required by Command Code's Provider API."
         ),
     )
     default_editor: str = Field(
@@ -1036,6 +1039,17 @@ class Config(BaseModel):
     _shared_token_ledger: Any = PrivateAttr(default=None)
     _token_ledger_agent_id: str | None = PrivateAttr(default=None)
     _token_ledger_call_kind: str | None = PrivateAttr(default=None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_opencode(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or "opencode" not in data:
+            return data
+        updated = dict(data)
+        legacy_opencode = updated.pop("opencode")
+        if updated.get("custom_provider_feature") is None and legacy_opencode is True:
+            updated["custom_provider_feature"] = CustomProviderFeature.OPENCODE
+        return updated
 
     @model_validator(mode="after")
     def validate_model(self) -> Self:

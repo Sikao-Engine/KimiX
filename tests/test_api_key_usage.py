@@ -287,18 +287,40 @@ def test_probe_openai_policy_sends_opencode_session_header(
 ):
     """opencode gateways reject a sessionless request before checking auth."""
     seen = _patch_transport(monkeypatch, lambda request: httpx.Response(400, json={}))
+    provider = _provider(api_key=["sk-aaaaaa111111"], custom_provider_feature="opencode")
+    asyncio.run(collect(provider, work_dir=tmp_path, indexes=[0]))
+    session_id = seen[0].headers["x-opencode-session"]
+    assert len(session_id) == 32
+
+
+def test_probe_openai_policy_sends_opencode_header_for_legacy_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    seen = _patch_transport(monkeypatch, lambda request: httpx.Response(400, json={}))
     provider = _provider(api_key=["sk-aaaaaa111111"], opencode=True)
     asyncio.run(collect(provider, work_dir=tmp_path, indexes=[0]))
     session_id = seen[0].headers["x-opencode-session"]
     assert len(session_id) == 32
 
 
-def test_probe_openai_without_opencode_flag_omits_the_header(
+def test_probe_openai_policy_sends_command_code_session_header(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Command Code gateways reject a sessionless request with 400."""
+    seen = _patch_transport(monkeypatch, lambda request: httpx.Response(400, json={}))
+    provider = _provider(api_key=["user_aaaaaa111111"], custom_provider_feature="command_code")
+    asyncio.run(collect(provider, work_dir=tmp_path, indexes=[0]))
+    session_id = seen[0].headers["commandcode-session-id"]
+    assert len(session_id) == 32
+
+
+def test_probe_openai_without_custom_provider_feature_omits_session_headers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     seen = _patch_transport(monkeypatch, lambda request: httpx.Response(400, json={}))
     asyncio.run(collect(_provider(api_key=["sk-aaaaaa111111"]), work_dir=tmp_path, indexes=[0]))
     assert "x-opencode-session" not in seen[0].headers
+    assert "commandcode-session-id" not in seen[0].headers
 
 
 def test_probe_anthropic_policy_uses_count_tokens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

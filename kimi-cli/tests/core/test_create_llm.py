@@ -1025,23 +1025,55 @@ def test_create_llm_non_kimi_not_affected_by_kimi_temperature_forcing():
 
 
 # ---------------------------------------------------------------------------
-# OpenCode mode (Hermes Agent headers + x-opencode-session affinity)
+# Custom provider features (OpenCode & Command Code)
 # ---------------------------------------------------------------------------
 
 
-def test_config_opencode_defaults_false_and_loads():
-    from kimi_cli.config import Config, load_config_from_string
+def test_config_custom_provider_feature_defaults_none_and_loads():
+    from kimi_cli.config import Config, CustomProviderFeature, load_config_from_string
+    from kimi_cli.exception import ConfigError
 
-    assert Config().opencode is False
-    assert load_config_from_string('{"opencode": true}').opencode is True
-    assert load_config_from_string("opencode = true\n").opencode is True
+    assert Config().custom_provider_feature is None
+    assert (
+        load_config_from_string('{"custom_provider_feature": "opencode"}').custom_provider_feature
+        is CustomProviderFeature.OPENCODE
+    )
+    assert (
+        load_config_from_string(
+            '{"custom_provider_feature": "command_code"}'
+        ).custom_provider_feature
+        is CustomProviderFeature.COMMAND_CODE
+    )
+    assert (
+        load_config_from_string('custom_provider_feature = "opencode"\n').custom_provider_feature
+        is CustomProviderFeature.OPENCODE
+    )
+    assert (
+        load_config_from_string(
+            'custom_provider_feature = "command_code"\n'
+        ).custom_provider_feature
+        is CustomProviderFeature.COMMAND_CODE
+    )
+    # Legacy boolean `opencode` still migrates to CustomProviderFeature.OPENCODE.
+    assert (
+        load_config_from_string('{"opencode": true}').custom_provider_feature
+        is CustomProviderFeature.OPENCODE
+    )
+    assert (
+        load_config_from_string("opencode = true\n").custom_provider_feature
+        is CustomProviderFeature.OPENCODE
+    )
+    assert load_config_from_string('{"opencode": false}').custom_provider_feature is None
+    # Invalid enum values are rejected.
+    with pytest.raises(ConfigError):
+        load_config_from_string('{"custom_provider_feature": "unknown_provider"}')
 
 
 def test_create_llm_opencode_openai_legacy_hermes_headers_and_no_kimi_headers():
     from kosong.contrib.chat_provider.openai_legacy import OpenAILegacy
 
     from kimi_cli.auth.oauth import OAuthManager
-    from kimi_cli.config import Config
+    from kimi_cli.config import Config, CustomProviderFeature
     from kimi_cli.llm import (
         HERMES_OPENCODE_HTTP_REFERER,
         HERMES_OPENCODE_USER_AGENT,
@@ -1055,14 +1087,20 @@ def test_create_llm_opencode_openai_legacy_hermes_headers_and_no_kimi_headers():
         api_key=SecretStr("oc_sk_test"),
     )
     model = LLMModel(model="deepseek-v4.1-flash", max_context_size=1_000_000)
-    oauth = OAuthManager(Config(provider=provider, model=model, opencode=True))
+    oauth = OAuthManager(
+        Config(
+            provider=provider,
+            model=model,
+            custom_provider_feature=CustomProviderFeature.OPENCODE,
+        )
+    )
 
     llm = create_llm(
         provider,
         model,
         session_id="sess-opencode-1",
         oauth=oauth,
-        opencode=True,
+        custom_provider_feature=CustomProviderFeature.OPENCODE,
     )
     assert llm is not None
     assert isinstance(llm.chat_provider, OpenAILegacy)
@@ -1089,6 +1127,7 @@ def test_create_llm_opencode_openai_legacy_hermes_headers_and_no_kimi_headers():
 @pytest.mark.parametrize("provider_type", ["openai_legacy", "openai_responses", "opencode-zen", "anthropic", "kimi"])
 def test_create_llm_opencode_covers_all_transports(provider_type: str):
     from kimi_cli.llm import (
+        CustomProviderFeature,
         HERMES_OPENCODE_HTTP_REFERER,
         HERMES_OPENCODE_USER_AGENT,
         HERMES_OPENCODE_X_TITLE,
@@ -1102,7 +1141,12 @@ def test_create_llm_opencode_covers_all_transports(provider_type: str):
     )
     model = LLMModel(model="deepseek-v4.1-flash", max_context_size=200_000)
 
-    llm = create_llm(provider, model, session_id="sess-transport-7", opencode=True)
+    llm = create_llm(
+        provider,
+        model,
+        session_id="sess-transport-7",
+        custom_provider_feature=CustomProviderFeature.OPENCODE,
+    )
     assert llm is not None
 
     headers = llm.chat_provider._client_kwargs.get("default_headers")
@@ -1115,7 +1159,7 @@ def test_create_llm_opencode_covers_all_transports(provider_type: str):
 
 
 def test_create_llm_opencode_stateless_oneshot_fallback():
-    from kimi_cli.llm import OPENCODE_SESSION_HEADER
+    from kimi_cli.llm import CustomProviderFeature, OPENCODE_SESSION_HEADER
 
     provider = LLMProvider(
         type="openai_legacy",
@@ -1124,7 +1168,12 @@ def test_create_llm_opencode_stateless_oneshot_fallback():
     )
     model = LLMModel(model="deepseek-v4.1-flash", max_context_size=200_000)
 
-    llm = create_llm(provider, model, session_id=None, opencode=True)
+    llm = create_llm(
+        provider,
+        model,
+        session_id=None,
+        custom_provider_feature=CustomProviderFeature.OPENCODE,
+    )
     assert llm is not None
     headers = llm.chat_provider._client_kwargs.get("default_headers")
     assert headers is not None
@@ -1134,7 +1183,11 @@ def test_create_llm_opencode_stateless_oneshot_fallback():
 
 
 def test_create_llm_opencode_custom_headers_override():
-    from kimi_cli.llm import HERMES_OPENCODE_X_TITLE, OPENCODE_SESSION_HEADER
+    from kimi_cli.llm import (
+        CustomProviderFeature,
+        HERMES_OPENCODE_X_TITLE,
+        OPENCODE_SESSION_HEADER,
+    )
 
     provider = LLMProvider(
         type="openai_legacy",
@@ -1144,7 +1197,12 @@ def test_create_llm_opencode_custom_headers_override():
     )
     model = LLMModel(model="deepseek-v4.1-flash", max_context_size=200_000)
 
-    llm = create_llm(provider, model, session_id="sess-ignored", opencode=True)
+    llm = create_llm(
+        provider,
+        model,
+        session_id="sess-ignored",
+        custom_provider_feature=CustomProviderFeature.OPENCODE,
+    )
     assert llm is not None
     headers = llm.chat_provider._client_kwargs.get("default_headers")
     assert headers is not None
@@ -1153,10 +1211,118 @@ def test_create_llm_opencode_custom_headers_override():
     assert headers["X-Title"] == HERMES_OPENCODE_X_TITLE
 
 
-def test_create_llm_opencode_false_preserves_default_headers():
+def test_create_llm_command_code_sends_session_header_and_no_kimi_headers():
+    from kosong.contrib.chat_provider.openai_legacy import OpenAILegacy
+
+    from kimi_cli.auth.oauth import OAuthManager
+    from kimi_cli.config import Config, CustomProviderFeature
+    from kimi_cli.llm import COMMAND_CODE_SESSION_HEADER
+
+    provider = LLMProvider(
+        type="openai_legacy",
+        base_url="https://api.commandcode.ai/provider/v1",
+        api_key=SecretStr("user_cmd_test"),
+    )
+    model = LLMModel(model="deepseek/deepseek-v4.1-flash", max_context_size=1_000_000)
+    oauth = OAuthManager(
+        Config(
+            provider=provider,
+            model=model,
+            custom_provider_feature=CustomProviderFeature.COMMAND_CODE,
+        )
+    )
+
+    llm = create_llm(
+        provider,
+        model,
+        session_id="sess-cmdcode-42",
+        oauth=oauth,
+        custom_provider_feature=CustomProviderFeature.COMMAND_CODE,
+    )
+    assert llm is not None
+    assert isinstance(llm.chat_provider, OpenAILegacy)
+
+    headers = llm.chat_provider._client_kwargs.get("default_headers")
+    assert headers == {COMMAND_CODE_SESSION_HEADER: "sess-cmdcode-42"}
+    assert not any(k.lower().startswith("x-msh-") for k in headers)
+    assert "user" not in llm.chat_provider._generation_kwargs
+
+    live_headers = llm.chat_provider.client.default_headers
+    assert live_headers[COMMAND_CODE_SESSION_HEADER] == "sess-cmdcode-42"
+
+
+@pytest.mark.parametrize("provider_type", ["openai_legacy", "openai_responses", "anthropic", "kimi"])
+def test_create_llm_command_code_covers_all_transports(provider_type: str):
+    from kimi_cli.llm import COMMAND_CODE_SESSION_HEADER, CustomProviderFeature
+
+    provider = LLMProvider(
+        type=provider_type,  # type: ignore[arg-type]
+        base_url="https://api.commandcode.ai/provider/v1",
+        api_key=SecretStr("user_cmd_test"),
+    )
+    model = LLMModel(model="deepseek/deepseek-v4.1-flash", max_context_size=200_000)
+
+    llm = create_llm(
+        provider,
+        model,
+        session_id="sess-cmd-transport-3",
+        custom_provider_feature=CustomProviderFeature.COMMAND_CODE,
+    )
+    assert llm is not None
+    headers = llm.chat_provider._client_kwargs.get("default_headers")
+    assert headers == {COMMAND_CODE_SESSION_HEADER: "sess-cmd-transport-3"}
+
+
+def test_create_llm_command_code_stateless_oneshot_fallback():
+    from kimi_cli.llm import COMMAND_CODE_SESSION_HEADER, CustomProviderFeature
+
+    provider = LLMProvider(
+        type="openai_legacy",
+        base_url="https://api.commandcode.ai/provider/v1",
+        api_key=SecretStr("user_cmd_test"),
+    )
+    model = LLMModel(model="deepseek/deepseek-v4.1-flash", max_context_size=200_000)
+
+    llm = create_llm(
+        provider,
+        model,
+        session_id=None,
+        custom_provider_feature=CustomProviderFeature.COMMAND_CODE,
+    )
+    assert llm is not None
+    headers = llm.chat_provider._client_kwargs.get("default_headers")
+    assert headers is not None
+    session_val = headers[COMMAND_CODE_SESSION_HEADER]
+    assert session_val.startswith("oneshot-")
+    assert len(session_val) == len("oneshot-") + 16
+
+
+def test_create_llm_command_code_custom_headers_override_case_insensitive():
+    from kimi_cli.llm import CustomProviderFeature
+
+    provider = LLMProvider(
+        type="openai_legacy",
+        base_url="https://api.commandcode.ai/provider/v1",
+        api_key=SecretStr("user_cmd_test"),
+        custom_headers={"commandcode-session-id": "pinned-cmd-session", "X-Extra": "1"},
+    )
+    model = LLMModel(model="deepseek/deepseek-v4.1-flash", max_context_size=200_000)
+
+    llm = create_llm(
+        provider,
+        model,
+        session_id="sess-ignored",
+        custom_provider_feature=CustomProviderFeature.COMMAND_CODE,
+    )
+    assert llm is not None
+    headers = llm.chat_provider._client_kwargs.get("default_headers")
+    assert headers == {"commandcode-session-id": "pinned-cmd-session", "X-Extra": "1"}
+
+
+def test_create_llm_no_custom_provider_feature_preserves_default_headers():
     from kimi_cli.auth.oauth import OAuthManager
     from kimi_cli.config import Config
-    from kimi_cli.llm import OPENCODE_SESSION_HEADER
+    from kimi_cli.llm import COMMAND_CODE_SESSION_HEADER, OPENCODE_SESSION_HEADER
 
     provider = LLMProvider(
         type="openai_legacy",
@@ -1164,12 +1330,19 @@ def test_create_llm_opencode_false_preserves_default_headers():
         api_key=SecretStr("oc_sk_test"),
     )
     model = LLMModel(model="deepseek-v4.1-flash", max_context_size=200_000)
-    oauth = OAuthManager(Config(provider=provider, model=model, opencode=False))
+    oauth = OAuthManager(Config(provider=provider, model=model, custom_provider_feature=None))
 
-    llm = create_llm(provider, model, session_id="sess-normal", oauth=oauth, opencode=False)
+    llm = create_llm(
+        provider,
+        model,
+        session_id="sess-normal",
+        oauth=oauth,
+        custom_provider_feature=None,
+    )
     assert llm is not None
     headers = llm.chat_provider._client_kwargs.get("default_headers") or {}
     assert OPENCODE_SESSION_HEADER not in headers
+    assert COMMAND_CODE_SESSION_HEADER not in headers
     assert "HTTP-Referer" not in headers
     assert "X-Title" not in headers
     assert "X-Msh-Platform" in headers
@@ -1196,9 +1369,10 @@ def test_create_llm_unset_max_tokens_uses_model_cap_not_full_window(monkeypatch)
     assert llm.chat_provider._generation_kwargs["max_completion_tokens"] == 1024
 
 
-def test_clone_llm_with_model_alias_preserves_opencode():
-    from kimi_cli.config import Config
+def test_clone_llm_with_model_alias_preserves_custom_provider_feature():
+    from kimi_cli.config import Config, CustomProviderFeature
     from kimi_cli.llm import (
+        COMMAND_CODE_SESSION_HEADER,
         HERMES_OPENCODE_USER_AGENT,
         OPENCODE_SESSION_HEADER,
         clone_llm_with_model_alias,
@@ -1210,20 +1384,68 @@ def test_clone_llm_with_model_alias_preserves_opencode():
         api_key=SecretStr("oc_sk_test"),
     )
     model = LLMModel(model="deepseek-v4.1-flash", max_context_size=200_000)
-    config = Config(provider=provider, model=model, opencode=True)
+    config = Config(
+        provider=provider,
+        model=model,
+        custom_provider_feature=CustomProviderFeature.OPENCODE,
+    )
 
-    cloned = clone_llm_with_model_alias(None, config, "glm-5.3", session_id="sess-clone-9", oauth=None)
+    cloned = clone_llm_with_model_alias(
+        None, config, "glm-5.3", session_id="sess-clone-9", oauth=None
+    )
     assert cloned is not None
     headers = cloned.chat_provider._client_kwargs.get("default_headers") or {}
     assert headers[OPENCODE_SESSION_HEADER] == "sess-clone-9"
     assert headers["User-Agent"] == HERMES_OPENCODE_USER_AGENT
 
+    cmd_config = Config(
+        provider=LLMProvider(
+            type="openai_legacy",
+            base_url="https://api.commandcode.ai/provider/v1",
+            api_key=SecretStr("user_cmd_test"),
+        ),
+        model=model,
+        custom_provider_feature=CustomProviderFeature.COMMAND_CODE,
+    )
+    cmd_cloned = clone_llm_with_model_alias(
+        None, cmd_config, "deepseek/deepseek-v4.1-flash", session_id="sess-cmd-9", oauth=None
+    )
+    assert cmd_cloned is not None
+    cmd_headers = cmd_cloned.chat_provider._client_kwargs.get("default_headers") or {}
+    assert cmd_headers[COMMAND_CODE_SESSION_HEADER] == "sess-cmd-9"
 
-def test_kimix_create_config_parses_opencode_flag():
+
+def test_kimix_create_config_parses_custom_provider_feature():
+    from kimi_cli.config import CustomProviderFeature
     from kimix.utils.config import _create_config, _get_config_recognized_keys
 
-    assert "opencode" in _get_config_recognized_keys()
-    cfg, _ = _create_config(
+    assert "custom_provider_feature" in _get_config_recognized_keys()
+    cfg_oc, _ = _create_config(
+        {
+            "model": "deepseek-v4.1-flash",
+            "max_context_size": 1_000_000,
+            "url": "https://opencode.ai/inference/go/openai/v1",
+            "type": "openai_legacy",
+            "api_key": "oc_sk_test",
+            "custom_provider_feature": "opencode",
+        }
+    )
+    assert cfg_oc.custom_provider_feature is CustomProviderFeature.OPENCODE
+
+    cfg_cmd, _ = _create_config(
+        {
+            "model": "deepseek/deepseek-v4.1-flash",
+            "max_context_size": 1_000_000,
+            "url": "https://api.commandcode.ai/provider/v1",
+            "type": "openai_legacy",
+            "api_key": "user_cmd_test",
+            "custom_provider_feature": "command_code",
+        }
+    )
+    assert cfg_cmd.custom_provider_feature is CustomProviderFeature.COMMAND_CODE
+
+    # Legacy boolean `opencode: True` still works cleanly.
+    cfg_legacy, _ = _create_config(
         {
             "model": "deepseek-v4.1-flash",
             "max_context_size": 1_000_000,
@@ -1233,5 +1455,5 @@ def test_kimix_create_config_parses_opencode_flag():
             "opencode": True,
         }
     )
-    assert cfg.opencode is True
+    assert cfg_legacy.custom_provider_feature is CustomProviderFeature.OPENCODE
 

@@ -357,7 +357,7 @@ class ACPServer:
             top_p=config.top_p,
             top_k=config.top_k,
             thinking_effort=config.thinking_effort,
-            opencode=config.opencode,
+            custom_provider_feature=config.custom_provider_feature,
         )
 
         old_llm = cli_instance.soul.runtime.llm

@@ -377,18 +377,34 @@ def _rate_limit_headers(headers: Any) -> dict[str, str]:
     return limits
 
 
-def _opencode_session_headers(provider_dict: dict[str, Any]) -> dict[str, str]:
-    """The session header some OpenAI-compatible gateways require.
+def _custom_provider_feature_value(provider_dict: dict[str, Any]) -> str | None:
+    raw = provider_dict.get("custom_provider_feature")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if provider_dict.get("opencode") is True:
+        return "opencode"
+    return None
+
+
+def _custom_provider_session_headers(provider_dict: dict[str, Any]) -> dict[str, str]:
+    """The session header some custom gateways require before auth/routing.
 
     ``opencode.ai`` answers ``MissingSessionID`` (400) when ``x-opencode-session``
-    is absent, before any auth check runs — which would make an invalid key look
-    like a valid one.  A fresh id per probe keeps requests independent.
+    is absent, and ``api.commandcode.ai`` answers ``session_id_required`` (400)
+    when ``CommandCode-Session-Id`` is absent — which could make an invalid key
+    look like a valid one on a 400 probe. A fresh id per probe keeps requests
+    independent.
     """
-    if provider_dict.get("opencode") is not True:
-        return {}
-    import uuid
+    feature = _custom_provider_feature_value(provider_dict)
+    if feature == "opencode":
+        import uuid
 
-    return {"x-opencode-session": uuid.uuid4().hex}
+        return {"x-opencode-session": uuid.uuid4().hex}
+    if feature == "command_code":
+        import uuid
+
+        return {"CommandCode-Session-Id": uuid.uuid4().hex}
+    return {}
 
 
 async def _probe_one(provider_dict: dict[str, Any], key: str, policy: str) -> tuple[str, str, dict[str, str]]:
@@ -409,6 +425,7 @@ async def _probe_one(provider_dict: dict[str, Any], key: str, policy: str) -> tu
                 headers.update(
                     {"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
                 )
+                headers.update(_custom_provider_session_headers(provider_dict))
                 response = await client.post(
                     f"{base}/v1/messages/count_tokens",
                     headers=headers,
@@ -421,10 +438,10 @@ async def _probe_one(provider_dict: dict[str, Any], key: str, policy: str) -> tu
                 # one request that always re-authenticates yet costs no tokens:
                 # a chat completion with an empty ``messages`` array.  A valid
                 # key answers 400 "invalid request"; an invalid one answers 401.
-                # ``x-opencode-session`` is required by some gateways to route
-                # the request at all (verified: opencode.ai); it is a random id.
+                # Session headers are required by some gateways to route the
+                # request at all (e.g. opencode.ai, api.commandcode.ai).
                 headers["content-type"] = "application/json"
-                headers.update(_opencode_session_headers(provider_dict))
+                headers.update(_custom_provider_session_headers(provider_dict))
                 response = await client.post(
                     f"{base}/chat/completions",
                     headers=headers,

@@ -62,7 +62,7 @@ def build_compaction_llm(role: str) -> Any:
         top_p=cfg.top_p,
         top_k=cfg.top_k,
         thinking_effort=cfg.thinking_effort,
-        opencode=cfg.opencode is True,
+        custom_provider_feature=cfg.custom_provider_feature,
     )
 
 

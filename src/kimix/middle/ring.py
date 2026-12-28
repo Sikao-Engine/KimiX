@@ -81,7 +81,12 @@ def extract_session_key(body: Mapping[str, Any], headers: Mapping[str, Any] | No
     if isinstance(user, str) and user:
         raw = user
     else:
-        for header_name in ("x-kimix-session", "x-session-id", "x-opencode-session"):
+        for header_name in (
+            "x-kimix-session",
+            "x-session-id",
+            "x-opencode-session",
+            "commandcode-session-id",
+        ):
             value = _header_value(headers, header_name)
             if value:
                 raw = value

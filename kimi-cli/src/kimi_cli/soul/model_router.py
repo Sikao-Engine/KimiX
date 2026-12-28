@@ -602,7 +602,7 @@ def build_role_llm(
             top_p=getattr(cfg, "top_p", None),
             top_k=getattr(cfg, "top_k", None),
             thinking_effort=getattr(cfg, "thinking_effort", None),
-            opencode=getattr(cfg, "opencode", False) is True,
+            custom_provider_feature=getattr(cfg, "custom_provider_feature", None),
         )
     except Exception:
         return None
