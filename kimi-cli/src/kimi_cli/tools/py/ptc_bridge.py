@@ -18,23 +18,86 @@ if TYPE_CHECKING:
     from kimi_cli.soul.toolset import KimiToolset
 
 
+_MEDIA_PART_TYPES = frozenset({"image_url", "audio_url", "video_url"})
+_MEDIA_DATA_URI_PREFIXES = ("data:image/", "data:audio/", "data:video/")
+_BINARY_MEDIA_OMITTED_NOTE = (
+    "Binary media omitted in PTC mode; call read_image directly outside PTC."
+)
+_PTC_BLOCKED_TOOLS = frozenset({"python"})
+
+
+def _omitted_media_part(part_type: Any) -> dict[str, Any]:
+    """Compact placeholder replacing a binary media content part in PTC mode."""
+    kind = part_type if isinstance(part_type, str) and part_type else "media"
+    return {"type": kind, "omitted": True, "note": _BINARY_MEDIA_OMITTED_NOTE}
+
+
+def _is_media_data_uri(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith(_MEDIA_DATA_URI_PREFIXES)
+
+
+def _contains_media_data_uri(value: Any, *, _depth: int = 0) -> bool:
+    """Whether *value* is (or nests) a ``data:image/`` / audio / video URI."""
+    if _depth > 6:
+        return False
+    if isinstance(value, str):
+        return _is_media_data_uri(value)
+    if isinstance(value, dict):
+        return any(
+            _contains_media_data_uri(item, _depth=_depth + 1) for item in value.values()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_contains_media_data_uri(item, _depth=_depth + 1) for item in value)
+    return False
+
+
+def _serialize_content_part(part: Any) -> Any:
+    """Serialize one content part, replacing binary media with a compact marker."""
+    part_type = getattr(part, "type", "")
+    if isinstance(part_type, str) and part_type in _MEDIA_PART_TYPES:
+        return _omitted_media_part(part_type)
+
+    if isinstance(part, dict):
+        dumped_type = part.get("type")
+        if isinstance(dumped_type, str) and dumped_type in _MEDIA_PART_TYPES:
+            return _omitted_media_part(dumped_type)
+        if _contains_media_data_uri(part):
+            return _omitted_media_part(dumped_type)
+        return part
+
+    text = getattr(part, "text", None)
+    if isinstance(text, str):
+        if _is_media_data_uri(text):
+            return _omitted_media_part(part_type)
+        return {"type": getattr(part, "type", "text"), "text": text}
+
+    if hasattr(part, "model_dump"):
+        dumped = part.model_dump(mode="json")
+        if isinstance(dumped, dict):
+            dumped_type = dumped.get("type")
+            if (
+                isinstance(dumped_type, str) and dumped_type in _MEDIA_PART_TYPES
+            ) or _contains_media_data_uri(dumped):
+                return _omitted_media_part(dumped_type)
+        return dumped
+
+    if _is_media_data_uri(part):
+        return _omitted_media_part("")
+    return str(part)
+
+
 def _serialize_tool_return(ret: ToolReturnValue) -> dict[str, Any]:
     """Convert a ``ToolReturnValue`` into a JSON-safe structured dict for PTC scripts."""
     output: Any = ret.output
     if isinstance(output, list):
-        serialized_parts: list[Any] = []
-        for part in output:
-            text = getattr(part, "text", None)
-            if isinstance(text, str):
-                serialized_parts.append({"type": getattr(part, "type", "text"), "text": text})
-            elif hasattr(part, "model_dump"):
-                serialized_parts.append(part.model_dump(mode="json"))
-            else:
-                serialized_parts.append(str(part))
-        output = serialized_parts
+        output = [_serialize_content_part(part) for part in output]
     elif not isinstance(output, (str, int, float, bool, type(None), dict)):
-        text = getattr(output, "text", None)
-        output = text if isinstance(text, str) else str(output)
+        part_type = getattr(output, "type", "")
+        if isinstance(part_type, str) and part_type in _MEDIA_PART_TYPES:
+            output = _omitted_media_part(part_type)
+        else:
+            text = getattr(output, "text", None)
+            output = text if isinstance(text, str) else str(output)
 
     brief = ""
     if ret.display:
@@ -131,26 +194,108 @@ class PTCBridgeServer:
             return False
         return hmac.compare_digest(candidate, self._token)
 
-    def _allowed_tool_names(self) -> list[str]:
-        names: list[str] = []
-        # A frozenset on a real `KimiToolset`; empty for test doubles/hosts.
+    def _is_activated_second_class(self, tool_name: str) -> bool:
+        """Whether *tool_name* is a second-class tool already revealed by tool_search."""
         second_class_tools = getattr(self._toolset, "second_class_tools", frozenset())
         if not isinstance(second_class_tools, frozenset | set):
             second_class_tools = frozenset()
+        is_second_class = getattr(self._toolset, "is_second_class", None)
+        is_activated = getattr(self._toolset, "is_activated", None)
+        is_second = tool_name in second_class_tools or (
+            callable(is_second_class) and is_second_class(tool_name) is True
+        )
+        if not is_second:
+            return False
+        return callable(is_activated) and is_activated(tool_name) is True
+
+    def _allowed_tool_names(self) -> list[str]:
+        names: list[str] = []
         is_deferred = getattr(self._toolset, "is_deferred", None)
         for tool in sorted(self._toolset.all_registered_tools(), key=lambda t: t.name):
             if tool.name == "python" or self._toolset.is_hidden(tool.name):
                 continue
             # A second-class/deferred tool is withheld from the model-facing
-            # schema list until discovered, so it must not be advertised here.
-            if tool.name in second_class_tools:
-                continue
-            if callable(is_deferred) and is_deferred(tool.name) is True:
+            # schema list until discovered, so it must not be advertised here —
+            # except an activated second-class tool, which `tool_search` already
+            # revealed and which is callable again.
+            if not self._is_activated_second_class(tool.name) and (
+                callable(is_deferred) and is_deferred(tool.name) is True
+            ):
                 continue
             if self._allowlist is not None and tool.name not in self._allowlist:
                 continue
             names.append(tool.name)
         return names
+
+    def _deferred_rejection_message(self, resolved: str) -> str | None:
+        """Return a rejection message for an unactivated deferred tool, else ``None``."""
+        is_deferred = getattr(self._toolset, "is_deferred", None)
+        is_second_class = getattr(self._toolset, "is_second_class", None)
+        is_activated = getattr(self._toolset, "is_activated", None)
+        if not (callable(is_deferred) and is_deferred(resolved) is True):
+            return None
+        activated = callable(is_activated) and is_activated(resolved) is True
+        second_class = callable(is_second_class) and is_second_class(resolved) is True
+        # tool_search/mcp_invoke and activated second-class tools remain
+        # callable; unactivated second-class and directly-called deferred
+        # extension tools are rejected (use tool_search/mcp_invoke).
+        if (activated and second_class) or resolved in {"tool_search", "mcp_invoke"}:
+            return None
+        return (
+            f"Tool `{resolved}` is deferred; call `tool_search` first. "
+            "Call `tools.list_names()` to see available tools."
+        )
+
+    def _allowlist_rejection_message(self, name: str, resolved: str) -> str | None:
+        if (
+            self._allowlist is not None
+            and resolved not in self._allowlist
+            and name not in self._allowlist
+        ):
+            return (
+                f"Tool `{name}` is not in ptc_tools allowlist. "
+                "Call `tools.list_names()` to see available tools."
+            )
+        return None
+
+    def _describe_tool(self, name: str) -> tuple[dict[str, Any] | None, str | None]:
+        """Look up metadata for one PTC-callable tool, enforcing the call gate."""
+        if not name:
+            return None, "Tool name must not be empty."
+        if name == "python":
+            return None, "Recursive `python` tool call is not allowed inside PTC mode."
+        resolved = self._toolset.resolve_mcp_alias(name) or name
+        if resolved == "python":
+            return None, "Recursive `python` tool call is not allowed inside PTC mode."
+        is_hidden = getattr(self._toolset, "is_hidden", None)
+        if callable(is_hidden) and is_hidden(resolved) is True:
+            return None, (
+                f"Tool `{resolved}` is currently unavailable (hidden/removed mid-session)."
+            )
+        deferred_message = self._deferred_rejection_message(resolved)
+        if deferred_message is not None:
+            return None, deferred_message
+        allowlist_message = self._allowlist_rejection_message(name, resolved)
+        if allowlist_message is not None:
+            return None, allowlist_message
+        tool = next(
+            (t for t in self._toolset.all_registered_tools() if t.name == resolved),
+            None,
+        )
+        if tool is None:
+            return None, (
+                f"Tool `{name}` not found. Call `tools.list_names()` to see available tools."
+            )
+        base = getattr(tool, "base", tool)
+        params_schema = getattr(base, "parameters", None)
+        return (
+            {
+                "name": tool.name,
+                "description": str(getattr(base, "description", "") or ""),
+                "parameters": params_schema if isinstance(params_schema, dict) else {},
+            },
+            None,
+        )
 
     async def _invoke_one(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if self._closed:
@@ -179,38 +324,22 @@ class PTCBridgeServer:
                 "brief": "Recursion blocked",
             }
         resolved = self._toolset.resolve_mcp_alias(name) or name
-        is_deferred = getattr(self._toolset, "is_deferred", None)
-        is_second_class = getattr(self._toolset, "is_second_class", None)
-        is_activated = getattr(self._toolset, "is_activated", None)
-        if callable(is_deferred) and is_deferred(resolved) is True:
-            activated = (
-                callable(is_activated) and is_activated(resolved) is True
-            )
-            second_class = (
-                callable(is_second_class) and is_second_class(resolved) is True
-            )
-            # tool_search/mcp_invoke and activated second-class tools remain
-            # callable; unactivated second-class and directly-called deferred
-            # extension tools are rejected (use tool_search/mcp_invoke).
-            if not (activated and second_class) and resolved not in {
-                "tool_search",
-                "mcp_invoke",
-            }:
-                return {
-                    "ok": False,
-                    "is_error": True,
-                    "output": "",
-                    "message": (
-                        f"Tool `{resolved}` is deferred; call `tool_search` first."
-                    ),
-                    "brief": "Tool unavailable",
-                }
-        if self._allowlist is not None and resolved not in self._allowlist and name not in self._allowlist:
+        deferred_message = self._deferred_rejection_message(resolved)
+        if deferred_message is not None:
             return {
                 "ok": False,
                 "is_error": True,
                 "output": "",
-                "message": f"Tool `{name}` is not in ptc_tools allowlist.",
+                "message": deferred_message,
+                "brief": "Tool unavailable",
+            }
+        allowlist_message = self._allowlist_rejection_message(name, resolved)
+        if allowlist_message is not None:
+            return {
+                "ok": False,
+                "is_error": True,
+                "output": "",
+                "message": allowlist_message,
                 "brief": "Tool not allowed",
             }
 
@@ -235,6 +364,9 @@ class PTCBridgeServer:
                     call_id=call_id,
                     bypass_step_dedup=True,
                     check_hidden=True,
+                    for_ptc=True,
+                    blocked_tools=_PTC_BLOCKED_TOOLS,
+                    allowed_tools=self._allowlist,
                 )
             )
             self._in_flight.add(task)
@@ -291,6 +423,17 @@ class PTCBridgeServer:
                 "id": req_id,
                 "result": {"names": self._allowed_tool_names(), "signatures": sigs},
             }
+
+        if method == "tools.describe":
+            name = str(params.get("name", "")).strip()
+            info, error = self._describe_tool(name)
+            if error is not None or info is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": error or "Tool not found"},
+                }
+            return {"jsonrpc": "2.0", "id": req_id, "result": info}
 
         if method == "tools.call":
             name = str(params.get("name", ""))

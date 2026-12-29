@@ -105,16 +105,33 @@ def format_ptc_tool_signatures(
     allowlist: set[str] | None = None,
     include_deferred: bool = False,
 ) -> str:
-    """Return compact one-line Python signatures for all PTC-callable tools."""
+    """Return compact one-line Python signatures for all PTC-callable tools.
+
+    Deferred tools are skipped unless *include_deferred* is set, with one
+    exception: a second-class tool that ``tool_search`` already activated is
+    callable again, so its signature is included too. Hosts/test doubles that
+    do not expose ``is_second_class`` / ``is_activated`` keep the old
+    skip-all-deferred behavior.
+    """
     lines: list[str] = []
+    is_deferred = getattr(toolset, "is_deferred", None)
+    is_second_class = getattr(toolset, "is_second_class", None)
+    is_activated = getattr(toolset, "is_activated", None)
     for tool in sorted(toolset.all_registered_tools(), key=lambda t: t.name):
         name = tool.name
         if name == "python":
             continue
         if toolset.is_hidden(name):
             continue
-        if not include_deferred and toolset.is_deferred(name):
-            continue
+        if not include_deferred and callable(is_deferred) and is_deferred(name):
+            activated_second_class = (
+                callable(is_second_class)
+                and is_second_class(name) is True
+                and callable(is_activated)
+                and is_activated(name) is True
+            )
+            if not activated_second_class:
+                continue
         if allowlist is not None and name not in allowlist:
             continue
         base = tool.base
@@ -124,10 +141,16 @@ def format_ptc_tool_signatures(
 
 
 def check_ptc_sandbox_ast(source: str) -> str | None:
-    """Validate user PTC script under strict sandbox rules.
+    """Best-effort static linter for accidental PTC sandbox-rule misuse.
 
-    Returns an error message string if a forbidden bypass pattern is detected,
-    or ``None`` if the script is clean.
+    This is defense-in-depth only — it is **not** a true OS security sandbox.
+    It pattern-matches obvious forbidden imports/calls and can be trivially
+    bypassed (aliasing, ``from ... import ...``, ``importlib``, ``getattr``,
+    string-built names, ...). Real isolation must come from OS-level process
+    and environment controls, never from this AST check alone.
+
+    Returns an error message string if a forbidden pattern is detected, or
+    ``None`` if the script is clean.
     """
     try:
         tree = ast.parse(source)
@@ -158,13 +181,15 @@ def check_ptc_sandbox_ast(source: str) -> str | None:
     return None
 
 
-def build_ptc_launcher_source(user_script_path: str) -> str:
+def build_ptc_launcher_source(user_script_path: str, rpc_timeout: float = 300.0) -> str:
     """Build the child launcher script exposing ``tools`` over the loopback IPC bridge.
 
     The launcher reads and immediately strips ``KIMIX_PTC_PORT`` / ``KIMIX_PTC_TOKEN``
     from ``os.environ`` before executing the user's script with its original filename
-    so stack traces preserve exact user line numbers.
+    so stack traces preserve exact user line numbers. *rpc_timeout* (seconds, clamped
+    to at least 1.0) bounds each loopback socket request from the child side.
     """
+    timeout_literal = repr(max(1.0, float(rpc_timeout)))
     return f'''# -*- coding: utf-8 -*-
 import asyncio as _asyncio
 import json as _json
@@ -178,6 +203,12 @@ _PTC_HOST = "127.0.0.1"
 _PTC_PORT = int(_os.environ.pop("KIMIX_PTC_PORT"))
 _PTC_TOKEN = _os.environ.pop("KIMIX_PTC_TOKEN")
 _PTC_SCRIPT_PATH = {user_script_path!r}
+_PTC_RPC_TIMEOUT = {timeout_literal}
+_PTC_BATCH_ITEM_ERROR = (
+    "Each batch item must be (tool_name, args_dict) or "
+    "{{'name': tool_name, 'arguments': args_dict}}; example: "
+    "tools.batch([('read', {{'file_path': 'a.py'}})])"
+)
 
 if _os.environ.get("KIMIX_PTC_NO_UTF8_RECONFIGURE") != "1":
     for _stream in (_sys.stdin, _sys.stdout, _sys.stderr):
@@ -217,6 +248,16 @@ class ToolCallResult:
     def json(self):
         return _json.loads(self.text)
 
+    def raise_for_error(self) -> "ToolCallResult":
+        if not self.ok:
+            detail = self.message or self.brief or "Tool call failed"
+            raise RuntimeError(detail)
+        return self
+
+    def unwrap(self) -> str:
+        self.raise_for_error()
+        return self.text
+
     def __bool__(self) -> bool:
         return self.ok
 
@@ -249,7 +290,7 @@ class _PTCToolsClient:
             "params": params,
         }}
         payload = (_json.dumps(req, separators=(",", ":")) + "\\n").encode("utf-8")
-        with _socket.create_connection((self._host, self._port), timeout=300.0) as sock:
+        with _socket.create_connection((self._host, self._port), timeout=_PTC_RPC_TIMEOUT) as sock:
             sock.sendall(payload)
             chunks = []
             while True:
@@ -283,8 +324,34 @@ class _PTCToolsClient:
     async def async_call(self, _tool_name: str, /, **kwargs) -> ToolCallResult:
         return await _asyncio.to_thread(self.call, _tool_name, **kwargs)
 
-    def batch(self, calls: list[tuple[str, dict]]) -> list[ToolCallResult]:
-        items = [{{"name": name, "arguments": dict(args or {{}})}} for name, args in calls]
+    def describe(self, tool_name: str) -> dict:
+        return self._rpc("tools.describe", {{"name": tool_name}})
+
+    def batch(self, calls) -> list[ToolCallResult]:
+        items = []
+        for item in calls:
+            if (
+                isinstance(item, (tuple, list))
+                and len(item) == 2
+                and isinstance(item[0], str)
+            ):
+                _name, _args = item[0], item[1]
+            elif isinstance(item, dict):
+                _name = item.get("name")
+                if _name is None:
+                    _name = item.get("tool", "")
+                _args = item.get("arguments")
+                if _args is None:
+                    _args = item.get("args", {{}})
+            else:
+                raise ValueError(_PTC_BATCH_ITEM_ERROR)
+            if not isinstance(_name, str) or not _name:
+                raise ValueError(_PTC_BATCH_ITEM_ERROR)
+            if _args is None:
+                _args = {{}}
+            if not isinstance(_args, dict):
+                raise ValueError(_PTC_BATCH_ITEM_ERROR)
+            items.append({{"name": _name, "arguments": dict(_args)}})
         res = self._rpc("tools.batch", {{"calls": items}})
         if isinstance(res, dict) and "results" in res:
             return [ToolCallResult(item) for item in res["results"]]

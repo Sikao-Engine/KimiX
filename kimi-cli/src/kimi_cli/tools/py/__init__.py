@@ -65,15 +65,15 @@ class Params(BaseModel):
     timeout: int = timeout_field()
     mode: Literal["execute", "send", "interactive", "ptc"] = Field(
         default="execute",
-        description="'execute' (wait), 'send' (background), 'interactive' (REPL), or 'ptc' (tools.<name>()).",
+        description="'execute' (wait), 'send' (background), 'interactive' (REPL), or 'ptc' (tools.<name>() / tools.batch()).",
     )
     ptc_tools: list[str] | None = Field(
         default=None,
-        description="Allowlisted tool names for mode='ptc'.",
+        description="Allowlisted tool names for mode='ptc' (default: all active non-python tools).",
     )
     ptc_sandbox: bool = Field(
         default=True,
-        description="mode='ptc': isolate child env and workdir.",
+        description="mode='ptc': isolate child env and cwd (default True; local open() cannot see workspace — use tools.read or set False).",
     )
     task_id: str | None = task_id_field("code", tail="running a new script")
     wait_for_pattern: str | None = wait_for_pattern_field()
@@ -116,7 +116,12 @@ class python(CallableTool2[Params]):  # noqa: N801
     name: str = "python"
     description: str = (
         "Execute Python code or a .py file. "
-        "mode='ptc' runs Programmatic Tool Calling (`tools.<name>(...)`). "
+        "mode='ptc' runs Programmatic Tool Calling (loop/batch/filter host tools in one turn, print only the summary): "
+        "`tools.<name>(**kw)`, `tools.call(name, **kw)` (for names with `-`/`.`), `tools.batch([(name, args), ...])`, "
+        "`tools.signatures()`, `tools.list_names()`, `tools.describe(name)`. "
+        "Calls return `ToolCallResult` (`.ok`, `.text`, `.json()`, `.unwrap()`, `.message`, `bool(r)`). "
+        "No recursive `python`; second-class/deferred tools need `tool_search` first; "
+        "`output_path`/`wait_for_pattern` unsupported in PTC. "
         "Install packages with '<python> -m pip install <pkg>', not bare 'pip install'. "
         + _interactive_scope_text("mode='send'", sessions=False, close_hint=False)
     )
@@ -385,6 +390,55 @@ class python(CallableTool2[Params]):  # noqa: N801
         cfg = raw.get("python", {})
         return cfg if isinstance(cfg, dict) else {}
 
+    def _ptc_config(self) -> dict[str, Any]:
+        """Resolve PTC settings: loop-control defaults overlaid by legacy config.
+
+        Reads ``Runtime.config.loop_control`` (when attached), ignoring missing
+        attributes or non-primitive values (e.g. a ``MagicMock`` in tests) in
+        favour of the documented defaults.  Legacy overrides from
+        ``session.custom_config["config_json"]["python"]`` are applied last.
+        """
+        enabled: bool = True
+        max_calls: int = 64
+        strict_sandbox: bool = False
+        max_concurrency: int = 8
+
+        runtime = self._runtime
+        config = getattr(runtime, "config", None) if runtime is not None else None
+        lc = getattr(config, "loop_control", None) if config is not None else None
+        if lc is not None:
+            val = getattr(lc, "ptc_enabled", None)
+            if isinstance(val, bool):
+                enabled = val
+            val = getattr(lc, "ptc_max_calls", None)
+            if isinstance(val, int) and not isinstance(val, bool):
+                max_calls = val
+            val = getattr(lc, "ptc_strict_sandbox", None)
+            if isinstance(val, bool):
+                strict_sandbox = val
+            val = getattr(lc, "ptc_max_concurrency", None)
+            if isinstance(val, int) and not isinstance(val, bool):
+                max_concurrency = val
+
+        cfg = self._python_config()
+        if "ptc_enabled" in cfg:
+            enabled = bool(cfg["ptc_enabled"])
+        if "ptc_max_calls" in cfg:
+            max_calls = int(cfg["ptc_max_calls"])
+        elif "max_ptc_calls" in cfg:
+            max_calls = int(cfg["max_ptc_calls"])
+        if "max_ptc_concurrency" in cfg:
+            max_concurrency = int(cfg["max_ptc_concurrency"])
+        if "ptc_strict_sandbox" in cfg:
+            strict_sandbox = bool(cfg["ptc_strict_sandbox"])
+
+        return {
+            "enabled": enabled,
+            "max_calls": max(1, max_calls),
+            "max_concurrency": max(1, max_concurrency),
+            "strict_sandbox": strict_sandbox,
+        }
+
     def _syntax_check_error(
         self, params: Params, script_path: str | None, is_file_mode: bool
     ) -> ToolError | None:
@@ -490,6 +544,32 @@ class python(CallableTool2[Params]):  # noqa: N801
                 brief="PTC unavailable",
             )
 
+        ptc_cfg = self._ptc_config()
+        if not ptc_cfg["enabled"]:
+            return ToolError(
+                output="",
+                message=(
+                    "Programmatic Tool Calling (mode='ptc') is disabled by configuration "
+                    "(`ptc_enabled=False`)."
+                ),
+                brief="PTC disabled",
+            )
+        if params.output_path:
+            return ToolError(
+                output="",
+                message=(
+                    "`output_path` is not supported in mode='ptc'; print a summary or "
+                    "write via `tools.write(...)`."
+                ),
+                brief="Unsupported param",
+            )
+        if params.wait_for_pattern is not None:
+            return ToolError(
+                output="",
+                message="`wait_for_pattern` is not supported in mode='ptc'.",
+                brief="Unsupported param",
+            )
+
         script_path, is_file_mode = self._resolve_script_source(params)
         if script_path is None:
             return ToolError(
@@ -505,7 +585,7 @@ class python(CallableTool2[Params]):  # noqa: N801
             return syntax_error
 
         cfg = self._python_config()
-        strict_sandbox = bool(cfg.get("ptc_strict_sandbox", False))
+        strict_sandbox = ptc_cfg["strict_sandbox"]
         if params.ptc_sandbox and strict_sandbox:
             from kimi_cli.tools.py.ptc_runtime import check_ptc_sandbox_ast
 
@@ -527,19 +607,19 @@ class python(CallableTool2[Params]):  # noqa: N801
 
         parent_call = current_tool_call.get()
         parent_call_id = parent_call.id if parent_call is not None else "ptc"
-        max_ptc_calls = int(cfg.get("max_ptc_calls", 64))
-        max_ptc_concurrency = int(cfg.get("max_ptc_concurrency", 8))
-
         bridge = PTCBridgeServer(
             self._toolset,
             parent_call_id=parent_call_id,
             allowlist=params.ptc_tools,
-            max_calls=max_ptc_calls,
-            max_concurrency=max_ptc_concurrency,
+            max_calls=ptc_cfg["max_calls"],
+            max_concurrency=ptc_cfg["max_concurrency"],
             per_call_timeout=float(params.timeout),
         )
         launcher_path = _create_script_file(
-            build_ptc_launcher_source(script_path), ext=".py"
+            build_ptc_launcher_source(
+                script_path, rpc_timeout=max(30.0, float(params.timeout) + 15.0)
+            ),
+            ext=".py",
         )
         temp_cwd_ctx: tempfile.TemporaryDirectory[str] | None = (
             tempfile.TemporaryDirectory(prefix="kimix_ptc_") if params.ptc_sandbox else None

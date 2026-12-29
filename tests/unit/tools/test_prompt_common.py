@@ -202,13 +202,14 @@ def test_descriptions_unchanged() -> None:
     )
 
     assert tools["python"].description == (
-        "Execute Python code or a .py file (auto-detected via `code`). "
-        "Use mode='ptc' for Programmatic Tool Calling (`tools.<name>(...)` / `tools.batch(...)`) "
-        "to loop, branch, and filter host tool results in one turn without bloating history. "
-        "Scripts run with a resolved interpreter (project .venv, else backend). "
-        "Install packages with '<python> -m pip install <pkg>' or 'uv pip install <pkg>' "
-        "in the project dir — not bare 'pip install'. "
-        "The child env is scrubbed of private-looking vars by default. "
+        "Execute Python code or a .py file. "
+        "mode='ptc' runs Programmatic Tool Calling (loop/batch/filter host tools in one turn, print only the summary): "
+        "`tools.<name>(**kw)`, `tools.call(name, **kw)` (for names with `-`/`.`), `tools.batch([(name, args), ...])`, "
+        "`tools.signatures()`, `tools.list_names()`, `tools.describe(name)`. "
+        "Calls return `ToolCallResult` (`.ok`, `.text`, `.json()`, `.unwrap()`, `.message`, `bool(r)`). "
+        "No recursive `python`; second-class/deferred tools need `tool_search` first; "
+        "`output_path`/`wait_for_pattern` unsupported in PTC. "
+        "Install packages with '<python> -m pip install <pkg>', not bare 'pip install'. "
         "For long runs: mode='send', then task_id=<id> to continue; "
         "wait_for_pattern to block; job_output to monitor."
     )

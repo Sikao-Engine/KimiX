@@ -607,7 +607,7 @@ No description provided.\
             },
             {
                 "name": "python",
-                "description": "Execute Python code or a .py file. mode='ptc' runs Programmatic Tool Calling (`tools.<name>(...)`). Install packages with '<python> -m pip install <pkg>', not bare 'pip install'. For long runs: mode='send', then task_id=<id> to continue; wait_for_pattern to block; job_output to monitor.",
+                "description": "Execute Python code or a .py file. mode='ptc' runs Programmatic Tool Calling (loop/batch/filter host tools in one turn, print only the summary): `tools.<name>(**kw)`, `tools.call(name, **kw)` (for names with `-`/`.`), `tools.batch([(name, args), ...])`, `tools.signatures()`, `tools.list_names()`, `tools.describe(name)`. Calls return `ToolCallResult` (`.ok`, `.text`, `.json()`, `.unwrap()`, `.message`, `bool(r)`). No recursive `python`; second-class/deferred tools need `tool_search` first; `output_path`/`wait_for_pattern` unsupported in PTC. Install packages with '<python> -m pip install <pkg>', not bare 'pip install'. For long runs: mode='send', then task_id=<id> to continue; wait_for_pattern to block; job_output to monitor.",
                 "parameters": {
                     "properties": {
                         "code": {
@@ -629,7 +629,7 @@ No description provided.\
                         },
                         "mode": {
                             "default": "execute",
-                            "description": "'execute' (wait), 'send' (background), 'interactive' (REPL), or 'ptc' (tools.<name>()).",
+                            "description": "'execute' (wait), 'send' (background), 'interactive' (REPL), or 'ptc' (tools.<name>() / tools.batch()).",
                             "enum": ["execute", "send", "interactive", "ptc"],
                             "type": "string",
                         },
@@ -639,11 +639,11 @@ No description provided.\
                                 {"type": "null"},
                             ],
                             "default": None,
-                            "description": "Allowlisted tool names for mode='ptc'.",
+                            "description": "Allowlisted tool names for mode='ptc' (default: all active non-python tools).",
                         },
                         "ptc_sandbox": {
                             "default": True,
-                            "description": "mode='ptc': isolate child env and workdir.",
+                            "description": "mode='ptc': isolate child env and cwd (default True; local open() cannot see workspace — use tools.read or set False).",
                             "type": "boolean",
                         },
                         "task_id": {

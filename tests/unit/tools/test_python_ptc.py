@@ -6,20 +6,21 @@ import asyncio
 import socket
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar, Literal
 
 import orjson
 import pytest
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from kimi_cli.hooks.engine import HookEngine, HookResult
 from kimi_cli.session import Session
 from kimi_cli.soul.toolset import KimiToolset, MCPTool
 from kimi_cli.tools.py import Params as PythonParams
 from kimi_cli.tools.py import python as PythonTool
-from kimi_cli.tools.py.ptc_bridge import PTCBridgeServer
+from kimi_cli.tools.py.ptc_bridge import PTCBridgeServer, _serialize_tool_return
 from kimi_cli.tools.py.ptc_runtime import check_ptc_sandbox_ast, format_ptc_tool_signatures
+from kimi_cli.wire.types import ImageURLPart, TextPart
 
 
 class _LookupParams(BaseModel):
@@ -267,3 +268,262 @@ def test_python_tool_backward_compat_di_and_load_tool(tmp_path: Path) -> None:
     )
     assert isinstance(loaded_without_ts, PythonTool)
     assert loaded_without_ts._toolset is None
+
+
+class _BigJsonParams(BaseModel):
+    seed: int = 0
+
+
+class _BigJsonTool(CallableTool2[_BigJsonParams]):
+    name: str = "big_json"
+    description: str = "Return a large JSON payload."
+    params: type[_BigJsonParams] = _BigJsonParams
+
+    async def __call__(self, params: _BigJsonParams) -> ToolReturnValue:
+        # ~200 KB > the 128 KiB fallback output budget; the repeating 16-char
+        # pattern has no character run long enough to trip tokenizer sanitizing.
+        blob = "0123456789abcdef" * 12_500
+        return ToolOk(
+            output=orjson.dumps({"seed": params.seed, "blob": blob}).decode(),
+            brief="big json",
+        )
+
+
+class _FakeReadParams(BaseModel):
+    file_path: str
+    force_reread: bool = False
+
+
+class _FakeReadTool(CallableTool2[_FakeReadParams]):
+    name: str = "read"
+    description: str = "Fake read tool that records force_reread."
+    params: type[_FakeReadParams] = _FakeReadParams
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[tuple[str, bool]] = []
+
+    async def __call__(self, params: _FakeReadParams) -> ToolReturnValue:
+        self.calls.append((params.file_path, params.force_reread))
+        return ToolOk(output="file contents", brief="read")
+
+
+class _SecondClassParams(BaseModel):
+    mode: Literal["alpha", "beta"] = Field(default="alpha", description="Operation mode.")
+
+
+class _SecondClassTool(CallableTool2[_SecondClassParams]):
+    name: str = "sc_tool"
+    description: str = "Second-class tool full description."
+    params: type[_SecondClassParams] = _SecondClassParams
+    first_class: ClassVar[bool] = False
+    brief_description: ClassVar[str] = "Second-class helper."
+
+    async def __call__(self, params: _SecondClassParams) -> ToolReturnValue:
+        return ToolOk(output=f"mode={params.mode}", brief="sc ok")
+
+
+async def test_ptc_recursion_blocked_via_redirect_and_fuzzy_aliases(tmp_path: Path) -> None:
+    session = _make_session(tmp_path)
+    ts = KimiToolset()
+    ts.add(_LookupTool(), source="builtin")
+    ts.add(PythonTool(session, toolset=ts), source="builtin")
+    server = PTCBridgeServer(ts, max_calls=10)
+
+    for index, alias in enumerate(("Py", "RunPython", "Python", "pythn")):
+        resp = await server._dispatch(
+            {
+                "jsonrpc": "2.0",
+                "id": index,
+                "auth": server.token,
+                "method": "tools.call",
+                "params": {
+                    "name": alias,
+                    "arguments": {"code": "print(1)", "mode": "ptc"},
+                },
+            }
+        )
+        result = resp["result"]
+        assert result["ok"] is False, f"{alias} should be blocked: {result}"
+        assert result["is_error"] is True
+        assert result["brief"] == "Recursion blocked"
+
+
+async def test_ptc_for_ptc_skips_truncation_warnings_repeat_tracking_and_forces_reread() -> None:
+    ts = KimiToolset()
+    ts.add(_BigJsonTool(), source="builtin")
+    fake_read = _FakeReadTool()
+    ts.add(fake_read, source="builtin")
+
+    expected_blob = "0123456789abcdef" * 12_500
+    for _ in range(2):
+        ret = await ts.handle_direct(
+            "big_json", {"seed": 7, "bogus": 1}, call_id="c1", for_ptc=True
+        )
+        assert not ret.is_error
+        assert isinstance(ret.output, str)
+        assert len(ret.output) > 200_000
+        assert "<system-warning>" not in ret.output
+        assert orjson.loads(ret.output) == {"seed": 7, "blob": expected_blob}
+
+    assert ts._turn_total_calls == 0
+    assert ts._tool_call_counts == {}
+
+    r_default = await ts.handle_direct("read", {"file_path": "a.py"}, call_id="c2", for_ptc=True)
+    assert not r_default.is_error
+    assert fake_read.calls[-1] == ("a.py", True)
+
+    r_explicit = await ts.handle_direct(
+        "read", {"file_path": "b.py", "force_reread": False}, call_id="c3", for_ptc=True
+    )
+    assert not r_explicit.is_error
+    assert fake_read.calls[-1] == ("b.py", False)
+    assert fake_read.calls == [("a.py", True), ("b.py", False)]
+
+
+async def test_ptc_activated_second_class_visible_in_names_and_signatures() -> None:
+    ts = KimiToolset()
+    ts.add(_SecondClassTool(), source="builtin")
+    server = PTCBridgeServer(ts)
+
+    assert "sc_tool" not in server._allowed_tool_names()
+    assert "sc_tool" not in format_ptc_tool_signatures(ts)
+
+    # Exact activation API on KimiToolset is ``activate()`` (not activate_second_class).
+    assert ts.activate(["sc_tool"]) == ["sc_tool"]
+
+    assert "sc_tool" in server._allowed_tool_names()
+    assert "sc_tool" in format_ptc_tool_signatures(ts)
+
+    resp = await server._dispatch(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "auth": server.token,
+            "method": "tools.describe",
+            "params": {"name": "sc_tool"},
+        }
+    )
+    info = resp["result"]
+    assert info["name"] == "sc_tool"
+    assert info["description"] == "Second-class tool full description."
+    mode_schema = info["parameters"]["properties"]["mode"]
+    assert mode_schema["enum"] == ["alpha", "beta"]
+    assert mode_schema["description"] == "Operation mode."
+
+
+async def test_ptc_media_part_omitted_and_batch_dict_and_unwrap(tmp_path: Path) -> None:
+    media_ret = ToolOk(
+        output=[
+            TextPart(text="caption"),
+            ImageURLPart(
+                image_url=ImageURLPart.ImageURL(url="data:image/png;base64," + "A" * 500)
+            ),
+        ],
+        brief="media",
+    )
+    serialized = _serialize_tool_return(media_ret)
+    dumped = orjson.dumps(serialized).decode()
+    assert "data:image/png" not in dumped
+    assert serialized["output"][0]["text"] == "caption"
+    assert serialized["output"][1]["omitted"] is True
+
+    session = _make_session(tmp_path)
+    ts = KimiToolset()
+    lookup = _LookupTool()
+    ts.add(lookup, source="builtin")
+    py_tool = PythonTool(session, toolset=ts)
+
+    code = """
+import json
+
+info = tools.describe("lookup_item")
+assert info["name"] == "lookup_item"
+assert "item_id" in info["parameters"]["properties"]
+
+results = tools.batch([
+    {"name": "lookup_item", "arguments": {"item_id": 2}},
+    ("lookup_item", {"item_id": 3}),
+])
+assert len(results) == 2
+assert results[0].ok and results[1].ok
+assert json.loads(results[0].unwrap())["id"] == 2
+assert json.loads(results[1].unwrap())["id"] == 3
+
+bad = tools.lookup_item(item_id=-1)
+assert bad.ok is False
+try:
+    bad.raise_for_error()
+    raise AssertionError("raise_for_error should have raised")
+except RuntimeError as exc:
+    assert "Negative id is invalid" in str(exc)
+
+try:
+    tools.batch([("only_name",)])
+    raise AssertionError("batch should reject malformed item")
+except ValueError:
+    pass
+print("PTC_BATCH_OK")
+"""
+    ret = await py_tool(PythonParams(code=code, mode="ptc", timeout=30))
+    assert not ret.is_error, f"PTC failed: {ret.message} | {ret.output}"
+    assert "PTC_BATCH_OK" in str(ret.output)
+    assert sorted(lookup.calls) == [-1, 2, 3]
+
+
+async def test_ptc_config_loop_control_and_unsupported_params(tmp_path: Path) -> None:
+    ts = KimiToolset()
+    ts.add(_LookupTool(), source="builtin")
+
+    # ptc_enabled=False from loop_control disables PTC before spawning anything.
+    disabled_runtime = SimpleNamespace(
+        config=SimpleNamespace(
+            loop_control=SimpleNamespace(
+                ptc_enabled=False, ptc_max_calls=1, ptc_strict_sandbox=False
+            )
+        )
+    )
+    disabled_tool = PythonTool(_make_session(tmp_path), toolset=ts, runtime=disabled_runtime)
+    disabled = await disabled_tool(PythonParams(code="print(1)", mode="ptc"))
+    assert isinstance(disabled, ToolError)
+    assert disabled.is_error
+    assert disabled.brief == "PTC disabled"
+
+    # ptc_max_calls=1 from loop_control caps subcalls even with empty config_json.
+    capped_runtime = SimpleNamespace(
+        config=SimpleNamespace(loop_control=SimpleNamespace(ptc_max_calls=1))
+    )
+    capped_tool = PythonTool(
+        _make_session(tmp_path, config_json={}), toolset=ts, runtime=capped_runtime
+    )
+    capped = await capped_tool(
+        PythonParams(
+            code=(
+                "r1 = tools.lookup_item(item_id=1)\n"
+                "assert r1.ok\n"
+                "r2 = tools.lookup_item(item_id=2)\n"
+                'assert r2.is_error and r2.brief == "Call limit exceeded"\n'
+                'print("CAPPED_OK")\n'
+            ),
+            mode="ptc",
+            timeout=30,
+        )
+    )
+    assert not capped.is_error, f"PTC failed: {capped.message} | {capped.output}"
+    assert "CAPPED_OK" in str(capped.output)
+
+    # output_path / wait_for_pattern are rejected in PTC mode.
+    py_tool = PythonTool(_make_session(tmp_path), toolset=ts)
+    out_path_ret = await py_tool(
+        PythonParams(code="print(1)", mode="ptc", output_path="out.txt")
+    )
+    assert isinstance(out_path_ret, ToolError)
+    assert out_path_ret.is_error
+    assert out_path_ret.brief == "Unsupported param"
+
+    wait_ret = await py_tool(
+        PythonParams(code="print(1)", mode="ptc", wait_for_pattern="ready")
+    )
+    assert isinstance(wait_ret, ToolError)
+    assert wait_ret.is_error
+    assert wait_ret.brief == "Unsupported param"

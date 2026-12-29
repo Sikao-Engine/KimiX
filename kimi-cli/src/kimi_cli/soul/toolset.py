@@ -2655,6 +2655,9 @@ class KimiToolset:
         bypass_step_dedup: bool = True,
         check_hidden: bool = True,
         enforce_second_class: bool = True,
+        for_ptc: bool = False,
+        blocked_tools: frozenset[str] | set[str] | None = None,
+        allowed_tools: frozenset[str] | set[str] | None = None,
     ) -> ToolReturnValue:
         """Invoke a registered tool directly through the full ``handle()`` pipeline.
 
@@ -2666,6 +2669,14 @@ class KimiToolset:
         a second-class tool stays uncallable here until ``tool_search`` activated it.
         Hosts that resolve such a tool through their own discovery channel can opt out
         with ``enforce_second_class=False``.
+
+        ``for_ptc=True`` marks a Python PTC subcall: ``blocked_tools`` /
+        ``allowed_tools`` are enforced *after* alias and fuzzy name resolution so
+        aliases/redirects cannot bypass the recursion or allowlist guards; the
+        subcall is kept out of parent repeat/dedup bookkeeping; ``read`` bypasses
+        the content cache; and micro-compression, ``max_bytes`` truncation and
+        appended warning/reminder text are skipped so the tool returns complete,
+        uncorrupted output.
         """
         resolved = self.resolve_mcp_alias(tool_name) or tool_name
         if check_hidden and resolved in self._hidden_tools:
@@ -2689,6 +2700,9 @@ class KimiToolset:
             tc,
             bypass_step_dedup=bypass_step_dedup,
             enforce_second_class=enforce_second_class,
+            for_ptc=for_ptc,
+            blocked_tools=blocked_tools,
+            allowed_tools=allowed_tools,
         )
         if isinstance(res, asyncio.Task):
             res = await res
@@ -2703,10 +2717,14 @@ class KimiToolset:
         *,
         bypass_step_dedup: bool = False,
         enforce_second_class: bool = True,
+        for_ptc: bool = False,
+        blocked_tools: frozenset[str] | set[str] | None = None,
+        allowed_tools: frozenset[str] | set[str] | None = None,
     ) -> HandleResult:
         token = current_tool_call.set(tool_call)
         try:
             tool_name = tool_call.function.name
+            original_tool_name = tool_name
             self._step_tool_name_by_id[tool_call.id] = tool_name
             warning_text: str | None = None
 
@@ -2782,6 +2800,40 @@ class KimiToolset:
                         )
                     tool_name = resolution.name
 
+            # ── PTC recursion / allowlist gate ────────────────────────────────
+            # Runs after alias/redirect/fuzzy name resolution so a PTC subcall
+            # cannot slip past the recursion (`python`) or ptc_tools allowlist
+            # guards by calling through an alias, redirect or fuzzy-matched typo.
+            if blocked_tools is not None and tool_name in blocked_tools:
+                return ToolResult(
+                    tool_call_id=tool_call.id,
+                    return_value=ToolError(
+                        output="",
+                        message=f"Tool `{tool_name}` is blocked in PTC mode.",
+                        brief=(
+                            "Recursion blocked"
+                            if tool_name == "python"
+                            else "Tool blocked"
+                        ),
+                    ),
+                )
+            if (
+                allowed_tools is not None
+                and tool_name not in allowed_tools
+                and original_tool_name not in allowed_tools
+            ):
+                return ToolResult(
+                    tool_call_id=tool_call.id,
+                    return_value=ToolError(
+                        output="",
+                        message=(
+                            f"Tool `{original_tool_name}` (resolved to `{tool_name}`) is not in "
+                            "ptc_tools allowlist. Call `tools.list_names()` to see available tools."
+                        ),
+                        brief="Tool not allowed",
+                    ),
+                )
+
             # ── Second-class gate ─────────────────────────────────────────────
             # Runs right after name resolution and before argument canonicalization,
             # dedup bookkeeping, the read-only guard, PreToolUse and approval, so a
@@ -2801,8 +2853,9 @@ class KimiToolset:
             canonical_args = _canonical_tool_arguments(arguments)
             call_key = (tool_name, canonical_args)
             self._step_call_key_by_id[tool_call.id] = call_key
-            self._current_step_calls.append(call_key)
-            self._turn_total_calls += 1
+            if not for_ptc:
+                self._current_step_calls.append(call_key)
+                self._turn_total_calls += 1
 
             # Same-step dedup: wait for the original task and copy its result.
             # Stateful/action tools can legitimately repeat an identical call
@@ -2834,10 +2887,17 @@ class KimiToolset:
             # repeat is implied the key is the exact ``(tool name, canonical
             # arguments)`` pair, so the same tool called with different
             # arguments is only ever tracked by the different-args ladder.
-            self._dedup_triggered = call_key in self._seen_call_keys
-            self._turn_call_history.append(call_key)
-            self._tool_call_counts[tool_name] = self._tool_call_counts.get(tool_name, 0) + 1
-            reminder_text = self._repeat_reminder(call_key)
+            # PTC subcalls run outside the parent's loop/dedup bookkeeping so a
+            # programmatic loop never trips the parent's repeat guards or shows
+            # up as a call made by the parent step.
+            reminder_text: str | None = None
+            if not for_ptc:
+                self._dedup_triggered = call_key in self._seen_call_keys
+                self._turn_call_history.append(call_key)
+                self._tool_call_counts[tool_name] = (
+                    self._tool_call_counts.get(tool_name, 0) + 1
+                )
+                reminder_text = self._repeat_reminder(call_key)
 
             # Detect argument keys the tool does not support. Never mutates
             # the arguments; the warning is appended to the tool result below.
@@ -2854,9 +2914,10 @@ class KimiToolset:
                         call_id=tool_call.id,
                         keys=unsupported_keys,
                     )
-                    unsupported_args_text = _make_unsupported_args_warning(
-                        tool_name, tool.params, unsupported_keys
-                    )
+                    if not for_ptc:
+                        unsupported_args_text = _make_unsupported_args_warning(
+                            tool_name, tool.params, unsupported_keys
+                        )
 
             # --- Read-only mode guard ---
             if (
@@ -2951,6 +3012,19 @@ class KimiToolset:
                             ),
                         )
 
+                    # PTC reads must return actual file content: the read cache
+                    # would otherwise swap it for an "[unchanged since turn N]"
+                    # context pointer that is useless inside Python code.
+                    if (
+                        for_ptc
+                        and tool_name == "read"
+                        and isinstance(repaired_arguments, dict)
+                        and "force_reread" not in repaired_arguments
+                    ):
+                        repaired_arguments = {
+                            **repaired_arguments,
+                            "force_reread": True,
+                        }
                     ret = await tool.call(repaired_arguments)
                     ret.message = _prefilter_tool_result_text(ret.message, tool_name)
                     if ret.is_error and not ret.message:
@@ -2978,103 +3052,104 @@ class KimiToolset:
                             else:
                                 sanitized_parts.append(part)
                         ret.output = sanitized_parts
-                    # Layer 1 belt-and-suspenders micro-compression:
-                    # cover tools that never integrated Layer 0 (MCP tools).
-                    if isinstance(ret.output, str):
-                        if len(ret.output) >= _MICRO_COMPRESS_MIN_TEXT:
-                            from kimi_cli.tools.file.micro_compress import (
-                                MicroCompressConfig,
-                                compress as _mc_compress_str,
-                            )
-
-                            kind = (
-                                "code"
-                                if _looks_like_readfile_text(ret.output)
-                                else "log"
-                            )
-                            ret.output = _mc_compress_str(
-                                ret.output,
-                                kind=kind,
-                                config=MicroCompressConfig(),
-                            )
-                    elif isinstance(ret.output, list):
-                        ret.output = _micro_compress_parts(ret.output)
-                    max_bytes = self._get_max_output_bytes()
-                    if isinstance(ret.output, str):
-                        output_size = len(ret.output.encode("utf-8"))
-                    else:
-                        parts = ret.output if isinstance(ret.output, list) else [ret.output]
-                        output_size = sum(_part_byte_size(p) for p in parts)
-                    if output_size > max_bytes:
-                        # Keep ToolOk/ToolError status and return a bounded
-                        # head+tail preview (at least ~1 KiB) plus persistence pointers.
-                        preview_budget = max(max_bytes, 1024)
-                        dump_info = await self._dump_oversized_output_info(
-                            ret.output, tool_name
-                        )
-                        display_path = dump_info.display_path
-                        artifact_marker = dump_info.artifact_marker
+                    if not for_ptc:
+                        # Layer 1 belt-and-suspenders micro-compression:
+                        # cover tools that never integrated Layer 0 (MCP tools).
                         if isinstance(ret.output, str):
-                            preview = _fold_text_preview_bytes(
-                                ret.output, preview_budget
-                            )
-                            preview_output: str | list[ContentPart] = preview.text
-                        else:
-                            media_parts = [
-                                p
-                                for p in parts
-                                if isinstance(
-                                    p, (ImageURLPart, AudioURLPart, VideoURLPart)
+                            if len(ret.output) >= _MICRO_COMPRESS_MIN_TEXT:
+                                from kimi_cli.tools.file.micro_compress import (
+                                    MicroCompressConfig,
+                                    compress as _mc_compress_str,
                                 )
-                            ]
-                            text_parts = [
-                                p for p in parts if isinstance(p, (TextPart, ThinkPart))
-                            ]
-                            text_for_preview = _output_to_dump_text(text_parts)
-                            preview = _fold_text_preview_bytes(
-                                text_for_preview, preview_budget
+
+                                kind = (
+                                    "code"
+                                    if _looks_like_readfile_text(ret.output)
+                                    else "log"
+                                )
+                                ret.output = _mc_compress_str(
+                                    ret.output,
+                                    kind=kind,
+                                    config=MicroCompressConfig(),
+                                )
+                        elif isinstance(ret.output, list):
+                            ret.output = _micro_compress_parts(ret.output)
+                        max_bytes = self._get_max_output_bytes()
+                        if isinstance(ret.output, str):
+                            output_size = len(ret.output.encode("utf-8"))
+                        else:
+                            parts = ret.output if isinstance(ret.output, list) else [ret.output]
+                            output_size = sum(_part_byte_size(p) for p in parts)
+                        if output_size > max_bytes:
+                            # Keep ToolOk/ToolError status and return a bounded
+                            # head+tail preview (at least ~1 KiB) plus persistence pointers.
+                            preview_budget = max(max_bytes, 1024)
+                            dump_info = await self._dump_oversized_output_info(
+                                ret.output, tool_name
                             )
-                            preview_output = [
-                                *media_parts,
-                                TextPart(text=preview.text),
-                            ]
-                        base_message = ret.message.strip() if ret.message else ""
-                        saved_parts: list[str] = []
-                        if display_path:
-                            if output_size <= _OUTPUT_DUMP_MAX_BYTES:
-                                saved_parts.append(
-                                    f"Full output saved to `{display_path}`"
+                            display_path = dump_info.display_path
+                            artifact_marker = dump_info.artifact_marker
+                            if isinstance(ret.output, str):
+                                preview = _fold_text_preview_bytes(
+                                    ret.output, preview_budget
+                                )
+                                preview_output: str | list[ContentPart] = preview.text
+                            else:
+                                media_parts = [
+                                    p
+                                    for p in parts
+                                    if isinstance(
+                                        p, (ImageURLPart, AudioURLPart, VideoURLPart)
+                                    )
+                                ]
+                                text_parts = [
+                                    p for p in parts if isinstance(p, (TextPart, ThinkPart))
+                                ]
+                                text_for_preview = _output_to_dump_text(text_parts)
+                                preview = _fold_text_preview_bytes(
+                                    text_for_preview, preview_budget
+                                )
+                                preview_output = [
+                                    *media_parts,
+                                    TextPart(text=preview.text),
+                                ]
+                            base_message = ret.message.strip() if ret.message else ""
+                            saved_parts: list[str] = []
+                            if display_path:
+                                if output_size <= _OUTPUT_DUMP_MAX_BYTES:
+                                    saved_parts.append(
+                                        f"Full output saved to `{display_path}`"
+                                    )
+                                else:
+                                    saved_parts.append(
+                                        f"Only the first {_OUTPUT_DUMP_MAX_BYTES} bytes "
+                                        f"were saved to `{display_path}`"
+                                    )
+                            if artifact_marker:
+                                saved_parts.append(artifact_marker)
+                            if saved_parts:
+                                notice = (
+                                    f"Tool output exceeded {output_size} bytes "
+                                    f"(limit {max_bytes}); returned a head+tail preview. "
+                                    f"{' '.join(saved_parts)}; use `read` (offset/limit) "
+                                    f"or `grep` to inspect it. Next time narrow the command "
+                                    f"itself with `| head`/`| tail` or `grep`."
                                 )
                             else:
-                                saved_parts.append(
-                                    f"Only the first {_OUTPUT_DUMP_MAX_BYTES} bytes "
-                                    f"were saved to `{display_path}`"
+                                notice = (
+                                    f"Tool output exceeded {output_size} bytes "
+                                    f"(limit {max_bytes}); returned a head+tail preview inline. "
+                                    f"Narrow the command itself with `| head`/`| tail` or `grep`."
                                 )
-                        if artifact_marker:
-                            saved_parts.append(artifact_marker)
-                        if saved_parts:
-                            notice = (
-                                f"Tool output exceeded {output_size} bytes "
-                                f"(limit {max_bytes}); returned a head+tail preview. "
-                                f"{' '.join(saved_parts)}; use `read` (offset/limit) "
-                                f"or `grep` to inspect it. Next time narrow the command "
-                                f"itself with `| head`/`| tail` or `grep`."
+                            new_message = (
+                                f"{base_message}\n{notice}" if base_message else notice
                             )
-                        else:
-                            notice = (
-                                f"Tool output exceeded {output_size} bytes "
-                                f"(limit {max_bytes}); returned a head+tail preview inline. "
-                                f"Narrow the command itself with `| head`/`| tail` or `grep`."
+                            ret = ret.model_copy(
+                                update={
+                                    "output": preview_output,
+                                    "message": new_message,
+                                }
                             )
-                        new_message = (
-                            f"{base_message}\n{notice}" if base_message else notice
-                        )
-                        ret = ret.model_copy(
-                            update={
-                                "output": preview_output,
-                                "message": new_message,
-                            }
-                        )
                 except Exception as e:
                     # Argument-coercion failures are reported as a *value*
                     # (ToolValidateError) so the model can re-format its call.
@@ -3188,14 +3263,17 @@ class KimiToolset:
 
             task = asyncio.create_task(_call_bound())
 
-            # Combine warning (auto-correct), unsupported-args warning and reminder (dedup) texts
+            # Combine warning (auto-correct), unsupported-args warning and reminder (dedup) texts.
+            # PTC subcalls never get text appended: `<system-warning>` or reminder
+            # blocks would corrupt machine-parsed output such as JSON.
             append_text = ""
-            if warning_text is not None:
-                append_text += warning_text
-            if unsupported_args_text is not None:
-                append_text += unsupported_args_text
-            if reminder_text is not None:
-                append_text += reminder_text
+            if not for_ptc:
+                if warning_text is not None:
+                    append_text += warning_text
+                if unsupported_args_text is not None:
+                    append_text += unsupported_args_text
+                if reminder_text is not None:
+                    append_text += reminder_text
 
             if append_text:
                 async def _wrap_with_text(
