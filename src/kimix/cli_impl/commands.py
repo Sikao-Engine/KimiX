@@ -1183,8 +1183,37 @@ def _cmd_config(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]
     return None, False
 
 
+def _goal_work_dir(session: Any) -> str | None:
+    """Resolve the session workspace directory for the task-profile advisory."""
+    try:
+        cli_session = getattr(getattr(session, '_cli', None), 'session', None)
+        raw = getattr(cli_session, 'work_dir', None) if cli_session is not None else None
+        if raw is None:
+            raw = getattr(session, 'work_dir', None)
+        if raw is None:
+            return None
+        text = str(raw).strip()
+        return text or None
+    except Exception:
+        return None
+
+
 def _cmd_goal(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
-    """Submit one multiline goal to the current session."""
+    """Submit one multiline goal to the current session.
+
+    ``/goal`` (or ``/g``) runs the light tier (honesty report + deterministic
+    anti-hallucination/diff guards). ``/goal:strict`` (or ``/g:strict``) adds
+    the independent read-only verifier.
+    """
+    raw_mode = ':'.join(task_split[1:]).strip().lower() if len(task_split) > 1 else ''
+    if raw_mode in ('', 'light'):
+        goal_strict = False
+    elif raw_mode == 'strict':
+        goal_strict = True
+    else:
+        print_error(f"Unknown /goal mode '{raw_mode}'. Valid modes: /goal, /goal:strict")
+        _discard_queued_block(text_arr)
+        return None, False
     if not text_arr:
         print(
             f'\n>>>> Enter your goal. Finish with {colorful_text("/end", Color.YELLOW)} '
@@ -1199,13 +1228,46 @@ def _cmd_goal(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
     if not goal:
         print_warning('No goal provided.')
         return None, False
+    session = get_default_session()
+    # Option F: task-profile advisory (non-blocking, failure-isolated).
+    try:
+        from kimi_cli.soul.task_plan import classify_task_profile
+
+        profile = classify_task_profile(goal, work_dir=_goal_work_dir(session))
+        high_risk = (
+            profile.risk_level in ('high', 'critical')
+            or profile.complexity == 'complex'
+        )
+        if high_risk:
+            if not goal_strict:
+                print_warning(
+                    'Tip: this looks like a complex/high-risk task; consider '
+                    '/goal:strict or /supervisor:<name> for independent '
+                    'verification or resumable checkpoints.'
+                )
+            else:
+                print_info(
+                    'Tip: for multi-step resumable execution across restarts, '
+                    'you can also use /supervisor:<name>.'
+                )
+    except Exception:
+        pass
     # Match ordinary prompt dispatch. Reading a goal needs an idle terminal,
     # while streaming it must not capture keyboard input for the next prompt.
     server = utils._active_ipc_server
     if server is not None:
         server.set_busy(True)
     try:
-        prompt(prompt_str=goal, session=get_default_session(), format_output=True, goal=True)
+        if goal_strict:
+            prompt(
+                prompt_str=goal,
+                session=session,
+                format_output=True,
+                goal=True,
+                goal_strict=True,
+            )
+        else:
+            prompt(prompt_str=goal, session=session, format_output=True, goal=True)
     except Exception as exc:
         print_error(f'Goal failed: {exc}')
     finally:

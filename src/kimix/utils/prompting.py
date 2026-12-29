@@ -12,7 +12,7 @@ import orjson
 import kimix.base as base
 from kaos.path import KaosPath
 from kimi_agent_sdk import Session
-from kimi_cli.config import cli_goal_mode
+from kimi_cli.config import cli_goal_mode, cli_goal_tier
 from kosong.chat_provider import APIStatusError
 from kimi_cli.llm import LoopDetectedError, TextLoopDetector, format_loop_fallback_text, stream_loop_guard
 from kimi_cli.soul import RunCancelled
@@ -1189,6 +1189,138 @@ def prepare_prompt_text(prompt_str: str, *, sanitize: bool = True) -> str:
     return escape_file_paths(text)
 
 
+def get_last_goal_report(session: Any) -> dict[str, Any] | None:
+    """Return the completion report produced by the latest ``/goal`` prompt."""
+    try:
+        report = getattr(session, "_last_goal_report", None)
+    except Exception:
+        return None
+    return dict(report) if isinstance(report, dict) else None
+
+
+def _goal_session_dir(session: Any) -> Path | None:
+    """Best-effort session directory extraction for report persistence."""
+    try:
+        candidates: list[Any] = []
+        cli = getattr(session, "_cli", None)
+        inner = getattr(cli, "session", None) if cli is not None else None
+        if inner is not None:
+            candidates.append(inner)
+        candidates.append(session)
+        for candidate in candidates:
+            raw = getattr(candidate, "dir", None)
+            if isinstance(raw, (str, Path)) and str(raw).strip():
+                return Path(raw)
+    except Exception:
+        pass
+    return None
+
+
+def _mark_goal_report_failed(report: dict[str, Any]) -> None:
+    """Force a report to FAILED after a failed/unsuccessful goal turn."""
+    try:
+        if str(report.get("status") or "").upper() == "FAILED":
+            return
+        report["status"] = "FAILED"
+        report["verified_success"] = False
+        raw_risks = report.get("unverified_risks")
+        risks = (
+            [str(item) for item in raw_risks]
+            if isinstance(raw_risks, (list, tuple))
+            else []
+        )
+        if "turn failed" not in risks:
+            risks.append("turn failed")
+        report["unverified_risks"] = risks
+    except Exception:
+        pass
+
+
+def _goal_report_verified(report: dict[str, Any]) -> bool:
+    return (
+        str(report.get("status") or "").upper() == "VERIFIED"
+        and not bool(report.get("gate_exhausted"))
+        and not bool(report.get("unfinished_todos"))
+    )
+
+
+def _print_goal_completion_report(report: dict[str, Any]) -> None:
+    """Print a concise color-coded completion report for a ``/goal`` turn."""
+    try:
+        from kimi_cli.soul.context_inspector import render_completion_report
+
+        goal_verified = _goal_report_verified(report)
+        status = str(report.get("status") or "").upper()
+        if status == "VERIFIED":
+            header = "Goal completion report — VERIFIED"
+            color = Color.GREEN
+        elif status == "FAILED":
+            header = "Goal completion report — FAILED"
+            color = Color.BRIGHT_RED
+        else:
+            header = "Goal completion report — UNVERIFIED"
+            color = Color.YELLOW
+        base._stream.colorful_print_word(
+            header, fg=color, styles=[Style.BOLD], require_new_line=True
+        )
+        if report.get("gate_exhausted"):
+            base._stream.colorful_print_word(
+                "WARNING: 未通过验收门禁 (Verification gate budget exhausted)",
+                fg=Color.BRIGHT_RED,
+                styles=[Style.BOLD],
+                require_new_line=True,
+            )
+        if not goal_verified and report.get("unfinished_todos"):
+            base._stream.colorful_print_word(
+                "Note: unfinished todos were preserved (not cleared) because "
+                "this goal did not verify.",
+                fg=Color.YELLOW,
+                require_new_line=True,
+            )
+        body = render_completion_report(report)
+        if body:
+            base._stream.print_word(body + "\n", True)
+    except Exception:
+        pass
+
+
+def _finalize_goal_prompt(
+    session: Any, *, prompt_success: bool
+) -> tuple[dict[str, Any] | None, bool]:
+    """Build, persist, store and print the completion report for one goal.
+
+    Failure-isolated: report/UI bugs must never break prompt cleanup or tests
+    using lightweight mock sessions.
+    """
+    report: dict[str, Any] | None = None
+    verified = False
+    try:
+        soul = getattr(getattr(session, "_cli", None), "soul", None)
+        if soul is None:
+            return None, False
+        from kimi_cli.soul.context_inspector import get_soul_completion_report
+
+        raw_report = get_soul_completion_report(soul)
+        if not isinstance(raw_report, dict):
+            return None, False
+        report = dict(raw_report)
+        if not prompt_success:
+            _mark_goal_report_failed(report)
+        verified = _goal_report_verified(report)
+        session_dir = _goal_session_dir(session)
+        if session_dir is not None:
+            with contextlib.suppress(Exception):
+                from kimi_cli.soul.verification_gate import persist_goal_report
+
+                persist_goal_report(session_dir, report)
+        with contextlib.suppress(Exception):
+            setattr(session, "_last_goal_report", report)
+        _print_goal_completion_report(report)
+    except Exception:
+        return report, verified
+    return report, verified
+
+
 async def prompt_async(
     prompt_str: str,
     session: Session | None = None,
@@ -1205,12 +1337,14 @@ async def prompt_async(
     show_thinking_stream: bool | None = None,
     *,
     goal: bool = False,
+    goal_strict: bool = False,
 ) -> None:
     """Send *prompt_str* to *session* and print the turn to the CLI.
 
     ``goal=True`` scopes verification (including VerificationGate) to this
     prompt only, including its retries. Regular prompts end when the model
-    stops, with no closing reminder turns.
+    stops, with no closing reminder turns. ``goal_strict=True`` selects the
+    ``/goal:strict`` tier (adds the independent read-only verifier).
 
     ``show_thinking_stream`` decides whether this prompt prints the model's
     reasoning content to the CLI: True streams the raw thinking text, False
@@ -1244,7 +1378,11 @@ async def prompt_async(
         if runtime is not None:
             runtime.current_prompt = prompt_str
 
+    tier = ("strict" if goal_strict else "light") if goal else None
     goal_token = cli_goal_mode.set(goal)
+    tier_token = cli_goal_tier.set(tier)
+    goal_verified = False
+    goal_report: dict[str, Any] | None = None
     try:
         prompt_success = await _run_single_prompt(
             session,
@@ -1264,9 +1402,13 @@ async def prompt_async(
             and not getattr(session, "_loop_stopped", False)
         ):
             base._stream.colorful_print_word("prompt failed.", fg=Color.BRIGHT_RED, styles=[Style.BOLD], require_new_line=True)
-
+        if goal:
+            goal_report, goal_verified = _finalize_goal_prompt(
+                session, prompt_success=prompt_success
+            )
 
     finally:
+        cli_goal_tier.reset(tier_token)
         cli_goal_mode.reset(goal_token)
         try:
             if session:
@@ -1275,10 +1417,13 @@ async def prompt_async(
                         await _export_session_todos(session, export_todo_list_path)
                     except Exception as exc:
                         base.print_error(f"Failed to export todos: {exc}")
-                try:
-                    await _clear_session_todos(session)
-                except Exception as exc:
-                    base.print_error(f"Failed to clear todos: {exc}")
+                # Option A: preserve unfinished todos for unverified/failed
+                # goals so the user can inspect them or /continue.
+                if not (goal and not goal_verified):
+                    try:
+                        await _clear_session_todos(session)
+                    except Exception as exc:
+                        base.print_error(f"Failed to clear todos: {exc}")
                 if close_session_after_prompt:
                     try:
                         await close_session_async(session)
@@ -1306,6 +1451,7 @@ def prompt(
     show_thinking_stream: bool | None = None,
     *,
     goal: bool = False,
+    goal_strict: bool = False,
 ) -> None:
     """Synchronous :func:`prompt_async`.
 
@@ -1334,6 +1480,7 @@ def prompt(
             sanitize=sanitize,
             show_thinking_stream=show_thinking_stream,
             goal=goal,
+            goal_strict=goal_strict,
         ))
 
 

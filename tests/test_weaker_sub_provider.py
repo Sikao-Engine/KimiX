@@ -52,6 +52,7 @@ SUB_PROVIDER: dict[str, Any] = {
 # the full wording of the prompts.
 GIVE_UP_MARKER = "give up early"
 REVIEW_MARKER = "tell the parent agent to review"
+PARENT_STRICT_REVIEW_MARKER = "strictly and carefully review all their work"
 TOOL_NOTE_MARKER = "different, weaker model"
 TOOL_REVIEW_MARKER = "always review and verify their output"
 
@@ -189,6 +190,7 @@ class TestChildSystemPrompt:
         prompt = _prompt(tmp_path, role, weaker_provider=True)
         assert GIVE_UP_MARKER in prompt
         assert REVIEW_MARKER in prompt
+        assert "strictly and carefully" in prompt
 
     @pytest.mark.parametrize(
         "role", (SystemPromptType.TrivialSubAgent, SystemPromptType.Reader)
@@ -237,6 +239,107 @@ class TestChildSystemPrompt:
         )
         assert seen["weaker_provider"] is True
         assert seen["agent_role"] is SystemPromptType.TrivialSubAgent
+
+
+# ---------------------------------------------------------------------------
+# The parent's system prompt
+# ---------------------------------------------------------------------------
+
+
+class TestParentSystemPrompt:
+    @pytest.mark.parametrize(
+        "role",
+        (
+            SystemPromptType.Worker,
+            SystemPromptType.Thinker,
+            SystemPromptType.Supervisor,
+            SystemPromptType.SwarmLeader,
+        ),
+    )
+    def test_warns_parent_when_sub_agent_is_weaker(
+        self, tmp_path: Path, providers, role: SystemPromptType
+    ):
+        providers(subs=[SUB_PROVIDER])
+        prompt = _prompt(tmp_path, role, weaker_provider=False)
+        assert PARENT_STRICT_REVIEW_MARKER in prompt
+        assert "inspect changed files/diffs" in prompt
+        assert "re-run checks yourself" in prompt
+
+    @pytest.mark.parametrize(
+        "role",
+        (
+            SystemPromptType.Worker,
+            SystemPromptType.Thinker,
+            SystemPromptType.Supervisor,
+            SystemPromptType.SwarmLeader,
+        ),
+    )
+    def test_no_parent_warning_when_same_provider(
+        self, tmp_path: Path, providers, role: SystemPromptType
+    ):
+        providers(subs=[dict(SUB_PROVIDER, model="kimi-k2")])
+        prompt = _prompt(tmp_path, role, weaker_provider=False)
+        assert PARENT_STRICT_REVIEW_MARKER not in prompt
+
+    @pytest.mark.parametrize(
+        "role",
+        (
+            SystemPromptType.TodoMaker,
+            SystemPromptType.TrivialSubAgent,
+            SystemPromptType.Reader,
+            SystemPromptType.BrowserUse,
+        ),
+    )
+    def test_non_delegating_roles_never_get_parent_review_clause(
+        self, tmp_path: Path, providers, role: SystemPromptType
+    ):
+        providers(subs=[SUB_PROVIDER])
+        prompt = _prompt(tmp_path, role, weaker_provider=False)
+        assert PARENT_STRICT_REVIEW_MARKER not in prompt
+
+    def test_explicit_chat_provider_suppresses_parent_warning(
+        self, tmp_path: Path, providers
+    ):
+        providers(subs=[SUB_PROVIDER])
+        prompt_func = get_system_prompt(
+            work_dir=tmp_path,
+            agent_role=SystemPromptType.Worker,
+            max_system_prompt_tokens=10_000,
+        )
+        runtime = SimpleNamespace(
+            builtin_args=SimpleNamespace(
+                KIMI_WORK_DIR=tmp_path,
+                KIMI_SKILLS="",
+                KIMI_OS="Windows",
+            ),
+            session=SimpleNamespace(
+                dir=tmp_path,
+                id="test-session",
+                custom_data={},
+                custom_config={"chat_provider": object()},
+            ),
+        )
+        assert PARENT_STRICT_REVIEW_MARKER not in prompt_func(runtime)
+
+    def test_explicit_flag_overrides_dynamic_resolution(
+        self, tmp_path: Path, providers
+    ):
+        providers(subs=None)
+        prompt_func = get_system_prompt(
+            work_dir=tmp_path,
+            agent_role=SystemPromptType.Worker,
+            max_system_prompt_tokens=10_000,
+            weaker_sub_agent=True,
+        )
+        runtime = SimpleNamespace(
+            builtin_args=SimpleNamespace(
+                KIMI_WORK_DIR=tmp_path,
+                KIMI_SKILLS="",
+                KIMI_OS="Windows",
+            ),
+            session=SimpleNamespace(dir=tmp_path, id="test-session", custom_data={}),
+        )
+        assert PARENT_STRICT_REVIEW_MARKER in prompt_func(runtime)
 
 
 # ---------------------------------------------------------------------------

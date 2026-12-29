@@ -23,6 +23,7 @@ from typing import Any
 import orjson
 import regex as re
 
+from kimi_cli.config import current_goal_tier
 from kimi_cli.soul.task_plan import CompletionReport, build_completion_report
 from kimi_cli.utils.tokens import (
     count_message_tokens,
@@ -562,6 +563,71 @@ def build_soul_completion_report(soul: Any) -> dict[str, Any]:
     get_turn = getattr(soul, "_current_turn_id", None)
     if isinstance(get_turn, str):
         turn_id = get_turn
+
+    raw_goal_mode = getattr(soul, "_last_goal_mode", None)
+    goal_mode = raw_goal_mode if isinstance(raw_goal_mode, str) else ""
+    if not goal_mode:
+        goal_mode = current_goal_tier() or ""
+
+    raw_exhausted = getattr(soul, "_verification_gate_exhausted", False)
+    gate_exhausted = raw_exhausted if isinstance(raw_exhausted, bool) else False
+
+    raw_findings = getattr(soul, "_last_guard_findings", None)
+    guard_findings: list[dict[str, Any]] | None = None
+    if isinstance(raw_findings, (list, tuple)):
+        normalized_findings: list[dict[str, Any]] = []
+        for item in raw_findings:
+            if isinstance(item, dict):
+                normalized_findings.append(dict(item))
+                continue
+            to_dict = getattr(item, "to_dict", None)
+            if not callable(to_dict):
+                continue
+            try:
+                data = to_dict()
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                normalized_findings.append(dict(data))
+        if normalized_findings:
+            guard_findings = normalized_findings
+
+    raw_verifier = getattr(soul, "_last_verifier_result", None)
+    verifier_result: dict[str, Any] | None = None
+    if isinstance(raw_verifier, dict):
+        verifier_result = dict(raw_verifier)
+    elif raw_verifier is not None:
+        to_dict = getattr(raw_verifier, "to_dict", None)
+        if callable(to_dict):
+            try:
+                data = to_dict()
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                verifier_result = dict(data)
+
+    raw_recommended = getattr(soul, "_last_recommended_mode", "")
+    recommended_mode = raw_recommended if isinstance(raw_recommended, str) else ""
+
+    unfinished_todos: list[str] = []
+    loader = getattr(soul, "_load_todo_states_for_reminder", None)
+    if callable(loader):
+        try:
+            for todo in loader() or []:
+                if isinstance(todo, dict):
+                    status = str(todo.get("status") or "")
+                    title = str(todo.get("title") or "").strip()
+                else:
+                    status = str(getattr(todo, "status", "") or "")
+                    title = str(getattr(todo, "title", "") or "").strip()
+                if status == "done" or not title:
+                    continue
+                label = f"[{status}] {title}"
+                if label not in unfinished_todos:
+                    unfinished_todos.append(label)
+        except Exception:
+            unfinished_todos = []
+
     try:
         report: CompletionReport = build_completion_report(
             turn_id=turn_id,
@@ -572,6 +638,12 @@ def build_soul_completion_report(soul: Any) -> dict[str, Any]:
             token_totals=_ledger_totals(soul),
             pre_existing_failures=pre_existing,
             blocker_report=blocker,
+            goal_mode=goal_mode,
+            gate_exhausted=gate_exhausted,
+            unfinished_todos=unfinished_todos,
+            guard_findings=guard_findings,
+            verifier_result=verifier_result,
+            recommended_mode=recommended_mode,
         )
         return report.to_dict()
     except Exception:
@@ -592,13 +664,56 @@ def get_soul_completion_report(soul: Any) -> dict[str, Any]:
     return build_soul_completion_report(soul)
 
 
+def _resolved_report_status(report: dict[str, Any]) -> str:
+    """Three-state status for a (possibly legacy / cached) report dict."""
+    explicit = report.get("status")
+    if explicit in ("VERIFIED", "UNVERIFIED", "FAILED"):
+        return str(explicit)
+    try:
+        criteria = report.get("criteria")
+        checks = report.get("verification_commands")
+        risks = report.get("unverified_risks")
+        todos = report.get("unfinished_todos")
+        findings = report.get("guard_findings")
+        blocker = report.get("blocker_report")
+        verifier = report.get("verifier_result")
+        candidate = CompletionReport(
+            status=str(explicit or ""),
+            criteria=list(criteria) if isinstance(criteria, (list, tuple)) else [],
+            verification_commands=list(checks) if isinstance(checks, (list, tuple)) else [],
+            unverified_risks=list(risks) if isinstance(risks, (list, tuple)) else [],
+            blocker_report=blocker if isinstance(blocker, dict) else None,
+            gate_exhausted=bool(report.get("gate_exhausted")),
+            unfinished_todos=list(todos) if isinstance(todos, (list, tuple)) else [],
+            guard_findings=list(findings) if isinstance(findings, (list, tuple)) else [],
+            verifier_result=verifier if isinstance(verifier, dict) else None,
+        )
+        return candidate.resolved_status
+    except Exception:
+        return "VERIFIED" if report.get("verified_success") is True else "UNVERIFIED"
+
+
 def render_completion_report(report: dict[str, Any], *, json_mode: bool = False) -> str:
     """Render a completion report dict as terminal Markdown or JSON."""
     if json_mode:
         return orjson.dumps(report, option=orjson.OPT_INDENT_2).decode("utf-8")
-    lines: list[str] = ["## Summary — Completion Report"]
+    status = _resolved_report_status(report)
+    goal_mode = str(report.get("goal_mode") or "")
+    header = f"## Summary — Completion Report [{status}]"
+    if goal_mode:
+        header += f" (goal:{goal_mode})"
+    lines: list[str] = [header]
     if report.get("turn_id"):
         lines.append(f"Turn: `{report['turn_id']}`")
+    if report.get("gate_exhausted"):
+        lines.append(
+            "> WARNING: Verification gate exhausted — unresolved gaps remain."
+        )
+    # Unfinished todos
+    unfinished = report.get("unfinished_todos") or []
+    if isinstance(unfinished, (list, tuple)) and unfinished:
+        lines.extend(["", "### Unfinished todos"])
+        lines.extend(f"- {item}" for item in list(unfinished)[:12])
     # Acceptance criteria
     criteria = report.get("criteria") or []
     summary = report.get("criteria_summary") or {}
@@ -639,6 +754,53 @@ def render_completion_report(report: dict[str, Any], *, json_mode: bool = False)
             lines.append(f"- `{cmd[:180]}` — {verdict} (exit {item.get('exit_code')})")
     else:
         lines.append("(no verification checks recorded)")
+    # Anti-hallucination / diff guards
+    guard_findings = report.get("guard_findings") or []
+    if isinstance(guard_findings, (list, tuple)) and guard_findings:
+        lines.extend(["", "### Anti-hallucination / diff guards"])
+        for finding in list(guard_findings)[:12]:
+            if not isinstance(finding, dict):
+                continue
+            severity = str(finding.get("severity") or "info")
+            kind = str(finding.get("kind") or finding.get("guard") or "guard")
+            message = str(finding.get("message") or finding.get("detail") or "").strip()
+            lines.append(f"- [{severity}] {kind}: {message}")
+    # Independent verifier
+    verifier = report.get("verifier_result")
+    if isinstance(verifier, dict) and verifier:
+        lines.extend(["", "### Independent verifier"])
+        verdict = str(verifier.get("verdict") or "UNKNOWN")
+        lines.append(f"- Verdict: **{verdict}**")
+        verifier_summary = str(verifier.get("summary") or "").strip()
+        if verifier_summary:
+            lines.append(f"- Summary: {verifier_summary}")
+        gaps = verifier.get("gaps") or []
+        if isinstance(gaps, (list, tuple)) and gaps:
+            lines.append("- Gaps:")
+            for gap in list(gaps)[:8]:
+                if isinstance(gap, dict):
+                    issue = str(gap.get("issue") or gap.get("message") or "").strip()
+                    path = str(gap.get("path") or "").strip()
+                    line = gap.get("line")
+                    location = (
+                        f"{path}:{line}" if (path and line is not None)
+                        else path
+                    )
+                    text = issue or location or str(gap)
+                    if location and issue:
+                        text += f" ({location})"
+                    lines.append(f"  - {text}")
+                else:
+                    lines.append(f"  - {gap}")
+        citations = verifier.get("unverified_citations")
+        if isinstance(citations, (list, tuple)):
+            citation_count = len(citations)
+        elif isinstance(citations, (int, float)) and not isinstance(citations, bool):
+            citation_count = int(citations)
+        else:
+            citation_count = 0
+        if "unverified_citations" in verifier or citation_count:
+            lines.append(f"- Unverified citations: {citation_count}")
     # Unverified risks / pre-existing failures
     risks = report.get("unverified_risks") or []
     pre = report.get("pre_existing_failures") or []
@@ -667,5 +829,13 @@ def render_completion_report(report: dict[str, Any], *, json_mode: bool = False)
         lines.append(
             f"- Blocker: {blocker.get('blocker_type', 'unknown')} — "
             f"{blocker.get('recommended_user_action', '')}"
+        )
+    recommended_mode = str(report.get("recommended_mode") or "").strip()
+    if recommended_mode:
+        lines.extend(
+            [
+                "",
+                f"Recommended mode: `/{recommended_mode.lstrip('/')}`",
+            ]
         )
     return "\n".join(lines)

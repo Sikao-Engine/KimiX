@@ -32,7 +32,12 @@ from tenacity import RetryCallState, retry_if_exception, stop_after_attempt
 from tenacity.wait import wait_base
 
 from kimi_cli.background import build_active_task_snapshot
-from kimi_cli.config import cli_goal_mode, verification_enabled
+from kimi_cli.config import (
+    cli_goal_mode,
+    current_goal_tier,
+    goal_strict_enabled,
+    verification_enabled,
+)
 from kimi_cli.hooks.engine import HookEngine
 from kimi_cli.llm import (
     LoopDetectedError,
@@ -1037,6 +1042,13 @@ class KimiSoul:
         self._blocker_report_injected = False
         self._last_blocker_report: dict[str, Any] | None = None
         self._last_completion_report: dict[str, Any] | None = None
+        # /goal tier + independent verifier state (Option D/F).
+        self._last_goal_mode: str = ""
+        self._last_guard_findings: list[dict[str, Any]] = []
+        self._last_verifier_result: dict[str, Any] | None = None
+        self._last_recommended_mode: str = ""
+        self._verification_gate_exhausted: bool = False
+        self._goal_verifier_rounds: int = 0
         if self.is_root:
             self._runtime.notifications.ack_ids("llm", extract_notification_ids(context.history))
 
@@ -1667,6 +1679,410 @@ class KimiSoul:
             return None
 
     # ------------------------------------------------------------------
+    # Independent read-only goal verifier (/goal:strict, Option D)
+    # ------------------------------------------------------------------
+
+    def _goal_verifier_work_dir(self) -> str | None:
+        """Resolve the workspace directory for the read-only verifier."""
+        try:
+            raw = getattr(
+                getattr(self._runtime, "builtin_args", None),
+                "KIMI_WORK_DIR",
+                None,
+            )
+            if raw is None:
+                raw = getattr(
+                    getattr(self._runtime, "session", None), "work_dir", None
+                )
+            if raw is None:
+                return None
+            text = str(raw).strip()
+            if not text or text.startswith("<"):
+                return None
+            return text
+        except Exception:
+            return None
+
+    @staticmethod
+    def _artifact_field(artifact: Any, name: str) -> Any:
+        if isinstance(artifact, dict):
+            return artifact.get(name)
+        return getattr(artifact, name, None)
+
+    def _goal_verifier_git_inputs(
+        self, work_dir: str | None
+    ) -> tuple[list[str], str]:
+        """Collect changed files + unified diff for the verifier.
+
+        Prefers the git working tree (``git status``/``git diff HEAD``); when
+        git yields nothing (not a repo, or no uncommitted changes), falls back
+        to this turn's recorded edit artifacts so the verifier still sees what
+        changed.
+        """
+        changed_files: list[str] = []
+        diffs: dict[str, str] = {}
+        if work_dir:
+            with suppress(Exception):
+                from kimi_cli.soul.specialist_review import collect_git_review_inputs
+
+                collected_files, collected_diffs = collect_git_review_inputs(
+                    work_dir
+                )
+                changed_files = [
+                    str(item).strip()
+                    for item in collected_files
+                    if str(item).strip()
+                ]
+                if isinstance(collected_diffs, dict):
+                    diffs = {
+                        str(path): str(diff)
+                        for path, diff in collected_diffs.items()
+                        if str(diff or "").strip()
+                    }
+        git_diff = "\n\n".join(
+            f"### {rel}\n{diff}" for rel, diff in diffs.items()
+        )
+        if not changed_files and not git_diff.strip():
+            fallback_paths: list[str] = []
+            fallback_diffs: list[str] = []
+            with suppress(Exception):
+                from kimi_cli.tools.file.scope_guard import get_edit_artifacts
+
+                artifacts = list(get_edit_artifacts(self._runtime.session))
+                current_turn = [
+                    artifact
+                    for artifact in artifacts
+                    if (
+                        self._artifact_field(artifact, "patch_id"),
+                        self._artifact_field(artifact, "ts"),
+                    )
+                    not in self._prior_review_edits
+                ]
+                selected = current_turn or artifacts
+                for artifact in selected:
+                    path = str(
+                        self._artifact_field(artifact, "path") or ""
+                    ).strip()
+                    if path and path not in fallback_paths:
+                        fallback_paths.append(path)
+                    diff_text = str(
+                        self._artifact_field(artifact, "unified_diff") or ""
+                    ).strip()
+                    if diff_text:
+                        fallback_diffs.append(
+                            f"### {path or 'file'}\n{diff_text}"
+                        )
+            changed_files = fallback_paths
+            git_diff = "\n\n".join(fallback_diffs)
+        return changed_files, git_diff
+
+    def _build_goal_verifier_evidence_summary(self) -> str:
+        """Compact objective evidence summary passed to the verifier."""
+        lines: list[str] = []
+        try:
+            evidence = self._last_verification_evidence
+            if isinstance(evidence, dict):
+                lines.append(
+                    "Code edits recorded: "
+                    + ("yes" if evidence.get("has_code_edits") else "no")
+                )
+                lines.append(
+                    "Passing verification after last edit: "
+                    + ("yes" if evidence.get("verified") else "no")
+                )
+                edited_paths = evidence.get("edited_paths") or []
+                if edited_paths:
+                    lines.append(
+                        "Edited paths: "
+                        + ", ".join(str(path) for path in list(edited_paths)[:20])
+                    )
+                for label, key in (
+                    ("PASSING", "passing_checks"),
+                    ("FAILING", "failing_checks"),
+                ):
+                    checks = evidence.get(key) or []
+                    for check in list(checks)[-10:]:
+                        if not isinstance(check, dict):
+                            continue
+                        command = str(
+                            check.get("command") or check.get("tool") or "?"
+                        )[:200]
+                        lines.append(
+                            f"- {label} verification: `{command}` "
+                            f"(exit {check.get('exit_code')})"
+                        )
+            findings = self._last_guard_findings or []
+            if findings:
+                lines.append(
+                    "Deterministic anti-hallucination/diff guard findings "
+                    f"({len(findings)}):"
+                )
+                for finding in list(findings)[:12]:
+                    if not isinstance(finding, dict):
+                        continue
+                    severity = str(finding.get("severity") or "info")
+                    kind = str(
+                        finding.get("kind") or finding.get("guard") or "guard"
+                    )
+                    message = str(
+                        finding.get("message") or finding.get("detail") or ""
+                    ).strip()
+                    location = ""
+                    path = str(finding.get("path") or "").strip()
+                    if path:
+                        line_no = finding.get("line")
+                        location = (
+                            f" ({path}:{line_no})"
+                            if line_no is not None
+                            else f" ({path})"
+                        )
+                    lines.append(
+                        f"- [{severity}] {kind}: {message}{location}".rstrip()
+                    )
+            try:
+                todos = self._load_todo_states_for_reminder()
+            except Exception:
+                todos = []
+            unfinished = [
+                todo
+                for todo in todos
+                if getattr(todo, "status", "") != "done"
+            ]
+            if unfinished:
+                lines.append("Unfinished todos:")
+                for todo in unfinished[:12]:
+                    lines.append(
+                        f"- [{getattr(todo, 'status', '')}] "
+                        f"{getattr(todo, 'title', '')}"
+                    )
+            if self._verification_gate_exhausted:
+                lines.append(
+                    "Verification gate nudge budget was exhausted with "
+                    "unresolved findings."
+                )
+        except Exception:
+            pass
+        return "\n".join(lines) or "No objective tool evidence recorded."
+
+    def _last_assistant_text_for_verifier(self) -> str:
+        """Return the latest non-empty assistant text in the conversation."""
+        try:
+            history = list(self._context.history)
+        except Exception:
+            return ""
+        for msg in reversed(history):
+            if getattr(msg, "role", None) != "assistant":
+                continue
+            text = ""
+            extract = getattr(msg, "extract_text", None)
+            if callable(extract):
+                try:
+                    raw = extract(" ")
+                    if isinstance(raw, str):
+                        text = raw
+                except Exception:
+                    text = ""
+            if not text.strip():
+                parts: list[str] = []
+                for part in getattr(msg, "content", None) or []:
+                    part_text = getattr(part, "text", None)
+                    if isinstance(part_text, str) and part_text.strip():
+                        parts.append(part_text)
+                text = "\n".join(parts)
+            if text.strip():
+                return text.strip()
+        return ""
+
+    def _refresh_goal_report_after_verifier(self) -> dict[str, Any] | None:
+        """Recompute completion-report status after a verifier verdict.
+
+        Failure-isolated: never raises, and persists the updated report via
+        ``persist_goal_report`` when a session directory is available.
+        """
+        try:
+            from kimi_cli.soul.task_plan import CompletionReport
+
+            verifier = self._last_verifier_result
+            if not isinstance(verifier, dict) or not verifier:
+                return self._last_completion_report
+            existing: Any = self._last_completion_report
+            if not isinstance(existing, dict) or not existing:
+                gate_report = getattr(
+                    getattr(self, "_verification_gate", None),
+                    "last_completion_report",
+                    None,
+                )
+                existing = (
+                    gate_report.to_dict()
+                    if gate_report is not None
+                    and hasattr(gate_report, "to_dict")
+                    else None
+                )
+            if isinstance(existing, dict) and existing:
+                report: dict[str, Any] = dict(existing)
+            else:
+                from kimi_cli.soul.context_inspector import (
+                    build_soul_completion_report,
+                )
+
+                report = build_soul_completion_report(self)
+                if not isinstance(report, dict) or not report:
+                    return None
+            report["verifier_result"] = dict(verifier)
+            if not report.get("goal_mode"):
+                report["goal_mode"] = (
+                    self._last_goal_mode or current_goal_tier() or ""
+                )
+            raw_risks = report.get("unverified_risks")
+            risks = (
+                [str(item) for item in raw_risks]
+                if isinstance(raw_risks, (list, tuple))
+                else []
+            )
+            risks = [
+                risk
+                for risk in risks
+                if not str(risk).startswith("verifier verdict:")
+            ]
+            verdict = str(verifier.get("verdict") or "").upper()
+            if verdict in ("NEEDS_FIX", "INSUFFICIENT_EVIDENCE"):
+                risk_line = f"verifier verdict: {verdict}"
+                if risk_line not in risks:
+                    risks.append(risk_line)
+            report["unverified_risks"] = risks
+            try:
+                candidate = CompletionReport(
+                    turn_id=str(report.get("turn_id") or ""),
+                    criteria=list(report.get("criteria") or []),
+                    criteria_summary=dict(report.get("criteria_summary") or {}),
+                    changed_files=list(report.get("changed_files") or []),
+                    verification_commands=list(
+                        report.get("verification_commands") or []
+                    ),
+                    unverified_risks=risks,
+                    pre_existing_failures=list(
+                        report.get("pre_existing_failures") or []
+                    ),
+                    token_totals=(
+                        dict(report["token_totals"])
+                        if isinstance(report.get("token_totals"), dict)
+                        else None
+                    ),
+                    total_tokens=int(report.get("total_tokens") or 0),
+                    blocker_report=(
+                        dict(report["blocker_report"])
+                        if isinstance(report.get("blocker_report"), dict)
+                        else None
+                    ),
+                    status="",
+                    goal_mode=str(report.get("goal_mode") or ""),
+                    gate_exhausted=bool(report.get("gate_exhausted")),
+                    unfinished_todos=list(report.get("unfinished_todos") or []),
+                    guard_findings=list(report.get("guard_findings") or []),
+                    verifier_result=dict(verifier),
+                    recommended_mode=str(report.get("recommended_mode") or ""),
+                )
+                status = candidate.resolved_status
+            except Exception:
+                status = (
+                    "UNVERIFIED"
+                    if verdict != "PASS"
+                    else str(report.get("status") or "UNVERIFIED")
+                )
+            report["status"] = status
+            report["verified_success"] = status == "VERIFIED"
+            self._last_completion_report = report
+            session = getattr(self._runtime, "session", None)
+            session_dir = (
+                getattr(session, "dir", None) if session is not None else None
+            )
+            if isinstance(session_dir, (str, Path)) and str(session_dir).strip():
+                from kimi_cli.soul.verification_gate import persist_goal_report
+
+                persist_goal_report(Path(session_dir), report)
+            return report
+        except Exception as exc:  # noqa: BLE001 — reporting is advisory
+            logger.debug("Failed to refresh goal completion report: {err}", err=exc)
+            return self._last_completion_report
+
+    async def _maybe_goal_verifier_gate(self) -> str | None:
+        """Independent read-only goal verifier gate (/goal:strict, Option D)."""
+        try:
+            if not goal_strict_enabled():
+                return None
+            if self._runtime.read_only:
+                return None
+            from kimi_cli.soul.goal_verifier import (
+                MAX_VERIFIER_ROUNDS,
+                format_verifier_feedback,
+                run_readonly_goal_verifier,
+            )
+
+            if self._goal_verifier_rounds >= MAX_VERIFIER_ROUNDS:
+                return None
+            goal_text = self._current_turn_user_text
+            work_dir = self._goal_verifier_work_dir()
+            changed_files, git_diff = self._goal_verifier_git_inputs(work_dir)
+            evidence_summary = self._build_goal_verifier_evidence_summary()
+            final_answer_claims = ""
+            if not changed_files and not git_diff.strip():
+                # Non-code/research/Q&A tasks: let the verifier check the
+                # assistant's claims against the workspace.
+                final_answer_claims = self._last_assistant_text_for_verifier()[
+                    :4000
+                ]
+            # Count the round before awaiting so a failure/timeout still
+            # consumes budget and cannot loop forever.
+            self._goal_verifier_rounds += 1
+            result = await run_readonly_goal_verifier(
+                goal_text,
+                parent_session=self._runtime.session,
+                work_dir=work_dir,
+                git_diff=git_diff,
+                changed_files=changed_files,
+                evidence_summary=evidence_summary,
+                final_answer_claims=final_answer_claims,
+                timeout_s=120.0,
+            )
+            result.rounds_used = self._goal_verifier_rounds
+            self._last_verifier_result = result.to_dict()
+            self._refresh_goal_report_after_verifier()
+            if result.verdict == "PASS":
+                return None
+            if result.verdict in ("NEEDS_FIX", "INSUFFICIENT_EVIDENCE"):
+                if self._goal_verifier_rounds >= MAX_VERIFIER_ROUNDS:
+                    return None
+                if (
+                    result.verdict == "NEEDS_FIX"
+                    and result.gaps
+                    and not result.substantive_gaps
+                ):
+                    # All cited gaps failed host-side citation verification —
+                    # do not force pointless rework.
+                    return None
+                return format_verifier_feedback(
+                    result,
+                    round_num=self._goal_verifier_rounds,
+                    max_rounds=MAX_VERIFIER_ROUNDS,
+                )
+            return None
+        except Exception as exc:  # noqa: BLE001 — verifier gate is failure-isolated
+            logger.debug("Goal verifier gate failed: {err}", err=exc)
+            if self._last_verifier_result is None:
+                self._last_verifier_result = {
+                    "verdict": "INSUFFICIENT_EVIDENCE",
+                    "summary": f"Verifier gate failed: {exc}",
+                    "gaps": [],
+                    "raw_output": "",
+                    "rounds_used": self._goal_verifier_rounds,
+                    "unverified_citations": 0,
+                    "error": type(exc).__name__,
+                }
+                with suppress(Exception):
+                    self._refresh_goal_report_after_verifier()
+            return None
+
+    # ------------------------------------------------------------------
     # Adaptive failure classification / evidence-gated retry
     # ------------------------------------------------------------------
 
@@ -2015,6 +2431,17 @@ class KimiSoul:
                 completion_report = report.to_dict()
                 summary.setdefault("completion_report", completion_report)
                 summary.setdefault("criteria_summary", report.criteria_summary)
+            cached_report = getattr(self, "_last_completion_report", None)
+            if (
+                isinstance(cached_report, dict)
+                and cached_report
+                and isinstance(cached_report.get("verifier_result"), dict)
+                and cached_report["verifier_result"]
+            ):
+                # The independent verifier gate refreshed the report after the
+                # last VerificationGate check; record the verifier-aware status.
+                completion_report = dict(cached_report)
+                summary["completion_report"] = completion_report
             if self._last_blocker_report is not None:
                 summary.setdefault("blocker_report", self._last_blocker_report)
             if getattr(self, "_route_decision", None) is not None:
@@ -4452,6 +4879,12 @@ class KimiSoul:
         self._blocker_report_injected = False
         self._last_blocker_report = None
         self._last_completion_report = None
+        self._last_goal_mode = current_goal_tier() or ""
+        self._last_guard_findings = []
+        self._last_verifier_result = None
+        self._last_recommended_mode = ""
+        self._verification_gate_exhausted = False
+        self._goal_verifier_rounds = 0
         with suppress(Exception):
             from kimi_cli.repo.metrics import get_retrieval_metrics
 
@@ -4505,9 +4938,44 @@ class KimiSoul:
                 await self._restore_turn_llm()
         try:
             report = self._verification_gate.last_completion_report
-            if report is not None:
-                outcome = replace(outcome, completion_report=report.to_dict())
-                self._last_completion_report = outcome.completion_report
+            gate_dict = report.to_dict() if report is not None else None
+            current = self._last_completion_report
+            verifier_result = self._last_verifier_result
+            if (
+                isinstance(current, dict)
+                and current
+                and isinstance(current.get("verifier_result"), dict)
+                and current["verifier_result"]
+            ):
+                # The independent verifier gate refreshed the report after the
+                # last VerificationGate check. Preserve its verifier_result,
+                # status and goal_mode instead of overwriting with the stale
+                # gate report.
+                merged = dict(gate_dict) if isinstance(gate_dict, dict) else {}
+                merged.update(current)
+                if not merged.get("goal_mode"):
+                    merged["goal_mode"] = (
+                        self._last_goal_mode or current_goal_tier() or ""
+                    )
+                outcome = replace(outcome, completion_report=merged)
+                self._last_completion_report = merged
+            elif gate_dict is not None:
+                if isinstance(verifier_result, dict) and verifier_result:
+                    gate_dict["verifier_result"] = dict(verifier_result)
+                    verdict = str(verifier_result.get("verdict") or "").upper()
+                    if verdict in ("NEEDS_FIX", "INSUFFICIENT_EVIDENCE"):
+                        risks = list(gate_dict.get("unverified_risks") or [])
+                        risk_line = f"verifier verdict: {verdict}"
+                        if risk_line not in risks:
+                            risks.append(risk_line)
+                        gate_dict["unverified_risks"] = risks
+                        if str(gate_dict.get("status") or "").upper() == "VERIFIED":
+                            gate_dict["status"] = "UNVERIFIED"
+                            gate_dict["verified_success"] = False
+                outcome = replace(outcome, completion_report=gate_dict)
+                self._last_completion_report = gate_dict
+            elif isinstance(current, dict) and current:
+                outcome = replace(outcome, completion_report=dict(current))
         except Exception:
             pass
         self._record_task_outcome(
@@ -5068,6 +5536,18 @@ class KimiSoul:
                             Message(
                                 role="user",
                                 content=[TextPart(text=specialist_msg)],
+                            )
+                        )
+                        continue
+
+                # ── 2g-iii. Independent read-only goal verifier (/goal:strict) ──
+                if step_outcome.stop_reason == "no_tool_calls" and goal_strict_enabled():
+                    verifier_msg = await self._maybe_goal_verifier_gate()
+                    if verifier_msg is not None:
+                        await self._context.append_message(
+                            Message(
+                                role="user",
+                                content=[TextPart(text=verifier_msg)],
                             )
                         )
                         continue

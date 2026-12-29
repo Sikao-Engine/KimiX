@@ -1311,18 +1311,82 @@ class CompletionReport:
     token_totals: dict[str, Any] | None = None
     total_tokens: int = 0
     blocker_report: dict[str, Any] | None = None
+    # Three-state result honesty: explicit override ("" = compute) or
+    # "VERIFIED" / "UNVERIFIED" / "FAILED".
+    status: str = ""
+    goal_mode: str = ""
+    gate_exhausted: bool = False
+    unfinished_todos: list[str] = field(default_factory=list)
+    guard_findings: list[dict[str, Any]] = field(default_factory=list)
+    verifier_result: dict[str, Any] | None = None
+    recommended_mode: str = ""
+
+    @property
+    def resolved_status(self) -> str:
+        """Three-state completion status: VERIFIED / UNVERIFIED / FAILED.
+
+        An explicit ``status`` override wins. Otherwise:
+        * FAILED — blocker reported, a failed criterion, an active failing
+          verification risk, or only-failing verification checks;
+        * VERIFIED — no unverified risks, gate not exhausted, no unfinished
+          todos, no high-severity guard finding, verifier absent or PASS, and
+          objective passing evidence (a passing check or verifier PASS);
+        * UNVERIFIED — everything else.
+        """
+        if self.status in ("VERIFIED", "UNVERIFIED", "FAILED"):
+            return self.status
+        criteria_failed = any(
+            isinstance(criterion, Mapping)
+            and str(criterion.get("status") or "").lower() == "failed"
+            for criterion in self.criteria
+        )
+        risk_failed = any(
+            str(risk).startswith(("verification failed:", "turn failed"))
+            for risk in self.unverified_risks
+        )
+        checks = [
+            check for check in self.verification_commands if isinstance(check, Mapping)
+        ]
+        any_passed = any(bool(check.get("passed")) for check in checks)
+        only_failing = bool(checks) and not any_passed and any(
+            not check.get("passed") for check in checks
+        )
+        if self.blocker_report or criteria_failed or risk_failed or only_failing:
+            return "FAILED"
+        has_high_guard = any(
+            str(finding.get("severity", "")).lower() == "high"
+            for finding in self.guard_findings
+            if isinstance(finding, Mapping)
+        )
+        verifier = self.verifier_result if isinstance(self.verifier_result, Mapping) else {}
+        verifier_verdict = str(verifier.get("verdict") or "").upper()
+        if (
+            not self.unverified_risks
+            and not self.gate_exhausted
+            and not self.unfinished_todos
+            and not has_high_guard
+            and (not verifier_verdict or verifier_verdict == "PASS")
+            and (any_passed or verifier_verdict == "PASS")
+        ):
+            return "VERIFIED"
+        return "UNVERIFIED"
 
     @property
     def verified_success(self) -> bool:
-        return not self.unverified_risks and any(
-            check.get("passed") for check in self.verification_commands
-        )
+        return self.resolved_status == "VERIFIED"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "turn_id": self.turn_id,
             "generated_at": self.generated_at,
             "verified_success": self.verified_success,
+            "status": self.resolved_status,
+            "goal_mode": self.goal_mode,
+            "gate_exhausted": self.gate_exhausted,
+            "unfinished_todos": list(self.unfinished_todos),
+            "guard_findings": list(self.guard_findings),
+            "verifier_result": dict(self.verifier_result) if self.verifier_result else None,
+            "recommended_mode": self.recommended_mode,
             "criteria": list(self.criteria),
             "criteria_summary": dict(self.criteria_summary),
             "changed_files": list(self.changed_files),
@@ -1336,7 +1400,21 @@ class CompletionReport:
 
     def render(self) -> str:
         """Human-readable compact rendering (for summaries / handoffs)."""
-        lines = ["Completion report:"]
+        header = (
+            f"Completion report [{self.resolved_status}]"
+            + (f" (goal:{self.goal_mode})" if self.goal_mode else "")
+            + ":"
+        )
+        lines = [header]
+        if self.gate_exhausted:
+            lines.append(
+                "WARNING: Verification gate budget exhausted with unresolved gaps."
+            )
+        if self.unfinished_todos:
+            lines.append("Unfinished todos:")
+            lines.extend(f"- {item}" for item in self.unfinished_todos[:8])
+            if len(self.unfinished_todos) > 8:
+                lines.append(f"- … and {len(self.unfinished_todos) - 8} more")
         if self.criteria:
             counts = self.criteria_summary or {}
             parts = [f"[{c.get('status', 'pending')}] {c.get('id', '?')}: {c.get('text', '')}" for c in self.criteria[:8]]
@@ -1372,6 +1450,52 @@ class CompletionReport:
                 f"Blocker: {self.blocker_report.get('blocker_type', 'unknown')} — "
                 f"{self.blocker_report.get('recommended_user_action', '')}"
             )
+        if self.guard_findings:
+            lines.append("Guard findings:")
+            for finding in self.guard_findings[:6]:
+                if not isinstance(finding, Mapping):
+                    continue
+                severity = str(finding.get("severity") or "info")
+                kind = str(
+                    finding.get("kind") or finding.get("guard") or "guard"
+                )
+                message = str(
+                    finding.get("message") or finding.get("detail") or ""
+                ).strip()
+                lines.append(f"- [{severity}] {kind}: {message}")
+            if len(self.guard_findings) > 6:
+                lines.append(f"- … and {len(self.guard_findings) - 6} more")
+        if isinstance(self.verifier_result, Mapping) and self.verifier_result:
+            verdict = str(self.verifier_result.get("verdict") or "UNKNOWN")
+            summary = str(self.verifier_result.get("summary") or "").strip()
+            line = f"Verifier: {verdict}"
+            if summary:
+                line += f" — {summary}"
+            lines.append(line)
+            raw_gaps = self.verifier_result.get("gaps") or []
+            if isinstance(raw_gaps, (list, tuple)):
+                for gap in list(raw_gaps)[:5]:
+                    if isinstance(gap, Mapping):
+                        issue = str(
+                            gap.get("issue") or gap.get("message") or ""
+                        ).strip()
+                        path = str(gap.get("path") or "").strip()
+                        line = gap.get("line")
+                        location = ""
+                        if path:
+                            location = (
+                                f"{path}:{line}" if line is not None else path
+                            )
+                        text = issue or location or str(gap)
+                        if location and issue:
+                            text += f" ({location})"
+                        lines.append(f"- gap: {text}")
+                    else:
+                        lines.append(f"- gap: {gap}")
+        if self.recommended_mode:
+            lines.append(
+                f"Recommendation: consider /{self.recommended_mode} for durable execution."
+            )
         return "\n".join(lines)
 
 
@@ -1387,9 +1511,45 @@ def build_completion_report(
     pre_existing_failures: Iterable[str] | None = None,
     unverified_risks: Iterable[str] | None = None,
     blocker_report: Mapping[str, Any] | None = None,
+    status: str = "",
+    goal_mode: str = "",
+    gate_exhausted: bool = False,
+    unfinished_todos: Iterable[str] | None = None,
+    guard_findings: Iterable[Mapping[str, Any]] | None = None,
+    verifier_result: Mapping[str, Any] | None = None,
+    recommended_mode: str = "",
 ) -> CompletionReport:
     """Assemble a :class:`CompletionReport` from turn signals."""
     report = CompletionReport(turn_id=turn_id)
+    report.goal_mode = str(goal_mode or "")
+    report.gate_exhausted = bool(gate_exhausted)
+    report.recommended_mode = str(recommended_mode or "")
+
+    # ── unfinished todos / guard findings / verifier result ────────────────
+    todos_list: list[str] = []
+    for item in unfinished_todos or []:
+        text = str(item).strip()
+        if text and text not in todos_list:
+            todos_list.append(text)
+    report.unfinished_todos = todos_list
+
+    findings_list: list[dict[str, Any]] = []
+    for item in guard_findings or []:
+        if isinstance(item, Mapping):
+            findings_list.append(dict(item))
+            continue
+        to_dict = getattr(item, "to_dict", None)
+        if callable(to_dict):
+            try:
+                data = to_dict()
+            except Exception:
+                data = None
+            if isinstance(data, Mapping):
+                findings_list.append(dict(data))
+    report.guard_findings = findings_list
+    report.verifier_result = (
+        dict(verifier_result) if isinstance(verifier_result, Mapping) else None
+    )
 
     # ── criteria ───────────────────────────────────────────────────────────
     if criteria_store is not None:
@@ -1489,7 +1649,15 @@ def build_completion_report(
             if risk_line not in risks:
                 risks.append(risk_line)
     if analysis is not None:
-        failing = list(getattr(analysis, "failing_verifications", ()) or ())
+        # Prefer active (not superseded by a later edit or passing check)
+        # failures so fixing a failing test and re-running it green can still
+        # reach VERIFIED. Fall back to ``failing_verifications`` for older /
+        # duck-typed analysis objects that lack the property.
+        active_failing = getattr(analysis, "active_failing_verifications", None)
+        if isinstance(active_failing, (list, tuple)):
+            failing = list(active_failing)
+        else:
+            failing = list(getattr(analysis, "failing_verifications", ()) or ())
         if failing:
             for check in failing[-3:]:
                 label = str(getattr(check, "command", "") or getattr(check, "tool", ""))[:160]
@@ -1501,6 +1669,32 @@ def build_completion_report(
             analysis, "has_verification_after_last_edit", False
         ):
             line = "code edits without passing verification after the last edit"
+            if line not in risks:
+                risks.append(line)
+    if report.unfinished_todos:
+        for todo in report.unfinished_todos[:8]:
+            line = f"unfinished todo: {todo}"
+            if line not in risks:
+                risks.append(line)
+        remaining_todos = len(report.unfinished_todos) - 8
+        if remaining_todos > 0:
+            line = f"unfinished todo: … and {remaining_todos} more"
+            if line not in risks:
+                risks.append(line)
+    for finding in report.guard_findings:
+        if str(finding.get("severity", "")).lower() != "high":
+            continue
+        kind = str(finding.get("kind") or finding.get("guard") or "guard")
+        message = str(finding.get("message") or finding.get("detail") or "").strip()
+        line = f"guard [{kind}]: {message}"
+        if line not in risks:
+            risks.append(line)
+    if report.gate_exhausted and not risks:
+        risks.append("verification gate exhausted before completion")
+    if report.verifier_result:
+        verdict = str(report.verifier_result.get("verdict") or "").upper()
+        if verdict in ("NEEDS_FIX", "INSUFFICIENT_EVIDENCE"):
+            line = f"verifier verdict: {verdict}"
             if line not in risks:
                 risks.append(line)
     if blocker_report:
@@ -1523,6 +1717,9 @@ def build_completion_report(
             report.total_tokens = int(raw_tokens)
     if blocker_report:
         report.blocker_report = dict(blocker_report)
+    report.status = (
+        status if status in ("VERIFIED", "UNVERIFIED", "FAILED") else report.resolved_status
+    )
     return report
 
 

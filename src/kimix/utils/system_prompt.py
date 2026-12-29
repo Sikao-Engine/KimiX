@@ -89,7 +89,7 @@ Dispatch and summarize only. If not parallelizable, explain why and stop.
     'sp_skills': 'Skills:\n{skills}\n',
     'sp_weaker_provider_items': '''\
 Your model is weaker than the parent agent's: if the task is clearly too difficult, give up early and report what is missing; never fake completion.
-Trust the prompt and the files provided over your own knowledge; close with the unverified points and defects, and tell the parent agent to review them.
+Trust the prompt and the files provided over your own knowledge; close with the unverified points and defects, and tell the parent agent to review all your work strictly and carefully.
 ''',
 }
 
@@ -106,6 +106,33 @@ _WORKER_OPTIONAL_CLAUSES: dict[str, str] = {
 # Optional anti-repetition rule for every role (kept outside
 # ``_TEMPLATES`` so the template character budget does not grow).
 _NO_REPEAT_CLAUSE = "Don't repeat yourself."
+
+# Added to delegating parent roles when sub-agents run on a weaker provider
+# (kept outside ``_TEMPLATES`` so the template character budget does not grow).
+_WEAKER_SUBAGENT_REVIEW_CLAUSE = (
+    "Sub-agents run on a weaker model: strictly and carefully review all "
+    "their work before accepting it — inspect changed files/diffs, verify "
+    "claims against evidence, and re-run checks yourself."
+)
+
+
+def _weaker_sub_agent_configured(session: Any) -> bool:
+    """True when delegated sub-agents run on a different (weaker) LLM.
+
+    Mirrors ``kimi_cli.tools.subagent._weaker_provider`` and never raises.
+    """
+    try:
+        from kimix.utils.config import sub_provider_differs
+
+        custom_config = getattr(session, "custom_config", None)
+        main_provider = None
+        if isinstance(custom_config, dict):
+            if custom_config.get("chat_provider") is not None:
+                return False
+            main_provider = custom_config.get("provider_dict")
+        return sub_provider_differs("sub_agent", main_provider)
+    except Exception:
+        return False
 
 
 def _load(name: str) -> str:
@@ -182,13 +209,19 @@ def get_system_prompt(
         agent_role: SystemPromptType = SystemPromptType.Worker,
         max_system_prompt_tokens: int = 4_000,
         weaker_provider: bool = False,
+        weaker_sub_agent: bool | None = None,
 ) -> Callable[[BuiltinSystemPromptArgs], str]:
     """Build the system-prompt factory for a session.
 
     ``weaker_provider`` marks a child session whose provider is configured
     differently from its parent's (see ``kimix.utils.config.sub_provider_differs``):
     the delegated-role prompts then tell the model that the task may be beyond
-    it, that giving up beats guessing, and that the parent must review its work.
+    it, that giving up beats guessing, and that the parent must strictly and
+    carefully review all its work.
+
+    ``weaker_sub_agent`` marks a delegating parent session whose sub-agents run
+    on a different (weaker) provider; when ``None``, it is resolved from
+    ``runtime.session`` and ``kimix.utils.config.sub_provider_differs``.
     """
     work_dir_path = Path(str(work_dir)) if work_dir is not None else Path(
         os.curdir)
@@ -250,9 +283,20 @@ def get_system_prompt(
             if weaker_provider:
                 items.extend(_load_items('sp_weaker_provider_items'))
 
+        def weaker_sub_agent_review_item() -> None:
+            """Warn a delegating parent when its sub-agents run on a weaker model."""
+            is_weaker = (
+                weaker_sub_agent
+                if weaker_sub_agent is not None
+                else _weaker_sub_agent_configured(getattr(runtime, "session", None))
+            )
+            if is_weaker:
+                items.append(_WEAKER_SUBAGENT_REVIEW_CLAUSE)
+
         match agent_role:
             case SystemPromptType.Worker:
                 worker_logic("Software engineer assistant")
+                weaker_sub_agent_review_item()
             case SystemPromptType.TodoMaker:
                 use_agent_md = True
                 use_skills = True
@@ -261,6 +305,7 @@ def get_system_prompt(
             case SystemPromptType.Thinker:
                 worker_logic("Software engineer thinker")
                 items.extend(_load_items('sp_thinker_items'))
+                weaker_sub_agent_review_item()
             case SystemPromptType.TrivialSubAgent:
                 worker_logic("Sub-agent of a software engineer assistant", True)
                 items.append(_WORKER_OPTIONAL_CLAUSES['TRIVIAL'])
@@ -283,6 +328,7 @@ def get_system_prompt(
                 use_skills = True
                 role_doc = "Software engineer supervisor"
                 items.extend(_load_items('sp_supervisor_items'))
+                weaker_sub_agent_review_item()
             case SystemPromptType.Student:
                 # The supervisor workflow's implementation session: a supervised
                 # Student, not a sub-agent. It runs on the full worker toolset
@@ -296,11 +342,13 @@ def get_system_prompt(
                 )
                 items.extend(_load_items('sp_student_items'))
                 weaker_provider_items()
+                weaker_sub_agent_review_item()
             case SystemPromptType.SwarmLeader:
                 use_agent_md = True
                 use_skills = True
                 role_doc = "Swarm orchestrator"
                 items.extend(_load_items('sp_swarm_leader_items'))
+                weaker_sub_agent_review_item()
 
         if guidance:
             items.append(_NO_REPEAT_CLAUSE)

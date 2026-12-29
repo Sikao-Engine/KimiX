@@ -166,6 +166,16 @@ async def _create_session_async(
     # Parse .kimix/config.json once (cached inside load_config_json) and hand
     # the resulting dict to the SDK session explicitly.
     config_json = load_config_json(Path(str(work_dir)))
+    # Resolve before Session.create() because app.py caches the system prompt
+    # before custom_config['provider_dict'] / ['chat_provider'] are stored below.
+    weaker_sub_agent = False
+    if chat_provider is None:
+        try:
+            from kimix.utils.config import sub_provider_differs
+
+            weaker_sub_agent = sub_provider_differs("sub_agent", provider_dict)
+        except Exception:
+            weaker_sub_agent = False
     system_prompts: Callable[[Runtime, bool], str] | None = None
     if system_prompts is None:
         system_prompts = get_system_prompt(
@@ -174,6 +184,7 @@ async def _create_session_async(
             agent_role=agent_type,
             max_system_prompt_tokens=cfg.loop_control.max_system_prompt_tokens,
             weaker_provider=weaker_provider,
+            weaker_sub_agent=weaker_sub_agent,
         )
     if resume and session_id is not None:
         session = await Session.resume(

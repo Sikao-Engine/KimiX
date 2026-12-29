@@ -19,24 +19,30 @@ continues. A hard ``max_nudges`` cap per turn prevents deadlocks.
 from __future__ import annotations
 
 import asyncio
+import os
+import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import orjson
 
+from kimi_cli.config import cli_goal_mode, current_goal_tier
 from kimi_cli.soul.failure_analysis import FailureAnalysis, analyze_failure
 from kimi_cli.soul.message import is_system_reminder_message
 from kimi_cli.soul.task_plan import (
     AcceptanceCriteriaStore,
     CompletionReport,
     build_completion_report,
+    classify_task_profile,
 )
 from kimi_cli.soul.tool_taxonomy import VERIFICATION_TOOL_HINTS
 from kimi_cli.soul.verification_classifier import (
     TurnVerificationAnalysis,
     VerificationCheck,
     analyze_turn_verification,
+    parse_tool_arguments,
 )
 from kosong.message import Message
 
@@ -47,6 +53,8 @@ _MAX_UNFINISHED_LISTED = 10
 _MAX_EVIDENCE_CHECKS = 10
 #: Max time spent computing impact-based test suggestions for a nudge.
 _IMPACT_HINT_TIMEOUT_S = 4.0
+#: Filename of the persisted latest goal completion report.
+GOAL_REPORT_FILENAME = "last_goal_report.json"
 
 #: Internal user-message markers that must not be treated as a new turn start.
 #: The convergence / budget directives are injected as plain user messages
@@ -54,6 +62,7 @@ _IMPACT_HINT_TIMEOUT_S = 4.0
 #: so they must be listed here or they would grant a fresh nudge budget.
 _INTERNAL_USER_MARKERS = (
     "[verification-gate]",
+    "[goal-verifier]",
     "[loop-recovery]",
     "[continuation]",
     "[retry-policy]",
@@ -67,6 +76,182 @@ _INTERNAL_USER_MARKERS = (
     "[shell-write]",
     "Recovering from ",
 )
+
+
+def persist_goal_report(session_dir: Path | None, report_dict: dict[str, Any]) -> Path | None:
+    """Atomically write the latest goal completion report (failure-isolated).
+
+    Writes ``<session_dir>/last_goal_report.json`` via a temp file +
+    ``os.replace`` so readers never observe a partial file. Returns the target
+    path on success, ``None`` otherwise. Never raises.
+    """
+    if session_dir is None:
+        return None
+    tmp_name: str | None = None
+    try:
+        directory = Path(session_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / GOAL_REPORT_FILENAME
+        payload = orjson.dumps(
+            report_dict, option=orjson.OPT_INDENT_2, default=str
+        )
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".last_goal_report.", suffix=".tmp", dir=str(directory)
+        )
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, target)
+        tmp_name = None
+        return target
+    except Exception:
+        return None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _message_text_of(msg: Any) -> str:
+    try:
+        text = msg.extract_text("\n")
+        if isinstance(text, str) and text.strip():
+            return text
+    except Exception:
+        pass
+    content = getattr(msg, "content", None)
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    for part in content or []:
+        value = getattr(part, "text", None)
+        if isinstance(value, str):
+            parts.append(value)
+    return "\n".join(parts)
+
+
+def _last_assistant_text(turn_history: list[Message]) -> str:
+    """Return the latest assistant text in the turn ("" when absent)."""
+    try:
+        for msg in reversed(list(turn_history or [])):
+            if getattr(msg, "role", None) != "assistant":
+                continue
+            text = _message_text_of(msg)
+            if text.strip():
+                return text
+    except Exception:
+        return ""
+    return ""
+
+
+_READ_TOOL_HINTS = frozenset(
+    {
+        "read",
+        "readfile",
+        "read_file",
+        "readfiles",
+        "read_files",
+        "read_media",
+        "readmedia",
+        "read_pdf_pages",
+        "read_sqlite",
+        "read_url",
+        "grep",
+        "grep_local",
+        "find_str",
+        "find",
+        "search",
+        "search_files",
+        "list_dir",
+        "ls",
+        "glob",
+        "code_intel",
+    }
+)
+_READ_PATH_ARG_KEYS = (
+    "path",
+    "paths",
+    "file_path",
+    "file_paths",
+    "filename",
+    "file",
+    "files",
+    "dir",
+    "directory",
+    "target_file",
+)
+
+
+def _read_paths_from_history(turn_history: list[Message]) -> list[str]:
+    """Extract file/dir path arguments from read-like tool calls (failure-isolated)."""
+    paths: list[str] = []
+    try:
+        for msg in list(turn_history or []):
+            for call in getattr(msg, "tool_calls", None) or []:
+                function = getattr(call, "function", None)
+                if function is None and isinstance(call, Mapping):
+                    function = call.get("function")
+                if function is None:
+                    continue
+                if isinstance(function, Mapping):
+                    tool_name = function.get("name")
+                    raw_args = function.get("arguments")
+                else:
+                    tool_name = getattr(function, "name", None)
+                    raw_args = getattr(function, "arguments", None)
+                name = str(tool_name or "").strip().lower()
+                if name not in _READ_TOOL_HINTS:
+                    continue
+                if isinstance(raw_args, Mapping):
+                    args = dict(raw_args)
+                elif isinstance(raw_args, str):
+                    args = parse_tool_arguments(raw_args)
+                else:
+                    args = {}
+                if not isinstance(args, dict):
+                    continue
+                for key in _READ_PATH_ARG_KEYS:
+                    value = args.get(key)
+                    values: list[Any] = []
+                    if isinstance(value, str):
+                        values = [value]
+                    elif isinstance(value, (list, tuple)):
+                        values = list(value)
+                    for item in values:
+                        if not isinstance(item, str):
+                            continue
+                        text = item.strip()
+                        if text and text not in paths:
+                            paths.append(text)
+    except Exception:
+        return paths
+    return paths
+
+
+def _finding_to_dict(finding: Any) -> dict[str, Any] | None:
+    if isinstance(finding, Mapping):
+        return dict(finding)
+    to_dict = getattr(finding, "to_dict", None)
+    if callable(to_dict):
+        try:
+            data = to_dict()
+        except Exception:
+            data = None
+        if isinstance(data, Mapping):
+            return dict(data)
+    return None
+
+
+def _finding_field(finding: Any, key: str, default: Any = "") -> Any:
+    if isinstance(finding, Mapping):
+        return finding.get(key, default)
+    return getattr(finding, key, default)
 
 
 class VerificationGate:
@@ -83,10 +268,27 @@ class VerificationGate:
         # Structured completion report + failure analysis.
         self._last_completion_report: CompletionReport | None = None
         self._last_failure_analysis: FailureAnalysis | None = None
+        # True when the nudge budget is exhausted with unresolved findings.
+        self._exhausted: bool = False
+        self._last_guard_findings: list[dict[str, Any]] = []
+        self._last_recommended_mode: str = ""
+
+    @property
+    def exhausted(self) -> bool:
+        """Whether the nudge budget was exhausted with unresolved findings."""
+        return self._exhausted
 
     # ------------------------------------------------------------------
     # Turn-scope helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _last_assistant_text(turn_history: list[Message]) -> str:
+        return _last_assistant_text(turn_history)
+
+    @staticmethod
+    def _read_paths_from_history(turn_history: list[Message]) -> list[str]:
+        return _read_paths_from_history(turn_history)
 
     def begin_turn(self, turn_id: str) -> None:
         """Reset per-turn gate state (nudge budget + evidence)."""
@@ -96,6 +298,9 @@ class VerificationGate:
             self._last_evidence = None
             self._last_completion_report = None
             self._last_failure_analysis = None
+            self._exhausted = False
+            self._last_guard_findings = []
+            self._last_recommended_mode = ""
 
     @staticmethod
     def _real_user_anchor(soul: KimiSoul) -> str:
@@ -129,6 +334,9 @@ class VerificationGate:
         self._last_evidence = None
         self._last_completion_report = None
         self._last_failure_analysis = None
+        self._exhausted = False
+        self._last_guard_findings = []
+        self._last_recommended_mode = ""
 
     @property
     def last_completion_report(self) -> CompletionReport | None:
@@ -591,12 +799,154 @@ class VerificationGate:
             return data
         return None
 
+    def _run_guards(
+        self,
+        soul: KimiSoul,
+        turn_history: list[Message],
+        analysis: TurnVerificationAnalysis,
+    ) -> tuple[list[dict[str, Any]], str, list[str]]:
+        """Run Option E false-claim / diff guards in goal mode.
+
+        Returns ``(finding_dicts, high_severity_text, advisory_lines)``.
+        Failure-isolated: a missing or broken ``goal_guards`` module never
+        affects the gate. Only runs when ``cli_goal_mode.get()`` is ``True`` so
+        non-goal SDK turns are unaffected.
+        """
+        self._last_guard_findings = []
+        try:
+            setattr(soul, "_last_guard_findings", [])
+        except Exception:
+            pass
+        if cli_goal_mode.get() is not True:
+            return [], "", []
+        try:
+            from kimi_cli.soul.goal_guards import (  # type: ignore[import-not-found]
+                render_guard_findings,
+                run_goal_guards,
+            )
+        except Exception:
+            return [], "", []
+        try:
+            findings = run_goal_guards(
+                _last_assistant_text(turn_history),
+                analysis,
+                read_paths=_read_paths_from_history(turn_history),
+                edit_artifacts=self._edit_artifacts_for_report(soul),
+                work_dir=self._raw_work_dir(soul),
+                include_impact=True,
+            )
+        except Exception:
+            findings = []
+        finding_list = list(findings or [])
+        dicts: list[dict[str, Any]] = []
+        for item in finding_list:
+            data = _finding_to_dict(item)
+            if data is not None:
+                dicts.append(data)
+        self._last_guard_findings = dicts
+        try:
+            setattr(soul, "_last_guard_findings", list(dicts))
+        except Exception:
+            pass
+
+        high = [
+            item
+            for item in finding_list
+            if str(_finding_field(item, "severity", "") or "").lower() == "high"
+        ]
+        high_text = ""
+        if high:
+            try:
+                high_text = str(
+                    render_guard_findings(high, only_high=True) or ""
+                ).strip()
+            except Exception:
+                high_text = ""
+            if not high_text:
+                rendered: list[str] = ["Guard findings:"]
+                for item in high:
+                    kind = str(_finding_field(item, "kind", "") or "guard")
+                    message = str(_finding_field(item, "message", "") or "").strip()
+                    rendered.append(f"- [high] {kind}: {message}".rstrip())
+                high_text = "\n".join(rendered)
+
+        advisory: list[str] = []
+        if analysis.has_code_edits and not analysis.has_verification_after_last_edit:
+            for item in finding_list:
+                kind = str(_finding_field(item, "kind", "") or "").strip()
+                if kind.lower() != "impacted_test_not_run":
+                    continue
+                message = str(
+                    _finding_field(item, "message", "") or ""
+                ).strip() or "impacted tests were not run after the last code edit"
+                line = f"[advisory] {kind}: {message}"
+                if line not in advisory:
+                    advisory.append(line)
+        return dicts, high_text, advisory
+
+    def _recommended_mode(
+        self, soul: KimiSoul, analysis: TurnVerificationAnalysis
+    ) -> str:
+        """Suggest ``supervisor`` for high-risk or complex goal tasks."""
+        try:
+            prompt_text = ""
+            raw_prompt = getattr(soul, "_current_turn_user_text", None)
+            if isinstance(raw_prompt, str) and raw_prompt.strip():
+                prompt_text = raw_prompt
+            if not prompt_text:
+                try:
+                    history = list(soul.context.history)
+                except Exception:
+                    history = []
+                for msg in reversed(history):
+                    if getattr(msg, "role", None) != "user":
+                        continue
+                    if is_system_reminder_message(msg):
+                        continue
+                    text = _message_text_of(msg)
+                    if any(marker in text for marker in _INTERNAL_USER_MARKERS):
+                        continue
+                    prompt_text = text
+                    break
+            work_dir = self._raw_work_dir(soul)
+            changed: list[str] = []
+            for raw_path in (analysis.code_edited_paths or analysis.edited_paths):
+                text = str(raw_path).strip()
+                if not text:
+                    continue
+                if work_dir:
+                    try:
+                        rel = Path(text).resolve().relative_to(Path(work_dir).resolve())
+                        text = rel.as_posix()
+                    except (OSError, ValueError):
+                        pass
+                if text not in changed:
+                    changed.append(text)
+            profile = classify_task_profile(
+                prompt_text,
+                work_dir=work_dir,
+                changed_files=changed,
+            )
+            if (
+                profile.risk_level in ("high", "critical")
+                or profile.complexity == "complex"
+            ):
+                return "supervisor"
+        except Exception:
+            return ""
+        return ""
+
     def _build_completion_report(
         self,
         soul: KimiSoul,
         analysis: TurnVerificationAnalysis,
         store: AcceptanceCriteriaStore | None,
         failure_analysis: FailureAnalysis | None,
+        *,
+        gate_exhausted: bool = False,
+        unfinished_todos: list[str] | None = None,
+        guard_findings: list[dict[str, Any]] | None = None,
+        recommended_mode: str = "",
     ) -> CompletionReport:
         pre_existing: list[str] = []
         env = self._env_recon(soul)
@@ -617,6 +967,24 @@ class VerificationGate:
         blocker = getattr(soul, "_last_blocker_report", None)
         if not isinstance(blocker, dict):
             blocker = None
+        raw_verifier = getattr(soul, "_last_verifier_result", None)
+        verifier_result: dict[str, Any] | None = None
+        if isinstance(raw_verifier, Mapping):
+            verifier_result = dict(raw_verifier)
+        elif raw_verifier is not None:
+            to_dict = getattr(raw_verifier, "to_dict", None)
+            if callable(to_dict):
+                try:
+                    data = to_dict()
+                except Exception:
+                    data = None
+                if isinstance(data, Mapping):
+                    verifier_result = dict(data)
+        findings = (
+            list(guard_findings)
+            if guard_findings is not None
+            else list(self._last_guard_findings)
+        )
         report = build_completion_report(
             turn_id=self._gate_turn_id,
             analysis=analysis,
@@ -625,6 +993,12 @@ class VerificationGate:
             token_totals=self._token_totals(soul),
             pre_existing_failures=pre_existing,
             blocker_report=blocker,
+            goal_mode=current_goal_tier() or "",
+            gate_exhausted=gate_exhausted,
+            unfinished_todos=unfinished_todos,
+            guard_findings=findings,
+            verifier_result=verifier_result,
+            recommended_mode=recommended_mode,
         )
         self._last_completion_report = report
         try:
@@ -683,9 +1057,8 @@ class VerificationGate:
             return None
 
         self._sync_turn(soul)
-        if self._nudges >= self._max_nudges:
-            return None
 
+        goal_mode = cli_goal_mode.get() is True
         reasons: list[str] = []
 
         # Condition 1: unfinished todos (root or subagent scope).
@@ -694,6 +1067,9 @@ class VerificationGate:
         except Exception:
             todos = []
         unfinished = [t for t in todos if t.status != "done"]
+        unfinished_labels = [
+            f"[{item.status}] {item.title}" for item in unfinished
+        ]
         if unfinished:
             lines = ["Unfinished todo items remain:"]
             for item in unfinished[:_MAX_UNFINISHED_LISTED]:
@@ -732,19 +1108,83 @@ class VerificationGate:
         ):
             reasons.append(self._build_edit_nudge(analysis, failure_analysis))
 
+        # Condition 4 (goal mode only): false-claim / diff guards.
+        guard_dicts, guard_high_text, guard_advisories = self._run_guards(
+            soul, turn_history, analysis
+        )
+        if guard_high_text:
+            reasons.append(guard_high_text)
+
+        recommended_mode = ""
+        if goal_mode:
+            recommended_mode = self._recommended_mode(soul, analysis)
+        self._last_recommended_mode = recommended_mode
+        try:
+            setattr(soul, "_last_recommended_mode", recommended_mode)
+        except Exception:
+            pass
+
+        # Nudge budget exhausted: never return before the completion report is
+        # refreshed. Report exhaustion honestly so the turn outcome carries the
+        # unresolved gaps instead of a silent success.
+        if self._nudges >= self._max_nudges:
+            exhausted = bool(reasons)
+            self._exhausted = exhausted
+            try:
+                setattr(soul, "_verification_gate_exhausted", exhausted)
+            except Exception:
+                pass
+            report = self._build_completion_report(
+                soul,
+                analysis,
+                store,
+                failure_analysis,
+                gate_exhausted=exhausted,
+                unfinished_todos=unfinished_labels,
+                guard_findings=guard_dicts,
+                recommended_mode=recommended_mode,
+            )
+            if goal_mode:
+                persist_goal_report(self._raw_session_dir(soul), report.to_dict())
+            return None
+
+        self._exhausted = False
+        try:
+            setattr(soul, "_verification_gate_exhausted", False)
+        except Exception:
+            pass
+
         # Always refresh the structured completion report for the turn so the
         # soul can attach it to the turn outcome and task-ledger outcome record.
-        self._build_completion_report(soul, analysis, store, failure_analysis)
+        report = self._build_completion_report(
+            soul,
+            analysis,
+            store,
+            failure_analysis,
+            gate_exhausted=False,
+            unfinished_todos=unfinished_labels,
+            guard_findings=guard_dicts,
+            recommended_mode=recommended_mode,
+        )
+
+        if goal_mode and not reasons:
+            persist_goal_report(self._raw_session_dir(soul), report.to_dict())
 
         if not reasons:
             return None
 
         self._nudges += 1
+        advisory_block = ""
+        if guard_advisories:
+            advisory_block = (
+                "\n\nAdvisory (non-blocking):\n" + "\n".join(guard_advisories)
+            )
         return (
             "The turn cannot finish yet — verification gate findings:\n\n"
             + "\n\n".join(reasons)
             + "\n\nAddress the findings above, then finish. "
             f"(nudge {self._nudges}/{self._max_nudges} this turn)"
+            + advisory_block
         )
 
     @staticmethod

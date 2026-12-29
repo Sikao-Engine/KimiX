@@ -277,6 +277,21 @@ def goal_limit(configured: int, *, goal_default: int) -> int:
     return (configured or goal_default) if goal else 0
 
 
+# Tier for CLI /goal invocations: None (not a CLI goal), "light" (default /goal:
+# options A+E), or "strict" (/goal:strict: options A+E+D+F).
+cli_goal_tier: ContextVar[str | None] = ContextVar("cli_goal_tier", default=None)
+
+
+def current_goal_tier() -> str | None:
+    """Return the active CLI goal tier ('light', 'strict', or None)."""
+    return cli_goal_tier.get()
+
+
+def goal_strict_enabled() -> bool:
+    """Whether the active prompt is running in /goal:strict mode."""
+    return cli_goal_tier.get() == "strict"
+
+
 class LoopControl(BaseModel):
     """Agent loop control configuration."""
 
