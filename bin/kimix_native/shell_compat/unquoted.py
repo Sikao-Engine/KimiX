@@ -85,6 +85,7 @@ from kimix_native.shell_compat.lexer import (
     find_backtick_end,
     find_dq_end,
     find_matching_paren,
+    find_param_end,
 )
 
 __all__ = ["_process_unquoted"]
@@ -219,7 +220,20 @@ def _process_unquoted(cmd: str) -> str:
             result.append("`")
             i = bt_end
         elif char == "\\":
-            if i + 1 < length and cmd[i + 1] in _BASH_METACHARACTERS:
+            if (
+                i in path_backslashes
+                and i + 1 < length
+                and cmd[i + 1] in " \t"
+                and (i + 2 >= length or cmd[i + 2] in " \t\r\n;&|()<>")
+            ):
+                # Trailing backslash of a recognized Windows path word before
+                # a separator/EOF (e.g. ``cd /d C:\dir\ && ...``): convert it
+                # to ``/`` rather than leaving ``\ `` as an escaped trailing
+                # space (Windows paths cannot end in spaces, and leaving ``\ ``
+                # causes the path fixer to swallow the separator).
+                result.append("/")
+                i += 1
+            elif i + 1 < length and cmd[i + 1] in _BASH_METACHARACTERS:
                 result.append("\\")
                 result.append(cmd[i + 1])
                 i += 2
@@ -296,6 +310,15 @@ def _dq_region(cmd: str, dq_start: int, dq_end: int, nul) -> str:
             out.append(_process_unquoted(cmd[j + 2 : paren_end]))
             out.append(")")
             j = paren_end + 1
+            chunk_start = j
+        elif c == "$" and j + 1 < dq_end and cmd[j + 1] == "{":
+            param_end = find_param_end(cmd, j + 2)
+            if param_end == -1 or param_end > dq_end:
+                j = dq_end
+                break
+            out.append(cmd[chunk_start:j])
+            out.append(cmd[j:param_end])
+            j = param_end
             chunk_start = j
         elif c == "$" and j + 1 < dq_end and cmd[j + 1] == "'":
             # Literal ``$'`` inside ``"..."``: advance one so both ``$`` and

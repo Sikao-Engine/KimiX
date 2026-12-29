@@ -3304,6 +3304,9 @@ class _BashFixScanner:
             elif s.startswith("$(", i) and not s.startswith("$((", i):
                 close = self._find_matching(i + 2, end, ")")
                 i = close + 1 if close < end else end
+            elif s.startswith("${", i):
+                close = _find_param_end(s, i + 2)
+                i = close if 0 <= close <= end else end
             else:
                 i += 1
         return end
@@ -3841,10 +3844,10 @@ def fix_bash_command(command: str) -> BashFix:
 # ======================================================================
 _BASH_METACHARACTERS = frozenset("()|;&<>$\"`'\"*?[]{}~!#=% \t\n\r")
 
-# In double quotes, \ only escapes these characters.  $ and ` are included
-# because \$, \` inside "..." are literal (the $ / ` is escaped, not triggering
-# variable expansion or command substitution).
-_DQ_ESCAPED = frozenset(('"', '\\', '$', '`'))
+# In double quotes, \ only escapes these characters (plus line continuation).
+# $ and ` are included because \$, \` inside "..." are literal (the $ / ` is
+# escaped, not triggering variable expansion or command substitution).
+_DQ_ESCAPED = frozenset(('"', '\\', '$', '`', '\n'))
 
 # Precompiled regex for finding the next special character in unquoted mode.
 # Matches backslash, single quote, double quote, dollar, or backtick.
@@ -3908,57 +3911,160 @@ def _find_backtick_end(cmd: str, start: int) -> int:
     return -1
 
 
+_COMMENT_PRECEDING_CHARS = frozenset(" \t\r\n;&|()<>")
+
+
+def _scan_balanced(cmd: str, start: int, initial_mode: str) -> int:
+    """Iteratively find the closing delimiter matching *initial_mode*.
+
+    Uses an explicit stack so arbitrarily deep ``$(...)`` / ``"..."`` /
+    ``${...}`` nesting never hits Python's recursion limit.
+
+    Modes:
+      * ``"paren"``: opened at ``(`` (``start`` is right after ``(``); returns
+        the index **of** the matching ``)``.
+      * ``"dq"``: opened at ``"`` (``start`` is right after ``"``); returns
+        the index **after** the matching ``"``.
+      * ``"param"``: opened at ``${`` (``start`` is right after ``${``);
+        returns the index **after** the matching ``}``.
+      * ``"brace"``: plain ``{`` nested inside ``${...}`` (never the bottom
+        frame).
+
+    Returns ``-1`` when the opening region is unterminated.
+    """
+    stack: list[str] = [initial_mode]
+    i = start
+    length = len(cmd)
+    while i < length:
+        mode = stack[-1]
+        c = cmd[i]
+        if mode == "dq":
+            if c == "\\" and i + 1 < length and cmd[i + 1] in _DQ_ESCAPED:
+                i += 2
+            elif c == '"':
+                stack.pop()
+                if not stack:
+                    return i + 1
+                i += 1
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "(":
+                stack.append("paren")
+                i += 2
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "{":
+                stack.append("param")
+                i += 2
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "'":
+                # Inside "..." bash does NOT start an ANSI-C quoting region at
+                # $' (ANSI-C only applies outside double quotes): both
+                # characters are ordinary literals here.
+                i += 1
+            elif c == "`":
+                end = _find_backtick_end(cmd, i + 1)
+                if end == -1:
+                    return -1
+                i = end
+            else:
+                i += 1
+        elif mode == "paren":
+            if c == "\\":
+                i += 2 if i + 1 < length else 1
+            elif c == "'":
+                end = cmd.find("'", i + 1)
+                if end == -1:
+                    return -1
+                i = end + 1
+            elif c == '"':
+                stack.append("dq")
+                i += 1
+            elif c == "`":
+                end = _find_backtick_end(cmd, i + 1)
+                if end == -1:
+                    return -1
+                i = end
+            elif c == "#" and (i == start or cmd[i - 1] in _COMMENT_PRECEDING_CHARS):
+                nl = cmd.find("\n", i + 1)
+                if nl == -1:
+                    return -1
+                i = nl + 1
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "(":
+                stack.append("paren")
+                i += 2
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "{":
+                stack.append("param")
+                i += 2
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "'":
+                end = _find_ansi_c_end(cmd, i + 2)
+                if end == -1:
+                    return -1
+                i = end
+            elif c == "(":
+                stack.append("paren")
+                i += 1
+            elif c == ")":
+                stack.pop()
+                if not stack:
+                    return i
+                i += 1
+            else:
+                i += 1
+        else:  # "param" or "brace"
+            if c == "\\":
+                i += 2 if i + 1 < length else 1
+            elif c == "'":
+                end = cmd.find("'", i + 1)
+                if end == -1:
+                    return -1
+                i = end + 1
+            elif c == '"':
+                stack.append("dq")
+                i += 1
+            elif c == "`":
+                end = _find_backtick_end(cmd, i + 1)
+                if end == -1:
+                    return -1
+                i = end
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "(":
+                stack.append("paren")
+                i += 2
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "{":
+                stack.append("param")
+                i += 2
+            elif c == "$" and i + 1 < length and cmd[i + 1] == "'":
+                end = _find_ansi_c_end(cmd, i + 2)
+                if end == -1:
+                    return -1
+                i = end
+            elif c == "{":
+                stack.append("brace")
+                i += 1
+            elif c == "}":
+                stack.pop()
+                if not stack:
+                    return i + 1
+                i += 1
+            else:
+                i += 1
+    return -1
+
+
+def _find_param_end(cmd: str, start: int) -> int:
+    """Return the index AFTER the closing ``}`` of a ``${...}`` expansion.
+
+    ``start`` is the position right after the opening ``${``.  Returns ``-1``
+    if the expansion is unterminated.
+    """
+    return _scan_balanced(cmd, start, "param")
+
+
 def _find_matching_paren(cmd: str, open_pos: int) -> int:
     """Return the index of the ``)`` matching the ``(`` at ``cmd[open_pos]``.
 
-    Returns ``-1`` if no matching ``)`` is found.  Tracks nested ``$(...)``,
-    single-quoted regions, double-quoted regions (including their own
-    nested ``$(...)`` and backticks), and backtick regions.
+    Returns ``-1`` if no matching ``)`` is found.  Tracks backslash escapes,
+    comments, nested ``$(...)``, ``${...}``, single-quoted regions, ``$'...'``,
+    double-quoted regions (including their own nested substitutions), and
+    backtick regions.
     """
     assert cmd[open_pos] == "("
-    depth = 1
-    i = open_pos + 1
-    length = len(cmd)
-    while i < length:
-        c = cmd[i]
-        if c == "'":
-            end = cmd.find("'", i + 1)
-            if end == -1:
-                return -1
-            i = end + 1
-        elif c == '"':
-            i = _find_dq_end(cmd, i + 1)
-            if i == -1:
-                return -1
-        elif c == "`":
-            i = _find_backtick_end(cmd, i + 1)
-            if i == -1:
-                return -1
-        elif c == "$" and i + 1 < length and cmd[i + 1] == "(":
-            depth += 1
-            i += 2
-        elif c == "$" and i + 1 < length and cmd[i + 1] == "'":
-            # $'...' ANSI-C quoted region — skip to its closing '
-            end = _find_ansi_c_end(cmd, i + 2)
-            if end == -1:
-                return -1
-            i = end
-        elif c == "(":
-            # A plain parenthesis opens a subshell group: it must be balanced
-            # by its own ``)`` before the substitution can close (``$( (ls)
-            # ; cat x )``).  Without this the matcher closed the substitution
-            # at the group's ``)`` and everything after the group was dropped
-            # from the scan.
-            depth += 1
-            i += 1
-        elif c == ")":
-            depth -= 1
-            if depth == 0:
-                return i
-            i += 1
-        else:
-            i += 1
-    return -1
+    return _scan_balanced(cmd, open_pos + 1, "paren")
 
 
 def _find_dq_end(cmd: str, start: int) -> int:
@@ -3966,39 +4072,11 @@ def _find_dq_end(cmd: str, start: int) -> int:
 
     ``start`` is the position right after the opening ``"``.
     Returns ``-1`` if the region is unterminated.  Recognises ``\\X``
-    escapes (``X`` in ``_DQ_ESCAPED``), nested ``$(...)``, ``$'...'``, and
-    backtick command substitutions inside the region.
+    escapes (``X`` in ``_DQ_ESCAPED``), nested ``$(...)``, ``${...}``
+    (including quoted words inside it), literal ``$'``, and backtick command
+    substitutions inside the region.
     """
-    i = start
-    length = len(cmd)
-    while i < length:
-        c = cmd[i]
-        if c == "\\" and i + 1 < length and cmd[i + 1] in _DQ_ESCAPED:
-            i += 2  # skip \X (X is escaped: ", \, $, `)
-        elif c == '"':
-            return i + 1
-        elif c == "$" and i + 1 < length and cmd[i + 1] == "(":
-            end = _find_matching_paren(cmd, i + 1)
-            if end == -1:
-                return -1
-            i = end + 1
-        elif c == "$" and i + 1 < length and cmd[i + 1] == "'":
-            # Inside "..." bash does NOT start an ANSI-C quoting region at
-            # $' (ANSI-C only applies outside double quotes): both characters
-            # are ordinary literals here.  Treat the $ as ordinary so a stray
-            # or unbalanced ' cannot derail the closing-quote search (which
-            # would previously discard the whole region verbatim and lose
-            # required rewrites of a real $(...) inside it).
-            i += 1
-        elif c == "`":
-            end = _find_backtick_end(cmd, i + 1)
-            if end == -1:
-                return -1
-            # _find_backtick_end returns the index AFTER the closing `
-            i = end
-        else:
-            i += 1
-    return -1
+    return _scan_balanced(cmd, start, "dq")
 
 
 def _process_unquoted(cmd: str) -> str:

@@ -355,6 +355,17 @@ def windows_path_replacement(raw: str) -> Optional[str]:
     """
     if not raw or "\\" not in raw:
         return None
+    # A trailing backslash followed by a separator space/tab (e.g.
+    # ``cd /d C:\dir\ && ...``): ``_read_word`` swallowed the separator space
+    # because the path's trailing backslash preceded it.  Windows paths cannot
+    # end in whitespace, so keep the separator outside the rewritten path.
+    trailing_ws = ""
+    if len(raw) >= 2 and raw[-1] in " \t" and raw[-2] == "\\":
+        trimmed = raw[:-1]
+        bs_run = len(trimmed) - len(trimmed.rstrip("\\"))
+        if bs_run % 2 == 1:
+            trailing_ws = raw[-1]
+            raw = trimmed
     backslashes = 0
     for ch in raw:
         if ch == "\\":
@@ -388,7 +399,7 @@ def windows_path_replacement(raw: str) -> Optional[str]:
             return None
     else:
         return None
-    return quote_path_word(normalize_windows_path(raw))
+    return quote_path_word(normalize_windows_path(raw)) + trailing_ws
 
 
 def quote_virtual_path(normalized: str) -> Optional[str]:

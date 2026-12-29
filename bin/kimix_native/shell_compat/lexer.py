@@ -65,6 +65,7 @@ from kimix_native.shell_compat.bash_core import (
     _find_backtick_end as _bc_find_backtick_end,
     _find_dq_end as _bc_find_dq_end,
     _find_matching_paren as _bc_find_matching_paren,
+    _find_param_end as _bc_find_param_end,
 )
 from kimix_native.shell_compat.bash_core import (
     _match_arithmetic_span,
@@ -122,6 +123,7 @@ __all__ = [
     "find_backtick_end",
     "find_dq_end",
     "find_matching_paren",
+    "find_param_end",
     "lex",
     "match_ansi_c_quote_span",
     "match_arithmetic_span",
@@ -215,11 +217,19 @@ def find_matching_paren(cmd: str, open_pos: int) -> int:
     """Index of the ``)`` matching the ``(`` at ``open_pos``; ``-1`` if none.
 
     Port of ``bash_core._find_matching_paren`` (delegates to the original):
-    flat pass tracking nested ``$(…)``, single quotes, double quotes (with
-    their own nested regions), backticks, ``$'…'`` regions, and plain
-    subshell parentheses.
+    flat pass tracking backslash escapes, comments, nested ``$(…)``,
+    ``${…}``, single quotes, double quotes (with their own nested regions),
+    backticks, ``$'…'`` regions, and plain subshell parentheses.
     """
     return _bc_find_matching_paren(cmd, open_pos)
+
+
+def find_param_end(cmd: str, start: int) -> int:
+    """Index AFTER the closing ``}`` of a ``${…}`` region; ``-1`` if open.
+
+    Port of ``bash_core._find_param_end`` (delegates to the original).
+    """
+    return _bc_find_param_end(cmd, start)
 
 
 def match_ansi_c_quote_span(text: str, i: int) -> Optional[int]:
@@ -383,6 +393,40 @@ def _scan_double_quote(
                 )
             )
             i = close + 1
+            continue
+        if ch == "$" and i + 1 < end and source[i + 1] == "{":
+            close = find_param_end(source, i + 2)
+            if close == -1 or close > end:
+                nested.append(
+                    (
+                        WordPartKind.PARAMETER_EXPANSION,
+                        SourceSpan(i, end),
+                        None,
+                    )
+                )
+                diagnostics.append(
+                    Diagnostic(
+                        DiagnosticKind.UNTERMINATED_SUBST,
+                        SourceSpan(i, end),
+                        "unterminated parameter expansion in double quotes",
+                    )
+                )
+                diagnostics.append(
+                    Diagnostic(
+                        DiagnosticKind.UNTERMINATED_QUOTE,
+                        SourceSpan(start, end),
+                        "unterminated double quote",
+                    )
+                )
+                return end, tuple(nested)
+            nested.append(
+                (
+                    WordPartKind.PARAMETER_EXPANSION,
+                    SourceSpan(i, close),
+                    (i + 2, close - 1),
+                )
+            )
+            i = close
             continue
         if ch == "$" and i + 1 < end and source[i + 1] == "'":
             i += 1  # literal '$' inside "..." (legacy documented behaviour)

@@ -844,3 +844,49 @@ def test_diagnostic_spans_and_kinds_are_internal_data() -> None:
     d = diagnostics[0]
     assert d.kind in set(DiagnosticKind)
     assert 0 <= d.span.start <= d.span.end <= 7
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'echo "$(echo \\")" && echo ok',
+        'echo "$(echo \\\')" && echo ok',
+        'echo "$(echo \\`)" && echo ok',
+        'echo "$(echo \\()" && echo ok',
+        'echo "$(echo \\))" && echo ok',
+        'echo "$(echo \\\\)" && echo ok',
+        'echo "$(echo \\\\\\))" && echo ok',
+        'echo $(echo \\) && echo ok)',
+        'echo "${x:-"a"}" && echo ok',
+        'echo "${x:-"a\\"b"}" && echo ok',
+        'echo "${x:-"}"}" && echo ok',
+        'echo "${x:-$(echo "a)b")}" && echo ok',
+        'echo "${x:-${y:-"inner"}}" && echo ok',
+        'echo "$(echo ${x:-)})" && echo ok',
+        'echo "$(echo ${x:-"}"})" && echo ok',
+        "echo \"$(echo ${x:-')'})\" && echo ok",
+        "echo \"$(echo hi # don't\n)\" && echo ok",
+    ],
+)
+def test_escaped_chars_and_nested_param_quotes_do_not_desync_lexer(source: str) -> None:
+    result = lex(source)
+    assert result.diagnostics == (), (source, result.diagnostics)
+    assert "".join(t.span.text(source) for t in result.tokens) == source
+
+
+def test_deep_mixed_dq_param_and_paren_nesting_is_iterative() -> None:
+    from kimix_native.shell_compat.lexer import find_param_end
+
+    depth = 1500
+    deep_dq = '"' + '${x:-"' * depth + 'a' + '"}' * depth + '"'
+    assert find_dq_end(deep_dq, 1) == len(deep_dq)
+    deep_param = '${x:-' * depth + '"a"' + '}' * depth
+    assert find_param_end(deep_param, 2) == len(deep_param)
+    deep_paren = '$(' * depth + 'echo hi' + ')' * depth
+    assert find_matching_paren(deep_paren, 1) == len(deep_paren) - 1
+
+
+def test_unterminated_param_and_quote_still_diagnose() -> None:
+    assert lex('echo "${x:-\'}" && echo ok').diagnostics
+    assert lex('echo "${x:-"a}" && echo ok').diagnostics
+    assert lex('python -c "x = 1\\" && echo ok').diagnostics

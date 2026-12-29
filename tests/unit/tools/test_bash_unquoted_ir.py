@@ -419,3 +419,66 @@ def test_backslashes_inside_dq_around_active_backtick():
     # POSIX escape (``rs``), not a path, so it is preserved too.
     cmd = "echo " + DQ + "p" + BS + "q `r" + BS + "s` t" + DQ
     assert _process(cmd) == cmd
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # Nested quotes inside ${...} inside "..." must keep quoted data intact
+        # and still normalize paths after the closing quote.
+        (
+            'echo "${x:-"foo C:\\dev\\a bar"}" && echo C:\\dev\\b',
+            'echo "${x:-"foo C:\\dev\\a bar"}" && echo C:/dev/b',
+        ),
+        (
+            'echo "${x:-"a\\"b"}" && echo C:\\dev\\b # it\'s',
+            'echo "${x:-"a\\"b"}" && echo C:/dev/b # it\'s',
+        ),
+        # Backslash escapes inside $(...) inside "..." must not break matching.
+        (
+            'echo "$(echo \\" && echo C:\\dev\\a)" && echo C:\\dev\\b',
+            'echo "$(echo \\" && echo C:/dev/a)" && echo C:/dev/b',
+        ),
+        (
+            'echo "$(echo \\))" && echo C:\\dev\\b',
+            'echo "$(echo \\))" && echo C:/dev/b',
+        ),
+        (
+            'echo "$(echo ${x:-)})" && echo C:\\dev\\b',
+            'echo "$(echo ${x:-)})" && echo C:/dev/b',
+        ),
+        # Trailing backslash of a Windows path word before separator whitespace
+        # becomes ``/`` instead of leaving ``\ `` as an escaped trailing space.
+        (
+            "cd /d C:\\dev\\kimi-agent\\ && echo OK",
+            "cd /d C:/dev/kimi-agent/ && echo OK",
+        ),
+        (
+            "echo \\\\server\\share\\ && echo OK",
+            "echo //server/share/ && echo OK",
+        ),
+        (
+            "echo C:\\dev\\kimi-agent\\\t&& echo OK",
+            "echo C:/dev/kimi-agent/\t&& echo OK",
+        ),
+    ],
+)
+def test_quote_escape_and_trailing_backslash_regressions(command, expected):
+    assert _process(command) == expected
+
+
+def test_direct_fix_bash_command_trailing_backslash_preserves_separator():
+    from kimix_native.shell_compat.bash_core import fix_bash_command
+
+    assert (
+        fix_bash_command("cd /d C:\\dev\\kimi-agent\\ && echo OK").command
+        == "cd  C:/dev/kimi-agent/ && echo OK"
+    )
+    assert (
+        fix_bash_command("ls C:\\dev\\kimi-agent\\ && echo OK").command
+        == "ls C:/dev/kimi-agent/ && echo OK"
+    )
+    assert (
+        fix_bash_command("cd C:\\Program\\ Files\\ && echo OK").command
+        == 'cd "C:/Program Files/" && echo OK'
+    )
