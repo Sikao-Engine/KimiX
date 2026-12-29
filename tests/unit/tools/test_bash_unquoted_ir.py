@@ -461,6 +461,18 @@ def test_backslashes_inside_dq_around_active_backtick():
             "echo C:\\dev\\kimi-agent\\\t&& echo OK",
             "echo C:/dev/kimi-agent/\t&& echo OK",
         ),
+        (
+            'bash -c "echo C:\\dev\\kimi-agent\\ "',
+            'bash -c "echo C:\\dev\\kimi-agent\\ "',
+        ),
+        (
+            "echo C:\\dev\\kimi-agent\\ 'next'",
+            "echo C:/dev/kimi-agent/ 'next'",
+        ),
+        (
+            'echo C:\\dev\\kimi-agent\\ "next"',
+            'echo C:/dev/kimi-agent/ "next"',
+        ),
     ],
 )
 def test_quote_escape_and_trailing_backslash_regressions(command, expected):
@@ -469,7 +481,10 @@ def test_quote_escape_and_trailing_backslash_regressions(command, expected):
 
 def test_direct_fix_bash_command_trailing_backslash_preserves_separator():
     from kimix_native.shell_compat.bash_core import fix_bash_command
+    from kimix_native.shell_compat.paths import has_python_owned_path_translation
 
+    assert has_python_owned_path_translation("cd /d C:\\dev\\kimi-agent\\ && echo OK")
+    assert has_python_owned_path_translation('echo C:\\dev\\kimi-agent\\ "next"')
     assert (
         fix_bash_command("cd /d C:\\dev\\kimi-agent\\ && echo OK").command
         == "cd  C:/dev/kimi-agent/ && echo OK"

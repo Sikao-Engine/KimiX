@@ -674,7 +674,7 @@ def decode_word_literal(raw: str) -> Optional[str]:
             i += 1
             while i < n and raw[i] != '"':
                 inner = raw[i]
-                if inner in "$`*?[":
+                if inner in "$`":
                     return None  # runtime expansion inside the region
                 if inner == "\\":
                     if i + 1 >= n:

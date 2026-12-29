@@ -699,8 +699,24 @@ def test_decode_word_literal_contract() -> None:
     assert decode_word_literal("$'nul'") is None
     assert decode_word_literal("a\\b") == "ab"
     assert decode_word_literal("*") is None
+    assert decode_word_literal('"*"') == "*"
+    assert decode_word_literal('"a[0]?"') == "a[0]?"
     assert decode_word_literal("'unterminated") is None
     assert decode_word_literal("nul") == "nul"
+
+
+def test_multipart_single_quoted_embedded_script() -> None:
+    source = r"bash -c 'sh -c '\''cmd.exe /c echo hi'\'''"
+    script = parse(source)
+    emb = next(n for n in walk_nodes(script) if isinstance(n, EmbeddedScriptNode))
+    assert emb.quote_kind is WordPartKind.SINGLE_QUOTE
+    assert emb.inner is not None
+    assert render_source(emb.inner) == "sh -c 'cmd.exe /c echo hi'"
+    inner_emb = next(
+        n for n in walk_nodes(emb.inner) if isinstance(n, EmbeddedScriptNode)
+    )
+    assert inner_emb.inner is not None
+    assert render_source(inner_emb.inner) == "cmd.exe /c echo hi"
 
 
 def test_decode_word_literal_partial_never_fails() -> None:

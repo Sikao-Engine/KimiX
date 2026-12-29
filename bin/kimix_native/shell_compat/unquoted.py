@@ -224,7 +224,7 @@ def _process_unquoted(cmd: str) -> str:
                 i in path_backslashes
                 and i + 1 < length
                 and cmd[i + 1] in " \t"
-                and (i + 2 >= length or cmd[i + 2] in " \t\r\n;&|()<>")
+                and (i + 2 >= length or cmd[i + 2] in " \t\r\n;&|()<>\"'")
             ):
                 # Trailing backslash of a recognized Windows path word before
                 # a separator/EOF (e.g. ``cd /d C:\dir\ && ...``): convert it

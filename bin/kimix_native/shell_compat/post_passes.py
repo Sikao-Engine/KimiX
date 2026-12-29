@@ -78,6 +78,7 @@ def windows_post_passes(
         path_changes_after_cmd_repair,
     )
     from kimix_native.shell_compat.native_flags import native_flag_fix
+    from kimix_native.shell_compat.nested_shells import nested_shell_fix
 
     if (sys.platform if platform is None else platform) != "win32":
         return result
@@ -116,4 +117,22 @@ def windows_post_passes(
                 ),
                 cmd_path_fixes=result.cmd_path_fixes + words,
             )
+    nested = nested_shell_fix(result.command)
+    if nested is not None and nested.command != result.command:
+        result = replace(
+            result,
+            command=nested.command,
+            path_changes=(
+                path_changes_after_cmd_repair(
+                    result.path_changes, nested.cmd_path_fixes
+                )
+                if nested.cmd_path_fixes
+                else result.path_changes
+            ),
+            native_flag_fixes=result.native_flag_fixes + nested.native_flag_fixes,
+            cmd_command_string_fixes=(
+                result.cmd_command_string_fixes + nested.cmd_command_string_fixes
+            ),
+            cmd_path_fixes=result.cmd_path_fixes + nested.cmd_path_fixes,
+        )
     return result

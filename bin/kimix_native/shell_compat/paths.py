@@ -744,10 +744,13 @@ _CONTEXT_PATH_COMMAND_RE = re.compile(
 _VIRTUAL_PATH_CANDIDATE_RE = re.compile(
     r"/tmp(?![A-Za-z0-9_])|/[A-Za-z]/"
 )
+_TRAILING_ESCAPED_WS_RE = re.compile(r"\\[ \t](?:$|[ \t\r\n;&|()<>\"'])")
 
 
 def has_python_owned_path_translation(source: str) -> bool:
     """Whether a source may exercise a rule absent from the native kernel."""
+    if _TRAILING_ESCAPED_WS_RE.search(source) is not None:
+        return True
     if has_path_assignment_translation(source):
         return True
     has_virtual_path = _VIRTUAL_PATH_CANDIDATE_RE.search(source) is not None

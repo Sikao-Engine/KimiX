@@ -411,3 +411,42 @@ def test_redirection_inside_the_command_string_survives(
     assert after.returncode == 0, after.stderr
     assert target.exists()
     assert "build-ok" in target.read_text(encoding="utf-8", errors="replace")
+
+
+def test_double_quoted_command_string_with_glob_chars() -> None:
+    """``*``, ``?``, ``[`` inside double quotes are literal, not expansions."""
+    cmd = r'cmd.exe /c "python -c \"import sys; print(sys.version_info[0])\"" && echo OK'
+    assert _fix(cmd).command == (
+        'cmd.exe /c python -c "import sys; print(sys.version_info[0])" && echo OK'
+    )
+    glob_cmd = r'cmd.exe /c "dir /b \"C:\dev\*.md\"" && echo OK'
+    assert _fix(glob_cmd).command == (
+        'cmd.exe /c dir /b "C:\\dev\\*.md" && echo OK'
+    )
+
+
+def test_nested_multipart_embedded_cmd_command_string() -> None:
+    """``bash -c 'sh -c '\''cmd.exe /c "..."'\'''`` receives command-string repair."""
+    cmd = (
+        r'''bash -c 'sh -c '\''cmd.exe /c "\"C:\Windows\System32\where.exe\" python"'\''' '''
+    )
+    assert _fix(cmd).command == (
+        "bash -c 'sh -c '\\''cmd.exe /c \"C:\\Windows\\System32\\where.exe\" python'\\''' "
+    )
+    nested_py = (
+        r'''bash -c 'sh -c '\''cmd.exe /c "python -c \"a=[1]; print(a[0])\"" && echo OK'\''' '''
+    )
+    assert _fix(nested_py).command == (
+        "bash -c 'sh -c '\\''cmd.exe /c python -c \"a=[1]; print(a[0])\" && echo OK'\\''' "
+    )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="cmd.exe is Windows-only")
+def test_double_quoted_python_bracket_runs_after_the_fix(
+    tmp_path: pathlib.Path,
+) -> None:
+    cmd = r'cmd.exe /c "python -c \"import sys; print(sys.version_info[0])\"" && echo OK'
+    fixed = _fix(cmd).command
+    result = _run_bash(fixed, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines() == ["3", "OK"]

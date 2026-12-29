@@ -996,24 +996,41 @@ def _redirection_truncates(op_core: str, target: Optional[WordNode]) -> bool:
 
 
 def _looks_whole_quoted(word: WordNode) -> bool:
-    """True when the word is exactly one statically-decodable quote region."""
+    """True when the word is statically-decodable and wholly quoted/escaped."""
     if word.literal_value is None or not word.parts:
         return False
-    kind, span = word.parts[0]
-    if kind not in (
+    quote_kinds = (
         WordPartKind.SINGLE_QUOTE,
         WordPartKind.DOUBLE_QUOTE,
         WordPartKind.ANSI_C_QUOTE,
         WordPartKind.LOCALE_QUOTE,
-    ):
-        return False
-    return len(word.parts) == 1 and span == word.span
+    )
+    if len(word.parts) == 1:
+        kind, span = word.parts[0]
+        return kind in quote_kinds and span == word.span
+    # Multi-part statically quoted words (e.g. ``'sh -c '\''...'\'''`` or
+    # ``'a'"'"'b'``): every part must be a quote or escaped literal character,
+    # tiling the entire word with at least one quote part.
+    allowed = quote_kinds + (WordPartKind.ESCAPED_CHARACTER,)
+    has_quote = False
+    pos = word.span.start
+    for kind, span in word.parts:
+        if kind not in allowed or span.start != pos:
+            return False
+        if kind in quote_kinds:
+            has_quote = True
+        pos = span.end
+    return has_quote and pos == word.span.end
 
 
 def _make_embedded(
     word: WordNode, depth: int, tasks: List[_Task], ctx: "_Ctx"
 ) -> EmbeddedScriptNode:
     kind, _span = word.parts[0]
+    if len(word.parts) > 1 and any(
+        k != WordPartKind.DOUBLE_QUOTE for k, _s in word.parts
+    ):
+        kind = WordPartKind.SINGLE_QUOTE
     script = word.literal_value or ""
     node = EmbeddedScriptNode(word.span, word, kind, None)
     if script:

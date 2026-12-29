@@ -293,3 +293,66 @@ def test_backslash_spelling_runs_after_the_fix(tmp_path: pathlib.Path) -> None:
     result = _run_bash(fixed, tmp_path)
     assert result.returncode == 0, result.stderr
     assert "greeted world" in result.stdout
+
+
+def test_drive_absolute_path_operand_rewritten_safely() -> None:
+    """cmd builtins reject ``C:/...`` and bash rejects bare trailing ``\\"``."""
+    assert _fix("cmd.exe /c dir /b C:\\dev\\kimi-agent\\ && echo OK").command == (
+        'cmd.exe /c dir /b "C:\\dev\\kimi-agent" && echo OK'
+    )
+    assert _fix("cmd.exe /c dir /b C:\\ && echo OK").command == (
+        'cmd.exe /c dir /b "C:\\\\" && echo OK'
+    )
+    # Program token keeps forward slashes (cmd.exe runs it directly).
+    assert (
+        _fix("cmd.exe /c C:/Windows/System32/where.exe python").command
+        == "cmd.exe /c C:/Windows/System32/where.exe python"
+    )
+
+
+def test_single_segment_trailing_backslash_path_operand() -> None:
+    """Single-segment path operand ending in ``\\ `` is quoted without ``\\``."""
+    assert _fix(r"cmd.exe /c dir /b bin\ && echo OK").command == (
+        'cmd.exe /c dir /b "bin" && echo OK'
+    )
+    # Non-path builtin operand stays untouched.
+    assert _fix(r"cmd.exe /c echo bin\ && echo OK").command == (
+        r"cmd.exe /c echo bin\ && echo OK"
+    )
+
+
+def test_wrapper_and_nested_embedded_cmd_script_paths() -> None:
+    """Wrappers (``timeout``, ``env``) and nested ``bash -c``/``sh -c``/``eval``."""
+    assert _fix(
+        r"timeout 10 cmd.exe /c dir /b C:\dev\kimi-agent\ && echo OK"
+    ).command == 'timeout 10 cmd.exe /c dir /b "C:\\dev\\kimi-agent" && echo OK'
+    assert _fix(
+        r"env FOO=1 cmd.exe /c dir /b C:\dev\kimi-agent\ && echo OK"
+    ).command == 'env FOO=1 cmd.exe /c dir /b "C:\\dev\\kimi-agent" && echo OK'
+    assert _fix(
+        r"bash -c 'sh -c '\''cmd.exe /c dir /b C:\dev\kimi-agent\ && echo OK'\'''"
+    ).command == (
+        "bash -c 'sh -c '\\''cmd.exe /c dir /b \"C:\\dev\\kimi-agent\" && echo OK'\\'''"
+    )
+    assert _fix(
+        r"eval 'sh -c '\''cmd.exe /c dir /b bin\ && echo OK'\'''"
+    ).command == "eval 'sh -c '\\''cmd.exe /c dir /b \"bin\" && echo OK'\\'''"
+
+
+def test_nested_single_segment_and_drive_path_runs_live(
+    tmp_path: pathlib.Path,
+) -> None:
+    """End-to-end Git Bash verification of nested ``sh -c`` and trailing ``\\``."""
+    if sys.platform != "win32":
+        pytest.skip("cmd.exe is Windows-only")
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "marker.txt").write_text("ok", encoding="utf-8")
+
+    cmd = r"bash -c 'sh -c '\''cmd.exe /c dir /b sub\ && echo OK'\'''"
+    fixed = _fix(cmd).command
+    assert fixed == "bash -c 'sh -c '\\''cmd.exe /c dir /b \"sub\" && echo OK'\\'''"
+    result = _run_bash(fixed, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "marker.txt" in result.stdout
+    assert "OK" in result.stdout
