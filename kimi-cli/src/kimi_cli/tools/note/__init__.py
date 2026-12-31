@@ -4,7 +4,9 @@ from pathlib import Path
 from typing import Literal
 
 import anyio
+from pydantic.json_schema import SkipJsonSchema
 from kimi_cli.session import Session
+from kimi_cli.soul.agent import Runtime
 from kimi_cli.tools import SkipThisTool
 from kimi_cli.tools.concurrency import file_lock_keys
 from kimi_cli.tools.utils import truncate_line
@@ -12,7 +14,24 @@ from pydantic import BaseModel, Field, model_validator
 from rapidfuzz import fuzz, process
 
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
+from kimi_cli.tools.file.read_cache import (
+    ReadCacheEntry,
+    format_pointer,
+    get_read_cache,
+    invalidate_read_cache_path,
+    make_cache_key,
+)
 from kimi_cli.tools.prompt_common import accepts_alias_text
+from kimi_cli.tools.result_dedup_cache import (
+    bump_session_epoch,
+    canonical_path_str,
+    compute_file_fingerprint,
+    dedup_enabled,
+    get_active_context_info,
+    invalidate_result_dedup_path,
+    make_runtime_scope,
+    record_dedup_saved_tokens,
+)
 from kimi_cli.utils.io import atomic_write_text_async
 from kimi_cli.utils.keyed_lock import keyed_locks
 
@@ -27,6 +46,13 @@ def _set_enable_plan(value: bool) -> None:
     """Set the module-level _enable_plan flag for cross-thread access."""
     global _enable_plan
     _enable_plan = value
+
+
+def _invalidate_plan_caches(session: Session, path: Path) -> None:
+    """Drop cached plan/result entries and advance the workspace epoch."""
+    invalidate_read_cache_path(session, path)
+    invalidate_result_dedup_path(session, path)
+    bump_session_epoch(session, "workspace")
 
 
 # --- write_plan ---
@@ -84,6 +110,7 @@ class write_plan(CallableTool2):  # noqa: N801
                         path, old_text + params.content, encoding="utf-8"
                     )
                 self._session.custom_data['plan_called'] = True
+                _invalidate_plan_caches(self._session, path)
             action = "written to" if params.mode == "overwrite" else "appended to"
             return ToolOk(output=f"Plan {action} {path}")
         except Exception as exc:
@@ -115,6 +142,10 @@ class ReadPlanParams(BaseModel):
         default=0,
         ge=0,
     )
+    force_reread: SkipJsonSchema[bool] = Field(
+        default=False,
+        description="Bypass the cross-turn plan read cache and re-emit the plan text.",
+    )
 
     @model_validator(mode="after")
     def _validate_line_offset(self) -> "ReadPlanParams":
@@ -135,9 +166,10 @@ class read_plan(CallableTool2):  # noqa: N801
     description: str = "Read the plan file."
     params: type[ReadPlanParams] = ReadPlanParams
 
-    def __init__(self, session: Session):
+    def __init__(self, session: Session, runtime: Runtime | None = None):
         super().__init__()
         self._session = session
+        self._runtime = runtime
         if not _enable_plan and not self._session.custom_data.get("plan_writing_path"):
             raise SkipThisTool()
 
@@ -149,6 +181,15 @@ class read_plan(CallableTool2):  # noqa: N801
                 message="Invalid: no plan_writing_path set.",
                 brief="invalid tool.",
             )
+        runtime = getattr(self, "_runtime", None)
+        runtime_scope = "plan:" + make_runtime_scope(runtime)
+        context_obj, turn_id, current_history_len = get_active_context_info(runtime)
+        cache = None
+        cache_key = None
+        turn_no = 0
+        fingerprint = None
+        canonical_path = canonical_path_str(path)
+        dedup_ready = context_obj is not None and dedup_enabled(runtime)
         try:
             # Read under the same canonical path lock as write_plan/edit_plan
             # so a concurrent atomic replace never races the streamed read.
@@ -164,15 +205,126 @@ class read_plan(CallableTool2):  # noqa: N801
                         brief="Invalid path",
                     )
 
+                if dedup_ready:
+                    fingerprint = await anyio.to_thread.run_sync(
+                        lambda: compute_file_fingerprint(str(path))
+                    )
+                    if fingerprint is not None:
+                        cache = get_read_cache(self._session)
+                        if cache is not None:
+                            cache_key = make_cache_key(
+                                canonical_path,
+                                offset=params.line_offset,
+                                limit=params.n_lines,
+                                outline=False,
+                                symbol=None,
+                                mtime_ns=fingerprint[0],
+                                size=fingerprint[1],
+                                content_xxh64=fingerprint[2],
+                                max_char=params.max_char,
+                                char_offset=params.char_offset,
+                                show_line_numbers=True,
+                                runtime_scope=runtime_scope,
+                            )
+                            turn_no = cache.turn_number(turn_id)
+
+                if cache is not None and cache_key is not None and not params.force_reread:
+                    entry = cache.lookup(
+                        cache_key, current_history_len=current_history_len
+                    )
+                    if entry is None and fingerprint is not None:
+                        entry = cache.lookup_covering(
+                            canonical_path,
+                            params.line_offset,
+                            params.n_lines,
+                            content_xxh64=fingerprint[2],
+                            mtime_ns=fingerprint[0],
+                            size=fingerprint[1],
+                            outline=False,
+                            symbol=None,
+                            show_line_numbers=True,
+                            current_history_len=current_history_len,
+                            char_offset=params.char_offset,
+                            max_char=params.max_char,
+                            runtime_scope=runtime_scope,
+                        )
+                    if entry is not None:
+                        pointer = format_pointer(entry)
+                        display_path = str(path).replace("\\", "/")
+                        saved = record_dedup_saved_tokens(
+                            self._session,
+                            "read_plan",
+                            original_tokens=entry.tokens,
+                            pointer_text=pointer,
+                            files_retrieved=(display_path,),
+                        )
+                        return ToolOk(
+                            output=pointer,
+                            message=(
+                                f"Plan unchanged since turn {entry.turn} "
+                                f"(deduplicated read; saved ~{saved} tokens). "
+                                f"Path: {display_path}"
+                            ),
+                            brief="Unchanged (cached)",
+                        )
+
                 if params.line_offset < 0:
                     result = await self._read_tail(path, params)
                 else:
                     result = await self._read_forward(path, params)
 
+                truncated_by_slice = False
                 if isinstance(result, ToolOk) and isinstance(result.output, str):
-                    result.output = result.output[
-                params.char_offset : params.char_offset + params.max_char
-            ]
+                    end = params.char_offset + params.max_char
+                    if len(result.output) > end:
+                        truncated_by_slice = True
+                    result.output = result.output[params.char_offset : end]
+
+                if (
+                    cache is not None
+                    and cache_key is not None
+                    and fingerprint is not None
+                    and isinstance(result, ToolOk)
+                    and isinstance(result.output, str)
+                ):
+                    try:
+                        from kimi_cli.utils.tokens import count_tokens
+
+                        output = result.output
+                        lines_count = output.count("\n") + (
+                            1 if output and not output.endswith("\n") else 0
+                        )
+                        message = str(result.message or "")
+                        was_truncated = (
+                            truncated_by_slice
+                            or ("Max " in message and "reached" in message)
+                            or "were truncated" in message
+                        )
+                        cache.record(
+                            ReadCacheEntry(
+                                key=cache_key,
+                                canonical_path=canonical_path,
+                                offset=params.line_offset,
+                                limit=params.n_lines,
+                                outline=False,
+                                symbol=None,
+                                mtime_ns=fingerprint[0],
+                                size=fingerprint[1],
+                                content_xxh64=fingerprint[2],
+                                turn=turn_no,
+                                lines=lines_count,
+                                bytes_count=len(output.encode("utf-8", errors="replace")),
+                                tokens=count_tokens(output),
+                                history_len=current_history_len or 0,
+                                max_char=params.max_char,
+                                char_offset=params.char_offset,
+                                show_line_numbers=True,
+                                truncated=was_truncated,
+                                runtime_scope=runtime_scope,
+                            )
+                        )
+                    except Exception:
+                        pass
                 return result
         except Exception as exc:
             return ToolError(
@@ -549,6 +701,7 @@ class edit_plan(CallableTool2):  # noqa: N801
                     )
 
                 await atomic_write_text_async(path, new_content, encoding='utf-8')
+                _invalidate_plan_caches(self._session, path)
 
                 return ToolOk(
                     output="",

@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal, override
 
 from pydantic import BaseModel, Field
+from pydantic.json_schema import SkipJsonSchema
 
 from kimi_cli.lsp.client import (
     Diagnostic,
@@ -42,6 +43,20 @@ from kimi_cli.tools.file.outline import (
     extract_outline,
     fallback_message,
     render_outline,
+)
+from kimi_cli.tools.result_dedup_cache import (
+    DedupEntry,
+    ResultDedupCache,
+    canonical_path_str,
+    compute_file_fingerprint,
+    compute_text_xxh64,
+    dedup_enabled,
+    format_dedup_pointer,
+    get_active_context_info,
+    get_result_dedup_cache,
+    get_session_epoch,
+    make_runtime_scope,
+    record_dedup_saved_tokens,
 )
 from kimi_cli.utils.logging import logger
 from kimi_cli.utils.tokens import count_tokens
@@ -128,6 +143,10 @@ class CodeIntelParams(BaseModel):
         le=50,
         description="Maximum results to render for search / references / definition / call_graph.",
     )
+    force_reread: SkipJsonSchema[bool] = Field(
+        default=False,
+        description="Bypass the cross-turn code_intel dedup cache and recompute the result.",
+    )
 
 
 class CodeIntelTool(CallableTool2[CodeIntelParams]):
@@ -162,6 +181,7 @@ class CodeIntelTool(CallableTool2[CodeIntelParams]):
         self._enable_lsp = enable_lsp
         self._lsp_manager = lsp_manager
         self._fallback_by_dir: dict[str, FallbackIntelligence] = {}
+        self._last_ok_files: list[str] = []
 
     # ── environment helpers ──────────────────────────────────────────────
 
@@ -227,6 +247,7 @@ class CodeIntelTool(CallableTool2[CodeIntelParams]):
                 + f"\n... [truncated {len(output) - _MAX_OUTPUT_CHARS} chars]"
             )
         self._record(output, files)
+        self._last_ok_files = list(files or ())
         return ToolOk(output=output, brief=brief)
 
     def _error(self, message: str, brief: str = "code_intel error") -> ToolError:
@@ -234,15 +255,167 @@ class CodeIntelTool(CallableTool2[CodeIntelParams]):
 
     # ── dispatcher ───────────────────────────────────────────────────────
 
+    def _lsp_ready_tag(self, canonical_path: str | None) -> str:
+        """Return a backend tag distinguishing live LSP results from fallback.
+
+        The tag is part of the diagnostics/hover cache key so a fallback result
+        cached while no LSP server was live is never served after a server warms
+        up (and a live-server result is not served after it dies, which would
+        lose diagnostics).  Any exception degrades to the conservative
+        ``fallback`` tag.
+        """
+        if not self._enable_lsp:
+            return "fallback"
+        lsp = self._lsp_manager
+        if lsp is None:
+            return "fallback"
+        try:
+            clients = getattr(lsp, "_clients", None)
+            if not isinstance(clients, dict) or not clients:
+                return "fallback"
+            if canonical_path:
+                from kimi_cli.lsp.client import detect_language
+
+                language = detect_language(canonical_path)
+                if language:
+                    client = clients.get(language)
+                    if client is not None and getattr(client, "running", False):
+                        return "lsp"
+                    return "fallback"
+            if any(getattr(client, "running", False) for client in clients.values()):
+                return "lsp"
+        except Exception:
+            return "fallback"
+        return "fallback"
+
+    async def _build_dedup_key(
+        self, params: CodeIntelParams, runtime_scope: str, session: Session | None
+    ) -> tuple[tuple[object, ...] | None, str | None]:
+        """Build the action-partitioned dedup key for *params*.
+
+        * ``outline`` — single-file pure static: keyed on the file fingerprint
+          (mtime_ns, size, content hash) plus token budget; survives unrelated
+          workspace mutations.
+        * ``diagnostics`` / ``hover`` — cross-file / semantic: keyed on the
+          target file, workspace epoch and live-LSP backend tag.
+        * everything else — workspace-level: keyed on the workspace epoch and
+          the normalized parameter tuple.
+        """
+        action = params.action
+        canonical: str | None = None
+        if params.path:
+            try:
+                canonical = canonical_path_str(self._resolve_path(params.path))
+            except Exception:
+                canonical = canonical_path_str(params.path)
+        symbol = (params.symbol or "").strip() or None
+        query = (params.query or "").strip() or None
+        if action == "outline":
+            if not canonical or not params.path:
+                return None, None
+            fp = await asyncio.to_thread(compute_file_fingerprint, canonical)
+            if fp is None:
+                return None, None
+            mtime_ns, size, digest = fp
+            key = (
+                runtime_scope,
+                "outline",
+                canonical,
+                mtime_ns,
+                size,
+                digest,
+                int(params.token_budget),
+            )
+            return key, canonical
+        if action in ("diagnostics", "hover"):
+            ws_epoch = get_session_epoch(session, "workspace")
+            lsp_tag = self._lsp_ready_tag(canonical)
+            key = (
+                runtime_scope,
+                action,
+                canonical or "",
+                ws_epoch,
+                params.line,
+                params.col,
+                symbol,
+                int(params.token_budget),
+                lsp_tag,
+            )
+            return key, canonical
+        ws_epoch = get_session_epoch(session, "workspace")
+        normalized_params = (
+            canonical,
+            symbol,
+            params.line,
+            params.col,
+            query,
+            params.direction,
+            int(params.depth),
+            int(params.token_budget),
+            bool(params.include_tests),
+            int(params.limit),
+        )
+        key = (runtime_scope, action, ws_epoch, normalized_params)
+        return key, None
+
     @override
     async def __call__(self, params: CodeIntelParams) -> ToolReturnValue:
         action = params.action
         handler = getattr(self, f"_action_{action}", None)
         if handler is None:
             return self._error(f"Unknown code_intel action: {action!r}", "Invalid action")
+        session = (
+            self._session
+            if self._session is not None
+            else getattr(self._runtime, "session", None)
+        )
+        runtime_scope = make_runtime_scope(self._runtime)
+        context_obj, turn_id, current_history_len = get_active_context_info(
+            self._runtime
+        )
+        cache: ResultDedupCache | None = None
+        dedup_key: tuple[object, ...] | None = None
+        canonical_path: str | None = None
+        turn_no = 0
+        if context_obj is not None and dedup_enabled(self._runtime):
+            try:
+                cache = get_result_dedup_cache(session)
+                if cache is not None:
+                    turn_no = cache.turn_number(turn_id)
+                    dedup_key, canonical_path = await self._build_dedup_key(
+                        params, runtime_scope, session
+                    )
+            except Exception:
+                cache = None
+                dedup_key = None
+                canonical_path = None
+        if cache is not None and dedup_key is not None and not params.force_reread:
+            try:
+                entry = cache.lookup(
+                    "code_intel", dedup_key, current_history_len=current_history_len
+                )
+            except Exception:
+                entry = None
+            if entry is not None:
+                pointer = format_dedup_pointer(
+                    f"code_intel:{action}", entry, verb="unchanged"
+                )
+                files = entry.meta.get("files") if isinstance(entry.meta, dict) else None
+                record_dedup_saved_tokens(
+                    session,
+                    "code_intel",
+                    original_tokens=entry.tokens,
+                    pointer_text=pointer,
+                    files_retrieved=files or (),
+                )
+                return ToolOk(
+                    output=pointer,
+                    message=pointer,
+                    brief=f"{action} unchanged (cached)",
+                )
+        self._last_ok_files = []
         try:
             result: ToolReturnValue = await handler(params)
-            return result
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -251,6 +424,36 @@ class CodeIntelTool(CallableTool2[CodeIntelParams]):
                 f"code_intel action {action!r} failed: {type(exc).__name__}: {exc}",
                 f"code_intel {action} failed",
             )
+        if cache is not None and dedup_key is not None and isinstance(result, ToolOk):
+            try:
+                output_text = (
+                    result.output if isinstance(result.output, str) else str(result.output)
+                )
+                lines_count = output_text.count("\n") + (
+                    1 if output_text and not output_text.endswith("\n") else 0
+                )
+                files = list(self._last_ok_files)
+                if not files and canonical_path:
+                    files = [canonical_path]
+                cache.record(
+                    DedupEntry(
+                        key=dedup_key,
+                        namespace="code_intel",
+                        runtime_scope=runtime_scope,
+                        content_xxh64=compute_text_xxh64(output_text),
+                        turn=turn_no,
+                        history_len=current_history_len or 0,
+                        lines=lines_count,
+                        bytes_count=len(output_text.encode("utf-8", errors="replace")),
+                        tokens=count_tokens(output_text),
+                        truncated="[truncated" in output_text,
+                        canonical_path=canonical_path,
+                        meta={"action": action, "files": files},
+                    )
+                )
+            except Exception:
+                pass
+        return result
 
     # ── repo_map ─────────────────────────────────────────────────────────
 
@@ -781,6 +984,7 @@ class CodeIntelTool(CallableTool2[CodeIntelParams]):
             first = candidates[0]
             short = first.full_text[: max(200, budget * 4)]
             self._record(short, [str(first.metadata.get("rel_path", ""))])
+            self._last_ok_files = [str(first.metadata.get("rel_path", ""))]
             return ToolOk(
                 output=f"Search results for {query!r} (trimmed to budget):\n{short}",
                 brief="Search result (trimmed)",

@@ -73,10 +73,20 @@ lazy from .read_cache import (
     format_pointer,
     get_read_cache,
     make_cache_key,
-    read_cache_enabled,
 )
 from kimi_cli.repo.metrics import (
     record_retrieval_result,
+)
+from kimi_cli.tools.result_dedup_cache import (
+    DedupEntry,
+    ResultDedupCache,
+    compute_file_fingerprint,
+    dedup_enabled,
+    format_dedup_pointer,
+    get_active_context_info,
+    get_result_dedup_cache,
+    make_runtime_scope,
+    record_dedup_saved_tokens,
 )
 lazy from kimi_cli.utils.gitignore import (
     _get_gitignore_rules,
@@ -523,6 +533,100 @@ async def _aiter_stringio_lines(text: str) -> AsyncIterable[str]:
         yield line
 
 
+import re as _re
+
+_NONDETERMINISTIC_SQL_RE = _re.compile(
+    r"\b(?:random|randomblob|datetime|date|time|julianday|strftime|"
+    r"unixepoch|current_time|current_date|current_timestamp)\b",
+    _re.IGNORECASE,
+)
+
+
+def _is_nondeterministic_sql(query: str | None) -> bool:
+    """True if *query* invokes a time/random SQLite function (never cache)."""
+    return bool(query and _NONDETERMINISTIC_SQL_RE.search(query))
+
+
+def _sqlite_wal_signature(canonical_path: str) -> tuple[int, int] | None:
+    """Return ``(mtime_ns, size)`` of a non-empty SQLite WAL sidecar, if any."""
+    try:
+        st = os.stat(f"{canonical_path}-wal")
+    except OSError:
+        return None
+    if st.st_size <= 0:
+        return None
+    return (int(st.st_mtime_ns), int(st.st_size))
+
+
+def _submode_pointer_extra(params: Params) -> str:
+    """Compact descriptor of the rich read submode for pointer text."""
+    if params.pdf_page is not None:
+        return f", pdf_page={params.pdf_page}"
+    if params.archive_member is not None:
+        return f", archive_member={params.archive_member}"
+    if params.sql_table is not None:
+        return f", sql_table={params.sql_table}"
+    if params.sql_query is not None:
+        return ", sql_query"
+    return ""
+
+
+def _submode_meta(params: Params) -> dict[str, object]:
+    """Store the rich-format params that produced a dedup entry."""
+    meta: dict[str, object] = {}
+    for field_name in (
+        "pdf_page",
+        "archive_member",
+        "sql_table",
+        "sql_where",
+        "sql_order",
+        "sql_limit",
+        "sql_offset",
+        "sql_query",
+    ):
+        value = getattr(params, field_name, None)
+        if value is not None:
+            meta[field_name] = value
+    return meta
+
+
+def _tool_output_metrics(result: ToolOk) -> tuple[int, int, int, bool]:
+    """Return ``(lines, bytes_count, tokens, was_truncated)`` for *result*."""
+    from kimi_cli.utils.tokens import MEDIA_PART_TOKEN_ESTIMATE, count_tokens
+
+    output = result.output
+    msg_text = str(result.message or "")
+    was_truncated = (
+        "NOTE: output window shows" in msg_text
+        or ("Max " in msg_text and "reached" in msg_text)
+        or "were truncated" in msg_text
+        or "capped at " in msg_text
+    )
+    if isinstance(output, str):
+        lines_count = output.count("\n") + (
+            1 if output and not output.endswith("\n") else 0
+        )
+        bytes_count = len(output.encode("utf-8", errors="replace"))
+        return lines_count, bytes_count, count_tokens(output), was_truncated
+    # Multimodal output (e.g. pdf_page image parts): estimate tokens from the
+    # visible text parts plus a coarse per-media-part charge.
+    parts = output if isinstance(output, list) else []
+    text_chunks: list[str] = []
+    media_parts = 0
+    for part in parts:
+        if getattr(part, "type", None) in ("image_url", "audio_url", "video_url"):
+            media_parts += 1
+        text = getattr(part, "text", None)
+        if isinstance(text, str) and text:
+            text_chunks.append(text)
+    if not text_chunks and isinstance(result.message, str) and result.message:
+        text_chunks.append(result.message)
+    joined = "\n".join(text_chunks)
+    bytes_count = len(joined.encode("utf-8", errors="replace"))
+    tokens = count_tokens(joined) + media_parts * MEDIA_PART_TOKEN_ESTIMATE
+    return len(text_chunks) or 1, bytes_count, tokens, was_truncated
+
+
 class ReadFile(CallableTool2[Params]):
     name: str = "read"
     params: type[Params] = Params
@@ -942,85 +1046,133 @@ class ReadFile(CallableTool2[Params]):
         stat_mtime_ns = 0
         stat_size = 0
         content_xxh = ""
+        runtime_scope = make_runtime_scope(self._runtime)
         # The dedup cache is only meaningful inside an active conversation
         # context (a KimiSoul with a live Context); standalone/direct tool
         # invocations without a soul behave exactly like before (no caching).
-        soul_obj = getattr(self._runtime, "soul", None)
-        context_obj = getattr(soul_obj, "_context", None) if soul_obj is not None else None
-        turn_id_obj = (
-            getattr(soul_obj, "_current_turn_id", None) if soul_obj is not None else None
+        context_obj, turn_id, current_history_len = get_active_context_info(
+            self._runtime
         )
-        current_history_len: int | None = None
-        if context_obj is not None:
-            try:
-                current_history_len = len(context_obj.history)
-            except Exception:
-                current_history_len = None
+        submode_cache: ResultDedupCache | None = None
+        submode_key: tuple[object, ...] | None = None
+        submode_fp: tuple[int, int, str] | None = None
+        submode_hit: DedupEntry | None = None
+        is_submode = (
+            params.pdf_page is not None
+            or params.archive_member is not None
+            or params.sql_table is not None
+            or params.sql_query is not None
+        )
         if (
             context_obj is not None
-            and not params.force_reread
-            and read_cache_enabled(self._runtime)
-            and params.pdf_page is None
-            and params.archive_member is None
-            and params.sql_query is None
-            and params.sql_table is None
+            and dedup_enabled(self._runtime)
             and not is_sensitive_file(str(check_path))
-            and _cache_eligible_path(canonical_path)
         ):
             try:
                 if await check_path.exists() and await check_path.is_file():
-                    stat_result = await check_path.stat()
-                    try:
-                        real_st = os.stat(str(check_path))
-                        stat_mtime_ns = real_st.st_mtime_ns
-                        stat_size = real_st.st_size
-                    except OSError:
-                        stat_mtime_ns = int(stat_result.st_mtime * 1_000_000_000)
-                        stat_size = stat_result.st_size
-                    if 0 < stat_size <= _MAX_CACHE_BYTES:
-                        data = await check_path.read_bytes()
-                        content_xxh = xxhash.xxh64(data).hexdigest()
-                        cache = get_read_cache(self._session)
-                        if cache is not None:
-                            cache_key = make_cache_key(
+                    if is_submode and not _is_nondeterministic_sql(params.sql_query):
+                        # Rich read submodes (pdf page / archive member /
+                        # SQLite table or deterministic SELECT) are cached in
+                        # the shared result dedup cache, keyed on the file
+                        # fingerprint plus the exact submode parameters.
+                        submode_fp = await asyncio.to_thread(
+                            compute_file_fingerprint, canonical_path
+                        )
+                        if submode_fp is not None:
+                            fp_mtime_ns, fp_size, fp_hash = submode_fp
+                            wal_sig: tuple[int, int] | None = None
+                            if (
+                                params.sql_table is not None
+                                or params.sql_query is not None
+                            ):
+                                wal_sig = _sqlite_wal_signature(canonical_path)
+                            submode_key = (
+                                runtime_scope,
                                 canonical_path,
-                                offset=line_offset,
-                                limit=n_lines,
-                                outline=params.outline,
-                                symbol=params.symbol,
-                                mtime_ns=stat_mtime_ns,
-                                size=stat_size,
-                                content_xxh64=content_xxh,
-                                max_char=max_char,
-                                char_offset=char_offset,
-                                show_line_numbers=show_line_numbers,
+                                fp_mtime_ns,
+                                fp_size,
+                                fp_hash,
+                                params.pdf_page,
+                                params.archive_member,
+                                params.sql_table,
+                                params.sql_where,
+                                params.sql_order,
+                                params.sql_limit,
+                                params.sql_offset,
+                                params.sql_query,
+                                line_offset,
+                                n_lines,
+                                char_offset,
+                                max_char,
+                                show_line_numbers,
+                                wal_sig,
                             )
-                            turn_no = cache.turn_number(
-                                turn_id_obj
-                                if isinstance(turn_id_obj, str) and turn_id_obj
-                                else None
-                            )
-                            cache_hit = cache.lookup(
-                                cache_key,
-                                current_history_len=current_history_len,
-                            )
-                            if cache_hit is None and not params.outline and not params.symbol:
-                                cache_hit = cache.lookup_covering(
+                            submode_cache = get_result_dedup_cache(self._session)
+                            if submode_cache is not None:
+                                turn_no = submode_cache.turn_number(turn_id)
+                                if not params.force_reread:
+                                    submode_hit = submode_cache.lookup(
+                                        "read_submode",
+                                        submode_key,
+                                        current_history_len=current_history_len,
+                                    )
+                    elif not is_submode and _cache_eligible_path(canonical_path):
+                        stat_result = await check_path.stat()
+                        try:
+                            real_st = os.stat(str(check_path))
+                            stat_mtime_ns = real_st.st_mtime_ns
+                            stat_size = real_st.st_size
+                        except OSError:
+                            stat_mtime_ns = int(stat_result.st_mtime * 1_000_000_000)
+                            stat_size = stat_result.st_size
+                        if 0 < stat_size <= _MAX_CACHE_BYTES:
+                            data = await check_path.read_bytes()
+                            content_xxh = xxhash.xxh64(data).hexdigest()
+                            cache = get_read_cache(self._session)
+                            if cache is not None:
+                                cache_key = make_cache_key(
                                     canonical_path,
-                                    line_offset,
-                                    n_lines,
-                                    content_xxh64=content_xxh,
-                                    mtime_ns=stat_mtime_ns,
-                                    size=stat_size,
+                                    offset=line_offset,
+                                    limit=n_lines,
                                     outline=params.outline,
                                     symbol=params.symbol,
-                                    show_line_numbers=show_line_numbers,
-                                    current_history_len=current_history_len,
-                                    char_offset=char_offset,
+                                    mtime_ns=stat_mtime_ns,
+                                    size=stat_size,
+                                    content_xxh64=content_xxh,
                                     max_char=max_char,
+                                    char_offset=char_offset,
+                                    show_line_numbers=show_line_numbers,
+                                    runtime_scope=runtime_scope,
                                 )
+                                turn_no = cache.turn_number(turn_id)
+                                if not params.force_reread:
+                                    cache_hit = cache.lookup(
+                                        cache_key,
+                                        current_history_len=current_history_len,
+                                    )
+                                    if (
+                                        cache_hit is None
+                                        and not params.outline
+                                        and not params.symbol
+                                    ):
+                                        cache_hit = cache.lookup_covering(
+                                            canonical_path,
+                                            line_offset,
+                                            n_lines,
+                                            content_xxh64=content_xxh,
+                                            mtime_ns=stat_mtime_ns,
+                                            size=stat_size,
+                                            outline=params.outline,
+                                            symbol=params.symbol,
+                                            show_line_numbers=show_line_numbers,
+                                            current_history_len=current_history_len,
+                                            char_offset=char_offset,
+                                            max_char=max_char,
+                                            runtime_scope=runtime_scope,
+                                        )
             except Exception:
                 cache_hit = None
+                submode_hit = None
 
         if cache_hit is not None:
             pointer = format_pointer(cache_hit)
@@ -1052,6 +1204,35 @@ class ReadFile(CallableTool2[Params]):
             )
             return result
 
+        if submode_hit is not None:
+            pointer = format_dedup_pointer(
+                "read",
+                submode_hit,
+                verb="unchanged",
+                extra=_submode_pointer_extra(params),
+            )
+            saved = record_dedup_saved_tokens(
+                self._session,
+                "read",
+                original_tokens=submode_hit.tokens,
+                pointer_text=pointer,
+                files_retrieved=[submode_hit.canonical_path or canonical_path],
+            )
+            result = ToolOk(
+                output=pointer,
+                message=(
+                    f"File unchanged since turn {submode_hit.turn} "
+                    f"(deduplicated read; saved ~{saved} tokens). "
+                    f"Path: {display_path}"
+                ),
+                brief="Unchanged (cached)",
+            )
+            if outside and policy == "warn":
+                result = result.model_copy(
+                    update={"message": "[out of work-dir] " + result.message}
+                )
+            return result
+
         result = await self._read_single_file_inner(
             raw_path,
             line_offset,
@@ -1072,17 +1253,8 @@ class ReadFile(CallableTool2[Params]):
             and isinstance(result, ToolOk)
         ):
             try:
-                from kimi_cli.utils.tokens import count_tokens
-
-                output_text = result.output if isinstance(result.output, str) else ""
-                lines_count = output_text.count("\n") + (
-                    1 if output_text and not output_text.endswith("\n") else 0
-                )
-                msg_text = str(result.message or "")
-                was_truncated = (
-                    "NOTE: output window shows" in msg_text
-                    or ("Max " in msg_text and "reached" in msg_text)
-                    or "were truncated" in msg_text
+                lines_count, bytes_count, tokens, was_truncated = _tool_output_metrics(
+                    result
                 )
                 cache.record(
                     ReadCacheEntry(
@@ -1097,13 +1269,42 @@ class ReadFile(CallableTool2[Params]):
                         content_xxh64=content_xxh,
                         turn=turn_no,
                         lines=lines_count,
-                        bytes_count=len(output_text.encode("utf-8", errors="replace")),
-                        tokens=count_tokens(output_text),
+                        bytes_count=bytes_count,
+                        tokens=tokens,
                         history_len=current_history_len or 0,
                         max_char=max_char,
                         char_offset=char_offset,
                         show_line_numbers=show_line_numbers,
                         truncated=was_truncated,
+                        runtime_scope=runtime_scope,
+                    )
+                )
+            except Exception:
+                pass
+        if (
+            submode_cache is not None
+            and submode_key is not None
+            and submode_fp is not None
+            and isinstance(result, ToolOk)
+        ):
+            try:
+                lines_count, bytes_count, tokens, was_truncated = _tool_output_metrics(
+                    result
+                )
+                submode_cache.record(
+                    DedupEntry(
+                        key=submode_key,
+                        namespace="read_submode",
+                        runtime_scope=runtime_scope,
+                        content_xxh64=submode_fp[2],
+                        turn=turn_no,
+                        history_len=current_history_len or 0,
+                        lines=lines_count,
+                        bytes_count=bytes_count,
+                        tokens=tokens,
+                        truncated=was_truncated,
+                        canonical_path=canonical_path,
+                        meta=_submode_meta(params),
                     )
                 )
             except Exception:

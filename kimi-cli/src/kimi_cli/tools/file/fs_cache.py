@@ -95,6 +95,14 @@ async def invalidate_retrieval_caches_after_write(
         from kimi_cli.tools.file.read_cache import invalidate_read_cache_path
 
         invalidate_read_cache_path(session, path)
+    with contextlib.suppress(Exception):
+        from kimi_cli.tools.result_dedup_cache import (
+            bump_session_epoch,
+            invalidate_result_dedup_path,
+        )
+
+        invalidate_result_dedup_path(session, path)
+        bump_session_epoch(session, "workspace")
     if work_dir is not None:
         with contextlib.suppress(Exception):
             from kimi_cli.repo.repo_map import arefresh_repo_map_file

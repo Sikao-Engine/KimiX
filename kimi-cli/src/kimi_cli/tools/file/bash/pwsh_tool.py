@@ -19,6 +19,7 @@ import regex as re
 from kimi_cli.session import Session
 from kimi_cli.tools import SkipThisTool
 from kimi_cli.tools.display import ShellDisplayBlock
+from kimi_cli.tools.result_dedup_cache import bump_session_epoch
 from kimi_cli.tools.utils import load_desc
 from pydantic import AliasChoices, BaseModel, Field, model_validator
 
@@ -407,6 +408,16 @@ class Powershell(CallableTool2[PowershellParams]):
         Returns:
             ToolOk on success, ToolError on failure or timeout.
         """
+        try:
+            return await self._call_impl(params)
+        finally:
+            # Any shell invocation may mutate the workspace (even a command
+            # that exits non-zero or times out); advance the workspace epoch
+            # so workspace-level dedup entries are never served stale.
+            with contextlib.suppress(Exception):
+                bump_session_epoch(getattr(self, "_session", None), "workspace")
+
+    async def _call_impl(self, params: PowershellParams) -> ToolReturnValue:
         if params.task_id is None:
             command = self._resolve_script_file(params.command)
             if isinstance(command, ToolError):

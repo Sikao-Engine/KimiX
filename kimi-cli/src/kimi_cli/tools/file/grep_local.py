@@ -23,6 +23,7 @@ import os
 import platform
 import shlex
 import tempfile
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -79,6 +80,18 @@ from kimi_cli.tools.file.output_utils import (
     parse_rtk_rg_output,
     truncate_line,
 )
+from kimi_cli.tools.result_dedup_cache import (
+    DedupEntry,
+    canonical_path_str,
+    compute_file_fingerprint,
+    compute_text_xxh64,
+    dedup_enabled,
+    format_dedup_pointer,
+    get_active_context_info,
+    get_result_dedup_cache,
+    make_runtime_scope,
+    record_dedup_saved_tokens,
+)
 from kimi_cli.tools.utils import ToolResultBuilder
 from kimi_cli.utils.logging import logger
 from kimi_cli.utils.path import (
@@ -100,6 +113,7 @@ from kosong.tooling import (
     FIELD_ALIASES_WEB,
     CallableTool2,
     ToolError,
+    ToolOk,
     ToolReturnValue,
     alias_note,
 )
@@ -168,6 +182,10 @@ class Params(BaseModel):
             "Persist matched files."
         ),
         default=True,
+    )
+    force_reread: SkipJsonSchema[bool] = Field(
+        default=False,
+        description=("Bypass grep result dedup cache."),
     )
     include: str | None = Field(
         validation_alias=AliasChoices("include", "glob"),
@@ -267,6 +285,10 @@ _RG_HEAD_LIMIT_MARGIN = 1000  # extra matches for content-mode --max-count
 RG_RANGE_FETCH_CAP = 200_000  # per-file fetch cap when line ranges are used
 _RG_DOWNLOAD_LOCK = asyncio.Lock()
 _RG_CMD = "rg"
+_GREP_MIN_DEDUP_TOKENS = 80
+_GREP_PENDING_RECORDS: ContextVar[list[tuple[list[str], str]] | None] = ContextVar(
+    "grep_pending_records", default=None
+)
 
 # rg content-line grammar with explicit match/context delimiter semantics:
 #   match:   "path:LN:text"   context: "path-LN-text"   separator: "--"
@@ -1207,6 +1229,206 @@ class Grep(CallableTool2[Params]):
             resolved, self._work_dir, self._additional_dirs, policy
         )
 
+    @staticmethod
+    def _request_params_key(params: Params) -> tuple[Any, ...]:
+        """Return the path-independent normalized request tuple for dedup keys."""
+        return (
+            params.pattern,
+            params.include,
+            params.type,
+            params.output_mode,
+            params.before_context,
+            params.after_context,
+            params.context,
+            params.line_number,
+            params.ignore_case,
+            params.head_limit,
+            params.offset,
+            params.multiline,
+            params.include_ignored,
+            params.grouped,
+            params.deduplicate_output,
+            params.max_output_lines,
+        )
+
+    def _canonical_request_paths(self, params: Params) -> tuple[str, ...]:
+        entries = expand_path_entries(params.path) or ["."]
+        cwd = local_path_for_cwd(self._work_dir)
+        out: list[str] = []
+        for entry in entries:
+            path_part, sel = split_path_and_sel(entry)
+            try:
+                resolved = (
+                    cwd / Path(normalize_user_path(path_part)).expanduser()
+                ).resolve()
+                canon = canonical_path_str(resolved)
+            except Exception:
+                canon = str(path_part)
+            if sel:
+                canon = f"{canon}:{sel}"
+            out.append(canon)
+        return tuple(out)
+
+    async def _single_file_fingerprint(
+        self, params: Params
+    ) -> tuple[str, tuple[int, int, str]] | None:
+        """Stage-2 eligibility: one plain existing regular file, fingerprinted."""
+        entries = expand_path_entries(params.path) or ["."]
+        if len(entries) != 1 or _entries_are_rich(entries):
+            return None
+        path_part, sel = split_path_and_sel(entries[0])
+        if sel is not None or parse_archive_path_candidates(path_part):
+            return None
+        if self._vfs is not None:
+            try:
+                if self._vfs.virtual_root.exists() and any(
+                    p.is_file() for p in self._vfs.virtual_root.rglob("*")
+                ):
+                    return None
+            except Exception:
+                return None
+        try:
+            search_path = (
+                local_path_for_cwd(self._work_dir)
+                / Path(normalize_user_path(path_part)).expanduser()
+            ).resolve()
+            if not search_path.is_file() or is_sensitive_file(str(search_path)):
+                return None
+        except Exception:
+            return None
+        fp = await asyncio.to_thread(compute_file_fingerprint, search_path)
+        if fp is None:
+            return None
+        return canonical_path_str(search_path), fp
+
+    def _apply_dedup(
+        self,
+        params: Params,
+        ret: ToolReturnValue,
+        *,
+        dedup_cache: Any,
+        session: Any,
+        runtime_scope: str,
+        turn_id: str | None,
+        current_history_len: int | None,
+        force_reread: bool,
+        single_file_fp: tuple[str, tuple[int, int, str]] | None,
+        single_file_key: tuple[Any, ...] | None,
+    ) -> tuple[ToolReturnValue, bool]:
+        """Stage-1 output-fingerprint dedup plus Stage-2 entry recording."""
+        if ret.is_error or not isinstance(ret.output, str) or not ret.output:
+            return ret, False
+        output_text = ret.output
+        try:
+            from kimi_cli.utils.tokens import count_tokens
+
+            tokens = int(count_tokens(output_text))
+        except Exception:
+            tokens = 0
+        # Tiny results (no matches / a handful of lines) are cheaper inline
+        # than a pointer; leave them untouched.
+        if tokens < _GREP_MIN_DEDUP_TOKENS:
+            return ret, False
+        output_xxh = compute_text_xxh64(output_text)
+        canonical_paths = self._canonical_request_paths(params)
+        request_key = (
+            runtime_scope,
+            params.pattern,
+            canonical_paths,
+            params.include,
+            params.type,
+            params.output_mode,
+            params.before_context,
+            params.after_context,
+            params.context,
+            params.line_number,
+            params.ignore_case,
+            params.head_limit,
+            params.offset,
+            params.multiline,
+            params.include_ignored,
+            params.grouped,
+            params.deduplicate_output,
+            params.max_output_lines,
+        )
+        if not force_reread:
+            entry = dedup_cache.lookup(
+                "grep",
+                request_key,
+                current_history_len=current_history_len,
+            )
+            if entry is not None and entry.content_xxh64 == output_xxh:
+                prefix = (
+                    "[out of work-dir] "
+                    if ret.message.startswith("[out of work-dir]")
+                    else ""
+                )
+                pointer = format_dedup_pointer(
+                    "grep", entry, verb="identical output"
+                )
+                saved = record_dedup_saved_tokens(
+                    session,
+                    "grep",
+                    original_tokens=entry.tokens or tokens,
+                    pointer_text=pointer,
+                    files_retrieved=canonical_paths,
+                )
+                pointer_ret = ToolOk(
+                    output=pointer,
+                    message=(
+                        f"{prefix}Grep output identical since turn {entry.turn} "
+                        f"(deduplicated; saved ~{saved} tokens)."
+                    ),
+                    brief=ret.brief or "Grep output unchanged (cached)",
+                )
+                return pointer_ret, True
+
+        # Miss or force_reread: record/refresh both the request entry (Stage 1)
+        # and the single-file fingerprint entry (Stage 2) when eligible.
+        lines_count = output_text.count("\n") + (
+            1 if output_text and not output_text.endswith("\n") else 0
+        )
+        bytes_count = len(output_text.encode("utf-8", errors="replace"))
+        turn_no = dedup_cache.turn_number(turn_id)
+        canonical_path_value = (
+            single_file_fp[0] if single_file_fp is not None else None
+        )
+        if single_file_key is not None and single_file_fp is not None:
+            dedup_cache.record(
+                DedupEntry(
+                    key=single_file_key,
+                    namespace="grep",
+                    runtime_scope=runtime_scope,
+                    content_xxh64=output_xxh,
+                    turn=turn_no,
+                    history_len=current_history_len or 0,
+                    lines=lines_count,
+                    bytes_count=bytes_count,
+                    tokens=tokens,
+                    canonical_path=canonical_path_value,
+                    meta={
+                        "pattern": params.pattern,
+                        "file_fingerprint": single_file_fp[1],
+                    },
+                )
+            )
+        dedup_cache.record(
+            DedupEntry(
+                key=request_key,
+                namespace="grep",
+                runtime_scope=runtime_scope,
+                content_xxh64=output_xxh,
+                turn=turn_no,
+                history_len=current_history_len or 0,
+                lines=lines_count,
+                bytes_count=bytes_count,
+                tokens=tokens,
+                canonical_path=canonical_path_value,
+                meta={"pattern": params.pattern},
+            )
+        )
+        return ret, False
+
     @override
     async def __call__(self, params: Params, *, _retry: bool = False) -> ToolReturnValue:
         entries = expand_path_entries(params.path) or ["."]
@@ -1226,12 +1448,112 @@ class Grep(CallableTool2[Params]):
                 ),
                 brief="Outside work-dir blocked",
             )
-        ret = await self._call_inner(params, _retry=_retry)
+        session = self._session or getattr(self._runtime, "session", None)
+        runtime_scope = make_runtime_scope(self._runtime)
+        force_reread = bool(getattr(params, "force_reread", False))
+        context_obj, turn_id, current_history_len = get_active_context_info(
+            self._runtime
+        )
+        dedup_cache = (
+            get_result_dedup_cache(session)
+            if not _retry
+            and context_obj is not None
+            and dedup_enabled(self._runtime)
+            else None
+        )
+        single_file_fp: tuple[str, tuple[int, int, str]] | None = None
+        single_file_key: tuple[Any, ...] | None = None
+        if dedup_cache is not None:
+            try:
+                single_file_fp = await self._single_file_fingerprint(params)
+            except Exception:
+                single_file_fp = None
+            if single_file_fp is not None:
+                canonical_path, fp = single_file_fp
+                single_file_key = (
+                    runtime_scope,
+                    "__grep_file__",
+                    canonical_path,
+                    fp[0],
+                    fp[1],
+                    fp[2],
+                    self._request_params_key(params),
+                )
+                if not force_reread:
+                    hit = dedup_cache.lookup(
+                        "grep",
+                        single_file_key,
+                        current_history_len=current_history_len,
+                    )
+                    if hit is not None:
+                        pointer = format_dedup_pointer(
+                            "grep", hit, verb="identical output"
+                        )
+                        saved = record_dedup_saved_tokens(
+                            session,
+                            "grep",
+                            original_tokens=hit.tokens,
+                            pointer_text=pointer,
+                            files_retrieved=[canonical_path],
+                        )
+                        hit_ret = ToolOk(
+                            output=pointer,
+                            message=(
+                                f"Grep output identical since turn {hit.turn} "
+                                f"(deduplicated; saved ~{saved} tokens)."
+                            ),
+                            brief="Grep output unchanged (cached)",
+                        )
+                        if policy == "warn" and any(
+                            d == "warn" for d in outside_decisions
+                        ):
+                            hit_ret = hit_ret.model_copy(
+                                update={
+                                    "message": "[out of work-dir] "
+                                    + hit_ret.message
+                                }
+                            )
+                        return hit_ret
+
+        pending_records: list[tuple[list[str], str]] = []
+        collector_token = None
+        if dedup_cache is not None:
+            collector_token = _GREP_PENDING_RECORDS.set(pending_records)
+        try:
+            ret = await self._call_inner(params, _retry=_retry)
+        finally:
+            if collector_token is not None:
+                _GREP_PENDING_RECORDS.reset(collector_token)
         if policy == "warn" and any(d == "warn" for d in outside_decisions):
             if not ret.message.startswith("[out of work-dir]"):
                 ret = ret.model_copy(
                     update={"message": "[out of work-dir] " + ret.message}
                 )
+        dedup_hit = False
+        if dedup_cache is not None:
+            try:
+                ret, dedup_hit = self._apply_dedup(
+                    params,
+                    ret,
+                    dedup_cache=dedup_cache,
+                    session=session,
+                    runtime_scope=runtime_scope,
+                    turn_id=turn_id,
+                    current_history_len=current_history_len,
+                    force_reread=force_reread,
+                    single_file_fp=single_file_fp,
+                    single_file_key=single_file_key,
+                )
+            except Exception:
+                dedup_hit = False
+        if dedup_hit:
+            pending_records.clear()
+            return ret
+        for record_files, record_cwd in pending_records:
+            try:
+                record_grep_files(session, record_files, cwd=record_cwd)
+            except Exception:
+                pass
         try:
             from kimi_cli.repo.metrics import record_retrieval_result
 
@@ -1262,7 +1584,7 @@ class Grep(CallableTool2[Params]):
                         files.append(path_token)
                 files = list(dict.fromkeys(files))
             record_retrieval_result(
-                self._session,
+                session,
                 "grep",
                 output=ret.output if isinstance(ret.output, str) else "",
                 files_retrieved=files,
@@ -1776,11 +2098,16 @@ class Grep(CallableTool2[Params]):
         if params.record and lines:
             record_files = _collect_record_files(lines, params.output_mode)
             if record_files:
-                record_grep_files(
-                    self._runtime.session,
-                    record_files,
-                    cwd=str(local_path_for_cwd(self._work_dir)),
-                )
+                record_cwd = str(local_path_for_cwd(self._work_dir))
+                collector = _GREP_PENDING_RECORDS.get()
+                if collector is not None:
+                    collector.append((record_files, record_cwd))
+                else:
+                    record_grep_files(
+                        self._runtime.session,
+                        record_files,
+                        cwd=record_cwd,
+                    )
                 record_note = (
                     f"Recorded {len(record_files)} matched file(s) in session "
                     "(use `read`/`edit` on them)."
@@ -2295,11 +2622,16 @@ class Grep(CallableTool2[Params]):
             if params.record and lines:
                 record_files = _collect_record_files(lines, output_mode)
                 if record_files:
-                    record_grep_files(
-                        self._runtime.session,
-                        record_files,
-                        cwd=str(local_path_for_cwd(self._work_dir)),
-                    )
+                    record_cwd = str(local_path_for_cwd(self._work_dir))
+                    collector = _GREP_PENDING_RECORDS.get()
+                    if collector is not None:
+                        collector.append((record_files, record_cwd))
+                    else:
+                        record_grep_files(
+                            self._runtime.session,
+                            record_files,
+                            cwd=record_cwd,
+                        )
 
             if rich_notes:
                 skip_note = (

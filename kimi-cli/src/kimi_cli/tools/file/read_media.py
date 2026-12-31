@@ -32,11 +32,14 @@ channel has no kosong equivalent, so it maps to the model-facing
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, override
 
 from pydantic import AliasChoices, BaseModel, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from kaos.path import KaosPath
 from kimi_cli.soul.agent import Runtime
@@ -44,10 +47,24 @@ from kimi_cli.tools import SkipThisTool
 from kimi_cli.tools.file.session_bridge import before_tool, merge_message
 from kimi_cli.tools.concurrency import file_lock_keys
 from kimi_cli.tools.file.utils import MEDIA_SNIFF_BYTES, FileType, detect_file_type
+from kimi_cli.tools.result_dedup_cache import (
+    MAX_FULL_HASH_BYTES,
+    DedupEntry,
+    ResultDedupCache,
+    canonical_path_str,
+    compute_file_fingerprint,
+    dedup_enabled,
+    format_dedup_pointer,
+    get_active_context_info,
+    get_result_dedup_cache,
+    make_runtime_scope,
+    record_dedup_saved_tokens,
+)
 from kimi_cli.tools.utils import load_desc
 from kimi_cli.utils.io import atomic_write_bytes_async
 from kimi_cli.utils.keyed_lock import keyed_locks
 from kimi_cli.utils.environment import resolve_platform_shell_name
+from kimi_cli.utils.sensitive import is_sensitive_file
 from kimi_cli.utils.image_compress import (
     IMAGE_BYTE_BUDGET,
     MAX_IMAGE_DECODE_BYTES,
@@ -235,6 +252,10 @@ class Params(BaseModel):
         default=True,
         description="Query the session server (e.g. LSP bridge); set false to skip.",
     )
+    force_reread: SkipJsonSchema[bool] = Field(
+        default=False,
+        description="Bypass the cross-turn media dedup cache and re-emit the media.",
+    )
 
     @model_validator(mode="after")
     def _validate_region(self) -> Params:
@@ -247,6 +268,68 @@ class Params(BaseModel):
         if self.full_resolution and self.info_only:
             raise ValueError("Cannot set both full_resolution=True and info_only=True.")
         return self
+
+
+def _normalize_region_norm(region: Region | None) -> tuple[int, int, int, int] | None:
+    """Hashable canonical form of the explicit pixel *region* parameter."""
+    if region is None:
+        return None
+    return (int(region.x), int(region.y), int(region.width), int(region.height))
+
+
+def _normalize_region_pct(raw: str | None) -> object:
+    """Hashable canonical form of the ``region_pct`` string."""
+    if raw is None:
+        return None
+    text = raw.strip()
+    parts = [part.strip() for part in text.split(",")]
+    if len(parts) == 4:
+        try:
+            return tuple(float(part) for part in parts)
+        except ValueError:
+            pass
+    return text
+
+
+def _media_output_tokens(result: ToolOk) -> tuple[int, int]:
+    """Return ``(lines, tokens)`` for a ``read_image`` ToolOk (multimodal-aware)."""
+    from kimi_cli.utils.tokens import MEDIA_PART_TOKEN_ESTIMATE, count_tokens
+
+    output = result.output
+    if isinstance(output, str):
+        lines_count = output.count("\n") + (
+            1 if output and not output.endswith("\n") else 0
+        )
+        return max(1, lines_count), count_tokens(output)
+    parts = output if isinstance(output, list) else []
+    text_chunks: list[str] = []
+    media_parts = 0
+    for part in parts:
+        if getattr(part, "type", None) in ("image_url", "audio_url", "video_url"):
+            media_parts += 1
+        text = getattr(part, "text", None)
+        if isinstance(text, str) and text:
+            text_chunks.append(text)
+    if not text_chunks and isinstance(result.message, str) and result.message:
+        text_chunks.append(result.message)
+    joined = "\n".join(text_chunks)
+    tokens = count_tokens(joined) + media_parts * MEDIA_PART_TOKEN_ESTIMATE
+    return max(1, len(text_chunks)), tokens
+
+
+@dataclass(slots=True)
+class _MediaDedupState:
+    """Everything needed to record a read_image result after a cache miss."""
+
+    session: object
+    cache: ResultDedupCache
+    runtime_scope: str
+    key: tuple[object, ...]
+    canonical_path: str
+    digest: str
+    source_size: int
+    turn: int
+    history_len: int
 
 
 class ReadMediaFile(CallableTool2[Params]):
@@ -541,6 +624,181 @@ class ReadMediaFile(CallableTool2[Params]):
 
         return ToolOk(output=wrapped, message=note)
 
+    def _media_dedup_key(
+        self,
+        runtime_scope: str,
+        canonical_path: str,
+        fingerprint: tuple[int, int, str],
+        params: Params,
+    ) -> tuple[object, ...]:
+        mtime_ns, size, digest = fingerprint
+        return (
+            runtime_scope,
+            canonical_path,
+            mtime_ns,
+            size,
+            digest,
+            _normalize_region_norm(params.region),
+            _normalize_region_pct(params.region_pct),
+            bool(params.full_resolution),
+            bool(params.info_only),
+            params.max_dimension,
+            bool(params.auto_convert),
+        )
+
+    @staticmethod
+    def _find_loaded_entry(
+        cache: ResultDedupCache,
+        info_key: tuple[object, ...],
+        current_history_len: int | None,
+    ) -> DedupEntry | None:
+        """Find a cached full-media read for the same file fingerprint."""
+        prefix = info_key[:5]  # runtime_scope, canonical_path, mtime, size, digest
+        for entry in cache.iter_namespace("read_image"):
+            if len(entry.key) < 9:
+                continue
+            if entry.key[:5] != prefix:
+                continue
+            if bool(entry.key[8]):  # info_only entry, not a loaded media entry
+                continue
+            if (
+                current_history_len is not None
+                and entry.history_len > max(0, current_history_len)
+            ):
+                continue
+            return entry
+        return None
+
+    async def _dedup_lookup(
+        self, path: KaosPath, params: Params, file_type: FileType
+    ) -> tuple[ToolReturnValue | None, _MediaDedupState | None]:
+        """Check the cross-turn media dedup cache before decoding media.
+
+        Returns ``(hit_result_or_None, record_state_or_None)``.  Only an
+        active conversation context (a live ``KimiSoul`` context) with dedup
+        enabled participates; every step is failure-isolated.
+        """
+        try:
+            if not dedup_enabled(self._runtime):
+                return None, None
+            context_obj, turn_id, current_history_len = get_active_context_info(
+                self._runtime
+            )
+            if context_obj is None:
+                return None, None
+            session = getattr(self._runtime, "session", None)
+            if session is None:
+                return None, None
+            canonical = canonical_path_str(str(path))
+            if is_sensitive_file(canonical):
+                return None, None
+            fingerprint = await asyncio.to_thread(
+                compute_file_fingerprint,
+                str(path),
+                max_full_hash_bytes=MAX_FULL_HASH_BYTES,
+            )
+            if fingerprint is None:
+                return None, None
+            cache = get_result_dedup_cache(session)
+            if cache is None:
+                return None, None
+            runtime_scope = make_runtime_scope(self._runtime)
+            key = self._media_dedup_key(runtime_scope, canonical, fingerprint, params)
+            state = _MediaDedupState(
+                session=session,
+                cache=cache,
+                runtime_scope=runtime_scope,
+                key=key,
+                canonical_path=canonical,
+                digest=fingerprint[2],
+                source_size=fingerprint[1],
+                turn=cache.turn_number(turn_id),
+                history_len=current_history_len or 0,
+            )
+            if params.force_reread:
+                return None, state
+            if params.info_only:
+                loaded = self._find_loaded_entry(cache, key, current_history_len)
+                if loaded is not None:
+                    pointer = format_dedup_pointer(
+                        "read_image",
+                        loaded,
+                        verb="already loaded",
+                        extra=", metadata available in context",
+                    )
+                    display_path = params.file_path.replace("\\", "/")
+                    record_dedup_saved_tokens(
+                        session,
+                        canonical,
+                        original_tokens=loaded.tokens,
+                        pointer_text=pointer,
+                        files_retrieved=(display_path,),
+                    )
+                    return (
+                        ToolOk(
+                            output=pointer,
+                            message=pointer,
+                            brief="Media already loaded",
+                        ),
+                        state,
+                    )
+            entry = cache.lookup(
+                "read_image", key, current_history_len=current_history_len
+            )
+            if entry is not None:
+                pointer = format_dedup_pointer("read_image", entry, verb="unchanged")
+                display_path = params.file_path.replace("\\", "/")
+                record_dedup_saved_tokens(
+                    session,
+                    canonical,
+                    original_tokens=entry.tokens,
+                    pointer_text=pointer,
+                    files_retrieved=(display_path,),
+                )
+                return (
+                    ToolOk(
+                        output=pointer,
+                        message=pointer,
+                        brief=f"{file_type.kind.capitalize()} unchanged",
+                    ),
+                    state,
+                )
+            return None, state
+        except Exception:
+            return None, None
+
+    def _record_media_dedup(
+        self,
+        state: _MediaDedupState,
+        result: ToolOk,
+        params: Params,
+        file_type: FileType,
+    ) -> None:
+        try:
+            lines_count, tokens = _media_output_tokens(result)
+            state.cache.record(
+                DedupEntry(
+                    key=state.key,
+                    namespace="read_image",
+                    runtime_scope=state.runtime_scope,
+                    content_xxh64=state.digest,
+                    turn=state.turn,
+                    history_len=state.history_len,
+                    lines=lines_count,
+                    bytes_count=state.source_size,
+                    tokens=tokens,
+                    canonical_path=state.canonical_path,
+                    meta={
+                        "mime": file_type.mime_type,
+                        "size": state.source_size,
+                        "info_only": bool(params.info_only),
+                        "display_path": params.file_path.replace("\\", "/"),
+                    },
+                )
+            )
+        except Exception:
+            pass
+
     @override
     async def __call__(self, params: Params) -> ToolReturnValue:
         server_info: str | None = None
@@ -614,6 +872,18 @@ class ReadMediaFile(CallableTool2[Params]):
                     ),
                     brief="Unsupported media type",
                 )
+            if file_type.kind == "video" and "video_in" not in self._capabilities:
+                return ToolError(
+                    message=(
+                        "The current model does not support video input. "
+                        "Tell the user to use a model with video input capability."
+                    ),
+                    brief="Unsupported media type",
+                )
+
+            dedup_hit, dedup_state = await self._dedup_lookup(p, params, file_type)
+            if dedup_hit is not None:
+                return dedup_hit
               # Formats outside the provider-accepted set (AVIF, HEIC, BMP,
               # TIFF, ICO, …) must never reach the model: once the image_url
               # lands in the history every subsequent request in the session
@@ -663,14 +933,6 @@ class ReadMediaFile(CallableTool2[Params]):
                         ),
                         brief="Unsupported image format",
                     )
-            if file_type.kind == "video" and "video_in" not in self._capabilities:
-                return ToolError(
-                    message=(
-                        "The current model does not support video input. "
-                        "Tell the user to use a model with video input capability."
-                    ),
-                    brief="Unsupported media type",
-                )
 
             stat = await p.stat()
             size = stat.st_size
@@ -720,7 +982,10 @@ class ReadMediaFile(CallableTool2[Params]):
                     brief="Image too large",
                 )
 
-            return await self._read_media(p, file_type, params, size)
+            result = await self._read_media(p, file_type, params, size)
+            if dedup_state is not None and isinstance(result, ToolOk):
+                self._record_media_dedup(dedup_state, result, params, file_type)
+            return result
         except Exception as e:
             logger.warning("read_image failed: {path}: {error}", path=params.file_path, error=e)
             return ToolError(

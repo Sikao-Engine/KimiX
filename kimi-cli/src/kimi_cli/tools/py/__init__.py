@@ -16,6 +16,7 @@ from pydantic import AliasChoices, BaseModel, Field, model_validator
 
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 from kimi_cli.tools.concurrency import locked_atomic_write_text
+from kimi_cli.tools.result_dedup_cache import bump_session_epoch
 from kimi_cli.tools.common import (
     ProcessTask,
     read_text_auto_encoding,
@@ -517,6 +518,15 @@ class python(CallableTool2[Params]):  # noqa: N801
         return script_path, False
 
     async def __call__(self, params: Params) -> ToolReturnValue:
+        try:
+            return await self._call_impl(params)
+        finally:
+            # Python code can mutate the workspace arbitrarily; advance the
+            # workspace epoch so workspace-level dedup entries stay fresh.
+            with contextlib.suppress(Exception):
+                bump_session_epoch(getattr(self, "_session", None), "workspace")
+
+    async def _call_impl(self, params: Params) -> ToolReturnValue:
         # Early dispatch: continue an existing session
         if params.task_id is not None:
             return await self._continue_session(params)

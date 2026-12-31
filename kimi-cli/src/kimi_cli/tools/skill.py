@@ -27,7 +27,17 @@ from kimi_cli.skill import (
     normalize_skill_name,
 )
 from kimi_cli.soul.agent import Runtime
-from kimi_cli.tools.skill_load_cache import get_skill_load_cache
+from kimi_cli.tools.result_dedup_cache import (
+    DedupEntry,
+    compute_text_xxh64,
+    dedup_enabled,
+    format_dedup_pointer,
+    get_active_context_info,
+    get_result_dedup_cache,
+    make_runtime_scope,
+    record_dedup_saved_tokens,
+)
+from kimi_cli.tools.skill_load_cache import SkillLoadKey, get_skill_load_cache
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 
 _MAX_SKILL_MD_BYTES = 65536
@@ -140,6 +150,68 @@ class SkillTool(CallableTool2[Params]):
         except Exception:  # noqa: BLE001 — usage tracking must never break skill load
             pass
 
+    def _maybe_dedup_listing(self, listing: str, params: Params) -> ToolReturnValue:
+        """Deduplicate identical skill listings inside an active context."""
+        context_obj, turn_id, current_history_len = get_active_context_info(
+            self._runtime
+        )
+        if context_obj is None or params.force or not dedup_enabled(self._runtime):
+            return ToolOk(output=listing, brief="Listed available skills")
+        try:
+            session = getattr(self._runtime, "session", None)
+            dedup_cache = get_result_dedup_cache(session)
+            if dedup_cache is None:
+                return ToolOk(output=listing, brief="Listed available skills")
+            runtime_scope = make_runtime_scope(self._runtime)
+            # Post-render fingerprint: the key embeds the rendered content
+            # hash, so any catalog change is an automatic miss (zero staleness).
+            listing_xxh = compute_text_xxh64(listing)
+            key = (runtime_scope, listing_xxh)
+            entry = dedup_cache.lookup(
+                "skill_list",
+                key,
+                current_history_len=current_history_len,
+            )
+            if entry is not None:
+                pointer = format_dedup_pointer(
+                    "skill", entry, verb="listed", param_hint="force=true"
+                )
+                saved = record_dedup_saved_tokens(
+                    session,
+                    "skill",
+                    original_tokens=entry.tokens,
+                    pointer_text=pointer,
+                )
+                return ToolOk(
+                    output=pointer,
+                    message=(
+                        f"Skill listing unchanged since turn {entry.turn} "
+                        f"(deduplicated; saved ~{saved} tokens)."
+                    ),
+                    brief="Skill list unchanged (cached)",
+                )
+            from kimi_cli.utils.tokens import count_tokens
+
+            lines_count = listing.count("\n") + (
+                1 if listing and not listing.endswith("\n") else 0
+            )
+            dedup_cache.record(
+                DedupEntry(
+                    key=key,
+                    namespace="skill_list",
+                    runtime_scope=runtime_scope,
+                    content_xxh64=listing_xxh,
+                    turn=dedup_cache.turn_number(turn_id),
+                    history_len=current_history_len or 0,
+                    lines=lines_count,
+                    bytes_count=len(listing.encode("utf-8", errors="replace")),
+                    tokens=count_tokens(listing),
+                )
+            )
+        except Exception:  # noqa: BLE001 — dedup must never break skill listing
+            pass
+        return ToolOk(output=listing, brief="Listed available skills")
+
     async def __call__(self, params: Params) -> ToolReturnValue:
         await self._refresh_skills()
         if not params.name.strip():
@@ -147,14 +219,12 @@ class SkillTool(CallableTool2[Params]):
             usage_scores = usage_store.scores() if usage_store is not None else None
             llm = getattr(self._runtime, "llm", None)
             max_ctx = getattr(llm, "max_context_size", None) if llm is not None else None
-            return ToolOk(
-                output=format_skills_for_prompt(
-                    self._skills.values(),
-                    max_context_size=max_ctx,
-                    usage_scores=usage_scores,
-                ),
-                brief="Listed available skills",
+            listing = format_skills_for_prompt(
+                self._skills.values(),
+                max_context_size=max_ctx,
+                usage_scores=usage_scores,
             )
+            return self._maybe_dedup_listing(listing, params)
         skill = self._skills.get(normalize_skill_name(params.name))
         if skill is None:
             available = ", ".join(sorted(s.name for s in self._skills.values())) or "(none)"
@@ -173,6 +243,11 @@ class SkillTool(CallableTool2[Params]):
             stat = None
         session = getattr(self._runtime, "session", None)
         cache = get_skill_load_cache(session)
+        context_obj, turn_id, current_history_len = get_active_context_info(
+            self._runtime
+        )
+        runtime_scope = make_runtime_scope(self._runtime)
+        dedup_cache = get_result_dedup_cache(session)
         mtime_ns = 0
         size = 0
         if stat is not None:
@@ -191,7 +266,7 @@ class SkillTool(CallableTool2[Params]):
         scope_label = getattr(self._runtime, "subagent_id", None)
         if not isinstance(scope_label, str) or not scope_label:
             scope_label = str(getattr(self._runtime, "role", "") or "root")
-        cache_key = (
+        cache_key: SkillLoadKey = (
             id(self._runtime),
             scope_label,
             normalize_skill_name(skill.name),
@@ -200,19 +275,40 @@ class SkillTool(CallableTool2[Params]):
         )
         if (
             not params.force
+            and dedup_enabled(self._runtime)
             and stat is not None
             and cache is not None
             and cache_key in cache
         ):
-            self._record_skill_usage(skill.name)
-            return ToolOk(
-                output=(
+            cached = cache.get(cache_key)
+            cached_entry = cached if isinstance(cached, DedupEntry) else None
+            stale = (
+                cached_entry is not None
+                and context_obj is not None
+                and current_history_len is not None
+                and cached_entry.history_len > max(0, current_history_len)
+            )
+            if stale:
+                cache.pop(cache_key, None)
+            else:
+                self._record_skill_usage(skill.name)
+                pointer = (
                     f'Skill "{skill.name}" is already loaded in this context at {path} '
                     "(unchanged); reuse the earlier Skill content or pass force=true "
                     "to re-read and re-emit it."
-                ),
-                brief=f"Skill already loaded: {skill.name}",
-            )
+                )
+                if cached_entry is not None:
+                    record_dedup_saved_tokens(
+                        session,
+                        "skill",
+                        original_tokens=cached_entry.tokens,
+                        pointer_text=pointer,
+                        files_retrieved=[path],
+                    )
+                return ToolOk(
+                    output=pointer,
+                    brief=f"Skill already loaded: {skill.name}",
+                )
         if stat is not None and stat.st_size > _MAX_SKILL_MD_BYTES:
             self._record_skill_usage(skill.name)
             return ToolOk(
@@ -237,13 +333,39 @@ class SkillTool(CallableTool2[Params]):
                 ),
                 brief="Skill document unreadable",
             )
+        output = f"Skill file path: {path}\n\n{content}"
         if cache is not None and stat is not None:
             try:
-                cache[cache_key] = True
+                from kimi_cli.utils.tokens import count_tokens
+
+                lines_count = output.count("\n") + (
+                    1 if output and not output.endswith("\n") else 0
+                )
+                turn = (
+                    dedup_cache.turn_number(turn_id)
+                    if dedup_cache is not None
+                    else 0
+                )
+                cache[cache_key] = DedupEntry(
+                    key=cache_key,
+                    namespace="skill",
+                    runtime_scope=runtime_scope,
+                    content_xxh64=compute_text_xxh64(content),
+                    turn=turn,
+                    history_len=current_history_len or 0,
+                    lines=lines_count,
+                    bytes_count=len(output.encode("utf-8", errors="replace")),
+                    tokens=count_tokens(output),
+                    canonical_path=path,
+                    meta={"skill": skill.name},
+                )
+                if len(cache) > 512:
+                    for old_key in list(cache)[:128]:
+                        cache.pop(old_key, None)
             except Exception:  # noqa: BLE001 — cache must never break skill load
                 pass
         self._record_skill_usage(skill.name)
         return ToolOk(
-            output=f"Skill file path: {path}\n\n{content}",
+            output=output,
             brief=f"Loaded skill: {skill.name} ({path})",
         )

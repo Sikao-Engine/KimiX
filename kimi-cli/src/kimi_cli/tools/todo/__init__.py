@@ -16,6 +16,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     ValidationError,
     field_validator,
     model_validator,
@@ -28,6 +29,19 @@ from kimi_cli.config import verification_enabled
 from kimi_cli.session_state import TodoItemState, TodoStatus, strip_legacy_todo_fields
 from kimi_cli.soul.agent import Runtime
 from kimi_cli.tools.display import TodoDisplayBlock, TodoDisplayItem
+from kimi_cli.tools.result_dedup_cache import (
+    DEFAULT_TODO_MIN_TOKENS,
+    DedupEntry,
+    bump_session_epoch,
+    compute_text_xxh64,
+    dedup_enabled,
+    format_dedup_pointer,
+    get_active_context_info,
+    get_result_dedup_cache,
+    get_session_epoch,
+    make_runtime_scope,
+    record_dedup_saved_tokens,
+)
 from kimi_cli.tools.utils import repair_json_string
 from kosong.tooling import (
     _COMMON_FIELD_ALIASES,
@@ -43,6 +57,37 @@ _TODOLIST_DESCRIPTION = (
     "mode='merge' upserts, 'replace' sets full tree, 'clear' empties. "
     "`parent` scopes; `on_conflict` handles duplicates. One `in_progress`."
 )
+
+
+def _todo_min_dedup_tokens(runtime: Any) -> int:
+    """Return the read-dedup token threshold from loop_control or default."""
+    try:
+        raw = getattr(
+            getattr(getattr(runtime, "config", None), "loop_control", None),
+            "todo_dedup_min_tokens",
+            None,
+        )
+        if (
+            isinstance(raw, (int, float))
+            and not isinstance(raw, bool)
+            and raw >= 0
+        ):
+            return int(raw)
+    except Exception:
+        pass
+    return DEFAULT_TODO_MIN_TOKENS
+
+
+def _todo_output_metrics(text: str) -> tuple[int, int, int]:
+    lines = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+    bytes_count = len(text.encode("utf-8", errors="replace"))
+    try:
+        from kimi_cli.utils.tokens import count_tokens
+
+        tokens = int(count_tokens(text))
+    except Exception:
+        tokens = 0
+    return lines, bytes_count, tokens
 
 
 def _truncate_prompt(text: str, max_len: int = 200) -> str:
@@ -562,6 +607,37 @@ class Params(BaseModel):
         description="Demote extra in_progress items.",
     )
 
+    # Hidden bypass parameter (force_reread=true).  Kept out of
+    # ``model_fields`` on purpose: the todo tool contract pins the exact
+    # public Params field set, while the bypass still needs to be accepted
+    # (and never advertised in the schema).
+    _force_reread: bool = PrivateAttr(default=False)
+
+    @property
+    def force_reread(self) -> bool:
+        return self._force_reread
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _extract_force_reread(cls, data: Any, handler: Callable[[Any], Any]) -> Any:
+        force = False
+        payload = data
+        if isinstance(data, dict) and "force_reread" in data:
+            payload = dict(cast(dict[str, Any], data))
+            raw = payload.pop("force_reread")
+            if isinstance(raw, bool):
+                force = raw
+            elif isinstance(raw, str):
+                force = raw.strip().lower() in ("1", "true", "yes", "on")
+            else:
+                force = bool(raw)
+        instance = handler(payload)
+        try:
+            instance._force_reread = force
+        except Exception:
+            pass
+        return instance
+
     @field_validator("mode", mode="before")
     @classmethod
     def _validate_mode(cls, v: Any) -> str:
@@ -733,15 +809,104 @@ class TodoList(CallableTool2[Params]):
         super().__init__()
         self._runtime = runtime
 
+    def _invalidate_todo_dedup(self) -> None:
+        """Bump the todo epoch and drop cached todo reads after a write."""
+        try:
+            session = getattr(self._runtime, "session", None)
+            bump_session_epoch(session, "todo")
+            cache = get_result_dedup_cache(session)
+            if cache is not None:
+                cache.invalidate_namespace("todo")
+        except Exception:
+            pass
+
+    def _maybe_dedup_read(
+        self, params: Params, result: ToolReturnValue
+    ) -> ToolReturnValue:
+        """Fold long repeated todo reads into a compact pointer."""
+        if result.is_error or not isinstance(result.output, str) or not result.output:
+            return result
+        context_obj, turn_id, current_history_len = get_active_context_info(
+            self._runtime
+        )
+        if context_obj is None or not dedup_enabled(self._runtime):
+            return result
+        session = getattr(self._runtime, "session", None)
+        cache = get_result_dedup_cache(session)
+        if cache is None:
+            return result
+        output = result.output
+        lines, bytes_count, tokens = _todo_output_metrics(output)
+        min_tokens = _todo_min_dedup_tokens(self._runtime)
+        if tokens < min_tokens:
+            # Short lists are anti-drift anchors: keep them inline.
+            return result
+        runtime_scope = make_runtime_scope(self._runtime)
+        todo_epoch = get_session_epoch(session, "todo")
+        content_xxh = compute_text_xxh64(output)
+        key = (runtime_scope, todo_epoch, content_xxh)
+        force_reread = bool(getattr(params, "force_reread", False))
+        if not force_reread:
+            try:
+                entry = cache.lookup(
+                    "todo", key, current_history_len=current_history_len
+                )
+            except Exception:
+                entry = None
+            if entry is not None:
+                pointer = format_dedup_pointer("todo_list", entry, verb="unchanged")
+                saved = record_dedup_saved_tokens(
+                    session,
+                    "todo_list",
+                    original_tokens=entry.tokens or tokens,
+                    pointer_text=pointer,
+                )
+                return ToolReturnValue(
+                    is_error=False,
+                    output=pointer,
+                    message=(
+                        f"Current todo list unchanged since turn {entry.turn} "
+                        f"(deduplicated; saved ~{saved} tokens)."
+                    ),
+                    display=[],
+                )
+        try:
+            cache.record(
+                DedupEntry(
+                    key=key,
+                    namespace="todo",
+                    runtime_scope=runtime_scope,
+                    content_xxh64=content_xxh,
+                    turn=cache.turn_number(turn_id),
+                    history_len=current_history_len or 0,
+                    lines=lines,
+                    bytes_count=bytes_count,
+                    tokens=tokens,
+                    meta={"message": str(result.message or "")},
+                )
+            )
+        except Exception:
+            pass
+        return result
+
     @override
     async def __call__(self, params: Params) -> ToolReturnValue:
         if params.todos is None:
             if params.mode == "clear":
-                return await self._write_todos([], params)
-            return self._read_todos()
+                result = await self._write_todos([], params)
+                if not result.is_error:
+                    self._invalidate_todo_dedup()
+                return result
+            return self._maybe_dedup_read(params, self._read_todos())
         if params.mode == "merge":
-            return await self._merge_upsert(params)
-        return await self._write_todos(params.todos, params)
+            result = await self._merge_upsert(params)
+            if not result.is_error:
+                self._invalidate_todo_dedup()
+            return result
+        result = await self._write_todos(params.todos, params)
+        if not result.is_error:
+            self._invalidate_todo_dedup()
+        return result
 
     # ---- Write mode --------------------------------------------------------
 

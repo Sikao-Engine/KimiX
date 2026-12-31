@@ -77,6 +77,7 @@ class Session:
     # modules; typed ``Any`` to avoid import cycles.
     read_cache: Any | None = field(default=None, repr=False, compare=False)
     retrieval_metrics: Any | None = field(default=None, repr=False, compare=False)
+    result_dedup_cache: Any | None = field(default=None, repr=False, compare=False)
 
     # Internal: optional append-only JSONL HistoryIndex attached by KimiSoul.
     # Closed before session-dir operations so Windows file locks are released.

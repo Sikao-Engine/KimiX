@@ -1,12 +1,26 @@
 import inspect
+import time
 from typing import Any, ClassVar, override
 
 from pydantic import BaseModel, Field
+from pydantic.json_schema import SkipJsonSchema
 
 from kimi_cli.config import Config
 from kimi_cli.soul.agent import Runtime
 from kimi_cli.tools import SkipThisTool
 from kimi_cli.tools.file.output_utils import resolve_max_context_size
+from kimi_cli.tools.result_dedup_cache import (
+    DEFAULT_WEB_SEARCH_TTL_SECONDS,
+    DedupEntry,
+    compute_text_xxh64,
+    dedup_enabled,
+    format_dedup_pointer,
+    get_active_context_info,
+    get_dedup_ttl,
+    get_result_dedup_cache,
+    make_runtime_scope,
+    record_dedup_saved_tokens,
+)
 from kimi_cli.tools.utils import ToolResultBuilder
 from kimi_cli.utils.logging import logger as _logging_logger
 from kosong.tooling import CallableTool2, ToolReturnValue
@@ -36,6 +50,10 @@ class Params(BaseModel):
     include_content: bool = Field(
         description="Include full page content (more tokens).",
         default=False,
+    )
+    force_reread: SkipJsonSchema[bool] = Field(
+        default=False,
+        description="Bypass web search dedup cache and search again.",
     )
 
 
@@ -100,6 +118,63 @@ class SearchWeb(CallableTool2[Params]):
                 brief="Search service not configured",
             )
 
+        session = getattr(self._runtime, "session", None)
+        context_obj, turn_id, current_history_len = get_active_context_info(
+            self._runtime
+        )
+        dedup_cache = (
+            get_result_dedup_cache(session)
+            if context_obj is not None and dedup_enabled(self._runtime)
+            else None
+        )
+        runtime_scope = make_runtime_scope(self._runtime)
+        normalized_query = " ".join(params.query.lower().split())
+        key = (
+            runtime_scope,
+            normalized_query,
+            params.limit,
+            params.include_content,
+        )
+        force_reread = bool(getattr(params, "force_reread", False))
+        ttl = get_dedup_ttl(
+            self._runtime,
+            "web_search_dedup_ttl_seconds",
+            DEFAULT_WEB_SEARCH_TTL_SECONDS,
+        )
+        if dedup_cache is not None and not force_reread:
+            try:
+                entry = dedup_cache.lookup(
+                    "web_search",
+                    key,
+                    current_history_len=current_history_len,
+                    ttl_seconds=ttl,
+                )
+            except Exception:
+                entry = None
+            if entry is not None:
+                age_s = max(0.0, time.monotonic() - entry.created_at)
+                pointer = format_dedup_pointer(
+                    "web_search",
+                    entry,
+                    verb="already searched",
+                    extra=f", {age_s:.0f}s ago",
+                )
+                saved = record_dedup_saved_tokens(
+                    session,
+                    "web_search",
+                    original_tokens=entry.tokens,
+                    pointer_text=pointer,
+                )
+                builder.write(pointer)
+                return builder.ok(
+                    message=(
+                        f"Web search results already in context from turn "
+                        f"{entry.turn} ({age_s:.0f}s ago; deduplicated; "
+                        f"saved ~{saved} tokens)."
+                    ),
+                    brief="Web search unchanged (cached)",
+                )
+
         # ``provider_any`` keeps the call untyped so sync and async providers
         # with different optional kwargs (e.g. ``include_content``) both work.
         provider_any: Any = provider
@@ -132,4 +207,36 @@ class SearchWeb(CallableTool2[Params]):
             if content:
                 builder.write(f"{content}\n\n")
 
-        return builder.ok()
+        response = builder.ok()
+        if dedup_cache is not None:
+            try:
+                output_text = (
+                    response.output if isinstance(response.output, str) else ""
+                )
+                lines_count = output_text.count("\n") + (
+                    1 if output_text and not output_text.endswith("\n") else 0
+                )
+                bytes_count = len(output_text.encode("utf-8", errors="replace"))
+                from kimi_cli.utils.tokens import count_tokens
+
+                tokens = int(count_tokens(output_text))
+                dedup_cache.record(
+                    DedupEntry(
+                        key=key,
+                        namespace="web_search",
+                        runtime_scope=runtime_scope,
+                        content_xxh64=compute_text_xxh64(output_text),
+                        turn=dedup_cache.turn_number(turn_id),
+                        history_len=current_history_len or 0,
+                        lines=lines_count,
+                        bytes_count=bytes_count,
+                        tokens=tokens,
+                        meta={
+                            "query": params.query,
+                            "normalized_query": normalized_query,
+                        },
+                    )
+                )
+            except Exception:
+                pass
+        return response

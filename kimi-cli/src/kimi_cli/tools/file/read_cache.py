@@ -44,6 +44,7 @@ class ReadCacheEntry:
     char_offset: int = 0
     show_line_numbers: bool = True
     truncated: bool = False
+    runtime_scope: str = ""
 
 
 class ReadCache:
@@ -128,18 +129,24 @@ class ReadCache:
         current_history_len: int | None = None,
         char_offset: int = 0,
         max_char: int | None = None,
+        runtime_scope: str = "",
     ) -> ReadCacheEntry | None:
         """Return an earlier untruncated read whose line range covers the request.
 
         Enables sub-range dedup: reading lines 1-300 then lines 100-200 returns
         the cached pointer instead of re-emitting already-in-context content.
+        Negative ``offset`` (tail mode) is also covered: a cached tail of
+        ``-K`` lines covers any smaller tail request for the same file.
         Never mutates earlier messages (zero prompt-cache invalidation).
         """
-        if outline or symbol or offset <= 0 or limit <= 0:
+        if outline or symbol or offset == 0 or limit <= 0:
             return None
         target = _canonical(canonical_path)
+        tail_mode = offset < 0
         req_end = offset + limit - 1
         for entry in self.entries.values():
+            if entry.runtime_scope != runtime_scope:
+                continue
             if _canonical(entry.canonical_path) != target:
                 continue
             if (
@@ -160,6 +167,27 @@ class ReadCache:
                 current_history_len is not None
                 and entry.history_len > max(0, current_history_len)
             ):
+                continue
+            if tail_mode:
+                if entry.offset >= 0 or char_offset != 0 or entry.lines <= 0:
+                    continue
+                cached_span = abs(entry.offset)
+                if cached_span < abs(offset):
+                    continue
+                # The cached tail window must actually reach the requested
+                # trailing lines: full tails (or files shorter than the tail
+                # window) cover everything, clipped windows only cover when
+                # their rendered span reaches the requested end line.
+                if (
+                    entry.limit >= cached_span
+                    or entry.lines >= cached_span
+                    or entry.lines < min(cached_span, entry.limit)
+                ):
+                    return entry
+                if cached_span - entry.lines <= max(0, abs(offset) - limit):
+                    return entry
+                continue
+            if entry.offset <= 0:
                 continue
             if entry.offset > offset:
                 continue
@@ -196,8 +224,10 @@ def make_cache_key(
     max_char: int = 16000,
     char_offset: int = 0,
     show_line_numbers: bool = True,
+    runtime_scope: str = "",
 ) -> CacheKey:
     return (
+        runtime_scope,
         _canonical(canonical_path),
         offset,
         limit,

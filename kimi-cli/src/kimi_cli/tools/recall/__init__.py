@@ -15,6 +15,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field
+from pydantic.json_schema import SkipJsonSchema
 
 from kimi_cli.memory.store import (
     MemoryKind,
@@ -23,6 +24,19 @@ from kimi_cli.memory.store import (
     normalize_project_key,
 )
 from kimi_cli.soul.jsonl_search import make_snippet
+from kimi_cli.tools.result_dedup_cache import (
+    DedupEntry,
+    ResultDedupCache,
+    bump_session_epoch,
+    compute_text_xxh64,
+    dedup_enabled,
+    format_dedup_pointer,
+    get_active_context_info,
+    get_result_dedup_cache,
+    get_session_epoch,
+    make_runtime_scope,
+    record_dedup_saved_tokens,
+)
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 
 if TYPE_CHECKING:
@@ -30,6 +44,72 @@ if TYPE_CHECKING:
     from kimi_cli.soul.history_index import HistoryIndex
 
 _MAX_RECALL_CHARS = 12_000
+_MEMORY_MIN_DEDUP_TOKENS = 60
+
+
+def _output_metrics(text: str) -> tuple[int, int, int]:
+    """Return ``(lines, bytes_count, tokens)`` for a rendered tool output."""
+    lines = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+    bytes_count = len(text.encode("utf-8", errors="replace"))
+    try:
+        from kimi_cli.utils.tokens import count_tokens
+
+        tokens = int(count_tokens(text))
+    except Exception:
+        tokens = 0
+    return lines, bytes_count, tokens
+
+
+def _resolve_dedup_env(
+    runtime: Any | None,
+) -> tuple[ResultDedupCache, Any, str, str | None, int | None] | None:
+    """Return ``(cache, session, runtime_scope, turn_id, history_len)`` or None."""
+    context_obj, turn_id, current_history_len = get_active_context_info(runtime)
+    if context_obj is None or not dedup_enabled(runtime):
+        return None
+    session = getattr(runtime, "session", None)
+    cache = get_result_dedup_cache(session)
+    if cache is None:
+        return None
+    return (
+        cache,
+        session,
+        make_runtime_scope(runtime),
+        turn_id,
+        current_history_len,
+    )
+
+
+def _record_dedup_output(
+    dedup_env: tuple[ResultDedupCache, Any, str, str | None, int | None] | None,
+    namespace: str,
+    key: tuple[Any, ...],
+    output: str,
+    *,
+    meta: dict[str, Any] | None = None,
+) -> DedupEntry | None:
+    """Store one successful rendered output in the shared dedup cache."""
+    if dedup_env is None:
+        return None
+    cache, _session, runtime_scope, turn_id, hist_len = dedup_env
+    try:
+        lines, bytes_count, tokens = _output_metrics(output)
+        entry = DedupEntry(
+            key=key,
+            namespace=namespace,
+            runtime_scope=runtime_scope,
+            content_xxh64=compute_text_xxh64(output),
+            turn=cache.turn_number(turn_id),
+            history_len=hist_len or 0,
+            lines=lines,
+            bytes_count=bytes_count,
+            tokens=tokens,
+            meta=dict(meta or {}),
+        )
+        cache.record(entry)
+        return entry
+    except Exception:
+        return None
 
 
 class RecallParams(BaseModel):
@@ -96,6 +176,10 @@ class RecallParams(BaseModel):
     pattern: str | None = Field(
         default=None,
         description="Regex pattern for artifact_op='search'.",
+    )
+    force_reread: SkipJsonSchema[bool] = Field(
+        default=False,
+        description="Bypass recall dedup cache and re-emit full content.",
     )
 
 
@@ -182,13 +266,67 @@ class RecallTool(CallableTool2[RecallParams]):
                 brief="Artifact not found",
             )
         op = params.artifact_op or "read_range"
+        start = max(1, int(params.start_line or 1))
+        max_lines = max(1, int(params.max_lines or 120))
+        pattern = (params.pattern or "").strip()
+        force_reread = bool(getattr(params, "force_reread", False))
+        dedup_env = _resolve_dedup_env(self._runtime)
+        runtime_scope = (
+            dedup_env[2] if dedup_env is not None else make_runtime_scope(self._runtime)
+        )
+        key = (
+            runtime_scope,
+            "artifact",
+            artifact_id,
+            op,
+            start if op == "read_range" else 0,
+            max_lines if op == "read_range" else 0,
+            pattern if op == "search" else None,
+        )
+        if dedup_env is not None and not force_reread:
+            cache, session, _, _turn_id, hist_len = dedup_env
+            entry = cache.lookup("recall", key, current_history_len=hist_len)
+            covered_range: tuple[int, int] | None = None
+            if entry is None and op == "read_range":
+                entry, covered_range = self._lookup_artifact_cover(
+                    cache, runtime_scope, artifact_id, start, max_lines, hist_len
+                )
+            if entry is not None:
+                extra = f", artifact={artifact_id}"
+                if covered_range is not None:
+                    extra += f", lines {covered_range[0]}-{covered_range[1]}"
+                pointer = format_dedup_pointer(
+                    "recall", entry, verb="already recalled", extra=extra
+                )
+                saved = record_dedup_saved_tokens(
+                    session,
+                    "recall",
+                    original_tokens=entry.tokens,
+                    pointer_text=pointer,
+                )
+                return ToolOk(
+                    output=pointer,
+                    message=(
+                        f"Artifact {artifact_id} unchanged since turn {entry.turn} "
+                        f"(deduplicated recall; saved ~{saved} tokens)."
+                    ),
+                    brief=f"Artifact {artifact_id} unchanged (cached)",
+                )
+
         if op == "meta":
-            return ToolOk(
+            result = ToolOk(
                 output=self._cap_text(self._format_artifact_meta(meta, store)),
                 brief=f"Artifact metadata {artifact_id}",
             )
+            self._record_artifact_entry(
+                dedup_env,
+                key,
+                result,
+                artifact_id=artifact_id,
+                op=op,
+            )
+            return result
         if op == "search":
-            pattern = (params.pattern or "").strip()
             if not pattern:
                 return ToolError(
                     output="",
@@ -215,13 +353,21 @@ class RecallTool(CallableTool2[RecallParams]):
                     brief="Artifact not found",
                 )
             if not matches:
-                return ToolOk(
+                result = ToolOk(
                     output=(
                         f"No matches for pattern {pattern!r} in artifact {artifact_id} "
                         f"({meta.line_count:,} lines)."
                     ),
                     brief="No artifact matches",
                 )
+                self._record_artifact_entry(
+                    dedup_env,
+                    key,
+                    result,
+                    artifact_id=artifact_id,
+                    op=op,
+                )
+                return result
             lines = [
                 f"[artifact: {artifact_id} | search {pattern!r} | "
                 f"{len(matches)} match(es) | {meta.byte_size:,} bytes, "
@@ -235,16 +381,22 @@ class RecallTool(CallableTool2[RecallParams]):
                 lines.append(f"> {match.line_no}: {match.line}")
                 for offset, text in enumerate(match.after):
                     lines.append(f"  {match.line_no + 1 + offset}: {text}")
-            return ToolOk(
+            result = ToolOk(
                 output=self._cap_text("\n".join(lines)),
                 brief=f"Found {len(matches)} artifact match(es)",
             )
+            self._record_artifact_entry(
+                dedup_env,
+                key,
+                result,
+                artifact_id=artifact_id,
+                op=op,
+            )
+            return result
 
         # op == "read_range" (default)
-        start = max(1, int(params.start_line or 1))
-        max_lines = max(1, int(params.max_lines or 120))
         if meta.line_count > 0 and start > meta.line_count:
-            return ToolOk(
+            result = ToolOk(
                 output=(
                     f"[artifact: {artifact_id} | lines {start}-{start} of "
                     f"{meta.line_count:,} | {meta.byte_size:,} bytes]\n"
@@ -253,6 +405,19 @@ class RecallTool(CallableTool2[RecallParams]):
                 ),
                 brief="Artifact range empty",
             )
+            self._record_artifact_entry(
+                dedup_env,
+                key,
+                result,
+                artifact_id=artifact_id,
+                op=op,
+                covered_start=start,
+                covered_end=start,
+                reached_eof=False,
+                line_count=meta.line_count,
+                covered=False,
+            )
+            return result
         try:
             body = store.read_range(artifact_id, start_line=start, max_lines=max_lines)
         except FileNotFoundError as exc:
@@ -268,11 +433,136 @@ class RecallTool(CallableTool2[RecallParams]):
             f"{meta.line_count:,} | {meta.byte_size:,} bytes | {meta.kind}]"
         )
         if body:
-            return ToolOk(
-                output=self._cap_text(header + "\n" + body),
+            raw_output = header + "\n" + body
+            result = ToolOk(
+                output=self._cap_text(raw_output),
                 brief=f"Recalled {artifact_id} lines {start}-{end_line}",
             )
-        return ToolOk(output=header + "\n(no content)", brief=f"Recalled {artifact_id}")
+            capped = len(result.output) < len(raw_output)
+            reached_eof = bool(
+                not capped and meta.line_count > 0 and end_line >= meta.line_count
+            )
+            self._record_artifact_entry(
+                dedup_env,
+                key,
+                result,
+                artifact_id=artifact_id,
+                op=op,
+                covered_start=start,
+                covered_end=end_line,
+                reached_eof=reached_eof,
+                line_count=meta.line_count,
+                covered=not capped,
+            )
+            return result
+        result = ToolOk(
+            output=header + "\n(no content)", brief=f"Recalled {artifact_id}"
+        )
+        self._record_artifact_entry(
+            dedup_env,
+            key,
+            result,
+            artifact_id=artifact_id,
+            op=op,
+            covered_start=start,
+            covered_end=end_line,
+            reached_eof=False,
+            line_count=meta.line_count,
+            covered=False,
+        )
+        return result
+
+    @staticmethod
+    def _record_artifact_entry(
+        dedup_env: tuple[ResultDedupCache, Any, str, str | None, int | None] | None,
+        key: tuple[Any, ...],
+        result: ToolReturnValue,
+        *,
+        artifact_id: str,
+        op: str,
+        covered_start: int | None = None,
+        covered_end: int | None = None,
+        reached_eof: bool = False,
+        line_count: int = 0,
+        covered: bool = False,
+    ) -> None:
+        if dedup_env is None or result.is_error or not isinstance(result.output, str):
+            return
+        cache, _session, runtime_scope, turn_id, hist_len = dedup_env
+        try:
+            lines, bytes_count, tokens = _output_metrics(result.output)
+            entry_meta: dict[str, Any] = {
+                "kind": "artifact",
+                "artifact_id": artifact_id,
+                "op": op,
+            }
+            if op == "read_range" and covered:
+                entry_meta.update(
+                    {
+                        "covered_start": covered_start,
+                        "covered_end": covered_end,
+                        "reached_eof": reached_eof,
+                        "line_count": line_count,
+                    }
+                )
+            cache.record(
+                DedupEntry(
+                    key=key,
+                    namespace="recall",
+                    runtime_scope=runtime_scope,
+                    content_xxh64=compute_text_xxh64(result.output),
+                    turn=cache.turn_number(turn_id),
+                    history_len=hist_len or 0,
+                    lines=lines,
+                    bytes_count=bytes_count,
+                    tokens=tokens,
+                    meta=entry_meta,
+                )
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _lookup_artifact_cover(
+        cache: ResultDedupCache,
+        runtime_scope: str,
+        artifact_id: str,
+        start: int,
+        max_lines: int,
+        current_history_len: int | None,
+    ) -> tuple[DedupEntry | None, tuple[int, int] | None]:
+        """Return an earlier artifact read_range entry covering ``[start, end]``."""
+        required_end = start + max_lines - 1
+        for entry in cache.iter_namespace("recall"):
+            meta = entry.meta or {}
+            if entry.runtime_scope != runtime_scope:
+                continue
+            if meta.get("kind") != "artifact" or meta.get("artifact_id") != artifact_id:
+                continue
+            if meta.get("op") != "read_range":
+                continue
+            if (
+                current_history_len is not None
+                and entry.history_len > max(0, current_history_len)
+            ):
+                continue
+            raw_start = meta.get("covered_start")
+            raw_end = meta.get("covered_end")
+            if not isinstance(raw_start, int) or not isinstance(raw_end, int):
+                continue
+            if raw_start <= start and raw_end >= required_end:
+                return entry, (raw_start, raw_end)
+            line_count = meta.get("line_count")
+            if (
+                bool(meta.get("reached_eof"))
+                and raw_start <= start
+                and isinstance(line_count, int)
+                and line_count > 0
+                and start <= line_count
+                and raw_end >= line_count
+            ):
+                return entry, (raw_start, raw_end)
+        return None, None
 
     def _resolve_index(self) -> HistoryIndex | None:
         if self._history_index is not None:
@@ -317,9 +607,43 @@ class RecallTool(CallableTool2[RecallParams]):
                 brief="Recall unavailable",
             )
 
+        force_reread = bool(getattr(params, "force_reread", False))
+        dedup_env = _resolve_dedup_env(self._runtime)
+        runtime_scope = (
+            dedup_env[2] if dedup_env is not None else make_runtime_scope(self._runtime)
+        )
+
         # 1. Exact O(1) prune_ref restore
         if params.prune_ref:
             ref = params.prune_ref.strip()
+            key = (runtime_scope, "prune_ref", ref)
+            if dedup_env is not None and not force_reread:
+                cache, session, _, _turn_id, hist_len = dedup_env
+                entry = cache.lookup("recall", key, current_history_len=hist_len)
+                if entry is not None:
+                    # CRITICAL: restored refs must remain protected from
+                    # re-pruning even when the content is served from cache.
+                    self._notify_restored(ref)
+                    pointer = format_dedup_pointer(
+                        "recall",
+                        entry,
+                        verb="already restored",
+                        extra=f", ref={ref}",
+                    )
+                    saved = record_dedup_saved_tokens(
+                        session,
+                        "recall",
+                        original_tokens=entry.tokens,
+                        pointer_text=pointer,
+                    )
+                    return ToolOk(
+                        output=pointer,
+                        message=(
+                            f"Recalled {ref} unchanged since turn {entry.turn} "
+                            f"(deduplicated recall; saved ~{saved} tokens)."
+                        ),
+                        brief=f"Restored {ref} (cached)",
+                    )
             turn = index.get_by_prune_ref(ref)
             if turn is None:
                 return ToolError(
@@ -329,13 +653,53 @@ class RecallTool(CallableTool2[RecallParams]):
                 )
             self._notify_restored(ref)
             body = self._cap_text(str(turn.get("text", "")))
+            output = (
+                f"[recalled: {ref} | role={turn.get('role')} | "
+                f"turn_id={turn.get('turn_id')}]\n{body}"
+            )
+            if dedup_env is not None:
+                _record_dedup_output(
+                    dedup_env,
+                    "recall",
+                    key,
+                    output,
+                    meta={"kind": "prune_ref", "ref": ref},
+                )
             return ToolOk(
-                output=f"[recalled: {ref} | role={turn.get('role')} | turn_id={turn.get('turn_id')}]\n{body}",
+                output=output,
                 brief=f"Restored {ref}",
             )
 
         # 2. Exact turn_id lookup
         if params.turn_id is not None:
+            key = (runtime_scope, "turn_id", int(params.turn_id))
+            if dedup_env is not None and not force_reread:
+                cache, session, _, _turn_id, hist_len = dedup_env
+                entry = cache.lookup("recall", key, current_history_len=hist_len)
+                if entry is not None:
+                    stored_ref = (entry.meta or {}).get("prune_ref")
+                    if isinstance(stored_ref, str) and stored_ref:
+                        self._notify_restored(stored_ref)
+                    pointer = format_dedup_pointer(
+                        "recall",
+                        entry,
+                        verb="already retrieved",
+                        extra=f", turn_id={params.turn_id}",
+                    )
+                    saved = record_dedup_saved_tokens(
+                        session,
+                        "recall",
+                        original_tokens=entry.tokens,
+                        pointer_text=pointer,
+                    )
+                    return ToolOk(
+                        output=pointer,
+                        message=(
+                            f"Archived turn {params.turn_id} unchanged since turn "
+                            f"{entry.turn} (deduplicated recall; saved ~{saved} tokens)."
+                        ),
+                        brief=f"Retrieved turn {params.turn_id} (cached)",
+                    )
             turn = index.get_turn(params.turn_id)
             if turn is None:
                 return ToolError(
@@ -343,14 +707,32 @@ class RecallTool(CallableTool2[RecallParams]):
                     message=f"No archived turn found with turn_id={params.turn_id}.",
                     brief="Turn not found",
                 )
-            if isinstance(turn.get("prune_ref"), str) and turn["prune_ref"]:
-                self._notify_restored(turn["prune_ref"])
+            prune_ref = (
+                turn.get("prune_ref")
+                if isinstance(turn.get("prune_ref"), str) and turn["prune_ref"]
+                else None
+            )
+            if prune_ref:
+                self._notify_restored(prune_ref)
             body = self._cap_text(str(turn.get("text", "")))
+            output = (
+                f"[turn_id={turn.get('turn_id')} | role={turn.get('role')} | "
+                f"compacted={bool(turn.get('is_compacted'))}]\n{body}"
+            )
+            if dedup_env is not None:
+                _record_dedup_output(
+                    dedup_env,
+                    "recall",
+                    key,
+                    output,
+                    meta={
+                        "kind": "turn_id",
+                        "turn_id": int(params.turn_id),
+                        "prune_ref": prune_ref,
+                    },
+                )
             return ToolOk(
-                output=(
-                    f"[turn_id={turn.get('turn_id')} | role={turn.get('role')} | "
-                    f"compacted={bool(turn.get('is_compacted'))}]\n{body}"
-                ),
+                output=output,
                 brief=f"Retrieved turn {params.turn_id}",
             )
 
@@ -363,42 +745,85 @@ class RecallTool(CallableTool2[RecallParams]):
                 brief="Missing recall query",
             )
 
+        key = (
+            runtime_scope,
+            "query",
+            query,
+            params.top_k,
+            params.compacted_only,
+            params.full_text,
+        )
         hits = index.search(
             query,
             top_k=params.top_k,
             allow_or_fallback=True,
             compacted_only=params.compacted_only,
         )
+        refs: list[str] = []
         if not hits:
-            return ToolOk(
-                output=f"No archived history turns matched query: {query!r}",
-                brief="No recall matches",
-            )
+            output = f"No archived history turns matched query: {query!r}"
+            result = ToolOk(output=output, brief="No recall matches")
+        else:
+            lines: list[str] = [f"Found {len(hits)} archived turn(s) for {query!r}:"]
+            per_hit_cap = max(600, _MAX_RECALL_CHARS // max(1, len(hits)))
+            for hit in hits:
+                ref = hit.get("prune_ref")
+                if isinstance(ref, str) and ref:
+                    self._notify_restored(ref)
+                    refs.append(ref)
+                ref_tag = f" | ref={ref}" if ref else ""
+                compacted_tag = " | compacted" if hit.get("is_compacted") else ""
+                header = (
+                    f"\n--- turn_id={hit['turn_id']} | role={hit['role']}"
+                    f"{ref_tag}{compacted_tag} | score={hit.get('score', 0.0):.2f} ---"
+                )
+                text = str(hit.get("text", ""))
+                body = (
+                    self._cap_text(text, per_hit_cap)
+                    if params.full_text
+                    else make_snippet(text, query, max_chars=240)
+                )
+                lines.append(header)
+                lines.append(body)
+            output = "\n".join(lines)
+            result = ToolOk(output=output, brief=f"Recalled {len(hits)} turn(s)")
 
-        lines: list[str] = [f"Found {len(hits)} archived turn(s) for {query!r}:"]
-        per_hit_cap = max(600, _MAX_RECALL_CHARS // max(1, len(hits)))
-        for hit in hits:
-            ref = hit.get("prune_ref")
-            if isinstance(ref, str) and ref:
-                self._notify_restored(ref)
-            ref_tag = f" | ref={ref}" if ref else ""
-            compacted_tag = " | compacted" if hit.get("is_compacted") else ""
-            header = (
-                f"\n--- turn_id={hit['turn_id']} | role={hit['role']}"
-                f"{ref_tag}{compacted_tag} | score={hit.get('score', 0.0):.2f} ---"
+        if dedup_env is not None:
+            cache, session, _, _turn_id, hist_len = dedup_env
+            output_xxh = compute_text_xxh64(output)
+            if not force_reread:
+                entry = cache.lookup("recall", key, current_history_len=hist_len)
+                if entry is not None and entry.content_xxh64 == output_xxh:
+                    stored_refs = (entry.meta or {}).get("refs") or ()
+                    if isinstance(stored_refs, (list, tuple)):
+                        for stored_ref in stored_refs:
+                            if isinstance(stored_ref, str) and stored_ref:
+                                self._notify_restored(stored_ref)
+                    pointer = format_dedup_pointer(
+                        "recall", entry, verb="identical results"
+                    )
+                    saved = record_dedup_saved_tokens(
+                        session,
+                        "recall",
+                        original_tokens=entry.tokens,
+                        pointer_text=pointer,
+                    )
+                    return ToolOk(
+                        output=pointer,
+                        message=(
+                            f"Recall results for {query!r} unchanged since turn "
+                            f"{entry.turn} (deduplicated; saved ~{saved} tokens)."
+                        ),
+                        brief="Recall results unchanged (cached)",
+                    )
+            _record_dedup_output(
+                dedup_env,
+                "recall",
+                key,
+                output,
+                meta={"kind": "query", "query": query, "refs": tuple(refs)},
             )
-            text = str(hit.get("text", ""))
-            body = (
-                self._cap_text(text, per_hit_cap)
-                if params.full_text
-                else make_snippet(text, query, max_chars=240)
-            )
-            lines.append(header)
-            lines.append(body)
-        return ToolOk(
-            output="\n".join(lines),
-            brief=f"Recalled {len(hits)} turn(s)",
-        )
+        return result
 
 
 class MemoryParams(BaseModel):
@@ -435,6 +860,10 @@ class MemoryParams(BaseModel):
         ge=1,
         le=25,
         description="Maximum memories to return for search/list.",
+    )
+    force_reread: SkipJsonSchema[bool] = Field(
+        default=False,
+        description="Bypass memory read dedup cache and re-emit full results.",
     )
 
 
@@ -485,6 +914,78 @@ class MemoryTool(CallableTool2[MemoryParams]):
             return ""
         return str(getattr(getattr(self._runtime, "session", None), "id", "") or "")
 
+    def _invalidate_memory_dedup(self) -> None:
+        """Bump the memory epoch and drop cached memory reads after a write."""
+        try:
+            session = getattr(self._runtime, "session", None)
+            bump_session_epoch(session, "memory")
+            cache = get_result_dedup_cache(session)
+            if cache is not None:
+                cache.invalidate_namespace("memory")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _maybe_memory_dedup(
+        dedup_env: tuple[ResultDedupCache, Any, str, str | None, int | None] | None,
+        *,
+        action: str,
+        proj_key: str,
+        normalized_params: tuple[Any, ...],
+        result: ToolReturnValue,
+        force_reread: bool,
+    ) -> ToolReturnValue:
+        """Post-execution output-fingerprint dedup for memory search/list."""
+        if dedup_env is None or result.is_error or not isinstance(result.output, str):
+            return result
+        output = result.output
+        if not output:
+            return result
+        _lines, _bytes_count, tokens = _output_metrics(output)
+        if tokens < _MEMORY_MIN_DEDUP_TOKENS:
+            return result
+        cache, session, runtime_scope, _turn_id, hist_len = dedup_env
+        memory_epoch = get_session_epoch(session, "memory")
+        key = (
+            runtime_scope,
+            action,
+            memory_epoch,
+            proj_key,
+            normalized_params,
+        )
+        output_xxh = compute_text_xxh64(output)
+        if not force_reread:
+            try:
+                entry = cache.lookup("memory", key, current_history_len=hist_len)
+            except Exception:
+                entry = None
+            if entry is not None and entry.content_xxh64 == output_xxh:
+                pointer = format_dedup_pointer(
+                    "memory", entry, verb="unchanged", extra=f", action={action}"
+                )
+                saved = record_dedup_saved_tokens(
+                    session,
+                    "memory",
+                    original_tokens=entry.tokens or tokens,
+                    pointer_text=pointer,
+                )
+                return ToolOk(
+                    output=pointer,
+                    message=(
+                        f"Memory {action} results unchanged since turn {entry.turn} "
+                        f"(deduplicated; saved ~{saved} tokens)."
+                    ),
+                    brief=f"Memory {action} unchanged (cached)",
+                )
+        entry = _record_dedup_output(
+            dedup_env,
+            "memory",
+            key,
+            output,
+            meta={"action": action},
+        )
+        return result
+
     async def __call__(self, params: MemoryParams) -> ToolReturnValue:
         store = self._resolve_store()
         if store is None:
@@ -495,6 +996,8 @@ class MemoryTool(CallableTool2[MemoryParams]):
             )
 
         proj_key = self._project_key()
+        force_reread = bool(getattr(params, "force_reread", False))
+        dedup_env = _resolve_dedup_env(self._runtime)
         if params.action == "save":
             if not params.content.strip():
                 return ToolError(
@@ -511,6 +1014,7 @@ class MemoryTool(CallableTool2[MemoryParams]):
                 tags=params.tags,
                 source_session_id=self._session_id(),
             )
+            self._invalidate_memory_dedup()
             return ToolOk(
                 output=f"Saved memory {item.id} [{item.scope}/{item.kind}]: {item.content}",
                 brief=f"Saved memory {item.id}",
@@ -530,6 +1034,7 @@ class MemoryTool(CallableTool2[MemoryParams]):
                     message=f"Memory '{params.memory_id}' not found.",
                     brief="Memory not found",
                 )
+            self._invalidate_memory_dedup()
             return ToolOk(
                 output=f"Deleted memory {params.memory_id}.",
                 brief=f"Deleted {params.memory_id}",
@@ -542,12 +1047,25 @@ class MemoryTool(CallableTool2[MemoryParams]):
                 scope=params.scope,
             )
             if not items:
-                return ToolOk(output="No saved memories found.", brief="No memories")
-            lines = [f"Recent memories ({len(items)}):"]
-            for item in items:
-                tag_str = f" tags={','.join(item.tags)}" if item.tags else ""
-                lines.append(f"- [{item.id}] ({item.scope}/{item.kind}{tag_str}) {item.content}")
-            return ToolOk(output="\n".join(lines), brief=f"Listed {len(items)} memories")
+                result = ToolOk(output="No saved memories found.", brief="No memories")
+            else:
+                lines = [f"Recent memories ({len(items)}):"]
+                for item in items:
+                    tag_str = f" tags={','.join(item.tags)}" if item.tags else ""
+                    lines.append(
+                        f"- [{item.id}] ({item.scope}/{item.kind}{tag_str}) {item.content}"
+                    )
+                result = ToolOk(
+                    output="\n".join(lines), brief=f"Listed {len(items)} memories"
+                )
+            return self._maybe_memory_dedup(
+                dedup_env,
+                action="list",
+                proj_key=proj_key,
+                normalized_params=("list", params.scope, params.top_k),
+                result=result,
+                force_reread=force_reread,
+            )
 
         # action == "search"
         if not params.query.strip():
@@ -563,17 +1081,33 @@ class MemoryTool(CallableTool2[MemoryParams]):
             top_k=params.top_k,
         )
         if not hits:
-            return ToolOk(
+            result = ToolOk(
                 output=f"No memories matched query: {params.query!r}",
                 brief="No memory matches",
             )
-        lines = [f"Matched {len(hits)} memory note(s) for {params.query!r}:"]
-        for item in hits:
-            tag_str = f" tags={','.join(item.tags)}" if item.tags else ""
-            lines.append(
-                f"- [{item.id}] ({item.scope}/{item.kind}{tag_str} | score={item.score:.2f}) {item.content}"
+        else:
+            lines = [f"Matched {len(hits)} memory note(s) for {params.query!r}:"]
+            for item in hits:
+                tag_str = f" tags={','.join(item.tags)}" if item.tags else ""
+                lines.append(
+                    f"- [{item.id}] ({item.scope}/{item.kind}{tag_str} | score={item.score:.2f}) {item.content}"
+                )
+            result = ToolOk(
+                output="\n".join(lines), brief=f"Found {len(hits)} memories"
             )
-        return ToolOk(output="\n".join(lines), brief=f"Found {len(hits)} memories")
+        return self._maybe_memory_dedup(
+            dedup_env,
+            action="search",
+            proj_key=proj_key,
+            normalized_params=(
+                "search",
+                " ".join(params.query.lower().split()),
+                params.scope,
+                params.top_k,
+            ),
+            result=result,
+            force_reread=force_reread,
+        )
 
 
 __all__ = ["MemoryParams", "MemoryTool", "RecallParams", "RecallTool"]

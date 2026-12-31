@@ -3022,13 +3022,15 @@ class KimiSoul:
         return self._history_index
 
     def _clear_context_caches(self) -> None:
-        """Clear per-context read/skill caches at compaction or reset boundaries."""
+        """Clear per-context read/skill/result-dedup caches at compaction or reset boundaries."""
         with suppress(Exception):
             from kimi_cli.tools.file.read_cache import clear_read_cache
+            from kimi_cli.tools.result_dedup_cache import clear_result_dedup_cache
             from kimi_cli.tools.skill_load_cache import clear_skill_load_cache
 
             clear_read_cache(self._runtime.session)
             clear_skill_load_cache(self._runtime.session)
+            clear_result_dedup_cache(self._runtime.session)
 
     def on_context_cleared(self) -> None:
         """Reset prefix-freeze, async compaction, and restored refs after ``/clear``."""
