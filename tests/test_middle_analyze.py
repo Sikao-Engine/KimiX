@@ -1278,3 +1278,30 @@ def test_stream_accumulator_reconstructs_message() -> None:
         "completion_tokens": 2,
         "total_tokens": 3,
     }
+
+
+
+# ── detect_tool_result_error: trailing Exit code contract (PR-A §14.4B) ──────
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Exit code: 1\ndone", None),  # mid-body mention must NOT shadow final line
+        ("line1\nExit code: 1\nline2", None),
+        ("some output\nExit code: 1", "tool_error_exit_code"),
+        ("some output\nExit code: 1\n\n", "tool_error_exit_code"),
+        ("Exit code: 7", "tool_error_exit_code"),
+        ("Exit code: -1", "tool_error_exit_code"),
+        ("Exit code: 0", None),
+        ("failed once earlier, exit code 1\ndone\nExit code: 0", None),
+        ("prefix Exit code: 1", None),  # fullmatch on the last line only
+        ("exit code: 1", None),  # case-sensitive `Exit code:` contract
+    ],
+)
+def test_detect_tool_result_error_trailing_exit_code(
+    text: str, expected: str | None
+) -> None:
+    from kimix.middle.analyze import detect_tool_result_error
+
+    assert detect_tool_result_error(text) == expected

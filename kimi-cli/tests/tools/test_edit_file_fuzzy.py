@@ -56,24 +56,28 @@ def test_apply_edit_replace_all_crlf():
 
 
 # ---------------------------------------------------------------------------
-# Default match_mode is fuzzy
+# Default match_mode is exact
 # ---------------------------------------------------------------------------
 
 
-def test_edit_match_mode_default_is_fuzzy():
-    """Edit.match_mode defaults to fuzzy."""
-    assert Edit(old="a", new="b").match_mode == "fuzzy"
+def test_edit_match_mode_default_is_exact():
+    """Edit.match_mode defaults to exact (PR-B)."""
+    assert Edit(old="a", new="b").match_mode == "exact"
 
 
-def test_apply_edit_default_fuzzy_applies_fallback():
-    """Default (fuzzy) mode applies fuzzy fallback when exact match fails."""
+def test_apply_edit_default_exact_and_explicit_fuzzy():
+    """Default exact mode misses near-typos; explicit fuzzy applies fallback."""
     tool = object.__new__(EditFile)
     content = "helo world\nnext line"
     old = "hello world"
     new = "hi universe"
-    result, count, suggestion = tool._apply_edit(content, Edit(old=old, new=new))
-    assert count == 1
-    assert result == "hi universe\nnext line"
+    result, count, _ = tool._apply_edit(content, Edit(old=old, new=new))
+    assert count == 0 and result == content
+
+    f_res, f_cnt, _ = tool._apply_edit(
+        content, Edit(old=old, new=new, match_mode="fuzzy")
+    )
+    assert f_cnt == 1 and f_res == "hi universe\nnext line"
 
     # Sanity check: explicit exact mode is NOT replaced — it suggests instead.
     result_exact, count_exact, suggestion_exact = tool._apply_edit(
@@ -451,20 +455,22 @@ async def test_replace_fuzzy_leading_whitespace(edit_file_tool, temp_work_dir):
 
 
 async def test_replace_no_match_with_suggestion(edit_file_tool, temp_work_dir):
-    """End-to-end: no match should return an error."""
+    """End-to-end: exact no match returns clean miss error with closest hint."""
     file_path = temp_work_dir / "test.txt"
     await file_path.write_text("hello world\nfoo bar\nbaz qux")
 
     result = await edit_file_tool(
-        Params(path=str(file_path), edit=Edit(old="xyz123_not_close", new="hi universe"))
+        Params(path=str(file_path), edit=Edit(old="helo wrld", new="hi universe"))
     )
 
     assert result.is_error
-    assert "No replacements were made" in result.message
+    assert result.message.startswith("Could not find old_string in test.txt.")
+    assert "The closest lines in the file:" in result.output
+    assert "hello world" in result.output
 
 
-async def test_replace_default_fuzzy_typo(edit_file_tool, temp_work_dir):
-    """End-to-end: default (fuzzy) mode replaces a near-miss old string."""
+async def test_replace_default_exact_typo_rejects(edit_file_tool, temp_work_dir):
+    """End-to-end: default (exact) mode refuses a near-miss old string."""
     file_path = temp_work_dir / "test.txt"
     await file_path.write_text("helo world\nnext line")
 
@@ -472,13 +478,13 @@ async def test_replace_default_fuzzy_typo(edit_file_tool, temp_work_dir):
         Params(path=str(file_path), edit=Edit(old="hello world", new="hi universe"))
     )
 
-    assert not result.is_error
-    assert "successfully edited" in result.message
-    assert await file_path.read_text() == "hi universe\nnext line"
+    assert result.is_error
+    assert result.message.startswith("Could not find old_string in test.txt.")
+    assert await file_path.read_text() == "helo world\nnext line"
 
 
 async def test_replace_exact_mode_typo_suggests(edit_file_tool, temp_work_dir):
-    """End-to-end: explicit exact mode with a near-miss old string errors with a suggestion."""
+    """End-to-end: explicit exact mode with near-miss errors with closest lines window."""
     file_path = temp_work_dir / "test.txt"
     await file_path.write_text("helo world\nnext line")
 
@@ -490,9 +496,9 @@ async def test_replace_exact_mode_typo_suggests(edit_file_tool, temp_work_dir):
     )
 
     assert result.is_error
-    assert "No replacements were made" in result.message
-    # The closest line is reported as a suggestion, not replaced
-    assert "helo world" in result.message
+    assert result.message.startswith("Could not find old_string in test.txt.")
+    assert "The closest lines in the file:" in result.output
+    assert "helo world" in result.output
     assert await file_path.read_text() == "helo world\nnext line"
 
 

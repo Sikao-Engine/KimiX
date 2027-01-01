@@ -128,8 +128,8 @@ def test_worker_task_budget_is_raised_above_the_observed_peak() -> None:
 
     # T30 hit 603,155 and T02 610,806 tokens under the old 600K hard stop.
     assert _WORKER_TASK_TOKEN_BUDGET > 610_806
-    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 50_000
-    assert _WORKER_TOOL_OUTPUT_MAX_BYTES == 32_768
+    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 0
+    assert _WORKER_TOOL_OUTPUT_MAX_BYTES == 51_200
 
 
 def test_worker_cost_defaults_disable_turn_end_compaction(tmp_path: Path) -> None:
@@ -139,7 +139,7 @@ def test_worker_cost_defaults_disable_turn_end_compaction(tmp_path: Path) -> Non
     lc = LoopControl(non_interactive=True)
     _apply_worker_cost_defaults(lc, {})
     assert lc.async_compaction_enabled is False
-    assert lc.tool_output_max_bytes == 32_768
+    assert lc.tool_output_max_bytes == 51_200
     assert not lc.adaptive_reasoning_enabled
     assert lc.adaptive_reasoning_max_effort == "high"
     assert lc.exploration_nudge_steps == 0

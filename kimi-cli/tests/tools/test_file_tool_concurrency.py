@@ -91,11 +91,11 @@ async def test_concurrent_appends_retain_both(
         "start\nA-chunk\nB-chunk\n",
         "start\nB-chunk\nA-chunk\n",
     )
-    # Each append verifies the size it wrote (14 bytes then 22 bytes).
-    sizes = {r.message.split("Current size: ")[1].split(" ")[0] for r in (r1, r2)}
-    assert sizes == {"14", "22"}
-    assert "Verified: size matches." in r1.message
-    assert "Verified: size matches." in r2.message
+    # Clean append outputs carry no size/verification boilerplate; bytes total 22.
+    assert r1.message == "" and r2.message == ""
+    assert r1.output.startswith("Appended to file: append.txt")
+    assert r2.output.startswith("Appended to file: append.txt")
+    assert len(final.encode("utf-8")) == 22
 
 
 async def test_concurrent_appends_when_file_missing(
@@ -172,7 +172,10 @@ async def test_concurrent_edits_same_anchor(
     failures = [r for r in (r1, r2) if r.is_error]
     assert len(successes) == 1
     assert len(failures) == 1
-    assert "No replacements" in failures[0].message or "stale" in failures[0].message.lower()
+    assert (
+        failures[0].brief == "No replacements made"
+        and "Could not find old_string" in failures[0].message
+    ) or "stale" in failures[0].message.lower()
     final = await path.read_text(encoding="utf-8")
     assert final in ("AAA\ntwo\n", "BBB\ntwo\n")
 

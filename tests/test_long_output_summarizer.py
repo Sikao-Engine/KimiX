@@ -108,6 +108,8 @@ def _parent_session(tmp_path: Path, provider: _SummaryProvider) -> Any:
         custom_config={
             "chat_provider": provider,
             "provider_dict": dict(PROVIDER),
+            # Explicit opt-in: summarization is disabled by default (PR-B).
+            "config_json": {"summarize_long_output": True},
         },
         work_dir=KaosPath(str(tmp_path)),
     )
@@ -213,7 +215,9 @@ async def test_summarize_failure_folds_payload_within_output_limit(
     payload = f"{head}\n{middle}\n{errors}\n{tail}"
     assert len(payload) > 50_000
 
-    result = await _summarize_long_output_async(session, "pytest", payload)
+    result = await _summarize_long_output_async(
+        session, "pytest", payload, max_context_size=100_000
+    )
 
     assert len(result) <= OUTPUT_LIMIT
     assert "[Summarization failed" in result
@@ -237,3 +241,28 @@ def test_fold_summarizer_failure_is_deterministic_and_bounded() -> None:
     assert len(second) <= OUTPUT_LIMIT
     assert "ValueError: boom" in first
     assert "x" * 100_000 not in first
+
+
+@pytest.mark.asyncio
+async def test_summarize_disabled_by_default_never_creates_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default returns None without creating any anonymous sub-session or LLM call."""
+    calls: list = []
+
+    async def _spy_create(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        raise AssertionError("must not create summarizer session by default")
+
+    monkeypatch.setattr("kimix.utils._create_session_async", _spy_create)
+    monkeypatch.delenv("KIMI_SUMMARIZE_LONG_OUTPUT", raising=False)
+    provider = _SummaryProvider()
+    session = SimpleNamespace(
+        custom_config={"chat_provider": provider, "provider_dict": dict(PROVIDER)},
+        work_dir=KaosPath(str(tmp_path)),
+    )
+    payload = ("long output line\n" * 10_000)
+    result = await _summarize_long_output_async(session, "pytest", payload)
+    assert result is None
+    assert calls == []
+    assert provider.calls == []

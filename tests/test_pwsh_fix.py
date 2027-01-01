@@ -642,9 +642,10 @@ class TestPwshToolValidationFlow:
             self._configure_process_task_mock(mock_pt)
             result = await pwsh_tool(PowershellParams(cmd='Write-Output \'a"b\''))
 
-        assert isinstance(result, ToolOk), result.message
-        assert "[WARNING]" in result.message
-        assert "parser verified it is valid" in result.message
+        assert isinstance(result, ToolOk), result
+        # PR-E S-A: verified-valid repair runs cleanly without <system>/[WARNING] noise.
+        assert result.message == ""
+        assert not result.output.startswith("[note]")
         assert "try{" + 'Write-Output \'a"b\'' in self._wrapped_command(mock_pt)
 
     async def test_unbalanced_quote_repaired_runs_with_warning(
@@ -654,11 +655,12 @@ class TestPwshToolValidationFlow:
             self._configure_process_task_mock(mock_pt)
             result = await pwsh_tool(PowershellParams(cmd='Write-Output "hello'))
 
-        assert isinstance(result, ToolOk), result.message
-        assert "[WARNING]" in result.message
-        assert 'appended a closing `"`' in result.message
+        assert isinstance(result, ToolOk), result
+        assert result.message == ""
+        assert result.output.splitlines()[0].startswith("[note] ")
+        assert 'appended a closing `"`' in result.output.splitlines()[0]
         # The repaired command (with the appended quote) reaches ProcessTask.
-        assert "try{Write-Output \"hello\"}" in self._wrapped_command(mock_pt)
+        assert "try{Write-Output \"hello\"}catch" in self._wrapped_command(mock_pt)
 
     async def test_unclosed_single_quote_repaired_even_though_naive_passes(
         self, pwsh_tool: Powershell, mock_session: MagicMock
@@ -667,10 +669,11 @@ class TestPwshToolValidationFlow:
             self._configure_process_task_mock(mock_pt)
             result = await pwsh_tool(PowershellParams(cmd="Write-Output 'hello"))
 
-        assert isinstance(result, ToolOk), result.message
-        assert "[WARNING]" in result.message
-        assert "appended a closing `'`" in result.message
-        assert "try{Write-Output 'hello'}" in self._wrapped_command(mock_pt)
+        assert isinstance(result, ToolOk), result
+        assert result.message == ""
+        assert "appended a closing `'`" in result.output.splitlines()[0]
+        assert result.output.splitlines()[0].startswith("[note] ")
+        assert "try{Write-Output 'hello'}catch" in self._wrapped_command(mock_pt)
 
     async def test_trailing_comment_gets_newline_before_wrapper(
         self, pwsh_tool: Powershell, mock_session: MagicMock
@@ -679,8 +682,9 @@ class TestPwshToolValidationFlow:
             self._configure_process_task_mock(mock_pt)
             result = await pwsh_tool(PowershellParams(cmd="Write-Output ok # done"))
 
-        assert isinstance(result, ToolOk), result.message
-        assert "[WARNING]" in result.message
+        assert isinstance(result, ToolOk), result
+        assert result.message == ""
+        assert result.output.startswith("[note] ")
         wrapped = self._wrapped_command(mock_pt)
         # the comment must be terminated before the wrapper's catch block
         assert "# done\n}catch" in wrapped
@@ -692,9 +696,10 @@ class TestPwshToolValidationFlow:
             self._configure_process_task_mock(mock_pt)
             result = await pwsh_tool(PowershellParams(cmd='@"\nunclosed here-string'))
 
-        assert isinstance(result, ToolOk), result.message
-        assert "[WARNING]" in result.message
-        assert 'appended a newline and `"@`' in result.message
+        assert isinstance(result, ToolOk), result
+        assert result.message == ""
+        assert 'appended a newline and `"@`' in result.output.splitlines()[0]
+        assert result.output.splitlines()[0].startswith("[note] ")
         wrapped = self._wrapped_command(mock_pt)
         assert "unclosed here-string\n\"@}catch" in wrapped
 
@@ -706,7 +711,7 @@ class TestPwshToolValidationFlow:
             mock_pt.assert_not_called()
 
         assert isinstance(result, ToolError)
-        assert "Invalid PowerShell command" in result.message
+        assert result.brief == "Invalid pwsh command"
 
     async def test_unchanged_valid_command_no_warning(
         self, pwsh_tool: Powershell, mock_session: MagicMock
@@ -716,7 +721,8 @@ class TestPwshToolValidationFlow:
             result = await pwsh_tool(PowershellParams(cmd="Get-Location"))
 
         assert isinstance(result, ToolOk)
-        assert "[WARNING]" not in result.message
+        assert result.message == ""
+        assert not result.output.startswith("[note]")
 
     async def test_forbidden_command_still_rejected(
         self, mock_session: MagicMock
@@ -735,7 +741,7 @@ class TestPwshToolValidationFlow:
             mock_pt.assert_not_called()
 
         assert isinstance(result, ToolError)
-        assert "forbidden" in result.message
+        assert "not allowed" in result.message
 
     # -- send (background) mode ----------------------------------------------
 
@@ -765,7 +771,7 @@ class TestPwshToolValidationFlow:
             mock_pt.assert_not_called()
 
         assert isinstance(result, ToolError)
-        assert "Invalid PowerShell command" in result.message
+        assert result.brief == "Invalid pwsh command"
 
 
 # ============================================================================
@@ -788,9 +794,8 @@ class TestPwshToolEndToEnd:
         # command"; new behavior runs it and prints the quoted text.
         params = PowershellParams(cmd='Write-Output \'a"b\'')
         result = await real_tool(params)
-        assert isinstance(result, ToolOk), result.message
-        assert "[WARNING]" in result.message
-        assert "parser verified it is valid" in result.message
+        assert isinstance(result, ToolOk), result
+        assert result.message == ""
         assert 'a"b' in result.output
 
     async def test_unbalanced_quote_is_repaired_and_runs(
@@ -798,23 +803,25 @@ class TestPwshToolEndToEnd:
     ) -> None:
         params = PowershellParams(cmd='Write-Output "hello')
         result = await real_tool(params)
-        assert isinstance(result, ToolOk), result.message
-        assert "[WARNING]" in result.message
+        assert isinstance(result, ToolOk), result
+        assert result.message == ""
+        assert result.output.startswith("[note] ")
         assert "hello" in result.output
 
     async def test_trailing_comment_command_succeeds(self, real_tool: Powershell) -> None:
         # Before the fix the try/catch wrapper was swallowed by the comment.
         params = PowershellParams(cmd="Write-Output ok # done")
         result = await real_tool(params)
-        assert isinstance(result, ToolOk), result.message
-        assert "[WARNING]" in result.message
+        assert isinstance(result, ToolOk), result
+        assert result.message == ""
+        assert result.output.startswith("[note] ")
         assert "ok" in result.output
 
     async def test_irreparable_command_still_errors(self, real_tool: Powershell) -> None:
         params = PowershellParams(cmd="Write-Output `")
         result = await real_tool(params)
         assert isinstance(result, ToolError)
-        assert "Invalid PowerShell command" in result.message
+        assert result.brief == "Invalid pwsh command"
 
 
 if __name__ == "__main__":

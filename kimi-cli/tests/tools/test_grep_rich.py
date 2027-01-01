@@ -42,8 +42,8 @@ async def test_selector_range_content(grep_tool: Grep, sample_dir):
         Params(pattern="TODO", path=_sel(sample_dir, "sample.py", "1-6"), output_mode="content")
     )
     assert not result.is_error
-    assert "*2|line2 TODO" in result.output
-    assert "*5|line5 TODO" in result.output
+    assert "  Line 2: line2 TODO" in result.output
+    assert "  Line 5: line5 TODO" in result.output
     assert "line8 TODO" not in result.output
 
 
@@ -53,7 +53,7 @@ async def test_selector_plus_count(grep_tool: Grep, sample_dir):
         Params(pattern="TODO", path=_sel(sample_dir, "sample.py", "4+2"), output_mode="content")
     )
     assert not result.is_error
-    assert "*5|line5 TODO" in result.output
+    assert "  Line 5: line5 TODO" in result.output
     assert "line2 TODO" not in result.output
     assert "line8 TODO" not in result.output
 
@@ -63,7 +63,7 @@ async def test_selector_open_ended(grep_tool: Grep, sample_dir):
         Params(pattern="TODO", path=_sel(sample_dir, "sample.py", "7-"), output_mode="content")
     )
     assert not result.is_error
-    assert "*8|line8 TODO" in result.output
+    assert "  Line 8: line8 TODO" in result.output
     assert "line2 TODO" not in result.output
     assert "line5 TODO" not in result.output
 
@@ -161,8 +161,8 @@ async def test_grouped_true_content(grep_tool: Grep, sample_dir):
         Params(pattern="TODO", path=sample_dir, output_mode="content", grouped=True)
     )
     assert not result.is_error
-    assert "# " in result.output
-    assert "*1|" in result.output or "*2|" in result.output
+    assert "sample.py:" in result.output
+    assert "  Line " in result.output
 
 
 async def test_grouped_false_legacy(grep_tool: Grep, sample_dir):
@@ -179,14 +179,19 @@ async def test_selector_auto_groups(grep_tool: Grep, sample_dir):
         Params(pattern="TODO", path=_sel(sample_dir, "sample.py", "2-4"), output_mode="content")
     )
     assert not result.is_error
-    assert "# " in result.output
+    assert "sample.py:" in result.output
+    assert "  Line " in result.output
 
 
-async def test_plain_search_not_grouped(grep_tool: Grep, sample_dir):
+async def test_plain_search_default_g1_grouped(grep_tool: Grep, sample_dir):
+    """Default content mode groups by file with <path>: and   Line N: lines."""
     result = await grep_tool(
         Params(pattern="TODO", path=sample_dir, output_mode="content")
     )
     assert not result.is_error
+    assert "sample.py:" in result.output
+    assert "other.py:" in result.output
+    assert "  Line 2: line2 TODO" in result.output
     assert "# " not in result.output
 
 
@@ -214,8 +219,8 @@ async def test_archive_with_range(grep_tool: Grep):
             Params(pattern="[abc]", path=rel, output_mode="content")
         )
         assert not result.is_error
-        assert "2|b" in result.output
-        assert "1|a" not in result.output
+        assert "Line 2: b" in result.output
+    assert "Line 1:" not in result.output
 
 
 async def test_archive_binary_member_skipped(grep_tool: Grep):
@@ -247,20 +252,29 @@ async def test_archive_mixed_binary_text(grep_tool: Grep):
         )
         assert not result.is_error
         assert "hello archive" in result.output
-        assert "Skipped archive entries" in result.message
+        assert "Skipped archive entries" in result.output
 
 
 async def test_recorder_persists(session: Session, grep_tool: Grep, sample_dir):
-    await grep_tool(Params(pattern="TODO", path=sample_dir, output_mode="content"))
+    await grep_tool(Params(pattern="TODO", path=sample_dir, output_mode="content", record=True))
     files = get_recorded_grep_files(session)
     assert len(files) >= 2
     assert any("sample.py" in f for f in files)
     assert any("other.py" in f for f in files)
 
 
+async def test_recorder_off_by_default(session: Session, grep_tool: Grep, sample_dir):
+    """Default record=False never writes grep recorder entries or notes."""
+    result = await grep_tool(Params(pattern="TODO", path=sample_dir, output_mode="content"))
+    assert not result.is_error
+    assert "Recorded" not in result.output
+    assert result.message == ""
+    assert get_recorded_grep_files(session) == []
+
+
 async def test_recorder_content_mode(session: Session, grep_tool: Grep, sample_dir):
     await grep_tool(
-        Params(pattern="TODO", path=_sel(sample_dir, "sample.py", "1-6"), output_mode="content")
+        Params(pattern="TODO", path=_sel(sample_dir, "sample.py", "1-6"), output_mode="content", record=True)
     )
     files = get_recorded_grep_files(session)
     assert any("sample.py" in f for f in files)

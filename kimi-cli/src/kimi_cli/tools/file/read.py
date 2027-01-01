@@ -4,12 +4,14 @@ import asyncio
 import codecs
 import io
 import os
+from collections import deque
 from collections.abc import AsyncIterable
 from contextlib import suppress
 from pathlib import Path
-from typing import override
+from typing import Annotated, override
 
-from pydantic import AliasChoices, BaseModel, Field, model_validator
+from annotated_types import Ge, Le
+from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 from rapidfuzz import fuzz
 
@@ -22,12 +24,11 @@ from kimi_cli.tools.common import (
     looks_like_plausible_text,
 )
 from kimi_cli.tools.file.session_bridge import before_tool, merge_message
-from kimi_cli.tools.file.utils import MEDIA_SNIFF_BYTES, detect_file_type
+from kimi_cli.tools.file.utils import MEDIA_SNIFF_BYTES, detect_file_type, workspace_rel_path
 from kimi_cli.tools.file.output_utils import (
     resolve_max_context_size,
-    scaled_output_limit,
 )
-from kimi_cli.tools.utils import load_desc, truncate_line
+from kimi_cli.tools.utils import load_desc
 from kimi_cli.tools.concurrency import file_lock_keys
 from kimi_cli.utils.logging import logger
 from kimi_cli.utils.keyed_lock import keyed_locks
@@ -170,7 +171,14 @@ _NON_CACHE_SUFFIXES = frozenset(
 def _cache_eligible_path(path: str) -> bool:
     return Path(path).suffix.lower() not in _NON_CACHE_SUFFIXES
 
-_DEFAULT_READ_MAX_BYTES = 100 << 10  # 100 KiB fallback
+
+def _self_bounded_tool_ok(output: str, brief: str) -> ToolOk:
+    ret = ToolOk(output=output, message="", brief=brief)
+    ret.extras = {**(ret.extras or {}), "self_bounded": True}
+    return ret
+
+_DEFAULT_READ_MAX_BYTES = 50 * 1024  # fixed 50 KiB page budget (never context-scaled)
+_READ_POINTER_DEDUP_ENABLED = False  # opt-in flag: default reads always return real file lines
 
 MAX_BYTES = _DEFAULT_READ_MAX_BYTES  # kept for backward compatibility
 
@@ -191,23 +199,17 @@ class Params(BaseModel):
 
     file_path: str | list[str] = Field(
         validation_alias=AliasChoices("file_path", "path"),
-        description=(
-            "Path(s) to read (string or list)."
-        ),
+        description="File path to read (or list of up to 32 paths; alias: path).",
     )
     offset: int | list[int] = Field(
         default=1,
         validation_alias=AliasChoices("offset", "line_offset"),
-        description=(
-            "First line (1-based; negative = end)."
-        ),
+        description="Start line (1-based; negative = end). Default 1.",
     )
-    limit: int | list[int] = Field(
+    limit: Annotated[int, Ge(1), Le(2000)] | list[Annotated[int, Ge(1), Le(2000)]] = Field(
         default=2000,
         validation_alias=AliasChoices("limit", "n_lines"),
-        description=(
-            "Max lines."
-        ),
+        description="Max lines (1-2000, also capped at 50 KiB). Default 2000.",
     )
     max_char: SkipJsonSchema[int | list[int] | None] = Field(
         default=None,
@@ -312,6 +314,17 @@ class Params(BaseModel):
         ),
     )
 
+    @field_validator("offset")
+    @classmethod
+    def _validate_offset_nonzero(cls, v: int | list[int]) -> int | list[int]:
+        values = v if isinstance(v, list) else [v]
+        for item in values:
+            if item == 0:
+                raise ValueError(
+                    "offset must be non-zero (1-based; negative counts from end)"
+                )
+        return v
+
     @model_validator(mode="after")
     def _validate(self) -> Params:
         n = len(self.file_path) if isinstance(self.file_path, list) else 1
@@ -332,6 +345,9 @@ class Params(BaseModel):
                 values = value
             else:
                 values = [value]
+            if name in ("offset", "limit"):
+                # Validated by field_validator("offset") and Annotated Ge(1)/Le(2000).
+                continue
             for v in values:
                 self._validate_value(name, v)
 
@@ -359,19 +375,7 @@ class Params(BaseModel):
 
     @staticmethod
     def _validate_value(name: str, value: int) -> None:
-        if name == "offset":
-            if value == 0:
-                raise ValueError(
-                    f"{name} cannot be 0; use 1 for the first line or -1 for the last line"
-                )
-            if value < -MAX_LINES:
-                raise ValueError(
-                    f"{name} cannot be less than -{MAX_LINES}. "
-                    "Use a positive offset with the total line count "
-                    "to read from a specific position."
-                )
-            return
-        min_value = {"limit": 1, "max_char": 0, "char_offset": 0}[name]
+        min_value = {"max_char": 0, "char_offset": 0}.get(name, 0)
         if value < min_value:
             raise ValueError(f"{name} must be >= {min_value}.")
 
@@ -445,31 +449,33 @@ def _apply_char_window_to_entries(
     of content characters in the un-windowed output and ``end`` is
     ``char_offset`` plus the number of content characters actually returned.
     """
-    total = sum(len(content) for _, content, _, _ in entries)
+    total = sum(len(content) for _, content, _, _ in entries) + max(
+        0, len(entries) - 1
+    )
     if char_offset <= 0 and char_offset + max_char >= total:
         # Whole output fits in the window; nothing to slice.
         return list(entries), total, total
 
     windowed: list[tuple[int, str, bool, int]] = []
-    position = 0  # content characters consumed so far
-    end = char_offset
+    position = 0  # content characters consumed so far (including '\n' joins)
+    eff_start = min(max(char_offset, 0), total)
+    end = eff_start
     remaining = max_char
     for line_no, content, was_truncated, b_len in entries:
         line_start = position
-        position += len(content)
+        position += len(content) + 1
         if remaining <= 0:
             break
-        if line_start + len(content) <= char_offset:
+        if line_start + len(content) <= eff_start:
             continue  # entirely before the window
-        piece = content
-        skip = char_offset - line_start
-        if skip > 0:
-            piece = piece[skip:]
+        skip = max(0, eff_start - line_start)
+        piece = content[skip:]
+        piece_start = line_start + skip
         if len(piece) > remaining:
             piece = piece[:remaining]
         if piece:
             windowed.append((line_no, piece, was_truncated, b_len))
-            end += len(piece)
+            end = piece_start + len(piece)
             remaining -= len(piece)
     return windowed, end, total
 
@@ -533,7 +539,7 @@ async def _aiter_stringio_lines(text: str) -> AsyncIterable[str]:
         yield line
 
 
-import re as _re
+import regex as _re
 
 _NONDETERMINISTIC_SQL_RE = _re.compile(
     r"\b(?:random|randomblob|datetime|date|time|julianday|strftime|"
@@ -646,12 +652,8 @@ class ReadFile(CallableTool2[Params]):
         self.session_id = session.id
         self._session = session
         self._max_context_size = resolve_max_context_size(runtime)
-        self._max_bytes = scaled_output_limit(
-            _DEFAULT_READ_MAX_BYTES, self._max_context_size
-        )
-        self._default_max_char = scaled_output_limit(
-            16000, self._max_context_size
-        )
+        self._max_bytes = 50 * 1024  # fixed 50 KiB budget (51,200 bytes)
+        self._default_max_char = 16000  # retained for compat; not applied by default
         description = load_desc(
             Path(__file__).parent / "read.md",
             {
@@ -660,7 +662,7 @@ class ReadFile(CallableTool2[Params]):
                 "MAX_BYTES": self._max_bytes,
                 "MAX_FILES": MAX_FILES,
             },
-        )
+        ).strip()
         super().__init__(description=description)
         self._runtime = runtime
         self._work_dir = runtime.builtin_args.KIMI_WORK_DIR
@@ -707,8 +709,8 @@ class ReadFile(CallableTool2[Params]):
     async def _expand_glob_path(
         self,
         raw_path: str,
-        options: tuple[int, int, int, int],
-    ) -> tuple[list[tuple[str, tuple[int, int, int, int]]], ToolError | None]:
+        options: tuple[int, int, int | None, int],
+    ) -> tuple[list[tuple[str, tuple[int, int, int | None, int]]], ToolError | None]:
         """Expand a single glob path into concrete (path_string, options) entries."""
         base_str, pattern = _split_glob_path(raw_path)
 
@@ -771,7 +773,7 @@ class ReadFile(CallableTool2[Params]):
                 )
 
             # Prefer a path relative to the work dir for display; fall back to absolute.
-            entries: list[tuple[str, tuple[int, int, int, int]]] = []
+            entries: list[tuple[str, tuple[int, int, int | None, int]]] = []
             for match in matches:
                 display = str(match)
                 with suppress(Exception):
@@ -832,11 +834,24 @@ class ReadFile(CallableTool2[Params]):
         n_raw = len(raw_paths)
         line_offsets = _broadcast_option(params.offset, n_raw)
         n_lines_values = _broadcast_option(params.limit, n_raw)
-        max_char_option = (
-            self._default_max_char if params.max_char is None else params.max_char
+        # Only slice by character window when caller explicitly passes max_char.
+        max_char_option: int | list[int] | None = params.max_char
+        max_char_values: list[int | None] = (
+            list(max_char_option)
+            if isinstance(max_char_option, list)
+            else [max_char_option] * n_raw
         )
-        max_char_values = _broadcast_option(max_char_option, n_raw)
         char_offset_values = _broadcast_option(params.char_offset, n_raw)
+
+        for lo, nl in zip(line_offsets, n_lines_values, strict=False):
+            if lo == 0 or not (1 <= nl <= 2000):
+                return ToolError(
+                    message=(
+                        "offset must be non-zero (1-based; negative = from end) "
+                        f"and limit must be between 1 and 2000 (got offset={lo}, limit={nl})."
+                    ),
+                    brief="Invalid offset or limit",
+                )
 
         # Plan 24: conflict:// URIs and :conflicts selectors use a dedicated
         # pipeline (they never resolve through KaosPath).
@@ -851,7 +866,7 @@ class ReadFile(CallableTool2[Params]):
             )
 
         # Expand any glob paths into concrete file entries while preserving order.
-        entries: list[tuple[str, tuple[int, int, int, int], str | ToolError]] = []
+        entries: list[tuple[str, tuple[int, int, int | None, int], str | ToolError]] = []
         for i, raw_path in enumerate(raw_paths):
             options = (
                 line_offsets[i],
@@ -907,7 +922,7 @@ class ReadFile(CallableTool2[Params]):
         # Deduplicate concrete files by canonical path, preserving order and the
         # first options tuple. Error entries are kept as-is.
         seen_canonical: set[str] = set()
-        deduped_entries: list[tuple[str, tuple[int, int, int, int], str | ToolError]] = []
+        deduped_entries: list[tuple[str, tuple[int, int, int | None, int], str | ToolError]] = []
         for path_str, options, marker in entries:
             if isinstance(marker, ToolError):
                 deduped_entries.append((path_str, options, marker))
@@ -970,15 +985,23 @@ class ReadFile(CallableTool2[Params]):
                 parts.append("")
         final_output = "\n".join(parts)
 
-        messages = [r.message for r in results]
-        final_message = f"Read {success_count} file(s), {error_count} error(s). " + " ".join(
-            messages
-        )
-        return ToolOk(
-            output=final_output,
-            message=final_message,
-            brief=f"Read {success_count} files",
-        )
+        max_b = self._max_bytes
+        if len(final_output.encode("utf-8")) > max_b:
+            # Cut on a whole-line boundary within the byte budget.
+            encoded = final_output.encode("utf-8")[:max_b]
+            cut_text = encoded.decode("utf-8", errors="ignore")
+            last_nl = cut_text.rfind("\n")
+            if last_nl > 0:
+                cut_text = cut_text[:last_nl]
+            marker = "\n[Output truncated.]"
+            while (
+                cut_text
+                and len((cut_text + marker).encode("utf-8")) > max_b
+            ):
+                cut_text = cut_text[:-64]
+            final_output = cut_text + marker
+
+        return _self_bounded_tool_ok(final_output, f"Read {success_count} files")
 
     async def _read_single_file(
         self,
@@ -986,7 +1009,7 @@ class ReadFile(CallableTool2[Params]):
         line_offset: int,
         n_lines: int,
         char_offset: int,
-        max_char: int,
+        max_char: int | None,
         params: Params,
         *,  # keyword-only from here
         show_line_numbers: bool = True,
@@ -1047,6 +1070,15 @@ class ReadFile(CallableTool2[Params]):
         stat_size = 0
         content_xxh = ""
         runtime_scope = make_runtime_scope(self._runtime)
+        cache_max_char = max_char if max_char is not None else self._default_max_char
+        try:
+            read_cfg = self._session.custom_config.get("config_json", {}).get("read", {})
+            pointer_dedup_enabled = bool(
+                _READ_POINTER_DEDUP_ENABLED
+                or (isinstance(read_cfg, dict) and read_cfg.get("dedup_pointer", False))
+            )
+        except Exception:
+            pointer_dedup_enabled = _READ_POINTER_DEDUP_ENABLED
         # The dedup cache is only meaningful inside an active conversation
         # context (a KimiSoul with a live Context); standalone/direct tool
         # invocations without a soul behave exactly like before (no caching).
@@ -1139,13 +1171,13 @@ class ReadFile(CallableTool2[Params]):
                                     mtime_ns=stat_mtime_ns,
                                     size=stat_size,
                                     content_xxh64=content_xxh,
-                                    max_char=max_char,
+                                    max_char=cache_max_char,
                                     char_offset=char_offset,
                                     show_line_numbers=show_line_numbers,
                                     runtime_scope=runtime_scope,
                                 )
                                 turn_no = cache.turn_number(turn_id)
-                                if not params.force_reread:
+                                if not params.force_reread and pointer_dedup_enabled:
                                     cache_hit = cache.lookup(
                                         cache_key,
                                         current_history_len=current_history_len,
@@ -1167,7 +1199,7 @@ class ReadFile(CallableTool2[Params]):
                                             show_line_numbers=show_line_numbers,
                                             current_history_len=current_history_len,
                                             char_offset=char_offset,
-                                            max_char=max_char,
+                                            max_char=cache_max_char,
                                             runtime_scope=runtime_scope,
                                         )
             except Exception:
@@ -1272,7 +1304,7 @@ class ReadFile(CallableTool2[Params]):
                         bytes_count=bytes_count,
                         tokens=tokens,
                         history_len=current_history_len or 0,
-                        max_char=max_char,
+                        max_char=cache_max_char,
                         char_offset=char_offset,
                         show_line_numbers=show_line_numbers,
                         truncated=was_truncated,
@@ -1326,7 +1358,7 @@ class ReadFile(CallableTool2[Params]):
         line_offset: int,
         n_lines: int,
         char_offset: int,
-        max_char: int,
+        max_char: int | None,
         params: Params,
         *,  # keyword-only from here
         show_line_numbers: bool = True,
@@ -1341,6 +1373,7 @@ class ReadFile(CallableTool2[Params]):
         try:
             p = kaos_path_from_tool_input(raw_path, self._work_dir)
             logical_path = p
+            rel_path = workspace_rel_path(logical_path, self._work_dir)
             path_str = str(logical_path)
             if err := await self._validate_path(p, raw_path):
                 return err
@@ -1362,15 +1395,25 @@ class ReadFile(CallableTool2[Params]):
 
                 if not await p.exists():
                     suggestions = await self._similar_file_suggestions(p)
-                    message = f"`{display_path}` does not exist."
+                    message = f"File not found: {display_path}"
                     if suggestions:
-                        message += "\n\nDid you mean:\n  " + "\n  ".join(suggestions)
+                        message += (
+                            "\n\nDid you mean one of these?\n"
+                            + "\n".join(suggestions[:_MAX_SUGGESTIONS])
+                        )
                     return ToolError(
                         message=message,
                         brief="File not found",
                     )
                 if not await p.is_file():
-                    return ToolError(message=f"`{display_path}` is not a file.", brief="Invalid path")
+                    dir_label = rel_path if rel_path != "." else display_path
+                    return ToolError(
+                        message=(
+                            f"Path is a directory, not a file: {dir_label}. "
+                            "Use shell to list directories."
+                        ),
+                        brief="Path is a directory",
+                    )
 
                 header = await p.read_bytes(MEDIA_SNIFF_BYTES)
                 file_type = detect_file_type(str(logical_path), header=header)
@@ -1403,7 +1446,7 @@ class ReadFile(CallableTool2[Params]):
                     p,
                     logical_path,
                     raw_path,
-                    display_path,
+                    rel_path,
                     line_offset,
                     n_lines,
                     char_offset,
@@ -1462,7 +1505,7 @@ class ReadFile(CallableTool2[Params]):
                         )
                     result = await self._read_content(
                         extracted,
-                        display_path,
+                        rel_path,
                         line_offset,
                         n_lines,
                         char_offset,
@@ -1490,7 +1533,7 @@ class ReadFile(CallableTool2[Params]):
                         )
                     result = await self._read_content(
                         converted,
-                        display_path,
+                        rel_path,
                         line_offset,
                         n_lines,
                         char_offset,
@@ -1511,7 +1554,7 @@ class ReadFile(CallableTool2[Params]):
                         dec_text, dec_note = await self._auto_decode_text(p, header)
                         return await self._read_as_text(
                             p,
-                            display_path,
+                            rel_path,
                             line_offset,
                             n_lines,
                             char_offset,
@@ -1532,15 +1575,21 @@ class ReadFile(CallableTool2[Params]):
                         brief="File not readable",
                     )
 
-                assert n_lines >= 1
-                assert line_offset != 0
+                if line_offset == 0 or not (1 <= n_lines <= 2000):
+                    return ToolError(
+                        message=(
+                            "offset must be non-zero (1-based; negative = from end) "
+                            f"and limit must be between 1 and 2000 (got offset={line_offset}, limit={n_lines})."
+                        ),
+                        brief="Invalid offset or limit",
+                    )
 
                 dec_text, dec_note = await self._auto_decode_text(
                     p, header, force_text=is_wide_unicode_text
                 )
                 result, window_lines, window_start = await self._read_window(
                         p,
-                        display_path,
+                        rel_path,
                         line_offset,
                         n_lines,
                         show_line_numbers=show_line_numbers,
@@ -1549,10 +1598,12 @@ class ReadFile(CallableTool2[Params]):
                         decoded_text=dec_text,
                         note=dec_note,
                 )
+                if result.is_error:
+                    return result
 
                 result = await self._apply_conflict_footer(
                     result,
-                    display_path,
+                    rel_path,
                     str(p),
                     window_lines,
                     window_start,
@@ -1637,7 +1688,7 @@ class ReadFile(CallableTool2[Params]):
         raw_paths: list[str],
         line_offsets: list[int],
         n_lines_values: list[int],
-        max_char_values: list[int],
+        max_char_values: list[int | None],
         char_offset_values: list[int],
         params: Params,
     ) -> ToolReturnValue:
@@ -1799,7 +1850,7 @@ class ReadFile(CallableTool2[Params]):
         display_path: str,
         params: Params,
         *,
-        max_char: int,
+        max_char: int | None,
         show_line_numbers: bool,
     ) -> ToolReturnValue:
         """Progressive disclosure: compact outline or exact symbol span read."""
@@ -1853,7 +1904,7 @@ class ReadFile(CallableTool2[Params]):
                 start,
                 count,
                 0,
-                max_char if max_char > 0 else 16000,
+                max_char,
                 show_line_numbers=show_line_numbers,
             )
             if isinstance(result, ToolOk):
@@ -1880,7 +1931,7 @@ class ReadFile(CallableTool2[Params]):
         line_offset: int,
         n_lines: int,
         char_offset: int,
-        max_char: int,
+        max_char: int | None,
         show_line_numbers: bool,
         params: Params,
     ) -> ToolReturnValue | None:
@@ -2019,7 +2070,7 @@ class ReadFile(CallableTool2[Params]):
         line_offset: int,
         n_lines: int,
         char_offset: int,
-        max_char: int,
+        max_char: int | None,
         show_line_numbers: bool,
         params: Params,
     ) -> ToolReturnValue:
@@ -2122,7 +2173,7 @@ class ReadFile(CallableTool2[Params]):
         line_offset: int,
         n_lines: int,
         char_offset: int,
-        max_char: int,
+        max_char: int | None,
         *,
         show_line_numbers: bool = True,
         suffix: str = "",
@@ -2146,6 +2197,15 @@ class ReadFile(CallableTool2[Params]):
         )
         return rendered
 
+    def _offset_limit_error(self, line_offset: int, n_lines: int) -> ToolError:
+        return ToolError(
+            message=(
+                "offset must be non-zero (1-based; negative = from end) "
+                f"and limit must be between 1 and 2000 (got offset={line_offset}, limit={n_lines})."
+            ),
+            brief="Invalid offset or limit",
+        )
+
     async def _render_lines(
         self,
         lines: AsyncIterable[str],
@@ -2157,19 +2217,15 @@ class ReadFile(CallableTool2[Params]):
         note: str = "",
         char_offset: int = 0,
         max_char: int | None = None,
-    ) -> tuple[ToolOk, list[str], int]:
-        """Render an async iterable of lines (line endings included).
+    ) -> tuple[ToolReturnValue, list[str], int]:
+        """Render an async iterable of lines as ``<line>: <content>`` pages.
 
         Positive ``line_offset`` reads forward; negative reads the tail window.
-        ``note`` is appended to the success message (e.g. the
-        document-extraction notice). Shared by file reads and extracted text.
-        The ``char_offset``/``max_char`` window (in content characters, see
-        :func:`_apply_char_window_to_entries`) is applied before line-number
-        prefixes are added, so the window is independent of
-        ``show_line_numbers``; pass ``max_char=None`` to skip windowing.
+        Pages stop at ``min(n_lines, 2000)`` lines or the fixed 50 KiB byte budget
+        (counting header/footer bytes). Only an explicit ``max_char`` slices lines.
         """
-        assert n_lines >= 1
-        assert line_offset != 0
+        if line_offset == 0 or not (1 <= n_lines <= 2000):
+            return self._offset_limit_error(line_offset, n_lines), [], max(1, line_offset)
 
         if line_offset < 0:
             return await self._render_tail(
@@ -2193,6 +2249,18 @@ class ReadFile(CallableTool2[Params]):
             max_char=max_char,
         )
 
+    @staticmethod
+    def _shorten_entry(
+        line_no: int, raw_text: str
+    ) -> tuple[int, str, bool, int]:
+        was_shortened = len(raw_text) > MAX_LINE_LENGTH
+        text = (
+            raw_text[: MAX_LINE_LENGTH - 3] + "..."
+            if was_shortened
+            else raw_text
+        )
+        return line_no, text, was_shortened, 0
+
     async def _render_forward(
         self,
         lines: AsyncIterable[str],
@@ -2204,50 +2272,57 @@ class ReadFile(CallableTool2[Params]):
         note: str = "",
         char_offset: int = 0,
         max_char: int | None = None,
-    ) -> tuple[ToolOk, list[str], int]:
+    ) -> tuple[ToolReturnValue, list[str], int]:
         """Render lines forward from a positive line_offset with line/byte budgets."""
-        entries: list[tuple[int, str, bool, int]] = []
-        raw_collected: list[str] = []
-        n_bytes = 0
-        max_lines_reached = False
-        max_bytes_reached = False
+        target_lines = min(n_lines, 2000)
+        collected: list[tuple[int, str]] = []
+        tail_fallback: deque[tuple[int, str]] = deque(maxlen=target_lines)
         current_line_no = 0
-        target_lines = min(n_lines, MAX_LINES)
-        eof_reached = True
+        has_more_lines = False
 
         async for line in lines:
             current_line_no += 1
+            text = line.rstrip("\r\n")
+            tail_fallback.append((current_line_no, text))
             if current_line_no < line_offset:
                 continue
-            truncated = truncate_line(line, MAX_LINE_LENGTH)
-            b_len = len(truncated.encode("utf-8"))
-            entries.append((current_line_no, truncated, truncated != line, b_len))
-            raw_collected.append(line.rstrip("\r\n"))
-            n_bytes += b_len
-            if len(entries) >= target_lines:
-                max_lines_reached = target_lines >= MAX_LINES
-                eof_reached = False
-                break
-            if n_bytes >= self._max_bytes:
-                max_bytes_reached = True
-                eof_reached = False
+            collected.append((current_line_no, text))
+            if len(collected) > target_lines:
                 break
 
-        result = self._render_result(
+        past_eof_from: int | None = None
+        if len(collected) > target_lines:
+            collected = collected[:target_lines]
+            has_more_lines = True
+            total_lines: int | None = None
+        else:
+            total_lines = current_line_no
+            has_more_lines = False
+
+        prefer_tail = False
+        if not collected and line_offset > current_line_no and current_line_no > 0:
+            # offset is past EOF: fall back to the end-of-file window.
+            past_eof_from = line_offset
+            collected = list(tail_fallback)
+            has_more_lines = False
+            prefer_tail = True
+
+        entries = [self._shorten_entry(ln, txt) for ln, txt in collected]
+        result, _, _ = self._render_result(
             entries,
             display_path,
-            n_lines,
-            line_offset,
             show_line_numbers=show_line_numbers,
-            total_lines=current_line_no if eof_reached else None,
-            max_lines_reached=max_lines_reached,
-            max_bytes_reached=max_bytes_reached,
-            end_of_file=len(entries) < n_lines,
+            total_lines=total_lines,
+            more_lines_after=has_more_lines,
+            past_eof_from=past_eof_from,
+            prefer_tail=prefer_tail,
             note=note,
             char_offset=char_offset,
             max_char=max_char,
         )
-        return result, raw_collected, line_offset
+        raw_lines = [txt for _, txt in collected]
+        win_start = collected[0][0] if collected else line_offset
+        return result, raw_lines, win_start
 
     async def _render_tail(
         self,
@@ -2260,150 +2335,219 @@ class ReadFile(CallableTool2[Params]):
         note: str = "",
         char_offset: int = 0,
         max_char: int | None = None,
-    ) -> tuple[ToolOk, list[str], int]:
+    ) -> tuple[ToolReturnValue, list[str], int]:
         """Render the tail window (negative line_offset) with line/byte budgets."""
         tail_count = abs(line_offset)
-        line_limit = min(n_lines, MAX_LINES)
+        line_limit = min(n_lines, 2000)
 
-        # Bounded list keeping the last `tail_count` lines.
-        tail_buf: list[tuple[int, str, bool, int]] = []
-        tail_raw: list[tuple[int, str]] = []
+        tail_raw: deque[tuple[int, str]] = deque(maxlen=tail_count)
         current_line_no = 0
         async for line in lines:
             current_line_no += 1
-            truncated = truncate_line(line, MAX_LINE_LENGTH)
-            b_len = len(truncated.encode("utf-8"))
-            tail_buf.append((current_line_no, truncated, truncated != line, b_len))
             tail_raw.append((current_line_no, line.rstrip("\r\n")))
-            if len(tail_buf) > tail_count:
-                tail_buf.pop(0)
-                tail_raw.pop(0)
 
         total_lines = current_line_no
-
-        # Apply n_lines / MAX_LINES from head of tail_buf.
-        candidates = tail_buf[:line_limit]
-        max_lines_reached = len(tail_buf) > MAX_LINES and len(candidates) == MAX_LINES
-
-        # Apply max_bytes — reverse-scan to keep the newest lines that fit.
-        max_bytes = self._max_bytes
-        if candidates:
-            total_candidate_bytes = sum(entry[3] for entry in candidates)
-            if total_candidate_bytes > max_bytes:
-                max_bytes_reached = True
-                kept = 0
-                n_bytes = 0
-                for entry in reversed(candidates):
-                    n_bytes += entry[3]
-                    if n_bytes > max_bytes:
-                        break
-                    kept += 1
-                candidates = candidates[len(candidates) - kept :]
-            else:
-                max_bytes_reached = False
-        else:
-            max_bytes_reached = False
-
-        start_line = candidates[0][0] if candidates else total_lines + 1
-        result = self._render_result(
-            candidates,
+        window = list(tail_raw)[:line_limit]
+        entries = [self._shorten_entry(ln, txt) for ln, txt in window]
+        more_lines_after = bool(window and window[-1][0] < total_lines)
+        result, _, _ = self._render_result(
+            entries,
             display_path,
-            n_lines,
-            start_line,
             show_line_numbers=show_line_numbers,
             total_lines=total_lines,
-            max_lines_reached=max_lines_reached,
-            max_bytes_reached=max_bytes_reached,
-            end_of_file=len(candidates) < n_lines,
+            more_lines_after=more_lines_after,
             note=note,
             char_offset=char_offset,
             max_char=max_char,
         )
-        raw_map = dict(tail_raw)
-        collected = [raw_map[e[0]] for e in candidates if e[0] in raw_map]
-        return result, collected, start_line
+        win_start = window[0][0] if window else total_lines + 1
+        return result, [txt for _, txt in window], win_start
 
     def _render_result(
         self,
         candidates: list[tuple[int, str, bool, int]],
         display_path: str,
-        n_lines: int,
-        start_line: int,
         *,
         show_line_numbers: bool,
         total_lines: int | None,
-        max_lines_reached: bool,
-        max_bytes_reached: bool,
-        end_of_file: bool,
+        more_lines_after: bool = False,
+        past_eof_from: int | None = None,
+        prefer_tail: bool = False,
         note: str = "",
         char_offset: int = 0,
         max_char: int | None = None,
-    ) -> ToolOk:
-        """Build the final ToolOk (output + message) from budgeted candidates.
+    ) -> tuple[ToolOk, list[str], int]:
+        """Build the budgeted ``ToolOk`` page and its window text/line span.
 
-        When ``max_char`` is given, the ``char_offset``/``max_char`` window is
-        applied to the entry *contents* before line-number prefixes are added
-        (see :func:`_apply_char_window_to_entries`), and an explicit notice is
-        appended to the message when the window hides any content — the
-        line/byte budgets alone already surface in the message ("Max N bytes
-        reached", "End of file reached"), but the char window would otherwise
-        hide content *silently* while the message claims the whole file was
-        shown.
+        Header + body + shortened-line note + pagination footer never exceed
+        ``self._max_bytes`` (51,200 UTF-8 bytes) unless an explicit ``max_char``
+        window applies (also budgeted). ``message`` is always ``""``.
         """
         window_end = 0
         content_total = 0
-        if max_char is not None:
+        char_note = ""
+        char_window_hid_content = False
+        if max_char is not None or char_offset > 0:
+            eff_max_char = max_char if max_char is not None else (1 << 62)
             candidates, window_end, content_total = _apply_char_window_to_entries(
-                candidates, char_offset, max_char
+                candidates, char_offset, eff_max_char
             )
-        lines_with_no: list[str] = []
-        truncated_line_numbers: list[int] = []
-        for line_no, truncated, was_truncated, _ in candidates:
-            if was_truncated:
-                truncated_line_numbers.append(line_no)
-            if show_line_numbers:
-                lines_with_no.append(f"{line_no:6d}\t{truncated}")
-            else:
-                lines_with_no.append(truncated)
+            if window_end < content_total or char_offset > 0:
+                char_window_hid_content = True
+                end_shown = min(window_end, content_total)
+                disp_start = min(char_offset, content_total)
+                if char_offset > 0 and window_end < content_total:
+                    where = f"middle chars {disp_start}..{end_shown} of {content_total}"
+                    hidden = "content before and after is hidden"
+                elif char_offset > 0:
+                    where = f"tail chars {disp_start}..{end_shown} of {content_total}"
+                    hidden = "content before is hidden"
+                else:
+                    where = f"head chars 0..{end_shown} of {content_total}"
+                    hidden = "content after is hidden"
+                mc_label = f"; max_char={max_char}" if max_char is not None else ""
+                char_note = (
+                    f"[NOTE: output window shows {where} ({hidden}; offsets count "
+                    f"content characters, excluding line-number prefixes)"
+                    f"{mc_label}; continue with char_offset={end_shown}.]"
+                )
 
-        message = (
-            f"{len(lines_with_no)} lines read from file starting from line {start_line}."
-            if len(lines_with_no) > 0
-            else "No lines read from file."
-        )
-        if total_lines is not None:
-            message += f" Total lines in file: {total_lines}."
-        if max_lines_reached:
-            message += f" Max {MAX_LINES} lines reached."
-        elif max_bytes_reached:
-            message += f" Max {self._max_bytes} bytes reached."
-        elif end_of_file:
-            message += " End of file reached."
-        if truncated_line_numbers:
-            message += f" Lines {truncated_line_numbers} were truncated."
-        if note:
-            message += note
-        if max_char is not None and (window_end < content_total or char_offset > 0):
-            end_shown = min(window_end, content_total)
-            if char_offset > 0 and window_end < content_total:
-                where = f"middle chars {char_offset}..{end_shown} of {content_total}"
-                hidden = "content before and after is hidden"
-            elif char_offset > 0:
-                where = f"tail chars {char_offset}..{end_shown} of {content_total}"
-                hidden = "content before is hidden"
+        def _header(start_ln: int, end_ln: int, count: int) -> str:
+            if count <= 0:
+                h = f"Read file {display_path}, 0 lines"
             else:
-                where = f"head chars 0..{end_shown} of {content_total}"
-                hidden = "content after is hidden"
-            message += (
-                f" NOTE: output window shows {where} ({hidden}; offsets count "
-                f"content characters, excluding line-number prefixes); "
-                f"max_char={max_char}. Raise max_char / adjust char_offset to read the rest."
+                h = f"Read file {display_path}, lines {start_ln}-{end_ln}"
+            if past_eof_from is not None and total_lines is not None and total_lines > 0:
+                h += (
+                    f" (offset {past_eof_from} is past the end; "
+                    f"the file has {total_lines} lines)"
+                )
+            if note:
+                h += note
+            return h
+
+        if total_lines == 0:
+            out = _header(1, 0, 0)
+            return _self_bounded_tool_ok(out, "Read file"), [], 1
+
+        rendered_lines = [
+            f"{ln}: {text}" if show_line_numbers else text
+            for ln, text, _, _ in candidates
+        ]
+        line_bytes = [len(s.encode("utf-8")) for s in rendered_lines]
+        budget = self._max_bytes
+
+        def _footer_for(end_ln: int) -> str:
+            return (
+                "\n[Output truncated. Continue reading with offset: "
+                f"{end_ln + 1}]"
             )
-        message += f" Path: {display_path}"
-        return ToolOk(
-            output="".join(lines_with_no),
-            message=message,
-            brief="Read file",
+
+        # Precompute prefix byte sums of body lines (without leading newline).
+        pref_bytes = [0] * (len(candidates) + 1)
+        for i, b in enumerate(line_bytes):
+            pref_bytes[i + 1] = pref_bytes[i] + (1 if i > 0 else 0) + b
+        # Suffix byte sums for prefer_tail (past-EOF end window).
+        suff_bytes = [0] * (len(candidates) + 1)
+        for i in range(len(candidates) - 1, -1, -1):
+            suff_bytes[i] = suff_bytes[i + 1] + (1 if i < len(candidates) - 1 else 0) + line_bytes[i]
+
+        def _candidate_total(
+            first_idx: int, m: int, include_after: bool, extra_note: str
+        ) -> int:
+            end_idx = first_idx + m
+            start_ln = candidates[first_idx][0]
+            end_ln = candidates[end_idx - 1][0]
+            body_b = (
+                (pref_bytes[end_idx] - pref_bytes[first_idx])
+                if not prefer_tail
+                else (suff_bytes[first_idx] - suff_bytes[end_idx])
+            )
+            h = _header(start_ln, end_ln, m)
+            total = len(h.encode("utf-8")) + (1 if m > 0 else 0) + body_b
+            if extra_note:
+                total += 1 + len(extra_note.encode("utf-8"))
+            if include_after and m > 0:
+                total += len(_footer_for(end_ln).encode("utf-8"))
+            return total
+
+        def _extra_notes(first_idx: int, m: int) -> tuple[str, str]:
+            end_idx = first_idx + m
+            short_nums = [candidates[i][0] for i in range(first_idx, end_idx) if candidates[i][2]]
+            short_note = (
+                f"[Lines {', '.join(str(n) for n in short_nums)} were shortened to 4,000 characters.]"
+                if short_nums
+                else ""
+            )
+            combined = "\n".join(x for x in (char_note, short_note) if x)
+            return short_note, combined
+
+        best_m = 0
+        if prefer_tail:
+            # Keep newest lines ending at EOF; earlier lines drop from the head.
+            for m in range(len(candidates), 0, -1):
+                first_idx = len(candidates) - m
+                _, extra_note = _extra_notes(first_idx, m)
+                if _candidate_total(first_idx, m, False, extra_note) <= budget:
+                    best_m = m
+                    break
+        else:
+            # Normal forward window: largest contiguous prefix that fits.
+            for m in range(1, len(candidates) + 1):
+                has_after = (more_lines_after or (m < len(candidates))) and not char_window_hid_content
+                _, extra_note = _extra_notes(0, m)
+                if _candidate_total(0, m, has_after, extra_note) <= budget:
+                    best_m = m
+
+        if best_m <= 0:
+            # Defensive fallback (single 4,000-char line + header/footer always fits).
+            best_m = 1 if candidates else 0
+
+        first_idx = (len(candidates) - best_m) if (prefer_tail and best_m > 0) else 0
+        selected = candidates[first_idx : first_idx + best_m]
+        start_ln = selected[0][0] if selected else 1
+        end_ln = selected[-1][0] if selected else 0
+        if prefer_tail:
+            has_after = False
+        else:
+            has_after = bool(
+                selected
+                and not char_window_hid_content
+                and (more_lines_after or (first_idx + best_m < len(candidates)))
+            )
+
+        def _assemble(sel: list[tuple[int, str, bool, int]], after: bool) -> str:
+            s_ln = sel[0][0] if sel else start_ln
+            e_ln = sel[-1][0] if sel else end_ln
+            p: list[str] = [_header(s_ln, e_ln, len(sel))]
+            p.extend(
+                f"{ln}: {text}" if show_line_numbers else text
+                for ln, text, _, _ in sel
+            )
+            if char_note:
+                p.append(char_note)
+            if sel:
+                short_nums = [ln for ln, _, was, _ in sel if was]
+                if short_nums:
+                    p.append(
+                        f"[Lines {', '.join(str(n) for n in short_nums)} "
+                        "were shortened to 4,000 characters.]"
+                    )
+            text_out = "\n".join(p)
+            if after and sel:
+                text_out += _footer_for(e_ln)
+            return text_out
+
+        out = _assemble(selected, has_after)
+        # Final strict byte safety guard (never exceed self._max_bytes).
+        while len(out.encode("utf-8")) > budget and len(selected) > 1:
+            selected = selected[:-1] if not prefer_tail else selected[1:]
+            out = _assemble(selected, has_after)
+
+        return (
+            _self_bounded_tool_ok(out, "Read file"),
+            [e[1] for e in selected],
+            selected[0][0] if selected else start_ln,
         )
 
     async def _auto_decode_text(
@@ -2468,7 +2612,7 @@ class ReadFile(CallableTool2[Params]):
         line_offset: int,
         n_lines: int,
         char_offset: int,
-        max_char: int,
+        max_char: int | None,
         show_line_numbers: bool,
         raw_path: str,
         *,

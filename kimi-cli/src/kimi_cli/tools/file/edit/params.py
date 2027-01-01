@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from kosong.tooling import alias_note
@@ -38,55 +38,50 @@ class ReplaceEditItem(BaseModel):
         description="Max replacements.",
     )
     match_mode: Literal["exact", "fuzzy"] = Field(
-        default="fuzzy",
-        description="'fuzzy' (default) or 'exact'.",
+        default="exact",
+        description="'exact' (default) or 'fuzzy'.",
     )
 
 
 class EditParams(BaseModel):
     """Parameters for the multi-mode edit tool."""
 
-    model_config = {"populate_by_name": True}
+    model_config = ConfigDict(
+        populate_by_name=True,
+        json_schema_extra={"required": ["file_path", "old_string", "new_string"]},
+    )
 
-    mode: Literal["auto", "replace", "sloppy"] = Field(
+    mode: SkipJsonSchema[Literal["auto", "replace", "sloppy"]] = Field(
         default="auto",
-        description="'auto', 'replace', or 'sloppy'.",
     )
 
     file_path: str | None = Field(
         default=None,
         validation_alias=AliasChoices("file_path", "path"),
-        description="File path. Accepts `file_path` or `path`.",
+        description="Path to the file to edit (alias: path).",
     )
 
-    edit: ReplaceEditItem | list[ReplaceEditItem] | None = Field(
+    edit: SkipJsonSchema[ReplaceEditItem | list[ReplaceEditItem] | None] = Field(
         default=None,
         alias="edits",
-        description="Literal replace edit(s). Accepts `edit` or `edits`.",
     )
 
     old_string: str | None = Field(
         default=None,
-        description="Shorthand old text.",
+        description="Exact text to find (no line-number prefix).",
     )
     new_string: str | None = Field(
         default=None,
-        description="Shorthand new text.",
+        description="Replacement text (must differ from old_string).",
     )
     replace_all: bool = Field(
         default=False,
-        description="Shorthand flag.",
+        description="Replace all occurrences instead of one. Default false.",
     )
 
-    input: str | None = Field(
-        default=None,
-        description="Sloppy mode input.",
-    )
+    input: SkipJsonSchema[str | None] = None
 
-    justification: str | None = Field(
-        default=None,
-        description="Approval reason.",
-    )
+    justification: SkipJsonSchema[str | None] = None
     allow_conflicts: SkipJsonSchema[bool] = Field(
         default=False,
         description="Allow conflict markers.",

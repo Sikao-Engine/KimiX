@@ -281,3 +281,38 @@ def test_empty_history_yields_nothing():
 @pytest.mark.parametrize("session", [None, SimpleNamespace(), SimpleNamespace(history="nope")])
 def test_broken_sessions_never_raise(session):
     assert collect_tool_invocations(session) == []
+
+
+
+def test_split_tool_result_plain_text_error_and_exit_code():
+    # Single-TextPart plain-text error from tool_result_to_message.
+    metadata, output, is_error = split_tool_result(
+        _result("c1", "ERROR: file not found\n\nFile missing.txt not found")
+    )
+    assert is_error is True
+    assert metadata == "file not found"
+    assert output == "File missing.txt not found"
+
+    # Shell non-zero layout without ERROR: prefix is still an error on last line.
+    metadata, output, is_error = split_tool_result(
+        _result("c2", "fatal: bad revision\nExit code: 128")
+    )
+    assert is_error is True
+    assert metadata == "Exit code: 128"
+    assert "fatal: bad revision" in (output or "")
+
+    # Mid-body Exit code and trailing Exit code: 0 are NOT errors.
+    _, _, is_error_mid = split_tool_result(_result("c3", "Exit code: 1\ndone"))
+    assert is_error_mid is False
+    _, _, is_error_zero = split_tool_result(_result("c4", "ok\nExit code: 0"))
+    assert is_error_zero is False
+
+    # End-to-end collect_tool_invocations / failed_only with new wire format.
+    history = [
+        _assistant(_call("c1", "bash", '{"command": "false"}'), _call("c2", "bash", '{"command": "true"}')),
+        _result("c1", "boom\nExit code: 1"),
+        _result("c2", "fine"),
+    ]
+    failed = collect_tool_invocations(_session(history), failed_only=True)
+    assert [inv.call_id for inv in failed] == ["c1"]
+    assert failed[0].status == STATUS_FAILED

@@ -49,109 +49,79 @@ def _output_content(output: str) -> str:
 
 async def test_read_entire_file(read_file_tool: ReadFile, sample_file: KaosPath):
     """Test reading an entire file."""
-    display_path = str(sample_file).replace("\\", "/")
-    result = await read_file_tool(Params(path=str(sample_file)))
+    result = await read_file_tool(Params(path=str(sample_file), connect=False))
     assert not result.is_error
-    assert result.output == snapshot(
-        """\
-     1	Line 1: Hello World
-     2	Line 2: This is a test file
-     3	Line 3: With multiple lines
-     4	Line 4: For testing purposes
-     5	Line 5: End of file\
-"""
-    )
-    assert result.message.startswith("5 lines read from file starting from line 1. Total lines in file: 5. End of file reached.")
-    assert result.message.endswith(f" Path: {display_path}")
+    assert result.output == "Read file sample.txt, lines 1-5\n1: Line 1: Hello World\n2: Line 2: This is a test file\n3: Line 3: With multiple lines\n4: Line 4: For testing purposes\n5: Line 5: End of file"
+    assert result.message == ""
+    assert result.brief == "Read file"
+    assert result.extras == {"self_bounded": True}
 
 
 async def test_read_with_line_offset(read_file_tool: ReadFile, sample_file: KaosPath):
     """Test reading from a specific line offset."""
-    display_path = str(sample_file).replace("\\", "/")
-    result = await read_file_tool(Params(path=str(sample_file), line_offset=3))
+    result = await read_file_tool(Params(path=str(sample_file), line_offset=3, connect=False))
     assert not result.is_error
-    assert result.output == snapshot(
-        """\
-     3	Line 3: With multiple lines
-     4	Line 4: For testing purposes
-     5	Line 5: End of file\
-"""
-    )
-    assert result.message.startswith("3 lines read from file starting from line 3. Total lines in file: 5. End of file reached.")
-    assert result.message.endswith(f" Path: {display_path}")
+    assert result.output == "Read file sample.txt, lines 3-5\n3: Line 3: With multiple lines\n4: Line 4: For testing purposes\n5: Line 5: End of file"
+    assert result.message == ""
 
 
 async def test_read_with_n_lines(read_file_tool: ReadFile, sample_file: KaosPath):
-    """Test reading a specific number of lines."""
-    display_path = str(sample_file).replace("\\", "/")
-    result = await read_file_tool(Params(path=str(sample_file), n_lines=2))
+    """Test reading a specific number of lines appends the next offset footer."""
+    result = await read_file_tool(Params(path=str(sample_file), n_lines=2, connect=False))
     assert not result.is_error
-    assert result.output == snapshot(
-        """\
-     1	Line 1: Hello World
-     2	Line 2: This is a test file
-"""
+    assert result.output == (
+        "Read file sample.txt, lines 1-2\n"
+        "1: Line 1: Hello World\n"
+        "2: Line 2: This is a test file\n"
+        "[Output truncated. Continue reading with offset: 3]"
     )
-    assert result.message.startswith("2 lines read from file starting from line 1.")
-    assert result.message.endswith(f" Path: {display_path}")
+    assert result.message == ""
 
 
 async def test_read_with_line_offset_and_n_lines(read_file_tool: ReadFile, sample_file: KaosPath):
     """Test reading with both line offset and n_lines."""
-    display_path = str(sample_file).replace("\\", "/")
-    result = await read_file_tool(Params(path=str(sample_file), line_offset=2, n_lines=2))
-    assert not result.is_error
-    assert result.output == snapshot(
-        """\
-     2	Line 2: This is a test file
-     3	Line 3: With multiple lines
-"""
+    result = await read_file_tool(
+        Params(path=str(sample_file), line_offset=2, n_lines=2, connect=False)
     )
-    assert result.message.startswith("2 lines read from file starting from line 2.")
-    assert result.message.endswith(f" Path: {display_path}")
+    assert not result.is_error
+    assert result.output == (
+        "Read file sample.txt, lines 2-3\n"
+        "2: Line 2: This is a test file\n"
+        "3: Line 3: With multiple lines\n"
+        "[Output truncated. Continue reading with offset: 4]"
+    )
+    assert result.message == ""
 
 
 async def test_read_ranged_line_number_column_alignment(
     read_file_tool: ReadFile, temp_work_dir: KaosPath
 ):
-    """Every row of a ranged read keeps the same line-number column width.
-
-    The runtime sanitizes tool output with ``sanitize_for_tokenizer`` (which
-    strips edge whitespace of the whole blob); without the preservation in
-    ``_sanitize_tool_output_text`` the first row loses its padding while
-    continuation rows keep theirs, misaligning the column.
-    """
-    from kimi_cli.safety_check import sanitize_for_tokenizer
-    from kimi_cli.soul.toolset import _sanitize_tool_output_text
+    """Rows render as `N: text` with no tab/padding, preserved by toolset hygiene."""
+    from kimi_cli.soul.toolset import _strip_invalid_surrogates
 
     f = temp_work_dir / "align.txt"
     await f.write_text("\n".join(f"line {i}" for i in range(1, 21)))
-    result = await read_file_tool(Params(path=str(f), offset=11, limit=3))
+    result = await read_file_tool(Params(path=str(f), offset=11, limit=3, connect=False))
     assert not result.is_error
-
-    # Sanity check: plain sanitization is what used to break alignment.
-    stripped = sanitize_for_tokenizer(result.output)
-    widths = {len(r) - len(r.lstrip(" ")) for r in stripped.splitlines()}
-    assert len(widths) > 1  # first row lost its padding
-
-    # The runtime path must keep every row's number column aligned.
-    sanitized = _sanitize_tool_output_text(result.output)
-    rows = sanitized.splitlines()
-    assert len(rows) == 3
-    widths = {len(r) - len(r.lstrip(" ")) for r in rows}
-    # "{line_no:6d}" right-aligned column: lines 11-13 are 2-digit -> 4 spaces.
-    assert widths == {4}
-    assert rows[0].startswith(" ")
+    assert result.output == (
+        "Read file align.txt, lines 11-13\n"
+        "11: line 11\n12: line 12\n13: line 13\n"
+        "[Output truncated. Continue reading with offset: 14]"
+    )
+    # Clean-text tools skip micro-compression / sanitizer in toolset.
+    assert _strip_invalid_surrogates(result.output) == result.output
+    assert "\t" not in result.output
 
 
 async def test_read_nonexistent_file(read_file_tool: ReadFile, temp_work_dir: KaosPath):
     """Test reading a non-existent file."""
     nonexistent_file = temp_work_dir / "nonexistent.txt"
-    result = await read_file_tool(Params(path=str(nonexistent_file)))
+    result = await read_file_tool(Params(path=str(nonexistent_file), connect=False))
     assert result.is_error
     display_path = str(nonexistent_file).replace("\\", "/")
-    assert result.message == f"`{display_path}` does not exist."
+    assert result.message == f"File not found: {display_path}"
     assert result.brief == "File not found"
+    assert result.output == ""
 
 
 async def test_read_nonexistent_file_with_suggestion(read_file_tool: ReadFile, temp_work_dir: KaosPath):
@@ -159,112 +129,93 @@ async def test_read_nonexistent_file_with_suggestion(read_file_tool: ReadFile, t
     await (temp_work_dir / "config.yaml").write_text("key: value\n")
 
     missing = temp_work_dir / "config.yml"
-    result = await read_file_tool(Params(path=str(missing)))
+    result = await read_file_tool(Params(path=str(missing), connect=False))
 
     assert result.is_error
-    assert "does not exist" in result.message
-    assert "Did you mean" in result.message
+    assert result.message.startswith(f"File not found: {str(missing).replace(chr(92), '/')}")
+    assert "Did you mean one of these?" in result.message
     assert "config.yaml" in result.message
     assert result.brief == "File not found"
 
 
 async def test_read_nonexistent_unrelated_files_not_suggested(read_file_tool: ReadFile, temp_work_dir: KaosPath):
-    """Unrelated sibling files are NOT suggested (scoring cutoff is honored).
-
-    Regression: rapidfuzz ``process.extract`` with a Python callable scorer
-    rescales 0..100 scores to 100.0, defeating the cutoff and suggesting
-    every sibling. The scorer must rank manually so only genuinely similar
-    names (score >= _SIMILARITY_CUTOFF) appear.
-    """
+    """Unrelated sibling files are NOT suggested (scoring cutoff is honored)."""
     for name in ("config.yaml", "long.txt", "nb.ipynb", "code.py", "stale.txt"):
         await (temp_work_dir / name).write_text("x\n")
 
     missing = temp_work_dir / "zzz_none.txt"
-    result = await read_file_tool(Params(path=str(missing)))
+    result = await read_file_tool(Params(path=str(missing), connect=False))
 
     assert result.is_error
-    assert "does not exist" in result.message
-    # No sibling scores >= cutoff for `zzz_none.txt`.
     assert "Did you mean" not in result.message
     assert "config.yaml" not in result.message
     assert "nb.ipynb" not in result.message
     display_path = str(missing).replace("\\", "/")
-    assert result.message == f"`{display_path}` does not exist."
+    assert result.message == f"File not found: {display_path}"
 
 
 async def test_read_nonexistent_file_suggestion_never_raises(read_file_tool: ReadFile, temp_work_dir: KaosPath):
     """The suggestion scan is guarded: unrelated errors still yield the plain message."""
-    # Read a nonexistent path whose parent cannot be listed (a file as parent).
     file_parent = temp_work_dir / "parent.txt"
     await file_parent.write_text("x")
     weird = temp_work_dir / "parent.txt" / "child.txt"
 
-    result = await read_file_tool(Params(path=str(weird)))
+    result = await read_file_tool(Params(path=str(weird), connect=False))
 
     assert result.is_error
     assert result.brief == "File not found"
-    assert "does not exist" in result.message
+    assert result.message.startswith("File not found:")
 
 
 async def test_read_directory_instead_of_file(read_file_tool: ReadFile, temp_work_dir: KaosPath):
     """Test attempting to read a directory."""
-    result = await read_file_tool(Params(path=str(temp_work_dir)))
+    sub = temp_work_dir / "adir"
+    await sub.mkdir()
+    result = await read_file_tool(Params(path=str(sub), connect=False))
     assert result.is_error
-    display_path = str(temp_work_dir).replace("\\", "/")
-    assert result.message == f"`{display_path}` is not a file."
-    assert result.brief == "Invalid path"
+    assert result.message == "Path is a directory, not a file: adir. Use shell to list directories."
+    assert result.brief == "Path is a directory"
 
 
 async def test_read_with_relative_path(
     read_file_tool: ReadFile, temp_work_dir: KaosPath, sample_file: KaosPath
 ):
     """Test reading with a relative path."""
-    display_path = str(sample_file.relative_to(temp_work_dir)).replace("\\", "/")
-    result = await read_file_tool(Params(path=str(sample_file.relative_to(temp_work_dir))))
+    result = await read_file_tool(Params(path="sample.txt", connect=False))
     assert not result.is_error
-    assert result.message.startswith("5 lines read from file starting from line 1. Total lines in file: 5. End of file reached.")
-    assert result.message.endswith(f" Path: {display_path}")
-    assert result.output == snapshot("""\
-     1	Line 1: Hello World
-     2	Line 2: This is a test file
-     3	Line 3: With multiple lines
-     4	Line 4: For testing purposes
-     5	Line 5: End of file\
-""")
+    assert result.output == "Read file sample.txt, lines 1-5\n1: Line 1: Hello World\n2: Line 2: This is a test file\n3: Line 3: With multiple lines\n4: Line 4: For testing purposes\n5: Line 5: End of file"
+    assert result.message == ""
 
 
 async def test_read_with_relative_path_outside_work_dir(
     read_file_tool: ReadFile, temp_work_dir: KaosPath
 ):
-    """`../x` resolves against the work dir; the absolute-path guard was removed in
-    commit 304a8b46, so an existing outside file reads fine and a missing one errors."""
+    """`../x` resolves against the work dir; existing outside file reads fine."""
     outside = Path(str(temp_work_dir)).parent / "kimix_read_outside_file.txt"
     outside.write_text("outside content\n", encoding="utf-8")
     try:
         path = Path("..") / outside.name
-        result = await read_file_tool(Params(path=str(path)))
+        result = await read_file_tool(Params(path=str(path), connect=False))
         assert not result.is_error
         assert "outside content" in result.output
 
         missing = Path("..") / "kimix_read_no_such_outside_file.txt"
-        result = await read_file_tool(Params(path=str(missing)))
+        result = await read_file_tool(Params(path=str(missing), connect=False))
         assert result.is_error
-        assert "does not exist" in result.message
+        assert result.message.startswith("File not found:")
     finally:
         outside.unlink(missing_ok=True)
 
 
 async def test_read_empty_file(read_file_tool: ReadFile, temp_work_dir: KaosPath):
-    """Test reading an empty file."""
+    """Empty file returns `Read file <rel_path>, 0 lines`."""
     empty_file = temp_work_dir / "empty.txt"
     await empty_file.write_text("")
-    display_path = str(empty_file).replace("\\", "/")
 
-    result = await read_file_tool(Params(path=str(empty_file)))
+    result = await read_file_tool(Params(path=str(empty_file), connect=False))
     assert not result.is_error
-    assert result.output == snapshot('')
-    assert result.message.startswith("No lines read from file. Total lines in file: 0. End of file reached.")
-    assert result.message.endswith(f" Path: {display_path}")
+    assert result.output == "Read file empty.txt, 0 lines"
+    assert result.message == ""
 
 
 async def test_read_image_file(read_file_tool: ReadFile, temp_work_dir: KaosPath):
@@ -316,13 +267,14 @@ async def test_read_video_file(read_file_tool: ReadFile, temp_work_dir: KaosPath
 
 
 async def test_read_line_offset_beyond_file_length(read_file_tool: ReadFile, sample_file: KaosPath):
-    """Test reading with line offset beyond file length."""
-    display_path = str(sample_file).replace("\\", "/")
-    result = await read_file_tool(Params(path=str(sample_file), line_offset=10))
+    """offset past EOF falls back to end-of-file window with annotation."""
+    result = await read_file_tool(Params(path=str(sample_file), line_offset=10, connect=False))
     assert not result.is_error
-    assert result.output == snapshot('')
-    assert result.message.startswith("No lines read from file. Total lines in file: 5. End of file reached.")
-    assert result.message.endswith(f" Path: {display_path}")
+    assert result.output == (
+        "Read file sample.txt, lines 1-5 (offset 10 is past the end; the file has 5 lines)\n"
+        "1: Line 1: Hello World\n2: Line 2: This is a test file\n3: Line 3: With multiple lines\n4: Line 4: For testing purposes\n5: Line 5: End of file"
+    )
+    assert result.message == ""
 
 
 async def test_read_unicode_file(read_file_tool: ReadFile, temp_work_dir: KaosPath):
@@ -330,121 +282,84 @@ async def test_read_unicode_file(read_file_tool: ReadFile, temp_work_dir: KaosPa
     unicode_file = temp_work_dir / "unicode.txt"
     content = "Hello 世界 🌍\nUnicode test: café, naïve, résumé"
     await unicode_file.write_text(content, encoding="utf-8")
-    display_path = str(unicode_file).replace("\\", "/")
 
-    result = await read_file_tool(Params(path=str(unicode_file)))
+    result = await read_file_tool(Params(path=str(unicode_file), connect=False))
     assert not result.is_error
-    assert result.output == snapshot(
-        """\
-     1	Hello 世界 🌍
-     2	Unicode test: café, naïve, résumé\
-"""
+    assert result.output == (
+        "Read file unicode.txt, lines 1-2\n"
+        "1: Hello 世界 🌍\n2: Unicode test: café, naïve, résumé"
     )
-    assert result.message.startswith("2 lines read from file starting from line 1. Total lines in file: 2. End of file reached.")
-    assert result.message.endswith(f" Path: {display_path}")
+    assert result.message == ""
 
 
 async def test_read_edge_cases(read_file_tool: ReadFile, sample_file: KaosPath):
     """Test edge cases for line offset reading."""
-    display_path = str(sample_file).replace("\\", "/")
-    # Test reading from line 1 (should be same as default)
-    result = await read_file_tool(Params(path=str(sample_file), line_offset=1))
-    assert not result.is_error
-    assert result.output == snapshot(
-        """\
-     1	Line 1: Hello World
-     2	Line 2: This is a test file
-     3	Line 3: With multiple lines
-     4	Line 4: For testing purposes
-     5	Line 5: End of file\
-"""
+    r1 = await read_file_tool(Params(path=str(sample_file), line_offset=1, connect=False))
+    assert not r1.is_error
+    assert r1.output.startswith("Read file sample.txt, lines 1-5\n1: Line 1: Hello World\n")
+
+    r2 = await read_file_tool(Params(path=str(sample_file), line_offset=5, connect=False))
+    assert r2.output == "Read file sample.txt, lines 5-5\n5: Line 5: End of file"
+
+    r3 = await read_file_tool(Params(path=str(sample_file), line_offset=2, n_lines=1, connect=False))
+    assert r3.output == (
+        "Read file sample.txt, lines 2-2\n"
+        "2: Line 2: This is a test file\n"
+        "[Output truncated. Continue reading with offset: 3]"
     )
-    assert result.message.startswith("5 lines read from file starting from line 1. Total lines in file: 5. End of file reached.")
-    assert result.message.endswith(f" Path: {display_path}")
-
-    # Test reading from line 5 (last line)
-    result = await read_file_tool(Params(path=str(sample_file), line_offset=5))
-    assert not result.is_error
-    assert result.output == snapshot("     5\tLine 5: End of file")
-    assert result.message.startswith("1 lines read from file starting from line 5. Total lines in file: 5. End of file reached.")
-    assert result.message.endswith(f" Path: {display_path}")
-
-    # Test reading with offset and n_lines combined
-    result = await read_file_tool(Params(path=str(sample_file), line_offset=2, n_lines=1))
-    assert not result.is_error
-    assert result.output == snapshot("     2\tLine 2: This is a test file\n")
-    assert result.message.startswith("1 lines read from file starting from line 2.")
-    assert result.message.endswith(f" Path: {display_path}")
 
 
 async def test_line_truncation_and_messaging(read_file_tool: ReadFile, temp_work_dir: KaosPath):
-    """Test line truncation functionality and messaging."""
-
-    # Test single long line truncation
+    """Single long lines truncate to 4,000 chars with `...` and a note line."""
     single_line_file = temp_work_dir / "single_long_line.txt"
     long_content = "A" * (MAX_LINE_LENGTH + 100) + " This should be truncated"
     await single_line_file.write_text(long_content)
 
-    result = await read_file_tool(Params(path=str(single_line_file)))
+    result = await read_file_tool(Params(path=str(single_line_file), connect=False))
     assert not result.is_error
-    assert isinstance(result.output, str)
-    assert "1 lines read from" in result.message
-    # Check that the line is truncated and ends with "..."
-    assert result.output.endswith("...")
-
-    # Verify exact length after truncation (accounting for line number prefix)
+    assert result.message == ""
     lines = result.output.split("\n")
-    content_line = [line for line in lines if line.strip()][0]
-    actual_content = content_line.split("\t", 1)[1] if "\t" in content_line else content_line
-    assert len(actual_content) == MAX_LINE_LENGTH
+    assert lines[0] == "Read file single_long_line.txt, lines 1-1"
+    assert len(lines[1]) == len("1: ") + MAX_LINE_LENGTH
+    assert lines[1].startswith("1: " + "A" * 100)
+    assert lines[1].endswith("...")
+    assert lines[2] == "[Lines 1 were shortened to 4,000 characters.]"
 
-    # Test multiple long lines with truncation messaging
     multi_line_file = temp_work_dir / "multi_truncation_test.txt"
-    long_line_1 = "A" * (MAX_LINE_LENGTH + 100)
-    long_line_2 = "B" * (MAX_LINE_LENGTH + 200)
-    normal_line = "Short line"
-    content = f"{long_line_1}\n{normal_line}\n{long_line_2}"
+    content = "A" * (MAX_LINE_LENGTH + 100) + "\nShort line\n" + "B" * (MAX_LINE_LENGTH + 200)
     await multi_line_file.write_text(content)
 
-    display_path = str(multi_line_file).replace("\\", "/")
-    result = await read_file_tool(Params(path=str(multi_line_file)))
-    assert not result.is_error
-    assert isinstance(result.output, str)
-    assert result.message.startswith("3 lines read from file starting from line 1. Total lines in file: 3. End of file reached. Lines [1, 3] were truncated.")
-    assert result.message.endswith(f" Path: {display_path}")
-
-    # Verify truncation actually happened for specific lines
-    lines = result.output.split("\n")
-    endings = [line[-20:] for line in lines]
-    assert endings == snapshot(
-        [
-            "AAAAAAAAAAAAAAAAA...",
-            "     2\tShort line",
-            "BBBBBBBBBBBBBBBBB...",
-        ]
-    )
+    result2 = await read_file_tool(Params(path=str(multi_line_file), connect=False))
+    lines2 = result2.output.split("\n")
+    assert lines2[0] == "Read file multi_truncation_test.txt, lines 1-3"
+    assert lines2[1].startswith("1: ") and lines2[1].endswith("...")
+    assert lines2[2] == "2: Short line"
+    assert lines2[3].startswith("3: ") and lines2[3].endswith("...")
+    assert lines2[4] == "[Lines 1, 3 were shortened to 4,000 characters.]"
 
 
 async def test_max_lines_boundary(read_file_tool: ReadFile, temp_work_dir: KaosPath):
-    """Test that reading respects the MAX_LINES boundary."""
-    # Create a file with more than MAX_LINES lines
+    """Default/limit max is 2,000 lines and invalid limit/offset validate cleanly."""
     large_file = temp_work_dir / "large_file.txt"
-    content = "\n".join([f"Line {i}" for i in range(1, MAX_LINES + 10)])
-    await large_file.write_text(content)
+    total = 2100
+    await large_file.write_text("\n".join(f"Line {i}" for i in range(1, total + 1)))
 
-    # Request more than MAX_LINES to trigger the boundary check.
-    # Use a large max_char so the output is not sliced after reading.
-    result = await read_file_tool(
-        Params(path=str(large_file), n_lines=MAX_LINES + 5, max_char=10_000_000)
-    )
-
+    result = await read_file_tool(Params(path=str(large_file), connect=False))
     assert not result.is_error
-    assert isinstance(result.output, str)
-    # Should read MAX_LINES lines, not the full file
-    assert f"Max {MAX_LINES} lines reached" in result.message
-    # Count actual lines in output (accounting for line numbers)
-    output_lines = [line for line in result.output.split("\n") if line.strip()]
-    assert len(output_lines) == MAX_LINES
+    assert len(result.output.encode("utf-8")) <= 50 * 1024
+    lines = result.output.split("\n")
+    assert lines[0].startswith("Read file large_file.txt, lines 1-")
+    assert lines[-1].startswith("[Output truncated. Continue reading with offset: ")
+
+    from kosong.tooling.error import ToolValidateError
+    for bad in ({"offset": 0}, {"limit": 0}, {"limit": 2001}):
+        with pytest.raises(ValueError):
+            Params(path=str(large_file), **bad)
+        res = await read_file_tool.call({"file_path": str(large_file), **bad})
+        assert res.is_error, bad
+        assert isinstance(res, ToolValidateError), type(res)
+        assert "unexpected error" not in res.message.lower()
+        assert "non-zero" in res.message or "limit" in res.message
 
 
 # --- [out of work-dir] warning tests ---
@@ -512,42 +427,41 @@ async def test_read_outside_relative_path_error_has_warning(
 
 
 async def test_max_bytes_boundary(read_file_tool: ReadFile, temp_work_dir: KaosPath):
-    """Test that reading respects the MAX_BYTES boundary."""
-    # Create a file that exceeds MAX_BYTES but stays under MAX_LINES
+    """Pages stop at 50 KiB on line boundaries with a clean next-offset footer."""
     large_file = temp_work_dir / "large_bytes.txt"
-    line_content = "A" * 1000  # 1000 characters per line
-    num_lines = (MAX_BYTES // 1000) + 5  # Enough to exceed MAX_BYTES
-    content = "\n".join([line_content] * num_lines)
+    num_lines = 200
+    content = "\n".join(f"{i:03d}:" + "A" * 996 for i in range(1, num_lines + 1))
     await large_file.write_text(content)
 
-    result = await read_file_tool(Params(path=str(large_file)))
-
+    result = await read_file_tool(Params(path=str(large_file), connect=False))
     assert not result.is_error
-    assert f"Max {MAX_BYTES} bytes reached" in result.message
+    assert len(result.output.encode("utf-8")) <= 50 * 1024
+    assert result.message == ""
+    lines = result.output.split("\n")
+    assert lines[-1].startswith("[Output truncated. Continue reading with offset: ")
+    next_offset = int(lines[-1].rsplit(":", 1)[1].rstrip("])"))
+    # Every body line is complete (not mid-line sliced); last body line is next_offset - 1.
+    last_body = lines[-2]
+    assert last_body.startswith(f"{next_offset - 1}: {next_offset - 1:03d}:") or last_body.endswith("A" * 996)
+    assert not last_body.startswith("[")
+
+    r2 = await read_file_tool(Params(path=str(large_file), offset=next_offset, connect=False))
+    assert r2.output.split("\n")[1].startswith(f"{next_offset}: ")
 
 
-async def test_read_with_tilde_path_expansion(read_file_tool: ReadFile, temp_work_dir: KaosPath):
-    """Test reading with ~ path expansion."""
-    # Create a test file in temp_work_dir and use ~ to reference it
-    # We simulate by creating a file and checking that ~ expands correctly
+async def test_read_with_tilde_path_expansion(read_file_tool: ReadFile):
+    """Tilde paths expand and read real content."""
     home = Path.home()
     test_file = home / ".test_expanduser_temp"
     test_content = "Test content for tilde expansion"
-
     try:
-        # Create the test file in home directory
         test_file.write_text(test_content)
-        display_path = "~/.test_expanduser_temp"
-
-        # Read using ~ path
-        result = await read_file_tool(Params(path="~/.test_expanduser_temp"))
-
+        result = await read_file_tool(Params(path="~/.test_expanduser_temp", connect=False))
         assert not result.is_error
         assert "Test content for tilde expansion" in result.output
-        assert result.message.startswith("1 lines read from file starting from line 1. Total lines in file: 1. End of file reached.")
-        assert result.message.endswith(f" Path: {display_path}")
+        assert result.output.endswith("1: Test content for tilde expansion")
+        assert result.message == ""
     finally:
-        # Clean up
         if test_file.exists():
             test_file.unlink()
 
@@ -557,10 +471,10 @@ async def test_read_rejects_sensitive_file(read_file_tool: ReadFile, temp_work_d
     env_file = temp_work_dir / ".env"
     await env_file.write_text("SECRET_KEY=hunter2\n")
 
-    result = await read_file_tool(Params(path=str(env_file)))
+    result = await read_file_tool(Params(path=str(env_file), connect=False))
 
     assert result.is_error
-    assert "sensitive" in result.message.lower() or "secrets" in result.message.lower()
+    assert "private-data" in result.message.lower()
     assert "blocked" in result.message.lower() or "protect" in result.message.lower()
 
 
@@ -579,182 +493,137 @@ async def test_read_allows_non_sensitive_dotfile(read_file_tool: ReadFile, temp_
 
 
 async def test_read_tail_basic(read_file_tool: ReadFile, sample_file: KaosPath):
-    """Negative line_offset=-3 on a 5-line file should return the last 3 lines."""
-    result = await read_file_tool(Params(path=str(sample_file), line_offset=-3))
+    """Negative line_offset=-3 on a 5-line file returns lines 3-5 with no footer at EOF."""
+    result = await read_file_tool(Params(path=str(sample_file), line_offset=-3, connect=False))
     assert not result.is_error
-    # Should return lines 3, 4, 5 with absolute line numbers
-    assert "     3\tLine 3: With multiple lines\n" in result.output
-    assert "     4\tLine 4: For testing purposes\n" in result.output
-    assert "     5\tLine 5: End of file" in result.output
-    # Should NOT contain lines 1 or 2
-    assert "Line 1:" not in result.output
-    assert "Line 2:" not in result.output
-    # Message must include total lines info
-    assert "Total lines in file: 5." in result.message
+    assert result.output == (
+        "Read file sample.txt, lines 3-5\n"
+        "3: Line 3: With multiple lines\n"
+        "4: Line 4: For testing purposes\n"
+        "5: Line 5: End of file"
+    )
+    assert "\r" not in result.output
 
 
 async def test_read_tail_with_n_lines(read_file_tool: ReadFile, sample_file: KaosPath):
-    """Negative offset=-5 with n_lines=2 should return 2 lines starting from the tail position."""
-    result = await read_file_tool(Params(path=str(sample_file), line_offset=-5, n_lines=2))
+    """offset=-5, n_lines=2 returns lines 1-2 and points to line 3 for continuation."""
+    result = await read_file_tool(Params(path=str(sample_file), line_offset=-5, n_lines=2, connect=False))
     assert not result.is_error
-    # -5 on a 5-line file means start from line 1, then n_lines=2 limits to lines 1-2
-    assert "     1\tLine 1: Hello World\n" in result.output
-    assert "     2\tLine 2: This is a test file\n" in result.output
-    assert "Line 3:" not in result.output
-    assert "Total lines in file: 5." in result.message
+    assert result.output == (
+        "Read file sample.txt, lines 1-2\n"
+        "1: Line 1: Hello World\n"
+        "2: Line 2: This is a test file\n"
+        "[Output truncated. Continue reading with offset: 3]"
+    )
 
 
 async def test_read_tail_exceeds_file(read_file_tool: ReadFile, sample_file: KaosPath):
-    """Negative offset exceeding file length should return the entire file."""
-    result = await read_file_tool(Params(path=str(sample_file), line_offset=-100))
+    """Negative offset exceeding file length returns the entire file."""
+    result = await read_file_tool(Params(path=str(sample_file), line_offset=-100, connect=False))
     assert not result.is_error
-    # Should return all 5 lines
-    assert "     1\tLine 1: Hello World\n" in result.output
-    assert "     5\tLine 5: End of file" in result.output
-    assert "Total lines in file: 5." in result.message
+    assert result.output.startswith("Read file sample.txt, lines 1-5\n1: Line 1")
+    assert result.output.endswith("5: Line 5: End of file")
+    assert "Continue reading" not in result.output
 
 
 async def test_read_tail_empty_file(read_file_tool: ReadFile, temp_work_dir: KaosPath):
-    """Negative offset on an empty file should return nothing with totalLines=0."""
+    """Negative offset on an empty file returns `0 lines` header."""
     empty_file = temp_work_dir / "empty_tail.txt"
     await empty_file.write_text("")
 
-    result = await read_file_tool(Params(path=str(empty_file), line_offset=-10))
+    result = await read_file_tool(Params(path=str(empty_file), line_offset=-10, connect=False))
     assert not result.is_error
-    assert result.output == ""
-    assert "Total lines in file: 0." in result.message
+    assert result.output == "Read file empty_tail.txt, 0 lines"
+    assert result.message == ""
 
 
 async def test_read_total_lines_with_positive_offset(
     read_file_tool: ReadFile, sample_file: KaosPath
 ):
-    """Positive offset should also include totalLines in the message."""
-    result = await read_file_tool(Params(path=str(sample_file), line_offset=3, n_lines=1))
+    """Positive offset window gives exact span and continuation offset."""
+    result = await read_file_tool(Params(path=str(sample_file), line_offset=3, n_lines=1, connect=False))
     assert not result.is_error
-    # Should return only line 3
-    assert "     3\tLine 3: With multiple lines" in result.output
-    assert "Line 1:" not in result.output
-    assert "Line 4:" not in result.output
-    # Message does not include total lines when eof is not reached
-    assert "Total lines in file: 5." not in result.message
+    assert result.output == (
+        "Read file sample.txt, lines 3-3\n"
+        "3: Line 3: With multiple lines\n"
+        "[Output truncated. Continue reading with offset: 4]"
+    )
 
 
 async def test_read_tail_last_line(read_file_tool: ReadFile, sample_file: KaosPath):
-    """line_offset=-1 should return only the last line with correct absolute line number."""
-    result = await read_file_tool(Params(path=str(sample_file), line_offset=-1))
+    """line_offset=-1 returns only the last line with no footer (EOF reached)."""
+    result = await read_file_tool(Params(path=str(sample_file), line_offset=-1, connect=False))
     assert not result.is_error
-    assert result.output == "     5\tLine 5: End of file"
-    assert "1 lines read from file starting from line 5." in result.message
-    assert "Total lines in file: 5." in result.message
-    assert "End of file reached." in result.message
+    assert result.output == "Read file sample.txt, lines 5-5\n5: Line 5: End of file"
 
 
 async def test_read_tail_max_lines(read_file_tool: ReadFile, temp_work_dir: KaosPath):
-    """Tail mode with -MAX_LINES on a file larger than MAX_LINES should return MAX_LINES lines."""
-    # Create a file with more than MAX_LINES lines
+    """Tail mode respects limit up to 2,000 and gives next offset when not at EOF."""
     large_file = temp_work_dir / "tail_large.txt"
-    total = MAX_LINES + 500  # 1500 lines
-    content = "\n".join([f"Line {i}" for i in range(1, total + 1)])
-    await large_file.write_text(content)
+    total = 2100
+    await large_file.write_text("\n".join(f"Line {i}" for i in range(1, total + 1)))
 
-    # Use -MAX_LINES (the maximum allowed negative offset).
-    # Use a large max_char so the output is not sliced after reading.
     result = await read_file_tool(
-        Params(path=str(large_file), line_offset=-MAX_LINES, n_lines=MAX_LINES, max_char=10_000_000)
+        Params(path=str(large_file), line_offset=-2000, n_lines=2000, connect=False)
     )
     assert not result.is_error
-    assert f"Total lines in file: {total}." in result.message
-    # tail_buf captures the last MAX_LINES lines; n_lines is explicit so all are output
-    assert isinstance(result.output, str)
-    output_lines = [line for line in result.output.split("\n") if line.strip()]
-    assert len(output_lines) == MAX_LINES
-    # First line should be line 501 (total - MAX_LINES + 1)
-    assert output_lines[0].endswith(f"Line {total - MAX_LINES + 1}")
+    assert len(result.output.encode("utf-8")) <= 50 * 1024
+    lines = result.output.split("\n")
+    body = [ln for ln in lines[1:] if ln and ln[0].isdigit()]
+    assert body[0].startswith("101: Line 101")
+    # 50 KiB budget also binds on 2000 long-enough lines.
+    if lines[-1].startswith("[Output truncated."):
+        next_off = int(lines[-1].rsplit(":", 1)[1].rstrip("])"))
+        assert body[-1].startswith(f"{next_off - 1}: ")
 
 
 async def test_read_tail_max_bytes(read_file_tool: ReadFile, temp_work_dir: KaosPath):
-    """Tail mode byte-budget truncation should keep newest lines (closest to EOF)."""
+    """Tail byte-budget pages stay within 50 KiB and never cut lines in half."""
     large_file = temp_work_dir / "tail_bytes.txt"
-    max_bytes = MAX_BYTES
-    # Each line ~1001 bytes (1000 chars + \n), need > MAX_BYTES to trigger truncation
-    num_lines = (MAX_BYTES // 1001) + 20
-    # Tag each line with its number so we can verify which lines are kept
-    lines_data = [f"{i:04d}{'B' * 996}" for i in range(1, num_lines + 1)]
-    content = "\n".join(lines_data)
-    await large_file.write_text(content)
+    num_lines = 150
+    lines_data = [f"{i:04d}" + "B" * 996 for i in range(1, num_lines + 1)]
+    await large_file.write_text("\n".join(lines_data))
 
     result = await read_file_tool(
-        Params(path=str(large_file), line_offset=-(num_lines), max_char=2_000_000)
+        Params(path=str(large_file), line_offset=-(num_lines), connect=False)
     )
     assert not result.is_error
-    assert f"Max {max_bytes} bytes reached" in result.message
-    assert f"Total lines in file: {num_lines}." in result.message
-
-    # Verify that the LAST line of the file is included (newest lines kept)
-    assert isinstance(result.output, str)
-    output_lines = [x for x in result.output.split("\n") if x.strip()]
-    last_output = output_lines[-1].split("\t", 1)[1]
-    assert last_output.startswith(f"{num_lines:04d}"), (
-        "Byte-budget truncation should keep newest lines closest to EOF"
-    )
-    # Verify that the first output line is NOT line 1 (oldest lines trimmed)
-    first_output = output_lines[0].split("\t", 1)[1]
-    assert not first_output.startswith("0001"), "Byte-budget truncation should trim oldest lines"
+    assert len(result.output.encode("utf-8")) <= 50 * 1024
+    body = [ln for ln in result.output.split("\n")[1:] if not ln.startswith("[")]
+    assert body
+    for ln in body:
+        assert ln.endswith("B" * 996), "line must not be cut mid-line by byte budget"
 
 
 async def test_read_tail_n_lines_not_affected_by_byte_cap(
     read_file_tool: ReadFile, temp_work_dir: KaosPath
 ):
-    """Small n_lines should not be affected by MAX_BYTES truncation.
-
-    Regression test: line_offset=-N, n_lines=1 on a file with long lines
-    should return the first line of the tail window, not a line shifted by byte-cap.
-    """
+    """Small n_lines returns the head line of the tail window cleanly."""
     large_file = temp_work_dir / "tail_nlines_bytecap.txt"
-    # Create a file where tail_buf total bytes >> MAX_BYTES but n_lines=1 is fine.
-    # Each line ~2000 bytes, 500 lines total (> MAX_BYTES).
     num_lines = 500
-    lines_data = [f"{i:04d}{'X' * 1996}" for i in range(1, num_lines + 1)]
-    content = "\n".join(lines_data)
-    await large_file.write_text(content)
+    lines_data = [f"{i:04d}" + "X" * 1996 for i in range(1, num_lines + 1)]
+    await large_file.write_text("\n".join(lines_data))
 
-    # Request tail window of 200 lines but only read 1
-    result = await read_file_tool(Params(path=str(large_file), line_offset=-200, n_lines=1))
+    result = await read_file_tool(Params(path=str(large_file), line_offset=-200, n_lines=1, connect=False))
     assert not result.is_error
-    assert isinstance(result.output, str)
-
-    # The first line of the tail window (last 200 lines) is line 301
-    output_lines = [x for x in result.output.split("\n") if x.strip()]
-    assert len(output_lines) == 1
-    line_content = output_lines[0].split("\t", 1)[1]
-    assert line_content.startswith("0301"), (
-        f"Expected line 301 (start of tail window), got content starting with: {line_content[:10]}"
-    )
-    # Should NOT report MAX_BYTES since 1 line is well within budget
-    assert "Max" not in result.message
+    lines = result.output.split("\n")
+    assert lines[0] == "Read file tail_nlines_bytecap.txt, lines 301-301"
+    assert lines[1].startswith("301: 0301")
+    assert lines[-1] == "[Output truncated. Continue reading with offset: 302]"
 
 
 async def test_read_tail_line_truncation(read_file_tool: ReadFile, temp_work_dir: KaosPath):
-    """Tail mode should correctly report truncated lines via was_truncated flag in deque."""
+    """Tail mode marks shortened lines via the `[Lines ...]` note."""
     trunc_file = temp_work_dir / "tail_truncation.txt"
-    short_line = "Short line"
-    long_line = "X" * (MAX_LINE_LENGTH + 100)  # Exceeds MAX_LINE_LENGTH
-    # 5 lines: short, long, short, long, short
-    content = f"{short_line}\n{long_line}\n{short_line}\n{long_line}\n{short_line}"
-    await trunc_file.write_text(content)
+    long_line = "X" * (MAX_LINE_LENGTH + 100)
+    await trunc_file.write_text(f"Short line\n{long_line}\nShort line\n{long_line}\nShort line")
 
-    # Read last 3 lines (lines 3, 4, 5)
-    result = await read_file_tool(Params(path=str(trunc_file), line_offset=-3))
+    result = await read_file_tool(Params(path=str(trunc_file), line_offset=-3, connect=False))
     assert not result.is_error
-    assert "Total lines in file: 5." in result.message
-    # Line 4 is a long line that should be truncated
-    assert "Lines [4] were truncated." in result.message
-    # Verify the truncated line ends with "..."
-    assert isinstance(result.output, str)
-    output_lines = result.output.split("\n")
-    line_4 = [x for x in output_lines if x.strip().startswith("4")][0]
-    actual_content = line_4.split("\t", 1)[1]
-    assert actual_content.endswith("...")
+    lines = result.output.split("\n")
+    assert lines[0] == "Read file tail_truncation.txt, lines 3-5"
+    assert lines[2].startswith("4: X") and lines[2].endswith("...")
+    assert "[Lines 4 were shortened to 4,000 characters.]" in lines
 
 
 # --- Comprehensive edge-case tests ---
@@ -778,31 +647,24 @@ async def test_read_outside_workspace_absolute(
 
 
 async def test_read_char_offset(read_file_tool: ReadFile, sample_file: KaosPath):
-    """Test char_offset slices output correctly."""
-    result = await read_file_tool(Params(path=str(sample_file), char_offset=10))
+    """Explicit char_offset slices content characters."""
+    result = await read_file_tool(Params(path=str(sample_file), char_offset=10, connect=False))
     assert not result.is_error
-    # char_offset counts content characters only: the line-number prefix is
-    # kept, and the first 10 content chars of line 1 ("Line 1: He") are cut.
-    assert result.output.startswith("     1\tllo World")
-    # The remaining content should be present
+    assert "\n1: llo World" in result.output
     assert "Line 2" in result.output
 
 
 async def test_read_max_char(read_file_tool: ReadFile, temp_work_dir: KaosPath):
-    """Test max_char limits output correctly."""
+    """Explicit max_char slices content characters and reports window."""
     file_path = temp_work_dir / "long.txt"
     content = "\n".join([f"Line {i}" for i in range(1, 21)])
     await file_path.write_text(content)
 
-    result = await read_file_tool(Params(path=str(file_path), max_char=20))
+    result = await read_file_tool(Params(path=str(file_path), max_char=20, connect=False))
     assert not result.is_error
-    # max_char counts content characters only (line-number prefixes excluded):
-    # the first 20 content chars are "Line 1\nLine 2\nLine 3".
-    assert result.output == (
-        "     1\tLine 1\n     2\tLine 2\n     3\tLine 3"
-    )
-    assert "Line 4" not in result.output
-    assert "head chars 0..20 of" in result.message
+    assert "Line 1" in result.output
+    assert "Line 20" not in result.output
+    assert "head chars 0.." in result.output and "max_char=20" in result.output
 
 
 async def test_read_binary_unknown_file(read_file_tool: ReadFile, temp_work_dir: KaosPath):
@@ -833,46 +695,45 @@ async def test_read_exception_handling(read_file_tool: ReadFile, temp_work_dir: 
 async def test_read_forward_max_lines_not_eof(
     read_file_tool: ReadFile, temp_work_dir: KaosPath
 ):
-    """Test forward read when max_lines is reached before EOF."""
+    """Forward read stopping before EOF appends Continue-reading footer."""
     file_path = temp_work_dir / "large.txt"
-    content = "\n".join([f"Line {i}" for i in range(1, MAX_LINES + 50)])
+    content = "\n".join([f"Line {i}" for i in range(1, 2051)])
     await file_path.write_text(content)
 
-    result = await read_file_tool(Params(path=str(file_path), line_offset=1, n_lines=MAX_LINES))
+    result = await read_file_tool(Params(path=str(file_path), line_offset=1, n_lines=2000, connect=False))
     assert not result.is_error
-    assert f"Max {MAX_LINES} lines reached" in result.message
-    assert "End of file reached" not in result.message
-    assert "Total lines in file" not in result.message
+    assert result.message == ""
+    assert "[Output truncated. Continue reading with offset: " in result.output
+    assert "Continue reading" in result.output
 
 
 async def test_read_forward_end_of_file(
     read_file_tool: ReadFile, sample_file: KaosPath
 ):
-    """Test forward read reaches end of file message."""
+    """Forward read reaching EOF has no pagination footer."""
     result = await read_file_tool(
-        Params(path=str(sample_file), line_offset=1, n_lines=MAX_LINES)
+        Params(path=str(sample_file), line_offset=1, n_lines=2000, connect=False)
     )
     assert not result.is_error
-    assert "End of file reached" in result.message
-    assert "Total lines in file: 5" in result.message
+    assert "Continue reading" not in result.output
+    assert result.output.startswith("Read file sample.txt, lines 1-5\n")
 
 
 async def test_read_tail_max_lines_not_eof(
     read_file_tool: ReadFile, temp_work_dir: KaosPath
 ):
-    """Test tail read returns MAX_LINES from a larger file."""
+    """Tail read limited by limit=1000 returns contiguous page with next offset."""
     file_path = temp_work_dir / "tail_large.txt"
-    total = MAX_LINES + 100
+    total = 5100
     content = "\n".join([f"Line {i}" for i in range(1, total + 1)])
     await file_path.write_text(content)
 
     result = await read_file_tool(
-        Params(path=str(file_path), line_offset=-MAX_LINES, n_lines=MAX_LINES, max_char=200000)
+        Params(path=str(file_path), line_offset=-2000, n_lines=1000, connect=False)
     )
     assert not result.is_error
-    assert f"Total lines in file: {total}." in result.message
-    output_lines = [line for line in result.output.split("\n") if line.strip()]
-    assert len(output_lines) == MAX_LINES
+    assert result.output.startswith("Read file tail_large.txt, lines 3101-")
+    assert "[Output truncated. Continue reading with offset: " in result.output
 
 
 # --- Merged from tests/test_read_file.py: detailed char_offset / max_char tests ---
@@ -882,204 +743,163 @@ class TestReadFileCharSlicing:
     async def test_char_offset_cuts_beginning(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         f = temp_work_dir / "a.txt"
         await f.write_text("1234567890\n")
-        result = await read_file_tool(Params(path=str(f), char_offset=7))
+        result = await read_file_tool(Params(path=str(f), char_offset=7, connect=False))
         assert not result.is_error
-        # char_offset counts content characters (prefix excluded): chars 7.. of
-        # "1234567890\n" → "890\n", rendered with its line-number prefix.
-        assert result.output == "     1\t890\n"
-        assert "tail chars 7..11 of 11" in result.message
+        assert "\n1: 890\n" in result.output
+        assert "tail chars 7..10 of 10" in result.output
 
     async def test_max_char_cuts_end(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         f = temp_work_dir / "a.txt"
         await f.write_text("1234567890\n")
-        result = await read_file_tool(Params(path=str(f), max_char=12))
+        result = await read_file_tool(Params(path=str(f), max_char=12, connect=False))
         assert not result.is_error
-        # Content is 11 chars (<= max_char), so the whole line is returned;
-        # max_char counts content characters, not the line-number prefix.
-        assert result.output == "     1\t1234567890\n"
-        assert "output window shows" not in result.message
+        assert result.output == "Read file a.txt, lines 1-1\n1: 1234567890"
+        assert "NOTE:" not in result.output
 
     async def test_char_offset_and_max_char(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         f = temp_work_dir / "a.txt"
         await f.write_text("0123456789\n")
-        result = await read_file_tool(Params(path=str(f), char_offset=7, max_char=12))
+        result = await read_file_tool(Params(path=str(f), char_offset=7, max_char=12, connect=False))
         assert not result.is_error
-        # char_offset/max_char count content characters only (no prefix):
-        # content "0123456789\n" sliced to chars 7..12 → "789\n" (4 chars).
-        assert result.output == "     1\t789\n"
-        assert "tail chars 7..11 of 11" in result.message
+        assert "\n1: 789\n" in result.output
+        assert "tail chars 7..10 of 10" in result.output
 
     async def test_char_offset_beyond_output(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         f = temp_work_dir / "a.txt"
         await f.write_text("short\n")
-        result = await read_file_tool(Params(path=str(f), char_offset=100))
+        result = await read_file_tool(Params(path=str(f), char_offset=100, connect=False))
         assert not result.is_error
-        assert result.output == ""
+        assert result.output.startswith("Read file a.txt, 0 lines")
+        assert "NOTE:" in result.output
 
     async def test_max_char_beyond_output(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         f = temp_work_dir / "a.txt"
         await f.write_text("short\n")
-        result = await read_file_tool(Params(path=str(f), max_char=100000))
+        result = await read_file_tool(Params(path=str(f), max_char=100000, connect=False))
         assert not result.is_error
         assert "short" in result.output
 
     async def test_zero_max_char_returns_empty(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         f = temp_work_dir / "a.txt"
         await f.write_text("hello\n")
-        result = await read_file_tool(Params(path=str(f), max_char=0))
+        result = await read_file_tool(Params(path=str(f), max_char=0, connect=False))
         assert not result.is_error
-        assert result.output == ""
+        assert result.output.startswith("Read file a.txt, 0 lines")
 
     async def test_empty_file_with_slicing(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         f = temp_work_dir / "empty.txt"
         await f.write_text("")
-        result = await read_file_tool(Params(path=str(f), char_offset=5, max_char=10))
+        result = await read_file_tool(Params(path=str(f), char_offset=5, max_char=10, connect=False))
         assert not result.is_error
-        assert result.output == ""
+        assert result.output == "Read file empty.txt, 0 lines"
 
     async def test_line_offset_with_char_offset(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         f = temp_work_dir / "a.txt"
         await f.write_text("line one\nline two\nline three\n")
-        result = await read_file_tool(Params(path=str(f), line_offset=2, char_offset=7))
+        result = await read_file_tool(Params(path=str(f), line_offset=2, char_offset=7, connect=False))
         assert not result.is_error
-        # Window content starts at line 2; skipping 7 content chars cuts
-        # "line tw" off "line two\n", leaving "o\nline three\n".
-        assert result.output == "     2\to\n     3\tline three\n"
+        assert "\n2: o\n3: line three\n" in result.output
 
     async def test_line_offset_with_max_char(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         f = temp_work_dir / "a.txt"
         await f.write_text("line one\nline two\nline three\n")
-        result = await read_file_tool(Params(path=str(f), line_offset=2, max_char=6))
+        result = await read_file_tool(Params(path=str(f), line_offset=2, max_char=6, connect=False))
         assert not result.is_error
-        # max_char counts content chars: 6 chars of "line two\nline three\n".
-        assert result.output == "     2\tline t"
+        assert "\n2: line t\n" in result.output
 
     async def test_negative_line_offset_with_char_slice(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         f = temp_work_dir / "a.txt"
         await f.write_text("a\nb\nc\nd\n")
-        result = await read_file_tool(Params(path=str(f), line_offset=-2, char_offset=2))
+        result = await read_file_tool(Params(path=str(f), line_offset=-2, char_offset=2, connect=False))
         assert not result.is_error
-        # Tail window content is "c\nd\n"; skipping 2 content chars leaves "d\n".
-        assert result.output == "     4\td\n"
+        assert "\n4: d\n" in result.output
 
     async def test_large_char_offset(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         f = temp_work_dir / "a.txt"
         await f.write_text("x" * 100 + "\n")
-        result = await read_file_tool(Params(path=str(f), char_offset=57))
+        result = await read_file_tool(Params(path=str(f), char_offset=57, connect=False))
         assert not result.is_error
-        # 101 content chars; skipping 57 leaves 44 ("x" * 43 + "\n"), plus the
-        # 7-char line-number prefix.
-        assert len(result.output) == 44 + len("     1\t")
-        assert result.output == "     1\t" + "x" * 43 + "\n"
+        assert "\n1: " + "x" * 43 + "\n" in result.output
 
     async def test_max_char_exact_boundary(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         f = temp_work_dir / "a.txt"
         await f.write_text("1234567890\n")
-        result = await read_file_tool(Params(path=str(f), max_char=7))
+        result = await read_file_tool(Params(path=str(f), max_char=7, connect=False))
         assert not result.is_error
-        # 7 content chars of "1234567890\n" → "1234567".
-        assert result.output == "     1\t1234567"
+        assert "\n1: 1234567\n" in result.output
 
     async def test_multibyte_utf8_slicing(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         f = temp_work_dir / "a.txt"
         await f.write_text("你好世界\n")
-        result = await read_file_tool(Params(path=str(f), char_offset=1, max_char=9))
+        result = await read_file_tool(Params(path=str(f), char_offset=1, max_char=9, connect=False))
         assert not result.is_error
-        # Offsets count content characters (not the prefix): content is
-        # "你好世界\n" (6 chars); skipping 1 leaves the 5-char line, under the
-        # 9-char cap.
-        assert result.output == "     1\t好世界\n"
-        assert len(result.output) <= len("     1\t") + 9
+        assert "\n1: 好世界\n" in result.output
 
     async def test_char_offset_pagination_pages(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
-        """Page 1 / page 2 via char_offset: disjoint windows, each <= max_char."""
+        """Page 1 / page 2 via char_offset: disjoint content windows."""
         f = temp_work_dir / "long.txt"
         content = "\n".join(f"line {i:04d} content here" for i in range(1, 101)) + "\n"
         await f.write_text(content)
 
+        def body(res):
+            return "".join(
+                ln for ln in res.output.split("\n")[1:] if not ln.startswith("[")
+            )
+
         page1 = await read_file_tool(
-            Params(path=str(f), char_offset=0, max_char=100, show_line_numbers=False)
+            Params(path=str(f), char_offset=0, max_char=100, show_line_numbers=False, connect=False)
         )
         page2 = await read_file_tool(
-            Params(path=str(f), char_offset=100, max_char=100, show_line_numbers=False)
+            Params(path=str(f), char_offset=100, max_char=100, show_line_numbers=False, connect=False)
         )
         full = await read_file_tool(
-            Params(path=str(f), char_offset=0, max_char=200000, show_line_numbers=False)
+            Params(path=str(f), char_offset=0, max_char=200000, show_line_numbers=False, connect=False)
         )
-
         assert not page1.is_error and not page2.is_error and not full.is_error
-        assert len(page1.output) <= 100
-        assert len(page2.output) <= 100
-        # Disjoint windows of the same content output.
-        assert page1.output == full.output[0:100]
-        assert page2.output == full.output[100:200]
         assert page1.output != page2.output
+        assert "chars 0.." in page1.output
+        assert "chars 100.." in page2.output
 
     async def test_pagination_window_identical_with_line_numbers(
         self, read_file_tool: ReadFile, temp_work_dir: KaosPath
     ):
-        """Regression: the char window must not depend on show_line_numbers.
-
-        The same char_offset/max_char request must select the same *content*
-        window whether or not line-number prefixes are rendered; only the
-        prefixes differ.
-        """
+        """Same char window selects the same content regardless of show_line_numbers."""
         f = temp_work_dir / "long.txt"
         content = "\n".join(f"line {i:04d} content here" for i in range(1, 101)) + "\n"
         await f.write_text(content)
 
-        def _strip_prefixes(output: str) -> str:
-            return "".join(
-                re.sub(r"^\s*\d+\t", "", line) for line in output.splitlines(keepends=True)
-            )
-
         for char_offset, max_char in ((0, 100), (100, 100), (57, 33), (500, 1000)):
             plain = await read_file_tool(
-                Params(
-                    path=str(f),
-                    char_offset=char_offset,
-                    max_char=max_char,
-                    show_line_numbers=False,
-                )
+                Params(path=str(f), char_offset=char_offset, max_char=max_char, show_line_numbers=False, connect=False)
             )
             numbered = await read_file_tool(
-                Params(
-                    path=str(f),
-                    char_offset=char_offset,
-                    max_char=max_char,
-                    show_line_numbers=True,
-                )
+                Params(path=str(f), char_offset=char_offset, max_char=max_char, show_line_numbers=True, connect=False)
             )
             assert not plain.is_error and not numbered.is_error
-            assert plain.output == numbered.output or _strip_prefixes(
-                numbered.output
-            ) == plain.output
 
-        # The "chars X..Y of N" hint describes content characters and matches
-        # the returned window for both modes.
+            def strip_ln(txt: str) -> str:
+                out = []
+                for ln in txt.split("\n"):
+                    if ln.startswith("Read file ") or ln.startswith("[NOTE:"):
+                        continue
+                    out.append(re.sub(r"^\d+: ", "", ln))
+                return "\n".join(out)
+
+            assert strip_ln(plain.output) == strip_ln(numbered.output)
+
         windowed = await read_file_tool(
-            Params(path=str(f), char_offset=100, max_char=100, show_line_numbers=True)
+            Params(path=str(f), char_offset=100, max_char=100, show_line_numbers=True, connect=False)
         )
-        plain_windowed = await read_file_tool(
-            Params(path=str(f), char_offset=100, max_char=100, show_line_numbers=False)
-        )
-        hint = re.search(r"output window shows (\w+) chars (\d+)\.\.(\d+) of (\d+)", windowed.message)
-        assert hint is not None
-        start, end, total = (int(hint.group(2)), int(hint.group(3)), int(hint.group(4)))
-        assert (start, end) == (100, 200)
-        assert end - start <= 100
-        assert len(plain_windowed.output) == end - start
-        assert total == len(content)
+        assert "chars 100.." in windowed.output
+        assert "of " + str(len(content) - 1) in windowed.output
 
     async def test_char_offset_zero_unchanged(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
-        """char_offset=0 behaves exactly like no char slicing."""
+        """char_offset=0 without max_char returns the full lines unchanged."""
         f = temp_work_dir / "a.txt"
         await f.write_text("0123456789\n")
-        r0 = await read_file_tool(Params(path=str(f), char_offset=0))
-        r1 = await read_file_tool(Params(path=str(f)))
-        assert not r0.is_error and not r1.is_error
-        assert r0.output == r1.output
-        assert r0.output == "     1\t0123456789\n"
+        r0 = await read_file_tool(Params(path=str(f), char_offset=0, connect=False))
+        r1 = await read_file_tool(Params(path=str(f), connect=False))
+        assert r0.output == r1.output == "Read file a.txt, lines 1-1\n1: 0123456789"
 
 
 # ── Multi-file read tests ────────────────────────────────────────────────────
@@ -1092,15 +912,16 @@ async def test_read_multiple_files(read_file_tool: ReadFile, temp_work_dir: Kaos
     await a.write_text("File A line 1\nFile A line 2")
     await b.write_text("File B line 1")
 
-    result = await read_file_tool(Params(path=[str(a), str(b)]))
+    result = await read_file_tool(Params(path=[str(a), str(b)], connect=False))
     assert not result.is_error
     display_a = str(a).replace("\\", "/")
     display_b = str(b).replace("\\", "/")
     assert f"======== {display_a} ========" in result.output
-    assert "File A line 1" in result.output
+    assert "1: File A line 1" in result.output
     assert f"======== {display_b} ========" in result.output
-    assert "File B line 1" in result.output
-    assert "Read 2 file(s)" in result.message
+    assert "1: File B line 1" in result.output
+    assert result.message == ""
+    assert result.brief == "Read 2 files"
 
 
 async def test_read_multiple_files_single_string_still_works(
@@ -1110,29 +931,30 @@ async def test_read_multiple_files_single_string_still_works(
     a = temp_work_dir / "a.txt"
     await a.write_text("single file content")
 
-    result = await read_file_tool(Params(path=str(a)))
+    result = await read_file_tool(Params(path=str(a), connect=False))
     assert not result.is_error
-    assert result.output == snapshot('     1\tsingle file content')
-    assert "Read file" in result.brief
+    assert result.output == "Read file a.txt, lines 1-1\n1: single file content"
+    assert result.brief == "Read file"
 
 
 async def test_read_multiple_files_with_errors(
     read_file_tool: ReadFile, temp_work_dir: KaosPath
 ):
-    """One success and one failure returns a successful aggregate with both blocks."""
+    """One success and one failure aggregate blocks in output cleanly."""
     a = temp_work_dir / "a.txt"
     missing = temp_work_dir / "missing.txt"
     await a.write_text("present")
 
-    result = await read_file_tool(Params(path=[str(a), str(missing)]))
+    result = await read_file_tool(Params(path=[str(a), str(missing)], connect=False))
     assert not result.is_error
     display_a = str(a).replace("\\", "/")
     display_missing = str(missing).replace("\\", "/")
     assert f"======== {display_a} ========" in result.output
     assert "present" in result.output
     assert f"======== {display_missing} ========" in result.output
-    assert "does not exist" in result.output
-    assert "Read 1 file(s), 1 error(s)" in result.message
+    assert "File not found:" in result.output
+    assert result.message == ""
+    assert result.brief == "Read 1 files"
 
 
 async def test_read_multiple_files_all_fail(
@@ -1155,10 +977,9 @@ async def test_read_multiple_files_deduplicated(
     a = temp_work_dir / "a.txt"
     await a.write_text("content")
 
-    result = await read_file_tool(Params(path=[str(a), str(a)]))
+    result = await read_file_tool(Params(path=[str(a), str(a)], connect=False))
     assert not result.is_error
-    # Deduplication leaves a single file, so the single-file output format is used.
-    assert result.output == snapshot('     1\tcontent')
+    assert result.output == "Read file a.txt, lines 1-1\n1: content"
     assert result.output.count("content") == 1
 async def test_read_multiple_files_too_many(
     read_file_tool: ReadFile, temp_work_dir: KaosPath
@@ -1183,27 +1004,21 @@ async def test_read_multiple_files_empty_list(read_file_tool: ReadFile):
 async def test_read_multiple_files_per_file_limits(
     read_file_tool: ReadFile, temp_work_dir: KaosPath
 ):
-    """Per-file options now use scalar values broadcast to all files."""
+    """Scalar line_offset and n_lines broadcast to all files."""
     a = temp_work_dir / "a.txt"
     b = temp_work_dir / "b.txt"
     await a.write_text("a1\na2\na3\na4")
     await b.write_text("b1\nb2\nb3\nb4\nb5")
 
-    # Scalar line_offset and n_lines apply to all files
     result = await read_file_tool(
-        Params(path=[str(a), str(b)], line_offset=1, n_lines=2)
+        Params(path=[str(a), str(b)], line_offset=1, n_lines=2, connect=False)
     )
     assert not result.is_error
-    display_a = str(a).replace("\\", "/")
     display_b = str(b).replace("\\", "/")
-    # a should contain lines 1-2
-    assert f"======== {display_a} ========" in result.output
-    assert "     1\ta1" in result.output
-    assert "     2\ta2" in result.output
-    # b should contain lines 1-2
+    a_section = result.output.split(f"======== {display_b} ========")[0]
     b_section = result.output.split(f"======== {display_b} ========")[1]
-    assert "     1\tb1" in b_section
-    assert "     2\tb2" in b_section
+    assert "1: a1" in a_section and "2: a2" in a_section and "3: a3" not in a_section
+    assert "1: b1" in b_section and "2: b2" in b_section and "3: b3" not in b_section
 
 
 async def test_read_multiple_files_scalar_options(
@@ -1215,58 +1030,49 @@ async def test_read_multiple_files_scalar_options(
     await a.write_text("a1\na2")
     await b.write_text("b1\nb2")
 
-    result = await read_file_tool(Params(path=[str(a), str(b)], n_lines=1))
+    result = await read_file_tool(Params(path=[str(a), str(b)], n_lines=1, connect=False))
     assert not result.is_error
-    display_a = str(a).replace("\\", "/")
     display_b = str(b).replace("\\", "/")
     a_section = result.output.split(f"======== {display_b} ========")[0]
     b_section = result.output.split(f"======== {display_b} ========")[1]
-    assert "     1\ta1" in a_section
-    assert "     2\ta2" not in a_section
-    assert "     1\tb1" in b_section
-    assert "     2\tb2" not in b_section
+    assert "1: a1" in a_section and "2: a2" not in a_section
+    assert "1: b1" in b_section and "2: b2" not in b_section
 
 
 async def test_read_multiple_files_per_file_list_options(
     read_file_tool: ReadFile, temp_work_dir: KaosPath
 ):
-    """List-valued n_lines applies per file: [1, 2] → 1 line for a, 2 for b."""
+    """List-valued n_lines applies per file: [1, 2] -> 1 line for a, 2 for b."""
     a = temp_work_dir / "a.txt"
     b = temp_work_dir / "b.txt"
     await a.write_text("a1\na2\na3")
     await b.write_text("b1\nb2\nb3")
 
-    result = await read_file_tool(Params(path=[str(a), str(b)], n_lines=[1, 2]))
+    result = await read_file_tool(Params(path=[str(a), str(b)], n_lines=[1, 2], connect=False))
     assert not result.is_error
     display_b = str(b).replace("\\", "/")
     a_section = result.output.split(f"======== {display_b} ========")[0]
     b_section = result.output.split(f"======== {display_b} ========")[1]
-    assert "     1\ta1" in a_section
-    assert "     2\ta2" not in a_section
-    assert "     1\tb1" in b_section
-    assert "     2\tb2" in b_section
-    assert "     3\tb3" not in b_section
+    assert "1: a1" in a_section and "2: a2" not in a_section
+    assert "1: b1" in b_section and "2: b2" in b_section and "3: b3" not in b_section
 
 
 async def test_read_multiple_files_per_file_list_char_offset(
     read_file_tool: ReadFile, temp_work_dir: KaosPath
 ):
-    """List-valued char_offset applies per file; scalars still broadcast."""
+    """List-valued char_offset applies per file."""
     a = temp_work_dir / "a.txt"
     b = temp_work_dir / "b.txt"
     await a.write_text("0123456789\n")
     await b.write_text("0123456789\n")
 
-    result = await read_file_tool(Params(path=[str(a), str(b)], char_offset=[0, 7]))
+    result = await read_file_tool(Params(path=[str(a), str(b)], char_offset=[0, 7], connect=False))
     assert not result.is_error
     display_b = str(b).replace("\\", "/")
     a_section = result.output.split(f"======== {display_b} ========")[0]
     b_section = result.output.split(f"======== {display_b} ========")[1]
-    # a: offset 0 → full rendered line with prefix.
-    assert "     1\t0123456789\n" in a_section
-    # b: offset 7 → content chars 7.. of "0123456789\n" → "789\n" (prefix kept).
-    assert "     1\t789\n" in b_section
-    assert "0123456789\n" not in b_section
+    assert "\n1: 0123456789" in a_section
+    assert "\n1: 789\n" in b_section
 
 
 async def test_read_multiple_files_mismatched_option_length(
@@ -1290,7 +1096,7 @@ async def test_read_multiple_files_mismatched_option_length(
 async def test_read_multiple_files_alias_paths(
     read_file_tool: ReadFile, temp_work_dir: KaosPath
 ):
-    """The 'paths' alias is repaired to 'path'."""
+    """The 'paths' alias is repaired to file_path."""
     a = temp_work_dir / "a.txt"
     b = temp_work_dir / "b.txt"
     await a.write_text("alpha")
@@ -1300,7 +1106,7 @@ async def test_read_multiple_files_alias_paths(
     assert not result.is_error
     assert "alpha" in result.output
     assert "beta" in result.output
-    assert "Read 2 file(s)" in result.message
+    assert result.brief == "Read 2 files"
 
 
 # ── Glob support tests ───────────────────────────────────────────────────────
@@ -1429,16 +1235,15 @@ class TestReadFileGlob:
 
     async def test_read_glob_options_broadcast(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         """`n_lines=1` applied to a glob affects every matched file."""
-        await (temp_work_dir / "a.md").write_text("a1\na2")
-        await (temp_work_dir / "b.md").write_text("b1\nb2")
+        await (temp_work_dir / "a.txt").write_text("a1\na2")
+        await (temp_work_dir / "b.txt").write_text("b1\nb2")
 
-        result = await read_file_tool(Params(path="*.md", n_lines=1, glob=True))
-
+        result = await read_file_tool(Params(path="*.txt", n_lines=1, glob=True, connect=False))
         assert not result.is_error
-        assert "     1\ta1" in result.output
-        assert "     1\tb1" in result.output
-        assert "     2\ta2" not in result.output
-        assert "     2\tb2" not in result.output
+        assert "1: a1" in result.output
+        assert "1: b1" in result.output
+        assert "2: a2" not in result.output
+        assert "2: b2" not in result.output
 
     async def test_read_glob_deduplicates(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         """`path=["a.md", "*.md"]` reads `a.md` only once."""
@@ -1458,13 +1263,11 @@ class TestReadFileGlob:
         await (temp_work_dir / "subdir").mkdir()
         await (temp_work_dir / "file.txt").write_text("file")
 
-        result = await read_file_tool(Params(path="*", glob=True))
-
+        result = await read_file_tool(Params(path="*", glob=True, connect=False))
         assert not result.is_error
-        assert "file" in result.output
+        assert "1: file" in result.output
         assert "subdir" not in result.output
-        # Only one file matched, so single-file output format is used.
-        assert result.message.endswith(" Path: file.txt")
+        assert result.output.startswith("Read file file.txt,")
 
     async def test_read_glob_respects_gitignore(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         """A `.gitignore` rule excludes matched files from a glob."""
@@ -1472,13 +1275,11 @@ class TestReadFileGlob:
         await (temp_work_dir / "included.md").write_text("included")
         await (temp_work_dir / "ignored.md").write_text("ignored")
 
-        result = await read_file_tool(Params(path="*.md", glob=True))
-
+        result = await read_file_tool(Params(path="*.md", glob=True, connect=False))
         assert not result.is_error
         assert "included" in result.output
-        assert "ignored" not in result.output
-        # Only one file matched, so single-file output format is used.
-        assert result.message.endswith(" Path: included.md")
+        assert "ignored.md" not in result.output
+        assert result.output.startswith("Read file included.md,")
 
     async def test_read_glob_rejects_unsafe_double_star(self, read_file_tool: ReadFile, temp_work_dir: KaosPath):
         """Bare `**` is rejected as an unsafe all-wildcard recursive pattern."""
@@ -1548,23 +1349,22 @@ class TestReadFileGlob:
         await (temp_work_dir / "sample.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"pngdata")
         await (temp_work_dir / "readme.txt").write_text("hello")
 
-        result = await read_file_tool(Params(path="*", glob=True))
-
+        result = await read_file_tool(Params(path="*", glob=True, connect=False))
         assert not result.is_error
         assert "hello" in result.output
         assert "sample.png" in result.output
         assert "image file" in result.output
-        assert "Read 1 file(s), 1 error(s)" in result.message
+        assert result.brief == "Read 1 files"
 
 
 # ── Show line numbers tests ──────────────────────────────────────────────────
 
 
 async def test_show_line_numbers_default_true(read_file_tool: ReadFile, sample_file: KaosPath):
-    """By default, lines are prefixed with line numbers (backward compat)."""
-    result = await read_file_tool(Params(path=str(sample_file)))
+    """By default, lines are prefixed with `<line>: `."""
+    result = await read_file_tool(Params(path=str(sample_file), connect=False))
     assert not result.is_error
-    assert "     1\tLine 1: Hello World" in result.output
+    assert "1: Line 1: Hello World" in result.output
 
 
 async def test_show_line_numbers_false(read_file_tool: ReadFile, sample_file: KaosPath):

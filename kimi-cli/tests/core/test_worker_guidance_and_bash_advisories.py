@@ -20,12 +20,15 @@ from kimi_cli.config import LoopControl
 from kosong.tooling import CallableTool2, ToolOk, ToolReturnValue
 
 
-def _worker_prompt(guidance: bool | None) -> str:
+def _worker_prompt(guidance: bool | None, tool_guidance: bool | None = None) -> str:
     from kimix.utils.system_prompt import SystemPromptType, get_system_prompt
 
-    control = SimpleNamespace() if guidance is None else SimpleNamespace(
-        worker_guidance_enabled=guidance
-    )
+    control_kwargs: dict[str, bool] = {}
+    if guidance is not None:
+        control_kwargs["worker_guidance_enabled"] = guidance
+    if tool_guidance is not None:
+        control_kwargs["tool_guidance_enabled"] = tool_guidance
+    control = SimpleNamespace(**control_kwargs)
     prompt_fn = get_system_prompt(
         yolo=True, work_dir="C:/ws", agent_role=SystemPromptType.Worker
     )
@@ -43,6 +46,7 @@ def test_worker_guidance_default_on_while_gates_stay_off() -> None:
     control = LoopControl()
     # Soft prompt guidance is on by default; every hard/advisory gate stays off.
     assert control.worker_guidance_enabled is True
+    assert control.tool_guidance_enabled is True
     assert control.verification_gate_enabled is False
     assert control.convergence_gate_enabled is False
 
@@ -61,6 +65,18 @@ def test_default_prompt_carries_generic_workflow_lessons() -> None:
         assert fragment in prompt, f"missing prompt guidance: {fragment!r}"
     # Opt-out remains available for ablations.
     assert "Never claim a test/command passed" not in _worker_prompt(False)
+
+
+def test_tool_guidance_default_on_and_independent_from_worker_guidance() -> None:
+    assert "# Tool guidance" in _worker_prompt(None, None)
+    # Tool guidance off does not disable sp_worker_core workflow lessons.
+    tg_off = _worker_prompt(None, False)
+    assert "# Tool guidance" not in tg_off
+    assert "Never claim a test/command passed" in tg_off
+    # Worker guidance off does not disable Tool guidance.
+    wg_off = _worker_prompt(False, None)
+    assert "# Tool guidance" in wg_off
+    assert "Never claim a test/command passed" not in wg_off
 
 
 def test_edit_tool_reports_zero_replacements_for_indentation_mismatch() -> None:

@@ -462,7 +462,7 @@ def _extract_command_not_found_name(line: str) -> str:
         match = pattern.search(line)
         if match:
             name = match.group(1).strip().strip("\"'")
-            if name and name.lower() not in ("bash", "sh", "zsh", "cmd", "powershell"):
+            if name and name.lower() not in ("bash", "sh", "zsh", "cmd", "powershell", "pwsh"):
                 return name.lower()
     return ""
 

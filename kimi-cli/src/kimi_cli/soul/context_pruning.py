@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import orjson
@@ -207,16 +209,33 @@ def _build_elision_preview(
     return _clip_elision_line(preview, max_chars)
 
 
-def _build_elision_stub(kind: str, ref: str, savings: int, original_text: str) -> str:
-    """Build the bounded Tier B elision stub with a preview and recall hint."""
+def _build_elision_stub(
+    kind: str,
+    ref: str,
+    savings: int,
+    original_text: str,
+    dump_path: str | None = None,
+) -> str:
+    """Build the bounded Tier B elision stub with a preview and restore hints.
+
+    When ``dump_path`` is provided (raw text saved under the session tool_output
+    directory), the stub points to it for direct ``read`` access without needing
+    deferred ``recall`` to be unlocked. ``ref`` and ``prune_ref`` stay intact.
+    """
     header = (
         f"[context-elided: {kind} — content elided (ref={ref}). "
         f"~{savings} tokens freed."
     )
-    footer = (
-        "Original is archived in conversation history; "
-        f"use `recall(prune_ref='{ref}')` to restore it."
-    )
+    if dump_path:
+        footer = (
+            f"Full text saved to {dump_path} — use read on that file if needed. "
+            f"Original is also archived (recall(prune_ref='{ref}') if unlocked)."
+        )
+    else:
+        footer = (
+            "Original is archived in conversation history; "
+            f"use `recall(prune_ref='{ref}')` to restore it."
+        )
 
     def _compose(preview: str) -> str:
         if preview:
@@ -1098,7 +1117,16 @@ class ContextPruner:
         min_cache_prefix_depth: int | None = None,
         cache_loss_penalty: float | None = None,
         soft_prune_token_threshold: int = 48_000,
+        session: Any | None = None,
+        elision_dump_dir: str | Path | None = None,
+        work_dir: str | Path | None = None,
     ) -> None:
+        self._session = session
+        self._elision_dump_dir_override = (
+            Path(elision_dump_dir) if elision_dump_dir is not None else None
+        )
+        self._work_dir_override = Path(work_dir) if work_dir is not None else None
+        self._in_dry_run = False
         self._enabled = enabled
         self._soft_prune_token_threshold = max(0, int(soft_prune_token_threshold))
         self._trigger_ratio = trigger_ratio
@@ -1135,6 +1163,66 @@ class ContextPruner:
         self._last_prune_usage: float = 0.0
         self._ref_counter: int = 0
         self._content_refs: dict[tuple[str, str], str] = {}
+
+    @staticmethod
+    def _coerce_fs_path(obj: Any) -> str | None:
+        """Extract a path string from str/Path/KaosPath (reject MagicMock doubles)."""
+        if isinstance(obj, (str, Path)):
+            s = str(obj)
+            return s or None
+        if obj is not None and type(obj).__name__ == "KaosPath":
+            s = str(obj)
+            return s or None
+        return None
+
+    def _elision_dump_info(self, ref: str) -> tuple[Path | None, str | None]:
+        """Pure path computation for `<session_dir>/tool_output/elided_<ref>.txt`.
+
+        Performs NO filesystem I/O so dry-run estimation computes identical stubs.
+        """
+        dump_dir = self._elision_dump_dir_override
+        work_dir_str = (
+            self._coerce_fs_path(self._work_dir_override)
+            if self._work_dir_override is not None
+            else None
+        )
+        if dump_dir is None:
+            sess = self._session
+            if sess is None:
+                return None, None
+            try:
+                sess_dir_raw = getattr(sess, "dir", None)
+            except Exception:
+                sess_dir_raw = None
+            sess_dir_str = self._coerce_fs_path(sess_dir_raw)
+            if work_dir_str is None:
+                work_dir_str = self._coerce_fs_path(getattr(sess, "work_dir", None))
+            if not sess_dir_str:
+                return None, None
+            dump_dir = Path(sess_dir_str) / "tool_output"
+
+        safe_ref = re.sub(r"[^A-Za-z0-9_.-]", "_", str(ref)) or "ref"
+        target = dump_dir / f"elided_{safe_ref}.txt"
+        if work_dir_str:
+            try:
+                t_abs = os.path.abspath(str(target))
+                wd_abs = os.path.abspath(work_dir_str)
+                wd_norm = os.path.normcase(wd_abs)
+                common = os.path.commonpath([os.path.normcase(t_abs), wd_norm])
+                if common == wd_norm:
+                    return target, os.path.relpath(t_abs, wd_abs).replace("\\", "/")
+            except Exception:
+                pass
+        return target, str(target).replace("\\", "/")
+
+    def _write_elision_text(self, target: Path, text: str) -> bool:
+        """Best-effort write of elided raw text to *target* (never raises)."""
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(text.encode("utf-8", errors="replace"))
+            return True
+        except Exception:
+            return False
 
     def seed_ref_counter(self, value: int) -> None:
         """Advance the prune_ref counter past refs loaded from a prior run."""
@@ -1377,10 +1465,17 @@ class ContextPruner:
                 ref = f"prune_{self._ref_counter}"
                 self._ref_counter += 1
                 self._content_refs[content_key] = ref
-            stub_text = _build_elision_stub(kind, ref, savings, text)
+            target, dump_disp = self._elision_dump_info(ref)
+            stub_text = _build_elision_stub(kind, ref, savings, text, dump_path=dump_disp)
             if len(stub_text) >= len(text):
                 result_messages.append(msg)
                 continue
+            if (
+                target is not None
+                and not self._in_dry_run
+                and not self._write_elision_text(target, text)
+            ):
+                stub_text = _build_elision_stub(kind, ref, savings, text)
             changes.add(i)
             total_freed += savings
             elided_records.append(
@@ -1572,13 +1667,20 @@ class ContextPruner:
                     self._ref_counter = max(self._ref_counter, int(ref[6:]) + 1)
                 savings_for_msg = selected_savings.get(i, savings)
 
+                target, dump_disp = self._elision_dump_info(ref)
                 stub_text = _build_elision_stub(
-                    kind, ref, savings_for_msg, text
+                    kind, ref, savings_for_msg, text, dump_path=dump_disp
                 )
                 if len(stub_text) >= len(text):
                     total_freed = max(0, total_freed - savings_for_msg)
                     result_messages.append(msg)
                     continue
+                if (
+                    target is not None
+                    and not self._in_dry_run
+                    and not self._write_elision_text(target, text)
+                ):
+                    stub_text = _build_elision_stub(kind, ref, savings_for_msg, text)
                 changes.add(i)
 
                 elided_records.append(
@@ -1730,6 +1832,8 @@ class ContextPruner:
         saved_usage = self._last_prune_usage
         saved_ref_counter = self._ref_counter
         saved_content_refs = dict(self._content_refs)
+        saved_dry_run = self._in_dry_run
+        self._in_dry_run = True
         try:
             result = self.prune(
                 history,
@@ -1746,6 +1850,7 @@ class ContextPruner:
             self._last_prune_usage = saved_usage
             self._ref_counter = saved_ref_counter
             self._content_refs = saved_content_refs
+            self._in_dry_run = saved_dry_run
         if result.earliest_removed_index is None:
             return count_message_tokens(history, model=model)
         return count_message_tokens(result.messages, model=model)
@@ -1821,6 +1926,9 @@ class ContextPruner:
             micro_compress_min_saved_chars=self._micro_compress_min_saved_chars,
             min_cache_prefix_depth=self._min_cache_prefix_depth,
             cache_loss_penalty=self._cache_loss_penalty,
+            session=self._session,
+            elision_dump_dir=self._elision_dump_dir_override,
+            work_dir=self._work_dir_override,
         )
         pruner._ref_counter = self._ref_counter
         pruner._content_refs = dict(self._content_refs)

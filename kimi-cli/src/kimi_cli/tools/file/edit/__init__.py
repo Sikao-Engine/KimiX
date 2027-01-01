@@ -26,7 +26,8 @@ class EditFile(CallableTool2[EditParams]):
     params: type[EditParams] = EditParams
 
     def __init__(self, runtime: Runtime, approval: Approval, session: Session, vfs: VFS | None = None):
-        super().__init__()
+        self.description = ReplaceModeExecutor.description
+        super().__init__(description=self.description)
         self._tool = BaseEditTool(runtime, approval, session, vfs)
 
     @property
@@ -75,7 +76,6 @@ class EditFile(CallableTool2[EditParams]):
         # session switched into the mode after the tool was built still applies.
         # Path resolution itself happens inside each mode executor.
         self._tool.cache_only = cache_only_write_enabled(self._session)
-        executor_cls = MODE_REGISTRY.get(params.resolved_mode)
         executor_cls = MODE_REGISTRY.get(params.resolved_mode)
         if executor_cls is None:
             return ToolError(

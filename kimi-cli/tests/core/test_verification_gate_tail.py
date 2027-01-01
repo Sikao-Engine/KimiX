@@ -187,6 +187,7 @@ def test_worker_guidance_is_on_by_default_while_gates_stay_off() -> None:
     """Soft prompt guidance defaults on; it is text only, never a gate."""
     control = LoopControl()
     assert control.worker_guidance_enabled is True
+    assert control.tool_guidance_enabled is True
     assert control.verification_gate_enabled is False
     assert control.convergence_gate_enabled is False
     assert control.adaptive_retry_enabled is False

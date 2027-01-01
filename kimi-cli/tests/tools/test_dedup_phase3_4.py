@@ -89,7 +89,7 @@ async def test_grep_stage1_directory_fingerprint_change_force_and_recorder(
         )
 
     write("alpha")
-    params = GrepParams(pattern="needle", path=str(search_dir), output_mode="content")
+    params = GrepParams(pattern="needle", path=str(search_dir), output_mode="content", record=True)
 
     first = await grep_tool(params)
     assert not first.is_error, first.message

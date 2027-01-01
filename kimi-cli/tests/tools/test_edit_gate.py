@@ -155,7 +155,7 @@ async def test_probe03_replace_all_max_replacements_boundary(
         )
     )
     assert not res.is_error
-    assert "1 edit(s) with 2 total replacement(s)" in res.message
+    assert res.output == "Edited capped.txt (2 replacements)"
     assert await capped.read_text() == "A A a a a\n"
 
     capped_high = temp_work_dir / "capped_high.txt"
@@ -170,7 +170,7 @@ async def test_probe03_replace_all_max_replacements_boundary(
     )
     assert not res2.is_error
     # max_replacements larger than the occurrence count caps at the real count.
-    assert "1 edit(s) with 2 total replacement(s)" in res2.message
+    assert res2.output == "Edited capped_high.txt (2 replacements)"
     assert await capped_high.read_text() == "B B\n"
 
     # max_replacements is >= 1; 0 is a schema violation.
@@ -195,7 +195,7 @@ async def test_probe03_replace_all_max_replacements_boundary(
     )
     assert res3.is_error
     assert res3.brief == "Ambiguous match"
-    assert "ambiguous" in res3.message.lower()
+    assert "expected exactly one" in res3.message
     assert await ignored.read_text() == "x x x\n"
 
 
@@ -242,24 +242,30 @@ def test_probe05_fuzzy_whitespace_drift_and_threshold_boundary() -> None:
     tool = object.__new__(EditFile)
     content = "hello world  \nnext line"
 
-    # whitespace-only drift -> strip match, counted, no fuzzy marker
+    # Explicit fuzzy mode: whitespace-only drift -> strip match, counted
     result, count, suggestion = tool._apply_edit(
-        content, ReplaceEditItem(old="hello world", new="hi universe")
+        content,
+        ReplaceEditItem(old="hello world", new="hi universe", match_mode="fuzzy"),
     )
     assert count == 1
     assert suggestion is None
     assert result == "hi universe  \nnext line"
 
-    # below the cutoff -> nothing replaced, and no near-miss suggestion
+    # Default is exact now: near-miss typo is NOT fuzzy-replaced by default.
+    typo_content = "hello world\nnext line"
+    exact_default, c_def, _ = tool._apply_edit(
+        typo_content, ReplaceEditItem(old="helo world", new="hi universe")
+    )
+    assert c_def == 0 and exact_default == typo_content
+
     untouched, count_bad, suggestion_bad = tool._apply_edit(
         "hello world\nfoo bar\nbaz qux",
-        ReplaceEditItem(old="xyz123_not_close", new="replacement"),
+        ReplaceEditItem(old="xyz123_not_close", new="replacement", match_mode="fuzzy"),
     )
     assert count_bad == 0
     assert untouched == "hello world\nfoo bar\nbaz qux"
     assert suggestion_bad is None
 
-    # exact mode never fuzzy-replaces: it only suggests
     exact_content, exact_count, exact_suggestion = tool._apply_edit(
         "helo world\nnext", ReplaceEditItem(old="hello world", new="hi", match_mode="exact")
     )
@@ -267,7 +273,6 @@ def test_probe05_fuzzy_whitespace_drift_and_threshold_boundary() -> None:
     assert exact_content == "helo world\nnext"
     assert exact_suggestion == "helo world"
 
-    # cutoff boundary: score == cutoff is accepted, score < cutoff is refused.
     assert tool._find_best_fuzzy_match("hello world", "hello world", cutoff=100.0) == (
         "hello world",
         100.0,
@@ -275,11 +280,6 @@ def test_probe05_fuzzy_whitespace_drift_and_threshold_boundary() -> None:
     assert tool._find_best_fuzzy_match("hello world", "hello world", cutoff=100.1) is None
     assert tool._find_similar("hello", "hello\nworld", cutoff=100.0) == "hello"
     assert tool._find_similar("hello", "hello\nworld", cutoff=100.1) is None
-
-
-# ---------------------------------------------------------------------------
-# PROBE 06 — conflict markers refused; allow_conflicts=True proceeds
-# ---------------------------------------------------------------------------
 
 
 async def test_probe06_conflict_markers_refused_and_allowed(
@@ -345,8 +345,8 @@ async def test_probe07_parse_repair_introduce_then_rollback(
     )
     # An edit that breaks the parse stays applied and only warns the model.
     assert not res.is_error
-    assert "no longer parses" in res.message
-    assert "Applied anyway" in res.message
+    assert "no longer parses" in res.output
+    assert "Applied anyway" in res.output
     assert await broken.read_text() == "x =\n"
 
     log = Path(str(temp_work_dir)) / ".kimix_cache" / "edit-blackbox.jsonl"
@@ -362,7 +362,7 @@ async def test_probe07_parse_repair_introduce_then_rollback(
         EditParams(path=str(broken), edits=[ReplaceEditItem(old="x =", new="x = 2")])
     )
     assert not retry.is_error
-    assert "no longer parses" not in retry.message
+    assert "no longer parses" not in retry.output
     assert await broken.read_text() == "x = 2\n"
 
     # Introduce-and-restore inside ONE call never surfaces a regression note.
@@ -378,7 +378,7 @@ async def test_probe07_parse_repair_introduce_then_rollback(
         )
     )
     assert not churn_res.is_error
-    assert "no longer parses" not in churn_res.message
+    assert "no longer parses" not in churn_res.output
     assert await churn.read_text() == "y = 2\n"
 
 
@@ -438,10 +438,11 @@ async def test_probe09_multi_edit_ordering_and_overlap(
         )
     )
     assert not res.is_error
-    # Edits are applied strictly in order, each observing the previous result.
     assert await chained.read_text() == "uno two\n"
-    assert "2 total replacement(s)" in res.message
+    assert res.output == "Edited chained.txt (2 replacements)"
 
+    # Atomic contract: if item #1 misses on live text, NOTHING is written even
+    # though item #2 would have matched.
     reversed_file = temp_work_dir / "reversed.txt"
     await reversed_file.write_text("one two\n")
     res_rev = await edit_file_tool(
@@ -453,12 +454,10 @@ async def test_probe09_multi_edit_ordering_and_overlap(
             ],
         )
     )
-    # Order matters: the same two edits in the other order give a DIFFERENT file.
-    assert not res_rev.is_error
-    assert await reversed_file.read_text() == "1 two\n"
-    assert "2 edit(s) with 1 total replacement(s)" in res_rev.message
+    assert res_rev.is_error
+    assert "0 of 2 edits applied; file unchanged" in res_rev.message
+    assert await reversed_file.read_text() == "one two\n"
 
-    # Only when EVERY edit misses does the call fail with "No replacements".
     nomatch = temp_work_dir / "nomatch_multi.txt"
     await nomatch.write_text("one two\n")
     res_nomatch = await edit_file_tool(
@@ -472,6 +471,7 @@ async def test_probe09_multi_edit_ordering_and_overlap(
     )
     assert res_nomatch.is_error
     assert res_nomatch.brief == "No replacements made"
+    assert "file unchanged" in res_nomatch.message
     assert await nomatch.read_text() == "one two\n"
 
     disjoint = temp_work_dir / "disjoint.txt"
@@ -486,11 +486,11 @@ async def test_probe09_multi_edit_ordering_and_overlap(
         )
     )
     assert not res_dis.is_error
+    assert res_dis.output == "Edited disjoint.txt (2 replacements)"
     assert await disjoint.read_text() == "AAA bbb CCC\n"
 
-    # Two edits sharing an anchor: the first consumes it, the second silently
-    # does nothing, and the call still reports success.  Only the aggregate
-    # replacement count in the message reveals the dropped edit.
+    # Two items sharing one anchor: item #2 misses after item #1 consumed it ->
+    # atomic abort, file unchanged.
     overlap = temp_work_dir / "overlap.txt"
     await overlap.write_text("one two\n")
     res_ov = await edit_file_tool(
@@ -502,12 +502,32 @@ async def test_probe09_multi_edit_ordering_and_overlap(
             ],
         )
     )
-    assert not res_ov.is_error
-    assert res_ov.message.startswith("File successfully edited")
-    assert "2 edit(s) with 1 total replacement(s)" in res_ov.message
-    assert await overlap.read_text() == "1 two\n"
+    assert res_ov.is_error
+    assert res_ov.message == (
+        "No replacements were made in overlap.txt: edit #2 could not find old_string. "
+        "0 of 2 edits applied; file unchanged."
+    )
+    assert await overlap.read_text() == "one two\n"
 
-    # The same anchor twice with replace_all=True does replace both occurrences.
+    # Partial-failure regression: item 1 matches, item 2 misses -> nothing written.
+    partial = temp_work_dir / "partial.txt"
+    await partial.write_text("keep1 keep2\n")
+    res_part = await edit_file_tool(
+        EditParams(
+            path=str(partial),
+            edits=[
+                ReplaceEditItem(old="keep1", new="K1"),
+                ReplaceEditItem(old="absent2", new="Y"),
+            ],
+        )
+    )
+    assert res_part.is_error
+    assert res_part.message == (
+        "No replacements were made in partial.txt: edit #2 could not find old_string. "
+        "0 of 2 edits applied; file unchanged."
+    )
+    assert await partial.read_text() == "keep1 keep2\n"
+
     overlap_all = temp_work_dir / "overlap_all.txt"
     await overlap_all.write_text("dup dup\n")
     res_ov_all = await edit_file_tool(
@@ -517,13 +537,8 @@ async def test_probe09_multi_edit_ordering_and_overlap(
         )
     )
     assert not res_ov_all.is_error
-    assert "2 total replacement(s)" in res_ov_all.message
+    assert res_ov_all.output == "Edited overlap_all.txt (2 replacements)"
     assert await overlap_all.read_text() == "D D\n"
-
-
-# ---------------------------------------------------------------------------
-# PROBE 10 — missing file / no-match / ambiguous match
-# ---------------------------------------------------------------------------
 
 
 async def test_probe10_missing_no_match_and_ambiguous_outcomes(
@@ -535,7 +550,7 @@ async def test_probe10_missing_no_match_and_ambiguous_outcomes(
     )
     assert res_missing.is_error
     assert res_missing.brief == "File not found"
-    assert "does not exist" in res_missing.message
+    assert res_missing.message == "File not found: does_not_exist.txt"
 
     empty_path = await edit_file_tool(EditParams(path="", edits=[{"old": "a", "new": "b"}]))
     assert empty_path.is_error
@@ -548,7 +563,7 @@ async def test_probe10_missing_no_match_and_ambiguous_outcomes(
     )
     assert res_dir.is_error
     assert res_dir.brief == "Invalid path"
-    assert "is not a file" in res_dir.message
+    assert res_dir.message == "Path is a directory, not a file: adir"
 
     nomatch_file = temp_work_dir / "nomatch.txt"
     await nomatch_file.write_text("hello world\n")
@@ -557,7 +572,10 @@ async def test_probe10_missing_no_match_and_ambiguous_outcomes(
     )
     assert res_nomatch.is_error
     assert res_nomatch.brief == "No replacements made"
-    assert "No replacements were made" in res_nomatch.message
+    assert res_nomatch.message == (
+        "Could not find old_string in nomatch.txt. "
+        "It must match exactly, including whitespace and indentation."
+    )
     assert await nomatch_file.read_text() == "hello world\n"
 
     briefs = {
@@ -568,8 +586,6 @@ async def test_probe10_missing_no_match_and_ambiguous_outcomes(
     }
     assert len(briefs) == 4
 
-    # A repeated exact anchor with replace_all=False is an ambiguous match
-    # error: the caller must add context or pass replace_all=True.
     ambiguous = temp_work_dir / "ambiguous.txt"
     await ambiguous.write_text("x x x\n")
     res_amb = await edit_file_tool(
@@ -577,14 +593,13 @@ async def test_probe10_missing_no_match_and_ambiguous_outcomes(
     )
     assert res_amb.is_error
     assert res_amb.brief == "Ambiguous match"
-    assert "ambiguous" in res_amb.message.lower()
-    assert "replace_all" in res_amb.message
+    assert res_amb.message == (
+        "Found 3 matches for old_string in ambiguous.txt, but expected exactly one. "
+        "Add more surrounding context to make old_string unique, or set replace_all "
+        "to true to replace every occurrence."
+    )
+    assert res_amb.output.startswith("Matches:\n")
     assert await ambiguous.read_text() == "x x x\n"
-
-
-# ---------------------------------------------------------------------------
-# PROBE 11 — shim identity
-# ---------------------------------------------------------------------------
 
 
 def test_probe11_shim_identity() -> None:
@@ -612,7 +627,7 @@ def test_probe11_shim_identity() -> None:
         "new": "b",
         "replace_all": False,
         "max_replacements": None,
-        "match_mode": "fuzzy",
+        "match_mode": "exact",
     }
 
 
@@ -624,51 +639,43 @@ def test_probe11_shim_identity() -> None:
 async def test_probe12_every_params_alias(
     edit_file_tool: EditFile, temp_work_dir: KaosPath
 ) -> None:
-    # file_path / path
     assert EditParams(file_path="p", edits=[{"old": "a", "new": "b"}]).file_path == "p"
     assert EditParams(path="p", edits=[{"old": "a", "new": "b"}]).file_path == "p"
-    # edit / edits
     assert EditParams(path="p", edit={"old": "a", "new": "b"}).edit == [
         ReplaceEditItem(old="a", new="b")
     ]
     assert EditParams(path="p", edits=[{"old": "a", "new": "b"}]).edit == [
         ReplaceEditItem(old="a", new="b")
     ]
-    # old / old_string and new / new_string inside an item
     by_name = ReplaceEditItem(old="a", new="b")
     by_alias = ReplaceEditItem(old_string="a", new_string="b")
     assert by_name == by_alias
     assert by_alias.old == "a" and by_alias.new == "b"
 
-    # Schema advertises the aliases and hides the internal resolved_mode state.
-    schema = EditParams.model_json_schema()
-    props = schema["properties"]
-    assert {"file_path", "edits", "old_string", "new_string", "mode"} <= set(props)
-    # `resolved_mode` is internal: computed by the validator, hidden from the
-    # advertised schema (SkipJsonSchema), still a declared field.
-    assert "resolved_mode" not in props
-    assert "resolved_mode" not in edit_file_tool.base.parameters["properties"]
-    assert "resolved_mode" in EditParams.model_fields
-    item = schema["$defs"]["ReplaceEditItem"]
-    assert item["required"] == ["old_string", "new_string"]
-    assert set(item["properties"]) == {
+    props = edit_file_tool.base.parameters["properties"]
+    assert set(props) == {"file_path", "old_string", "new_string", "replace_all"}
+    assert edit_file_tool.base.parameters["required"] == [
+        "file_path",
         "old_string",
         "new_string",
-        "replace_all",
-        "max_replacements",
-        "match_mode",
-    }
-    assert "Accepts `file_path` or `path`" in props["file_path"]["description"]
-    assert "Accepts `edit` or `edits`" in props["edits"]["description"]
+    ]
+    for hidden in ("mode", "input", "justification", "resolved_mode"):
+        assert hidden not in props
+        assert hidden in EditParams.model_fields
+    assert "edit" not in props and "edits" not in props
 
-    # Alias round-trip: by_alias dump revalidates to the same edits.
+    legacy = EditParams.model_validate(
+        {"path": "a.txt", "mode": "sloppy", "input": "§a.txt\n⟪a│b⟫\n", "justification": "j"}
+    )
+    assert legacy.resolved_mode == "sloppy" and legacy.justification == "j"
+    assert ReplaceEditItem(old="a", new="b").match_mode == "exact"
+
     dumped = EditParams(file_path="p", edits=[{"old": "a", "new": "b"}]).model_dump(
         by_alias=True
     )
     assert "edits" in dumped and "resolved_mode" not in dumped
     assert EditParams.model_validate(dumped).edit == [ReplaceEditItem(old="a", new="b")]
 
-    # End-to-end: four spellings of the same edit, four distinct files.
     expected = "new text\n"
     spellings: list[dict[str, Any]] = [
         {"file_path": "{p}", "edits": [{"old_string": "old", "new_string": "new"}]},
@@ -683,11 +690,6 @@ async def test_probe12_every_params_alias(
         result = await edit_file_tool.call(args)
         assert not result.is_error, (i, args, result.message)
         assert await target.read_text() == expected
-
-
-# ---------------------------------------------------------------------------
-# PROBE 13 — sloppy mode adversarial cover
-# ---------------------------------------------------------------------------
 
 
 async def test_probe13a_sloppy_parse_errors(
@@ -920,7 +922,7 @@ async def test_probe13e_staleness_policy_diverges_between_modes(
         EditParams(path=str(rep), edits=[ReplaceEditItem(old="two", new="three")])
     )
     assert not r2.is_error
-    assert "Note: file changed since last read" in r2.message
+    assert "Note: file changed since last read" in r2.output
     assert await rep.read_text() == "three\n"
 
     # sloppy mode: the same write-after-write is refused outright.
@@ -1113,9 +1115,10 @@ async def test_probe16b_format_guard_yaml_and_toml(edit_file_tool, temp_work_dir
     res_yaml = await edit_file_tool(
         EditParams(path=str(yaml_file), edits=[ReplaceEditItem(old="a: 1", new="a: [")])
     )
-    assert res_yaml.is_error
-    assert res_yaml.brief == "Format validation failed"
-    assert "YAML parse error" in res_yaml.message
+    assert not res_yaml.is_error
+    assert res_yaml.message == ""
+    assert "Warning: format check reported an issue (file was written)" in res_yaml.output
+    assert "YAML parse error" in res_yaml.output
     assert await yaml_file.read_text() == "a: [\n"
 
     toml_file = temp_work_dir / "cfg.toml"
@@ -1126,9 +1129,10 @@ async def test_probe16b_format_guard_yaml_and_toml(edit_file_tool, temp_work_dir
             edits=[ReplaceEditItem(old='"1"', new='"unterminated')],
         )
     )
-    assert res_toml.is_error
-    assert res_toml.brief == "Format validation failed"
-    assert "TOML parse error" in res_toml.message
+    assert not res_toml.is_error
+    assert res_toml.message == ""
+    assert "Warning: format check reported an issue (file was written)" in res_toml.output
+    assert "TOML parse error" in res_toml.output
 
     # A valid YAML edit passes the guard.
     ok_file = temp_work_dir / "ok.yaml"
@@ -1163,9 +1167,10 @@ async def test_probe16c_json_repair_path(edit_file_tool, temp_work_dir) -> None:
                 edits=[ReplaceEditItem(old='"value"', new="oops")],
             )
         )
-    assert res_broken.is_error
-    assert res_broken.brief == "Format validation failed"
-    assert "JSON decode error" in res_broken.message
+    assert not res_broken.is_error
+    assert res_broken.message == ""
+    assert "Warning: format check reported an issue (file was written)" in res_broken.output
+    assert "JSON decode error" in res_broken.output
     assert await broken.read_text() == '{"k": oops}'
 
 
@@ -1185,7 +1190,7 @@ async def test_probe16d_write_failure_is_a_tool_error(
     assert result.is_error
     assert result.brief == "Failed to edit file"
     assert "disk full" in result.message
-    assert "Path" in result.message
+    assert "diskfull.txt" in result.message
     monkeypatch.undo()
     assert await target.read_text() == "old content\n"
 

@@ -1104,6 +1104,17 @@ def _system_message_text(msg: Message) -> str:
     return ""
 
 
+_TRAILING_EXIT_CODE_RE = re.compile(r"^Exit code:\s*(-?\d+)$")
+
+
+def _last_non_empty_line(text: str) -> str:
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
+
+
 def is_result_error(msg: Message | None) -> bool:
     """True when the tool result message encodes an error (is_error marker)."""
     if msg is None:
@@ -1113,13 +1124,29 @@ def is_result_error(msg: Message | None) -> bool:
         return True
     # Some callers/tests may put the marker in any content part.
     text = msg.extract_text("\n")
-    return bool(re.search(r"(?is)<system>\s*ERROR:", text))
+    if re.search(r"(?is)<system>\s*ERROR:", text):
+        return True
+    m_exit = _TRAILING_EXIT_CODE_RE.match(_last_non_empty_line(text))
+    if m_exit:
+        try:
+            return int(m_exit.group(1)) != 0
+        except ValueError:
+            return False
+    return False
 
 
 def extract_exit_code(text: str) -> int | None:
     """Extract the process exit code from a tool result text/block."""
     if not text:
         return None
+    # A trailing `Exit code: N` line (OpenCode/shell layout) wins over any
+    # mid-body mention of "exit code 0" in program output.
+    m_trailing = _TRAILING_EXIT_CODE_RE.match(_last_non_empty_line(text))
+    if m_trailing:
+        try:
+            return int(m_trailing.group(1))
+        except ValueError:
+            return None
     match = _EXIT_CODE_BLOCK_RE.search(text)
     if match:
         try:

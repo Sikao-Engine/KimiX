@@ -1351,18 +1351,17 @@ def _get_config_recognized_keys() -> set[str]:
 
 
 # ── Non-interactive (worker) cost defaults ────────────────────────────────
-# A non-interactive run is one task with no human to cut it short, so the
-# client has to bound the tail itself (kimix_defection.md K-2/K-3):
-#   * prune superseded reads / duplicate test output once the context passes
-#     24K tokens (the interactive default only kicks in at 48K);
-#   * compact once the context passes 50K tokens even on a 1M window whose
-#     percentage trigger is far away — every request replays the whole
-#     prompt, so an unbounded context is paid for on every single step; the
-#     ceiling is 50K (not 30K) because a 30K line made 19/28 runs compact
-#     (205K compaction tokens, T30 compacted twice in a row);
-#   * cap a single inline tool result at 32 KiB (~8K tokens): one grep/node
-#     dump of 131,072 bytes (~34K tokens) exceeded the old 30K compaction
-#     threshold all by itself and triggered two compactions in T30;
+# A non-interactive run is one task with no human to cut it short. Worker mode
+# does not inject fixed soft token thresholds; it relies on window-ratio
+# thresholds plus overflow recovery instead:
+#   * ``prune_soft_token_threshold = 0`` disables fixed 24K soft pruning, so
+#     pruning is governed by the high-watermark ``prune_trigger_ratio = 0.70``;
+#   * ``compaction_soft_token_threshold = 0`` disables fixed 50K soft compaction
+#     (which compacted a 1M window at 5% usage), so auto-compaction follows the
+#     window ratio ``compaction_trigger_ratio`` (default 0.80), backed by
+#     per-request output-budget clamping and overflow force-compact-and-retry;
+#   * cap a single inline tool result at 50 KiB (51,200 bytes): one grep/node
+#     dump of 131,072 bytes (~34K tokens) can still dominate replay cost;
 #   * no background async compaction at turn end (a one-shot run gets `/exit`
 #     right after the answer, so the turn-end compaction request was sent 17
 #     times and never answered);
@@ -1375,12 +1374,12 @@ def _get_config_recognized_keys() -> set[str]:
 #     explicitly in the config; the soft warning / wrap-up directives still
 #     fire for that explicit budget.
 # Any explicit value in the config's ``loop_control`` block wins.
-_WORKER_PRUNE_SOFT_TOKEN_THRESHOLD = 24_000
-_WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD = 50_000
+_WORKER_PRUNE_SOFT_TOKEN_THRESHOLD = 0
+_WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD = 0
 #: Legacy reference value kept for documentation/tests only — it is NOT
 #: applied: auto-pinning a task budget makes the guard hard-stop a normal run.
 _WORKER_TASK_TOKEN_BUDGET = 1_000_000
-_WORKER_TOOL_OUTPUT_MAX_BYTES = 32_768
+_WORKER_TOOL_OUTPUT_MAX_BYTES = 51_200
 
 _WORKER_COST_DEFAULTS: dict[str, Any] = {
     "prune_soft_token_threshold": _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD,
@@ -1397,17 +1396,16 @@ def _apply_worker_cost_defaults(
     """Bound context replay and total cost for a non-interactive run.
 
     Only fills fields the config did not set explicitly: an operator or a
-    benchmark harness that pins ``loop_control`` keeps full control.
+    benchmark harness that pins ``loop_control`` keeps full control. ``None``
+    defaults are never written, and invalid assignments surface instead of
+    being silently swallowed.
     """
     if lc_cfg is None or getattr(lc_cfg, "non_interactive", False) is not True:
         return
     for field, value in _WORKER_COST_DEFAULTS.items():
-        if field in config_lc:
+        if field in config_lc or value is None:
             continue
-        try:
-            setattr(lc_cfg, field, value)
-        except Exception:
-            continue
+        setattr(lc_cfg, field, value)
 
 
 def _apply_cli_env_overrides(cfg: Config, provider_dict: dict[str, Any] | None) -> None:

@@ -9,12 +9,12 @@ from typing import Any, ClassVar, Protocol, Self, cast, override, runtime_checka
 import jsonschema
 import orjson
 import pydantic
-from pydantic import BaseModel, GetCoreSchemaHandler, model_validator
+from pydantic import AliasChoices, BaseModel, GetCoreSchemaHandler, model_validator
 from pydantic.json_schema import GenerateJsonSchema
 from pydantic_core import core_schema
 from rapidfuzz import fuzz
 
-from kosong.message import ContentPart, ToolCall
+from kosong.message import ContentPart, TextPart, ToolCall
 from kosong.utils.jsonschema import deref_json_schema
 from kosong.utils.jsonx import loads_relaxed
 from kosong.utils.typing import JsonType
@@ -1267,6 +1267,25 @@ def _resolve_literal_options(annotation: Any) -> tuple[str, ...] | None:
     return None
 
 
+def _snake_to_camel(name: str) -> str:
+    parts = name.split("_")
+    return parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:] if p)
+
+
+@lru_cache(maxsize=512)
+def _has_wrap_model_validator(model: type[BaseModel]) -> bool:
+    """Whether the model defines a custom mode='wrap' model validator."""
+    decorators = getattr(model, "__pydantic_decorators__", None)
+    model_validators = getattr(decorators, "model_validators", None)
+    if not isinstance(model_validators, dict):
+        return False
+    for dec in model_validators.values():
+        info = getattr(dec, "info", None)
+        if getattr(info, "mode", None) == "wrap":
+            return True
+    return False
+
+
 @lru_cache(maxsize=512)
 def _cached_model_field_info(
     model: type[BaseModel],
@@ -1306,11 +1325,27 @@ def _cached_model_field_info(
 
     for fname, finfo in model.model_fields.items():
         known[fname] = fname
-        if finfo.alias and finfo.alias != fname:
+        if finfo.alias and isinstance(finfo.alias, str) and finfo.alias != fname:
             known[finfo.alias] = fname
+        if isinstance(finfo.alias, str):
+            _camel_alias = _snake_to_camel(finfo.alias)
+            if _camel_alias != finfo.alias:
+                known.setdefault(_camel_alias, fname)
         val_alias = getattr(finfo, "validation_alias", None)
-        if isinstance(val_alias, str) and val_alias != fname:
-            known[val_alias] = fname
+        _val_choices = (
+            [val_alias] if isinstance(val_alias, str)
+            else [c for c in val_alias.choices if isinstance(c, str)] if isinstance(val_alias, AliasChoices)
+            else []
+        )
+        for _vc in _val_choices:
+            if _vc != fname:
+                known.setdefault(_vc, fname)
+            _camel_vc = _snake_to_camel(_vc)
+            if _camel_vc != _vc:
+                known.setdefault(_camel_vc, fname)
+        _camel_fname = _snake_to_camel(fname)
+        if _camel_fname != fname:
+            known.setdefault(_camel_fname, fname)
 
         nested = _get_base_model_type(finfo.annotation)
         constraints = _extract_constraints(finfo)
@@ -2097,6 +2132,8 @@ def _repair_dict_for_model(
     data: dict[str, Any],
     model: type[BaseModel],
     common_aliases: dict[str, str] | None = None,
+    *,
+    _is_nested: bool = False,
 ) -> dict[str, Any]:
     """Recursively repair dict keys to match a Pydantic model's expected fields.
 
@@ -2142,12 +2179,26 @@ def _repair_dict_for_model(
             reverse_aliases.setdefault(good_key, []).append(bad_key)
 
     missing = set(model.model_fields.keys()) - set(mapped.keys())
-    for missing_field in list(missing):
-        for bad_key in reverse_aliases.get(missing_field, ()):
-            if bad_key in unmapped_keys:
-                mapped[missing_field] = mapped.pop(bad_key)
-                unmapped_keys.discard(bad_key)
-                missing.discard(missing_field)
+    for missing_field in sorted(missing):
+        _mf_info = model.model_fields[missing_field]
+        _target_names = [missing_field]
+        if isinstance(_mf_info.alias, str):
+            _target_names.append(_mf_info.alias)
+        _mf_val_alias = getattr(_mf_info, "validation_alias", None)
+        if isinstance(_mf_val_alias, str):
+            _target_names.append(_mf_val_alias)
+        elif isinstance(_mf_val_alias, AliasChoices):
+            _target_names.extend(c for c in _mf_val_alias.choices if isinstance(c, str))
+        _matched = False
+        for _tname in _target_names:
+            for bad_key in reverse_aliases.get(_tname, ()):
+                if bad_key in unmapped_keys:
+                    mapped[missing_field] = mapped.pop(bad_key)
+                    unmapped_keys.discard(bad_key)
+                    missing.discard(missing_field)
+                    _matched = True
+                    break
+            if _matched:
                 break
 
     # Third pass: fuzzy match remaining missing fields against still-available unmapped keys.
@@ -2168,18 +2219,23 @@ def _repair_dict_for_model(
                 mapped[fname] = val
 
             if isinstance(val, dict):
-                mapped[fname] = _repair_dict_for_model(val, nested, common_aliases)
+                mapped[fname] = _repair_dict_for_model(
+                    val, nested, common_aliases, _is_nested=True
+                )
             elif isinstance(val, list):
                 repaired_items: list[Any] = []
                 for item in val:
                     parsed_item = _maybe_parse_json_string(item)
                     if isinstance(parsed_item, dict):
                         repaired_items.append(
-                            _repair_dict_for_model(parsed_item, nested, common_aliases)
+                            _repair_dict_for_model(
+                                parsed_item, nested, common_aliases, _is_nested=True
+                            )
                         )
                     else:
                         repaired_items.append(item)
                 mapped[fname] = repaired_items
+                val = repaired_items
         elif constraints is not None:
             clamped = _apply_constraints(val, constraints)
             if clamped is not None:
@@ -2209,8 +2265,10 @@ def _repair_dict_for_model(
             if matched is not None and matched != val:
                 mapped[fname] = matched
 
-    # Fifth pass: strip unmapped keys for "extra=forbid" models.
-    if extra_forbid:
+    # Fifth pass: strip unmapped keys for "extra=forbid" models. Nested items with
+    # custom wrap validators (e.g. Todo item shape guards) own unknown-field errors
+    # themselves: never strip fields those validators deliberately reject.
+    if extra_forbid and not (_is_nested and _has_wrap_model_validator(model)):
         mapped = {k: v for k, v in mapped.items() if k in valid_names}
 
     return mapped
@@ -2346,161 +2404,55 @@ def _clean_error_loc(loc: tuple[str | int, ...]) -> str:
         if stripped in _BUILTIN_TYPE_NAMES:
             continue
         cleaned.append(s)
-    return ".".join(cleaned) if cleaned else ".".join(str(p) for p in loc)
+    return ".".join(cleaned) if cleaned else (".".join(str(p) for p in loc) or "arguments")
 
 
 def _format_pydantic_validation_error(
     error: pydantic.ValidationError,
     tool_name: str,
     params_schema: dict[str, Any] | None = None,
+    arguments: Any = None,
 ) -> str:
-    """Format a pydantic ``ValidationError`` into a concise, LLM-friendly message."""
+    """Format a pydantic ``ValidationError`` into a concise, LLM-friendly message.
+
+    Shows at most 5 issues (no per-issue Received/Hint lines and never a full
+    JSON schema dump), lists visible parameters on ``extra_forbidden`` errors,
+    and ends with a short fix instruction plus the caller's compact arguments.
+    """
     errors_list = error.errors()
-    lines: list[str] = []
-    lines.append(
-        f"Invalid arguments for tool `{tool_name}` — {len(errors_list)} validation error(s):"
-    )
-    lines.append("")
+    lines: list[str] = [f"Invalid arguments for tool `{tool_name}`:"]
 
-    for i, err in enumerate(errors_list, 1):
+    max_issues = 5
+    for err in errors_list[:max_issues]:
         loc = _clean_error_loc(err["loc"])
-        msg = err["msg"]
-        err_type = err.get("type", "")
+        short_msg = " ".join(str(err.get("msg", "Invalid value")).split())
+        lines.append(f"- `{loc}`: {short_msg}")
+    if len(errors_list) > max_issues:
+        lines.append(f"- ...and {len(errors_list) - max_issues} more issue(s)")
 
-        lines.append(f"{i}. `{loc}` — {msg}")
+    has_extra_forbidden = any(
+        e.get("type") == "extra_forbidden" for e in errors_list
+    )
+    if has_extra_forbidden and isinstance(params_schema, dict):
+        props = params_schema.get("properties")
+        if isinstance(props, dict) and props:
+            names = ", ".join(
+                f"`{k}`" for k in sorted(props) if isinstance(k, str)
+            )
+            if names:
+                if len(names) > 300:
+                    names = names[:297].rstrip(", ") + "..."
+                lines.append(f"Accepted parameters: {names}")
 
-        inp = err.get("input")
-        if inp is not None:
-            inp_str = orjson.dumps(inp).decode()
-            if len(inp_str) > 300:
-                inp_str = inp_str[:300] + " ..."
-            lines.append(f"  Received: {inp_str}")
-
-        # Actionable hints for common error types
-        ctx = err.get("ctx", {})
-        match err_type:
-            case "missing":
-                lines.append("  Hint: this field is required but was not provided.")
-            case "list_type":
-                lines.append("  Hint: this field should be an array (list).")
-            case "dict_type":
-                lines.append("  Hint: this field should be an object (dict).")
-            case "string_type":
-                lines.append("  Hint: this field should be a string.")
-            case "int_type":
-                lines.append("  Hint: this field should be an integer.")
-            case "bool_type":
-                lines.append("  Hint: this field should be a boolean.")
-            case "float_type":
-                lines.append("  Hint: this field should be a number.")
-            case "literal_error":
-                expected = ctx.get("expected", "")
-                if expected:
-                    lines.append(f"  Hint: the value must be one of: {expected}")
-                else:
-                    lines.append("  Hint: the value must be one of the allowed options.")
-            case "extra_forbidden":
-                lines.append(
-                    "  Hint: this field is not recognized — remove it or check the schema."
-                )
-            case "url_parsing":
-                lines.append("  Hint: the value must be a valid URL.")
-            case "too_short":
-                lines.append("  Hint: the value is too short.")
-            case "too_long":
-                lines.append("  Hint: the value is too long.")
-            case "enum":
-                expected = ctx.get("expected", "")
-                if expected:
-                    lines.append(
-                        f"  Hint: this value is not one of the allowed options: {expected}"
-                    )
-                else:
-                    lines.append("  Hint: this value is not one of the allowed options.")
-            case "value_error":
-                lines.append("  Hint: this value is invalid — check field constraints.")
-            case "union_tag_not_found":
-                lines.append("  Hint: a required discriminator field is missing.")
-            case "union_tag_invalid":
-                tag = ctx.get("discriminator", "")
-                if tag:
-                    lines.append(f"  Hint: the discriminator value for '{tag}' is not recognized.")
-                else:
-                    lines.append("  Hint: the discriminator value is not recognized.")
-            case "model_type":
-                lines.append("  Hint: this field should be a JSON object (dict).")
-            case "pattern_mismatch":
-                pat = ctx.get("pattern", "")
-                if pat:
-                    lines.append(f"  Hint: the string does not match the required pattern '{pat}'.")
-                else:
-                    lines.append("  Hint: the string does not match the required pattern.")
-            case "multiple_of":
-                mult = ctx.get("multiple_of", "?")
-                lines.append(f"  Hint: the number must be a multiple of {mult}.")
-            case "finite_number":
-                lines.append("  Hint: the value must be a finite number (not NaN or Infinity).")
-            case "set_type":
-                lines.append("  Hint: this field should be a set/array.")
-            case "tuple_type":
-                lines.append("  Hint: this field should be a tuple/array.")
-            case "date_type":
-                lines.append("  Hint: this field should be a valid date.")
-            case "datetime_type":
-                lines.append("  Hint: this field should be a valid datetime.")
-            case "time_type":
-                lines.append("  Hint: this field should be a valid time.")
-            case "json_type":
-                lines.append("  Hint: this field should be a valid JSON string.")
-            case "json_invalid":
-                lines.append("  Hint: the JSON string is invalid.")
-            case "url_scheme":
-                allowed = ctx.get("allowed_schemes", "")
-                if allowed:
-                    lines.append(f"  Hint: the URL scheme must be one of: {allowed}")
-                else:
-                    lines.append("  Hint: the URL scheme is not allowed.")
-            case "none_required":
-                lines.append("  Hint: this field must be null/None.")
-            case "invalid_key":
-                lines.append("  Hint: one or more keys in the object are invalid.")
-            case "get_attribute_error":
-                lines.append("  Hint: an attribute access error occurred.")
-            case "bytes_too_long":
-                lines.append("  Hint: the byte string is too long.")
-            case "bytes_too_short":
-                lines.append("  Hint: the byte string is too short.")
-            case "decimal_max_digits":
-                lines.append("  Hint: the number has too many digits.")
-            case "decimal_max_places":
-                lines.append("  Hint: the number has too many decimal places.")
-            case "recursion_loop":
-                lines.append("  Hint: the data structure contains a recursion loop.")
-            case _ if err_type.startswith("greater_than"):
-                lines.append("  Hint: the value is too small.")
-            case _ if err_type.startswith("less_than"):
-                lines.append("  Hint: the value is too large.")
-            case _:
-                # Fallback: produce a generic hint for unknown error types
-                lines.append(f"  Hint: check the field constraints (error type: {err_type}).")
-
-    # Only include the full JSON schema when the errors suggest structural
-    # confusion (extra fields, discriminator issues) or when there are many
-    # errors (>2), to keep simple error messages concise.
-    if params_schema is not None:
-        structural_error_types = frozenset(
-            {
-                "extra_forbidden",
-                "union_tag_not_found",
-                "union_tag_invalid",
-            }
-        )
-        has_structural_error = any(e.get("type", "") in structural_error_types for e in errors_list)
-        if has_structural_error or len(errors_list) > 2:
-            lines.append("")
-            lines.append("Expected JSON schema:")
-            schema_str = orjson.dumps(params_schema, option=orjson.OPT_INDENT_2).decode()
-            lines.append(schema_str)
+    lines.append("Fix the arguments and call the tool again.")
+    if arguments is not None:
+        try:
+            args_str = orjson.dumps(arguments).decode("utf-8")
+        except (TypeError, orjson.JSONEncodeError):
+            args_str = str(arguments)
+        if len(args_str) > 500:
+            args_str = args_str[:497] + "..."
+        lines.append(f"Last arguments: {args_str}")
 
     return "\n".join(lines)
 
@@ -2627,18 +2579,22 @@ class CallableTool2[Params: BaseModel](ABC):
         """The base tool definition."""
         return self._base
 
-    async def call(self, arguments: JsonType) -> ToolReturnValue:
+    async def call(
+        self, arguments: JsonType, *, report_repairs: bool = False
+    ) -> ToolReturnValue:
         from kosong.tooling.error import ToolValidateError
 
         if arguments is None or arguments == "":
             return ToolValidateError(
                 f"Invalid arguments for tool `{self.name}`: "
-                "expected a JSON object, got an empty value."
+                "expected a JSON object, got an empty value.",
+                already_prefixed=True,
             )
         if not isinstance(arguments, dict):
             return ToolValidateError(
                 f"Invalid arguments for tool `{self.name}`: "
-                f"expected a JSON object, got `{type(arguments).__name__}`."
+                f"expected a JSON object, got `{type(arguments).__name__}`.",
+                already_prefixed=True,
             )
 
         try:
@@ -2655,15 +2611,69 @@ class CallableTool2[Params: BaseModel](ABC):
                     except pydantic.ValidationError:
                         pass  # fall through to return the original error
                     else:
-                        return await self.__call__(params)
-            message = _format_pydantic_validation_error(e, self.name, self.base.parameters)
+                        changed_keys = sorted(
+                            k
+                            for k in (set(arguments) | set(repaired))
+                            if arguments.get(k) != repaired.get(k)
+                            or (k not in arguments) != (k not in repaired)
+                        )
+                        ret = await self.__call__(params)
+                        if not isinstance(ret, ToolReturnValue):
+                            ret = ToolError(
+                                message=f"Invalid return type: {type(ret)}",
+                                brief="Invalid return type",
+                            )
+                        if report_repairs and changed_keys:
+                            repair_note = (
+                                "\n\n<tool-repair>\nAutomatic fallback argument repair adjusted: "
+                                + ", ".join(f"`{k}`" for k in changed_keys[:8])
+                                + (
+                                    f" (and {len(changed_keys) - 8} more)"
+                                    if len(changed_keys) > 8
+                                    else ""
+                                )
+                                + ".\n</tool-repair>"
+                            )
+                            out = ret.output
+                            if isinstance(out, str):
+                                stripped = out.rstrip()
+                                last_line = stripped.rsplit("\n", 1)[-1] if stripped else ""
+                                tail = (
+                                    last_line[len("Exit code:") :].strip()
+                                    if last_line.startswith("Exit code:")
+                                    else ""
+                                )
+                                if tail.lstrip("-").isdigit():
+                                    body = stripped[: len(stripped) - len(last_line)].rstrip("\n")
+                                    new_out: str | list[ContentPart] = (
+                                        f"{body}{repair_note}\n{last_line}"
+                                        if body
+                                        else f"{repair_note.lstrip()}\n{last_line}"
+                                    )
+                                else:
+                                    new_out = out + repair_note
+                            else:
+                                new_out = list(out)
+                                if new_out and isinstance(new_out[-1], TextPart):
+                                    new_out[-1] = TextPart(text=new_out[-1].text + repair_note)
+                                else:
+                                    new_out.append(TextPart(text=repair_note.lstrip("\n")))
+                            ret = ret.model_copy(update={"output": new_out})
+                        return ret
+            message = _format_pydantic_validation_error(
+                e, self.name, self.base.parameters, arguments=arguments
+            )
             if repair_attempted:
-                message += (
-                    "\n\nNote: automatic argument repair was attempted "
-                    "but could not resolve all issues. Please review the "
-                    "schema and correct the arguments manually."
+                repair_line = (
+                    "Note: automatic argument repair was attempted "
+                    "but could not resolve all issues."
                 )
-            return ToolValidateError(message)
+                footer = "\nFix the arguments and call the tool again."
+                if footer in message:
+                    message = message.replace(footer, f"\n{repair_line}{footer}", 1)
+                else:
+                    message += f"\n{repair_line}"
+            return ToolValidateError(message, already_prefixed=True)
 
         ret = await self.__call__(params)
         if not isinstance(ret, ToolReturnValue):  # type: ignore[reportUnnecessaryIsInstance]
@@ -2691,6 +2701,10 @@ class ToolResult(BaseModel):
     """The ID of the tool call."""
     return_value: ToolReturnValue
     """The actual return value of the tool call."""
+    started_at: float | None = pydantic.Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    """Wall-clock time (``time.time()``) when tool execution started, if recorded."""
 
 
 ToolResultFuture = Future[ToolResult]

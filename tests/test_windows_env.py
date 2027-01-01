@@ -461,7 +461,7 @@ class TestPowershellToolCallsRefresh:
                 tool = Powershell(mock_session)
 
                 with patch(
-                    "kimix.utils.windows_env.refresh_env_from_registry"
+                    "kimi_cli.tools.file.bash.pwsh_tool.refresh_env_from_registry_throttled"
                 ) as mock_refresh:
                     with patch(
                         "kimi_cli.tools.common.ProcessTask.start",
@@ -477,12 +477,10 @@ class TestPowershellToolCallsRefresh:
         finally:
             loop.close()
 
-    def test_pwsh_skipped_when_no_powershell_available(self) -> None:
-        """The tool is skipped when neither pwsh 7 nor the 5.1 fallback exists.
+    def test_pwsh_missing_powershell_strict_error_or_skip(self, monkeypatch) -> None:
+        """PR-E: Windows without pwsh raises RuntimeError unless bash preferred; POSIX skips."""
+        from types import SimpleNamespace
 
-        The tool is no longer platform-gated: it is enabled on any platform
-        that actually has a PowerShell executable.
-        """
         mock_session = MagicMock()
         mock_session.custom_config.get.return_value = {}
         mock_session.custom_data = {}
@@ -494,9 +492,16 @@ class TestPowershellToolCallsRefresh:
                 "kimi_cli.tools.file.bash.shell_common.find_powershell_fallback",
                 return_value=None,
             ),
+            patch("kimi_cli.tools.file.bash.bash_tool._configured_shell", return_value=None),
         ):
-            with pytest.raises(SkipThisTool):
+            monkeypatch.setattr("sys.platform", "win32")
+            with pytest.raises(RuntimeError, match="PowerShell 7"):
                 from kimi_cli.tools.file.bash.pwsh_tool import Powershell
+                Powershell(mock_session)
+
+            # POSIX: never crash when pwsh absent -> SkipThisTool.
+            monkeypatch.setattr("sys.platform", "linux")
+            with pytest.raises(SkipThisTool):
                 Powershell(mock_session)
 
 

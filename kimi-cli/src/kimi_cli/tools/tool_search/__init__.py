@@ -57,19 +57,33 @@ class MCPInvokeParams(BaseModel):
 
 
 _MAX_TOOL_SEARCH_CHARS = 4000
-_MAX_SUMMARY_PARAMS = 12
 _MAX_COMPACT_DESC = 160
+_EXACT_NAME_NEXT_HINT = (
+    'Run tool_search(exact_name="<name>") for the tool(s) you want to unlock '
+    "and get their full schema."
+)
 _TRIM_DROP_KEYS = frozenset({"title", "examples", "$defs", "definitions", "$schema", "$id", "$comment"})
 
 
-def _trim_schema(value: Any, *, max_desc: int = 200, drop_metadata: bool = False) -> Any:
-    """Recursively truncate schema descriptions and drop non-essential metadata."""
+def _trim_schema(
+    value: Any, *, max_desc: int | None = 200, drop_metadata: bool = False
+) -> Any:
+    """Drop non-essential metadata keys and optionally truncate descriptions.
+
+    ``max_desc=None`` keeps every description verbatim (``exact_name`` mode);
+    only redundant ``title``/``$defs`` metadata is stripped via ``drop_metadata``.
+    """
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for key, child in value.items():
             if drop_metadata and key in _TRIM_DROP_KEYS:
                 continue
-            if key == "description" and isinstance(child, str) and len(child) > max_desc:
+            if (
+                key == "description"
+                and isinstance(child, str)
+                and max_desc is not None
+                and len(child) > max_desc
+            ):
                 out[key] = child[: max_desc - 1].rstrip() + "…"
             else:
                 out[key] = _trim_schema(
@@ -82,40 +96,6 @@ def _trim_schema(value: Any, *, max_desc: int = 200, drop_metadata: bool = False
             for item in value
         ]
     return value
-
-
-def _summarize_parameters(schema: dict[str, Any]) -> dict[str, str]:
-    """Compact a JSON schema into a short ``{param: "<type> (required)"}`` map."""
-    if not isinstance(schema, dict):
-        return {}
-    props = schema.get("properties")
-    if not isinstance(props, dict):
-        return {}
-    required = set(schema.get("required") or [])
-    summary: dict[str, str] = {}
-    items = list(props.items())
-    for name, prop in items[:_MAX_SUMMARY_PARAMS]:
-        ptype = "any"
-        if isinstance(prop, dict):
-            t = prop.get("type")
-            if isinstance(t, str):
-                ptype = t
-            elif isinstance(t, list):
-                ptype = "|".join(str(x) for x in t)
-            elif isinstance(prop.get("anyOf"), list):
-                types = [
-                    str(x.get("type"))
-                    for x in prop["anyOf"]
-                    if isinstance(x, dict) and x.get("type")
-                ]
-                if types:
-                    ptype = "|".join(types)
-            if prop.get("enum"):
-                ptype += " enum"
-        summary[str(name)] = f"{ptype} (required)" if name in required else ptype
-    if len(items) > _MAX_SUMMARY_PARAMS:
-        summary["..."] = f"+{len(items) - _MAX_SUMMARY_PARAMS} more"
-    return summary
 
 
 def _short_description(text: str) -> str:
@@ -136,7 +116,9 @@ def _format_entry(entry: ToolSearchEntry, score: float | None = None) -> dict[st
         "source": entry.source,
         "tier": "second_class" if entry.second_class else "deferred",
         "description": entry.description,
-        "parameters": _trim_schema(entry.parameters, max_desc=200),
+        "parameters": _trim_schema(
+            entry.parameters, max_desc=None, drop_metadata=True
+        ),
     }
     if score is not None:
         payload["score"] = score
@@ -146,101 +128,177 @@ def _format_entry(entry: ToolSearchEntry, score: float | None = None) -> dict[st
 def _format_entry_compact(
     entry: ToolSearchEntry, score: float | None = None
 ) -> dict[str, Any]:
-    """Compact search-hit entry: short description + summarized parameters."""
+    """Compact search-hit entry: name, brief description, and namespace only."""
     payload: dict[str, Any] = {
         "name": entry.name,
-        "server": entry.server,
-        "source": entry.source,
-        "tier": "second_class" if entry.second_class else "deferred",
-        "description": _short_description(entry.description),
-        "params": _summarize_parameters(entry.parameters),
+        "brief_description": _short_description(entry.description),
+        "namespace": entry.server,
     }
     if score is not None:
         payload["score"] = score
     return payload
 
 
-def _shrink_payload_entry(entry: dict[str, Any]) -> dict[str, Any]:
-    out = dict(entry)
-    desc = out.get("description")
-    if isinstance(desc, str) and len(desc) > _MAX_COMPACT_DESC:
-        out["description"] = desc[: _MAX_COMPACT_DESC - 1].rstrip() + "…"
-    if "parameters" in out:
-        out["parameters"] = _trim_schema(
-            out["parameters"], max_desc=80, drop_metadata=True
+def _truncate_description_fields(
+    value: Any, max_desc: int, *, omit_empty: bool = False
+) -> Any:
+    """Return a copy with only ``description`` string values shortened/omitted.
+
+    Never removes or renames property keys (including a parameter literally
+    named ``description``, whose schema value is a dict rather than a string).
+    """
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, child in value.items():
+            if key == "description" and isinstance(child, str):
+                if omit_empty:
+                    continue
+                if len(child) > max_desc:
+                    out[key] = (
+                        child[: max(0, max_desc - 1)].rstrip() + "…"
+                        if max_desc > 0
+                        else ""
+                    )
+                else:
+                    out[key] = child
+            else:
+                out[key] = _truncate_description_fields(
+                    child, max_desc, omit_empty=omit_empty
+                )
+        return out
+    if isinstance(value, list):
+        return [
+            _truncate_description_fields(item, max_desc, omit_empty=omit_empty)
+            for item in value
+        ]
+    return value
+
+
+def _more_tool_entry(item: Any) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        return {"name": str(item), "brief_description": ""}
+    brief = item.get("brief_description")
+    if not isinstance(brief, str) or not brief:
+        brief = _short_description(str(item.get("description") or ""))
+    return {"name": item.get("name", ""), "brief_description": brief}
+
+
+def _fits_budget(candidate: dict[str, Any]) -> str | None:
+    raw = orjson.dumps(candidate).decode("utf-8")
+    return raw if len(raw) <= _MAX_TOOL_SEARCH_CHARS else None
+
+
+def _fit_exact_entry_payload(base: dict[str, Any], entry: dict[str, Any]) -> str:
+    """Fit a single full-schema entry without ever dropping property keys."""
+    for cap in (1200, 600, 300, 150, 80, 40, 16, 0):
+        cand_entry = _truncate_description_fields(
+            entry, cap, omit_empty=(cap == 0)
         )
-    return out
+        cand_entry["schema_truncated"] = True
+        cand = dict(base)
+        cand["tools"] = [cand_entry]
+        raw = _fits_budget(cand)
+        if raw is not None:
+            return raw
+    # Pathological schema whose property names alone exceed the byte budget:
+    # still emit valid JSON (never a sliced JSON string) and say so explicitly.
+    fallback = {
+        "mode": base.get("mode", "exact"),
+        "truncated": True,
+        "schema_truncated": True,
+        "tools": [{"name": entry.get("name", "")}],
+        "hint": (
+            "Schema exceeds tool_search size limit even without descriptions; "
+            "narrow the tool's parameter surface."
+        ),
+    }
+    return orjson.dumps(fallback).decode("utf-8")
 
 
 def _serialize_capped(payload: dict[str, Any]) -> str:
-    """Serialize *payload* as JSON capped at ``_MAX_TOOL_SEARCH_CHARS``."""
+    """Serialize *payload* as valid JSON capped at ``_MAX_TOOL_SEARCH_CHARS``.
+
+    Never slices the serialized JSON text. When ``tools`` overflows the budget,
+    packs entries into ``tools`` up to budget and lists the remaining tools as
+    compact ``{name, brief_description}`` records in ``more_tools``.
+    """
     raw = orjson.dumps(payload).decode("utf-8")
     if len(raw) <= _MAX_TOOL_SEARCH_CHARS:
         return raw
-    payload = dict(payload)
+
     tools = payload.get("tools")
-    if isinstance(tools, list):
-        payload["tools"] = [
-            _shrink_payload_entry(t) if isinstance(t, dict) else t for t in tools
-        ]
-        raw = orjson.dumps(payload).decode("utf-8")
-        while len(raw) > _MAX_TOOL_SEARCH_CHARS and len(payload["tools"]) > 1:
-            payload["tools"] = payload["tools"][:-1]
-            payload["truncated"] = True
-            payload["hint"] = (
-                "Use exact_name or narrower query/page_size to inspect remaining tools."
-            )
-            raw = orjson.dumps(payload).decode("utf-8")
-    if len(raw) > _MAX_TOOL_SEARCH_CHARS:
-        payload["truncated"] = True
-        payload.setdefault(
-            "hint", "Use exact_name or narrower query/page_size to inspect remaining tools."
-        )
-        raw = orjson.dumps(payload).decode("utf-8")
-    # Deep-compact huge single schemas: shorten descriptions and drop trailing
-    # optional properties until the payload fits.
-    for desc_len, max_props in ((80, 12), (40, 8), (0, 6), (0, 4), (0, 2)):
-        if len(raw) <= _MAX_TOOL_SEARCH_CHARS:
+    if not isinstance(tools, list) or not tools:
+        return orjson.dumps(
+            {"truncated": True, "hint": "Result too large; narrow the request."}
+        ).decode("utf-8")
+
+    base = {
+        k: v
+        for k, v in payload.items()
+        if k not in ("tools", "more_tools", "schema_hint")
+    }
+    if isinstance(base.get("query"), str) and len(base["query"]) > 200:
+        base["query"] = base["query"][:197] + "..."
+
+    if payload.get("mode") == "exact" or (
+        len(tools) == 1 and isinstance(tools[0], dict) and "parameters" in tools[0]
+    ):
+        first = tools[0] if isinstance(tools[0], dict) else {"name": str(tools[0])}
+        return _fit_exact_entry_payload(base, first)
+
+    base.pop("truncated", None)
+    base.pop("hint", None)
+    hint_text = (
+        'Overflow listed in more_tools. Run tool_search(exact_name="<name>") '
+        "to unlock a tool and get their full schema."
+    )
+    more_all: list[dict[str, Any]] = []
+    for item in tools:
+        m = _more_tool_entry(item)
+        brief = m.get("brief_description")
+        if isinstance(brief, str) and len(brief) > 80:
+            m["brief_description"] = brief[:79].rstrip() + "…"
+        more_all.append(m)
+
+    # Pick the largest full-entry prefix `tools[:k]` such that every remaining
+    # item also fits in `more_tools` — so no matched tool is ever silently lost.
+    for k in range(len(tools), -1, -1):
+        cand = dict(base)
+        cand["tools"] = tools[:k]
+        if k < len(tools):
+            cand["truncated"] = True
+            cand["more_tools"] = more_all[k:]
+            cand["hint"] = hint_text
+        raw = _fits_budget(cand)
+        if raw is not None:
+            return raw
+
+    # Extreme overflow where even tools=[] + all more_tools entries cannot fit:
+    # pack more_tools entries one by one under exact size checks (always valid JSON).
+    out: dict[str, Any] = dict(base)
+    out["tools"] = []
+    out["truncated"] = True
+    out["more_tools"] = []
+    out["hint"] = hint_text
+    packed_more: list[dict[str, Any]] = []
+    for item in more_all:
+        cand = dict(out)
+        cand["more_tools"] = [*packed_more, item]
+        if _fits_budget(cand) is None:
             break
-        compacted: list[Any] = []
-        for item in payload.get("tools") or []:
-            if not isinstance(item, dict):
-                compacted.append(item)
-                continue
-            entry = dict(item)
-            desc = entry.get("description")
-            if isinstance(desc, str):
-                entry["description"] = desc[:desc_len] if desc_len else ""
-            params = entry.get("parameters")
-            if isinstance(params, dict):
-                params = _trim_schema(
-                    params, max_desc=desc_len, drop_metadata=True
-                )
-                props = params.get("properties")
-                if isinstance(props, dict) and len(props) > max_props:
-                    required = list(params.get("required") or [])
-                    keep: list[str] = []
-                    for req in required:
-                        if req in props and req not in keep:
-                            keep.append(req)
-                    for key in props:
-                        if len(keep) >= max_props:
-                            break
-                        if key not in keep:
-                            keep.append(key)
-                    params["properties"] = {
-                        key: props[key] for key in keep if key in props
-                    }
-                    params["required"] = [
-                        req for req in required if req in params["properties"]
-                    ]
-                entry["parameters"] = params
-            compacted.append(entry)
-        payload["tools"] = compacted
-        raw = orjson.dumps(payload).decode("utf-8")
-    if len(raw) > _MAX_TOOL_SEARCH_CHARS:
-        raw = raw[: _MAX_TOOL_SEARCH_CHARS - 3] + "..."
-    return raw
+        packed_more.append(item)
+    out["more_tools"] = packed_more
+    raw = _fits_budget(out)
+    if raw is not None:
+        return raw
+    return orjson.dumps(
+        {
+            "truncated": True,
+            "tools": [],
+            "more_tools": [],
+            "hint": hint_text[:200],
+        }
+    ).decode("utf-8")
 
 
 # Every second-class tool (builtin demotions + extension deferrals) is named
@@ -264,7 +322,7 @@ def build_tool_search_description(
     """
     description = (
         "Search withheld tool schemas by keyword `query`, server/plugin namespace, or "
-        "`exact_name` to inspect their full JSON schema before calling them."
+        "`exact_name`. Only `exact_name` unlocks a second-class tool and returns its full schema."
     )
     names = [name for name in second_class_names if name]
     if names:
@@ -276,9 +334,9 @@ def build_tool_search_description(
                 "(an empty `query` lists everything)"
             )
         description += (
-            f" Second-class tools are withheld from your tool list until you search for "
-            f"them: {listed}. Calling one of them before `tool_search` is rejected — "
-            "search first, then call it directly by name."
+            f" Second-class tools are withheld from your tool list: {listed}. Calling one "
+            "before `tool_search` is rejected — `query` lists candidates; run "
+            '`tool_search(exact_name="<name>")` to unlock and get the full schema.'
         )
     if include_mcp_hint:
         description += " Deferred MCP/plugin tools are executed via `mcp_invoke`."
@@ -352,6 +410,7 @@ class ToolSearchTool(CallableTool2[ToolSearchParams]):
                 },
                 entries=[entry],
                 brief=f"Found schema for {entry.name}",
+                activate=True,
             )
 
         if params.server and not params.query.strip():
@@ -366,7 +425,7 @@ class ToolSearchTool(CallableTool2[ToolSearchParams]):
                     "page_size": params.page_size,
                     "total_matches": total,
                     "tools": [_format_entry_compact(e) for e in entries],
-                    "schema_hint": "Use tool_search(exact_name='<name>') for full parameter schema if needed.",
+                    "next": _EXACT_NAME_NEXT_HINT,
                 },
                 entries=entries,
                 brief=f"Listed {len(entries)}/{total} tools for {params.server}",
@@ -387,7 +446,7 @@ class ToolSearchTool(CallableTool2[ToolSearchParams]):
                 "page_size": params.page_size,
                 "total_matches": total,
                 "tools": [_format_entry_compact(h.entry, score=h.score) for h in hits],
-                "schema_hint": "Use tool_search(exact_name='<name>') for full parameter schema if needed.",
+                "next": _EXACT_NAME_NEXT_HINT,
             },
             entries=[h.entry for h in hits],
             brief=f"Found {len(hits)}/{total} matching tools",
@@ -399,16 +458,34 @@ class ToolSearchTool(CallableTool2[ToolSearchParams]):
         payload: dict[str, Any],
         entries: Sequence[ToolSearchEntry],
         brief: str,
+        activate: bool = False,
     ) -> ToolOk:
-        """Return a search page and open the gate for the second-class tools it lists."""
-        activated = self._toolset.activate([entry.name for entry in entries])
-        if activated:
+        """Return a search page; only ``exact_name`` opens the second-class call gate."""
+        if activate:
+            activated = self._toolset.activate([entry.name for entry in entries])
             payload["activated"] = activated
-            payload["next"] = (
-                f"Call `{activated[0]}` directly with the parameters above; "
-                "no further tool_search needed."
-            )
-            brief = f"{brief} (activated: {len(activated)})"
+            if activated:
+                payload["next"] = (
+                    f"Call `{activated[0]}` directly with the parameters above; "
+                    "no further tool_search needed."
+                )
+                brief = f"{brief} (activated: {len(activated)})"
+            elif entries:
+                name = entries[0].name
+                if self._toolset.is_second_class(name):
+                    payload["next"] = (
+                        f"Call `{name}` directly with the parameters above "
+                        "(it is already unlocked)."
+                    )
+                elif self._toolset.find("mcp_invoke") is not None and entries[0].deferred:
+                    payload["next"] = (
+                        f"Call deferred tool `{name}` via `mcp_invoke` "
+                        "with the parameters above."
+                    )
+                else:
+                    payload["next"] = (
+                        f"Call `{name}` directly with the parameters above."
+                    )
         return ToolOk(
             output=_serialize_capped(payload),
             brief=brief,
@@ -461,8 +538,8 @@ class MCPInvokeTool(CallableTool2[MCPInvokeParams]):
             return ToolError(
                 output="",
                 message=(
-                    f"`{resolved}` is a second-class tool: call `tool_search` first, then "
-                    f"call `{resolved}` directly. `mcp_invoke` is only for deferred "
+                    f"`{resolved}` is a second-class tool: call `tool_search(exact_name=\"{resolved}\")` "
+                    f"first, then call `{resolved}` directly. `mcp_invoke` is only for deferred "
                     "MCP/plugin tools."
                 ),
                 brief="Call tool_search first",

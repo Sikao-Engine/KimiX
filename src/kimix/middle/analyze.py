@@ -42,6 +42,7 @@ TOKEN_CATEGORIES = (
 _REASONING_KEYS = ("reasoning_content", "reasoning", "thinking")
 _SYSTEM_WRAP_RE = re.compile(r"(?is)^\s*<system>\s*(.*?)\s*</system>\s*$")
 _SYSTEM_ERROR_RE = re.compile(r"(?is)<system>\s*ERROR:")
+_TRAILING_EXIT_CODE_RE = re.compile(r"Exit code:\s*(-?\d+)")
 
 try:  # light import: stdlib + orjson + native_loader
     from kimi_cli.utils.io import atomic_write_bytes
@@ -363,6 +364,10 @@ def detect_tool_result_error(text: str) -> str | None:
             return "tool_error_marker"
     if _SYSTEM_ERROR_RE.search(text):
         return "tool_error_marker"
+    _last_line = stripped.rsplit("\n", 1)[-1].strip()
+    _m_exit = _TRAILING_EXIT_CODE_RE.fullmatch(_last_line)
+    if _m_exit and int(_m_exit.group(1)) != 0:
+        return "tool_error_exit_code"
     try:
         payload = orjson.loads(stripped)
     except Exception:

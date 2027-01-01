@@ -140,8 +140,8 @@ class TestRunShellCwdViaCd:
         assert isinstance(result, ToolOk)
         params = captured["params"]
         assert params.cmd == "cd /tmp/work && echo hi"
-        # The removed params are not forwarded.
-        assert not hasattr(params, "cwd")
+        # Run embeds cd inside the command; workdir/cwd stays None (and dedup param removed).
+        assert params.cwd is None
         assert not hasattr(params, "deduplicate_output")
 
     async def test_shell_mode_pwsh_uses_cd_inside(
@@ -167,7 +167,7 @@ class TestRunShellCwdViaCd:
         assert isinstance(result, ToolOk)
         params = captured["params"]
         assert params.command == r"cd 'C:\work dir'; echo hi"
-        assert not hasattr(params, "cwd")
+        assert params.workdir is None
         assert not hasattr(params, "deduplicate_output")
 
 

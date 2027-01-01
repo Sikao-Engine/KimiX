@@ -87,3 +87,15 @@ class TestWorkerPidLine:
         prompt = _prompt(tmp_path, role)
         assert "never stop your own process" not in prompt
         assert f"PID {os.getpid()}" not in prompt
+
+    def test_pid_line_lives_in_trailing_env_footer(self, tmp_path: Path):
+        prompt = _prompt(tmp_path, SystemPromptType.Worker)
+        assert prompt.endswith("</env>")
+        env_start = prompt.rfind("\n\n<env>\n")
+        assert env_start != -1
+        env_block = prompt[env_start + 2 :]
+        assert "OS:" in env_block and "WORK DIR:" in env_block
+        assert f"- PID {os.getpid()}: NEVER stop your own process." in env_block
+        # Non-worker roles never get a PID inside <env> either.
+        reader = _prompt(tmp_path, SystemPromptType.Reader)
+        assert f"PID {os.getpid()}" not in reader

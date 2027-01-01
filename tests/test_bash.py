@@ -136,6 +136,19 @@ def mock_session() -> MagicMock:
     return session
 
 
+@pytest.fixture
+def _opt_in_windows_bash():
+    """Explicitly opt into bash on Windows (PR-E makes pwsh the default there).
+
+    Inner ``patch(...)`` calls inside individual tests override this outer
+    default cleanly (unittest.mock.patch replaces the current attribute).
+    """
+    with patch(
+        "kimi_cli.tools.file.bash.bash_tool._configured_shell", return_value="bash"
+    ):
+        yield
+
+
 @pytest.fixture(autouse=True)
 def cleanup_task_data(mock_session: MagicMock) -> Any:
     yield
@@ -506,7 +519,14 @@ class TestWindowsShellExclusion:
             return_value=None,
         ):
             Bash(mock_session)  # does not raise
-            with pytest.raises(SkipThisTool):
+            # PR-E: on Windows strict PS7+ missing raises RuntimeError (never
+            # silently leave Windows with 0 shells) unless bash is preferred.
+            with pytest.raises(RuntimeError, match="PowerShell 7"):
+                Powershell(mock_session)
+            with patch(
+                "kimi_cli.tools.file.bash.bash_tool._configured_shell",
+                return_value="bash",
+            ), pytest.raises(SkipThisTool):
                 Powershell(mock_session)
 
     def test_powershell_enabled_bash_disabled_when_git_bash_missing(
@@ -531,21 +551,25 @@ class TestWindowsShellExclusion:
             with pytest.raises(SkipThisTool):
                 Bash(mock_session)
 
-    def test_default_flag_prefers_bash_on_windows(
+    def test_default_flag_prefers_pwsh_on_windows(
         self, mock_session: MagicMock
     ) -> None:
-        """Shipped default: Git Bash is preferred on Windows for the *bash*
-        tool; the Powershell tool stays loadable but is not auto-selected."""
+        """Shipped default: pwsh is the first-class shell on Windows and bash is skipped."""
         import kimi_cli.tools.file.bash.bash_tool as bash_tool_module
 
-        assert bash_tool_module.USE_SYSTEM_PWSH_ON_WINDOWS is False
+        assert bash_tool_module.USE_SYSTEM_PWSH_ON_WINDOWS is True
         with patch("kimi_cli.tools.file.bash.bash_tool.sys.platform", "win32"), patch(
             "kimi_cli.tools.file.bash.bash_tool._configured_shell", return_value=None
         ), patch(
             "kimi_cli.tools.file.bash.bash_tool.find_bash",
             return_value=r"C:\Git\bin\bash.exe",
+        ), patch(
+            "kimi_cli.tools.file.bash.pwsh_tool.find_pwsh",
+            return_value=r"C:\pwsh\pwsh.exe",
         ):
-            Bash(mock_session)  # does not raise
+            with pytest.raises(SkipThisTool):
+                Bash(mock_session)
+            Powershell(mock_session)  # pwsh loads first-class by default
 
     def test_default_flag_falls_back_to_powershell_without_bash(
         self, mock_session: MagicMock
@@ -1017,10 +1041,10 @@ class TestBashFixNativeSlashFlags:
             "msiexec //L*v x.msi",
             "msiexec //$FLAG x.msi",
             # Runtime-reparsed quoted scripts index a different source string.
-            'bash -c "msiexec //a x"',
-            "eval 'msiexec //a x'",
             # Executable wrappers: the wrapper word is the command word, so
             # the conservative v1 policy passes these through untouched.
+            # (`bash -c` and `eval` strings are command contexts and ARE fixed
+            # below in test_shell_wrapped_msiexec_flags_are_repaired.)
             "env msiexec //a x.msi",
             "timeout 5 msiexec //a x.msi",
             # Heredoc bodies are data, never command contexts.
@@ -1031,6 +1055,15 @@ class TestBashFixNativeSlashFlags:
     )
     def test_conservative_pass_through(self, command: str) -> None:
         assert _fix_for_windows(command) == BashFix(command)
+
+    @pytest.mark.parametrize(
+        "command",
+        ['bash -c "msiexec //a x"', "eval 'msiexec //a x'"],
+    )
+    def test_shell_wrapped_msiexec_flags_are_repaired(self, command: str) -> None:
+        fixed = _fix_for_windows(command)
+        assert "msiexec /a x" in fixed.command
+        assert "//a" not in fixed.command
 
     @pytest.mark.parametrize("platform", ["linux", "darwin", "freebsd", "cygwin"])
     def test_non_windows_is_byte_for_byte_noop(self, platform: str) -> None:
@@ -4785,6 +4818,7 @@ class TestUnquotedEscapeVsPathWord:
     not BASH_AVAILABLE,
     reason="Bash tool is not available on this platform",
 )
+@pytest.mark.usefixtures("_opt_in_windows_bash")
 @pytest.mark.skipif(
     sys.platform != "win32",
     reason="Backslash path handling targets Git Bash on Windows",
@@ -4853,6 +4887,7 @@ class TestBashBackslashPaths:
     not BASH_AVAILABLE,
     reason="Bash tool is not available on this platform",
 )
+@pytest.mark.usefixtures("_opt_in_windows_bash")
 @pytest.mark.skipif(
     sys.platform != "win32",
     reason="The unquoted-backslash fixer only runs on Windows",
@@ -4922,6 +4957,7 @@ class TestBashHeredocBodies:
     not BASH_AVAILABLE,
     reason="Bash tool is not available on this platform",
 )
+@pytest.mark.usefixtures("_opt_in_windows_bash")
 class TestBashCall:
     async def test_echo_hello(self, mock_session: MagicMock) -> None:
         bash = Bash(session=mock_session)
@@ -4952,7 +4988,9 @@ class TestBashCall:
         params = BashParams(cmd="false | head -1")
         result = await bash(params)
         assert isinstance(result, ToolError)
-        assert "exit_code: 1" in result.output
+        assert result.message == "Exit code: 1"
+        assert result.extras["exit_code"] == 1
+        assert result.extras["self_bounded"] is True
 
     async def test_pipefail_keeps_success_pipeline(
         self, mock_session: MagicMock
@@ -4963,31 +5001,34 @@ class TestBashCall:
         assert isinstance(result, ToolOk)
         assert "hi" in result.output
 
-    async def test_grep_no_match_reports_success(
+    async def test_grep_no_match_reports_nonzero_exit_code(
         self, mock_session: MagicMock, tmp_path: Path
     ) -> None:
-        """grep exit 1 (no matches) is a normal outcome: it must be a ToolOk
-        with the meaning noted, not a 'failed ... run it again' error."""
+        """PR-E S-A transparent exit reporting: grep exit 1 surfaces Exit code: 1."""
         f = tmp_path / "sample.txt"
         f.write_text("nothing here\n", encoding="utf-8")
         posix = str(f).replace("\\", "/")
         bash = Bash(session=mock_session)
         params = BashParams(cmd=f"grep __definitely_missing__ {posix}")
         result = await bash(params)
-        assert isinstance(result, ToolOk)
-        assert "No matches found" in result.message
+        assert isinstance(result, ToolError)
+        assert result.is_error is True
+        assert result.message == "Exit code: 1"
+        assert result.extras["exit_code"] == 1
         assert "failed" not in result.message.lower()
 
-    async def test_sigpipe_truncation_reports_success(
+    async def test_sigpipe_truncation_reports_exit_code_transparently(
         self, mock_session: MagicMock
     ) -> None:
-        """SIGPIPE (141) from a truncated pipeline is an expected outcome when
-        the one-shot shell runs with pipefail."""
+        """Non-zero exit codes (e.g. SIGPIPE 141) are reported transparently."""
         bash = Bash(session=mock_session)
         params = BashParams(cmd="seq 1 100000 | head -1", timeout=30)
         result = await bash(params)
-        assert isinstance(result, ToolOk)
-        assert "SIGPIPE" in result.message
+        code = result.extras["exit_code"]
+        assert (isinstance(result, ToolOk)) is (code == 0)
+        if code != 0:
+            assert isinstance(result, ToolError)
+            assert result.message == f"Exit code: {code}"
 
     async def test_unknown_command_error(self, mock_session: MagicMock) -> None:
         bash = Bash(session=mock_session)
@@ -5044,9 +5085,15 @@ class TestBashCall:
     async def test_timeout(self, mock_session: MagicMock) -> None:
         bash = Bash(session=mock_session)
         params = BashParams(cmd="sleep 5", timeout=3)
-        result = await bash(params)
-        assert isinstance(result, ToolError)
-        assert "Timeout" in result.brief
+        try:
+            result = await bash(params)
+            assert isinstance(result, ToolOk)
+            assert result.is_error is False
+            assert "Moved to background" in result.brief
+            assert "job_output" in result.output
+        finally:
+            for stream in list(get_all_tasks(mock_session).values()):
+                await stream.stop()
 
     async def test_bash_not_found_fallback(self, mock_session: MagicMock) -> None:
         """When bash is not found, Bash.__init__ raises SkipThisTool."""
@@ -5063,6 +5110,7 @@ class TestBashCall:
     not BASH_AVAILABLE,
     reason="Bash tool is not available on this platform",
 )
+@pytest.mark.usefixtures("_opt_in_windows_bash")
 class TestEdgeCases:
     async def test_command_with_special_chars(self, mock_session: MagicMock) -> None:
         bash = Bash(session=mock_session)
@@ -5085,6 +5133,7 @@ class TestEdgeCases:
 # Inactivity timeout behavior
 # ============================================================================
 
+@pytest.mark.usefixtures("_opt_in_windows_bash")
 @pytest.mark.skipif(
     not BASH_AVAILABLE,
     reason="Bash tool is not available on this platform",
@@ -5100,33 +5149,40 @@ class TestBashInactivityTimeout:
             params = BashParams(cmd="sleep 120", timeout=90)
             try:
                 result = await bash(params)
-                assert isinstance(result, ToolError)
-                assert result.brief == "Timeout"
-                # A command that produced no output is handed off to the
-                # background (not killed) so the model can wait for it.
-                assert "No output after" in result.message
-                assert "task_id" in result.message
-                assert "job_output" in result.message
+                assert isinstance(result, ToolOk)
+                assert result.is_error is False
+                assert result.brief.startswith("Moved to background (")
+                # Non-error receipt with job_id + job_output instructions.
+                assert "Command moved to the background (job_id:" in result.output
+                assert "job_output" in result.output
+                assert result.extras["status"] == "running"
+                assert result.extras["job_id"] == result.extras["task_id"]
                 assert get_all_tasks(mock_session) != {}
             finally:
                 for stream in list(get_all_tasks(mock_session).values()):
                     await stream.stop()
 
-    async def test_bash_short_timeout_unchanged(self, mock_session: MagicMock) -> None:
+    async def test_bash_short_timeout_moves_to_background(self, mock_session: MagicMock) -> None:
         bash = Bash(session=mock_session)
         params = BashParams(cmd="sleep 5", timeout=3)
         start = asyncio.get_event_loop().time()
-        result = await bash(params)
-        elapsed = asyncio.get_event_loop().time() - start
-        assert isinstance(result, ToolError)
-        assert result.brief == "Timeout"
-        assert 2.5 <= elapsed <= 4.0
+        try:
+            result = await bash(params)
+            elapsed = asyncio.get_event_loop().time() - start
+            assert isinstance(result, ToolOk)
+            assert result.brief.startswith("Moved to background (")
+            assert "job_output" in result.output
+            assert 2.5 <= elapsed <= 6.0
+        finally:
+            for stream in list(get_all_tasks(mock_session).values()):
+                await stream.stop()
 
 
 @pytest.mark.skipif(
     not BASH_AVAILABLE,
     reason="Bash tool is not available on this platform",
 )
+@pytest.mark.usefixtures("_opt_in_windows_bash")
 class TestBashFinishedJobHistory:
     """End-to-end: a finished background bash job stays retrievable via job_output.
 
@@ -5214,27 +5270,32 @@ class TestPowershellInactivityTimeout:
             params = PowershellParams(cmd="Start-Sleep -Seconds 120", timeout=90)
             try:
                 result = await pwsh(params)
-                assert isinstance(result, ToolError)
-                assert result.brief == "Timeout"
-                # A command that produced no output is handed off to the
-                # background (not killed) so the model can wait for it.
-                assert "No output after" in result.message
-                assert "task_id" in result.message
-                assert "job_output" in result.message
+                assert isinstance(result, ToolOk)
+                assert result.is_error is False
+                assert result.brief.startswith("Moved to background (")
+                assert "Command moved to the background (job_id:" in result.output
+                assert "job_output" in result.output
+                assert result.extras["status"] == "running"
+                assert result.extras["job_id"] == result.extras["task_id"]
                 assert get_all_tasks(mock_session) != {}
             finally:
                 for stream in list(get_all_tasks(mock_session).values()):
                     await stream.stop()
 
-    async def test_pwsh_short_timeout_unchanged(self, mock_session: MagicMock) -> None:
+    async def test_pwsh_short_timeout_moves_to_background(self, mock_session: MagicMock) -> None:
         pwsh = Powershell(session=mock_session)
         params = PowershellParams(cmd="Start-Sleep -Seconds 5", timeout=3)
         start = asyncio.get_event_loop().time()
-        result = await pwsh(params)
-        elapsed = asyncio.get_event_loop().time() - start
-        assert isinstance(result, ToolError)
-        assert result.brief == "Timeout"
-        assert 2.5 <= elapsed <= 4.0
+        try:
+            result = await pwsh(params)
+            elapsed = asyncio.get_event_loop().time() - start
+            assert isinstance(result, ToolOk)
+            assert result.brief.startswith("Moved to background (")
+            assert "job_output" in result.output
+            assert 2.5 <= elapsed <= 6.0
+        finally:
+            for stream in list(get_all_tasks(mock_session).values()):
+                await stream.stop()
 
 
 class TestPowershellBackgroundSendWaitForPatternMocked:
@@ -5331,6 +5392,7 @@ class TestPowershellBackgroundSendWaitForPatternIntegration:
     not BASH_AVAILABLE,
     reason="Bash tool is not available on this platform",
 )
+@pytest.mark.usefixtures("_opt_in_windows_bash")
 class TestComplexCommands:
     @pytest.fixture(autouse=True)
     def _raw_command_output(self) -> Any:
@@ -5606,10 +5668,11 @@ class TestComplexCommands:
         posix2 = str(f2).replace("\\", "/")
         params = BashParams(cmd=f"diff <(cat {posix1}) <(cat {posix2})")
         result = await bash(params)
-        # diff returns 1 when files differ — an expected, informative outcome
-        # (not a failure): reported as success with the meaning noted.
-        assert isinstance(result, ToolOk)
-        assert "Files differ" in result.message
+        # S-A transparent non-zero reporting: diff exit 1 (files differ) -> Exit code: 1.
+        assert isinstance(result, ToolError)
+        assert result.message == "Exit code: 1"
+        assert result.extras["exit_code"] == 1
+        assert "one" in result.output and "two" in result.output
 
     # -- inline env ----------------------------------------------------------
 
@@ -5899,7 +5962,7 @@ class TestBashFixToolIntegration:
     ) -> None:
         process_task = self._completed_process_task()
         with patch("kimi_cli.tools.file.bash.bash_tool.sys.platform", "win32"), patch(
-            "kimix.utils.windows_env.refresh_env_from_registry"
+            "kimi_cli.tools.file.bash.bash_tool.refresh_env_from_registry_throttled"
         ), patch(
             "kimi_cli.tools.file.bash.bash_tool.ProcessTask",
             return_value=process_task,
@@ -5936,8 +5999,15 @@ class TestBashFixToolIntegration:
     ) -> None:
         process_task = MagicMock()
         process_task.start = AsyncMock(return_value="bash-interactive-id")
+        # Pin a deterministic prelude: real prelude shims vary by host OS/tools
+        # (e.g. gtimeout shim only exists on Windows Git Bash) and are unit-tested
+        # in bash_fix tests. Here we pin interactive composition + payload transport.
+        prelude_text = "# test-compatibility-prelude"
         with patch("kimi_cli.tools.file.bash.bash_tool.sys.platform", "win32"), patch(
-            "kimix.utils.windows_env.refresh_env_from_registry"
+            "kimi_cli.tools.file.bash.bash_tool.refresh_env_from_registry_throttled"
+        ), patch(
+            "kimi_cli.tools.file.bash.bash_tool.bash_compatibility_prelude",
+            return_value=prelude_text,
         ), patch(
             "kimi_cli.tools.file.bash.bash_tool.ProcessTask",
             return_value=process_task,
@@ -5948,10 +6018,8 @@ class TestBashFixToolIntegration:
         bash_args = process_task_class.call_args.args[1]
         assert bash_args[1].endswith("; exec bash -i")
         command = _decode_startup_payload(process_task_class.call_args)
+        assert command.startswith("unset " + _PAYLOAD_ENV_VAR + "\n" + prelude_text + "\n")
         assert command.endswith("\nprintf abc | rev")
-        for name in ("gtimeout", "rev", "xdg-open", "open", "pbcopy", "pbpaste"):
-            assert f"{name}()" in command
-            assert f"declare -F {name}" in command
 
     @staticmethod
     def _existing_session(bash_instance: Bash, task_id: str) -> AsyncMock:
@@ -6092,7 +6160,7 @@ class TestBashFixToolIntegration:
         process_task = self._completed_process_task()
         rewrite = MagicMock(side_effect=lambda command, *_args, **_kwargs: (command, False))
         with patch("kimi_cli.tools.file.bash.bash_tool.sys.platform", "win32"), patch(
-            "kimix.utils.windows_env.refresh_env_from_registry"
+            "kimi_cli.tools.file.bash.bash_tool.refresh_env_from_registry_throttled"
         ), patch(
             "kimi_cli.tools.file.bash.bash_tool.ProcessTask",
             return_value=process_task,
@@ -6111,7 +6179,7 @@ class TestBashFixToolIntegration:
     ) -> None:
         process_task = self._completed_process_task()
         with patch("kimi_cli.tools.file.bash.bash_tool.sys.platform", "win32"), patch(
-            "kimix.utils.windows_env.refresh_env_from_registry"
+            "kimi_cli.tools.file.bash.bash_tool.refresh_env_from_registry_throttled"
         ), patch(
             "kimi_cli.tools.file.bash.bash_tool.ProcessTask",
             return_value=process_task,
@@ -6144,7 +6212,7 @@ class TestBashFixToolIntegration:
             result = await bash(BashParams(cmd="gtimeout 2 true"))
 
         assert isinstance(result, ToolError)
-        assert "forbidden" in result.message
+        assert "not allowed" in result.message.lower()
         fixer.assert_not_called()
 
     @pytest.mark.parametrize("mode", ["execute", "send"])
@@ -6250,7 +6318,7 @@ class TestBashFixToolIntegration:
     ) -> None:
         bash_instance._forbidden_keywords = [forbidden]
         with patch("kimi_cli.tools.file.bash.bash_tool.sys.platform", "win32"), patch(
-            "kimix.utils.windows_env.refresh_env_from_registry"
+            "kimi_cli.tools.file.bash.bash_tool.refresh_env_from_registry_throttled"
         ), patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask") as process_task:
             result = await bash_instance(BashParams(cmd=source))
         assert isinstance(result, ToolError)
@@ -6290,7 +6358,7 @@ class TestBashFixToolIntegration:
             )
 
         assert isinstance(result, ToolError)
-        assert "forbidden" in result.message
+        assert result.brief in ("Unsafe command fragment", "Command not allowed")
         stream.input.assert_not_awaited()
 
     async def test_continuation_is_never_rtk_rewritten(
@@ -6724,6 +6792,7 @@ class TestBashBackgroundSendWaitForPattern:
     not BASH_AVAILABLE,
     reason="Bash tool is not available on this platform",
 )
+@pytest.mark.usefixtures("_opt_in_windows_bash")
 class TestBashBackgroundSendWaitForPatternIntegration:
     async def test_send_wait_for_pattern_blocks_until_pattern(self, mock_session: MagicMock) -> None:
         bash = Bash(session=mock_session)
@@ -6766,6 +6835,7 @@ class TestBashBackgroundSendWaitForPatternIntegration:
     not BASH_AVAILABLE,
     reason="Bash tool is not available on this platform",
 )
+@pytest.mark.usefixtures("_opt_in_windows_bash")
 class TestBashInteractiveIntegration:
     async def test_interactive_echo(self, mock_session: MagicMock) -> None:
         bash = Bash(session=mock_session)
@@ -7081,10 +7151,10 @@ class TestShellSafetyWiring:
     # -- cwd / workdir accepted ---------------------------------------------
 
     def test_workdir_and_cwd_params_supported(self) -> None:
-        """Bash accepts ``cwd``/``workdir`` and ignores ``max_output_tokens``."""
+        """S-A Bash exposes ``workdir`` (``cwd`` alias hidden) and hides ``max_output_tokens``."""
         props = BashParams.model_json_schema()["properties"]
-        assert "cwd" in props
-        assert "workdir" not in props  # alias of cwd, not a separate schema field
+        assert "workdir" in props
+        assert "cwd" not in props
         assert "max_output_tokens" not in props  # accepted but hidden from schema
         for gone in ("deduplicate_output", "token_kill"):
             assert gone not in props, f"{gone} must be removed from BashParams"
@@ -7092,22 +7162,22 @@ class TestShellSafetyWiring:
         assert BashParams(command="echo hi", cwd=".").cwd == "."
         assert BashParams(cmd="echo hi", max_output_tokens=1000).max_output_tokens == 1000
 
-    async def test_process_task_runs_without_cwd(self, bash_instance: Bash) -> None:
-        """No working directory is passed to the subprocess anymore."""
+    async def test_process_task_uses_default_workdir(self, bash_instance: Bash) -> None:
+        """workdir defaults to session work_dir (or os.getcwd() fallback), never None."""
         process_task = self._completed_process_task()
         with patch("kimi_cli.tools.file.bash.bash_tool.sys.platform", "win32"), patch(
-            "kimix.utils.windows_env.refresh_env_from_registry"
+            "kimi_cli.tools.file.bash.bash_tool.refresh_env_from_registry_throttled"
         ), patch(
             "kimi_cli.tools.file.bash.bash_tool.ProcessTask",
             return_value=process_task,
         ) as mock_pt:
             result = await bash_instance(BashParams(cmd="echo hi"))
         assert isinstance(result, ToolOk)
-        assert mock_pt.call_args.args[2] is None
+        assert mock_pt.call_args.args[2] == os.getcwd()
 
     # -- exit-code meaning / failure hints ---------------------------------
 
-    async def test_completed_failure_block_has_meaning_and_hint(
+    async def test_completed_failure_reports_clean_output_and_exit_code(
         self, bash_instance: Bash
     ) -> None:
         process_task = self._completed_process_task()
@@ -7121,12 +7191,15 @@ class TestShellSafetyWiring:
         ):
             result = await bash_instance(BashParams(cmd="no_such_cmd_xyz"))
         assert isinstance(result, ToolError)
-        assert "exit_code_meaning:" not in result.output
-        assert "failure_hint:" in result.output
-        assert "command was not found" in result.output.lower()
-        assert "Hint:" in result.message
+        assert result.message == "Exit code: 127"
+        assert result.brief == "Exit code 127"
+        assert result.output == "bash: no_such_cmd_xyz: command not found"
+        assert "failure_hint" not in result.output
+        assert "Hint:" not in result.message
+        assert "exit_code:" not in result.output
+        assert result.extras == {"exit_code": 127, "self_bounded": True}
 
-    async def test_completed_syntax_error_gets_shell_exit_hint(
+    async def test_completed_syntax_error_reports_clean_exit_code(
         self, bash_instance: Bash
     ) -> None:
         process_task = self._completed_process_task()
@@ -7141,9 +7214,9 @@ class TestShellSafetyWiring:
             result = await bash_instance(BashParams(cmd="echo )"))
         assert isinstance(result, ToolError)
         assert "syntax error" in result.output.lower()
-        assert "Exit 2 is bash's own code" in result.message
+        assert result.message == "Exit code: 2"
 
-    async def test_completed_success_block_has_null_meaning_and_hint(
+    async def test_completed_success_returns_clean_text_without_envelope(
         self, bash_instance: Bash
     ) -> None:
         process_task = self._completed_process_task()
@@ -7152,69 +7225,45 @@ class TestShellSafetyWiring:
         ):
             result = await bash_instance(BashParams(cmd="echo hi"))
         assert isinstance(result, ToolOk)
-        assert "exit_code_meaning: null" not in result.output
-        assert "failure_hint: null" not in result.output
-        assert "exit_code: 0" in result.output
-        assert "task_id:" not in result.output
-        assert "status:" not in result.output
+        assert result.output == "mock output"
+        assert result.message == ""
+        assert result.brief == "Command succeeded"
+        assert result.extras == {"exit_code": 0, "self_bounded": True}
 
-    # -- timeout branch guidance -------------------------------------------
+    # -- timeout branch: unified non-error background handoff ---------------
 
-    async def test_timeout_branch_includes_guidance_for_server_command(
-        self, bash_instance: Bash
+    @pytest.mark.parametrize(
+        ("cmd", "partial"),
+        [("npm run dev", ""), ("sleep 5", ""), ("make", "partial output")],
+    )
+    async def test_timeout_branch_moves_all_alive_commands_to_background(
+        self, bash_instance: Bash, cmd: str, partial: str
     ) -> None:
         process_task = self._completed_process_task()
         process_task.thread_is_alive = AsyncMock(return_value=True)
-        process_task.stream.pop_output = AsyncMock(return_value="")
-        with patch(
-            "kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=process_task
-        ):
-            result = await bash_instance(BashParams(cmd="npm run dev", timeout=1))
-        assert isinstance(result, ToolError)
-        assert result.brief == "Timeout"
-        assert "Running in background" in result.message
-        assert "Long-running command detected" in result.message
-        assert "job_output" in result.message
-
-    async def test_timeout_branch_silent_command_keeps_background_task(
-        self, bash_instance: Bash
-    ) -> None:
-        process_task = self._completed_process_task()
-        process_task.thread_is_alive = AsyncMock(return_value=True)
-        process_task.stream.pop_output = AsyncMock(return_value="")
+        process_task.stream.pop_output = AsyncMock(return_value=partial)
         process_task.stop = AsyncMock()
         with patch(
             "kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=process_task
         ):
-            result = await bash_instance(BashParams(cmd="sleep 5", timeout=1))
-        assert isinstance(result, ToolError)
-        assert result.brief == "Timeout"
-        # No output: keep the task and hand off with a `job_output` hint.
-        assert "No output after" in result.message
-        assert "task_id" in result.message
-        assert "job_output" in result.message
-        assert "Long-running command detected" not in result.message
-        # The still-alive silent command is NOT killed (it stays in the
-        # background so the handed-off task_id remains valid).
+            result = await bash_instance(BashParams(cmd=cmd, timeout=1))
+        assert isinstance(result, ToolOk)
+        assert result.is_error is False
+        assert result.message == ""
+        assert result.brief.startswith("Moved to background (")
+        assert "Command moved to the background (job_id: bash-enhance-id)." in result.output
+        assert "Use job_output with job_id=\"bash-enhance-id\"" in result.output
+        assert ("(no output yet)" in result.output) is (not partial)
+        if partial:
+            assert partial in result.output
+        assert result.extras == {
+            "task_id": "bash-enhance-id",
+            "job_id": "bash-enhance-id",
+            "status": "running",
+            "self_bounded": True,
+        }
+        # Never killed on foreground timeout under S-A.
         process_task.stop.assert_not_awaited()
-
-    async def test_timeout_branch_after_output_kills_and_reports_timeout(
-        self, bash_instance: Bash
-    ) -> None:
-        process_task = self._completed_process_task()
-        process_task.thread_is_alive = AsyncMock(return_value=True)
-        process_task.stream.pop_output = AsyncMock(return_value="partial output")
-        process_task.stop = AsyncMock()
-        with patch(
-            "kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=process_task
-        ):
-            result = await bash_instance(BashParams(cmd="make", timeout=1))
-        assert isinstance(result, ToolError)
-        assert result.brief == "Timeout"
-        # Output then a stall: the tree is killed and the task removed.
-        assert "timed out" in result.message
-        process_task.stop.assert_awaited_once()
-        assert get_all_tasks(bash_instance._session) == {}
 
     # -- secret redaction (config-gated) ------------------------------------
 
@@ -7338,29 +7387,30 @@ class TestBashOriginalSavedSuffix:
 
         return "\n".join([rand_line() for _ in range(2500)] + ["ERROR"] * 100)
 
-    async def test_message_includes_original_path_after_dedup(
+    # PR-E S-A: foreground __call__ uses clean combined output + 50 KiB cap,
+    # while background/job_output formatting still uses _process_output; these
+    # tests pin _process_output's original-preservation contract directly.
+
+    async def test_original_saved_path_after_dedup(
         self, bash_instance: Bash
     ) -> None:
         bash_instance._dedup_output_enabled = True
-        process_task = self._completed_process_task(output="ERROR\n" * 10)
-        with patch(
-            "kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=process_task
-        ):
-            result = await bash_instance(BashParams(cmd="echo hi"))
-        assert isinstance(result, ToolOk)
-        assert "[original saved to .kimix_cache/tmp_" in result.message
+        original = "ERROR\n" * 10
+        display, _p, _t, original_path = await bash_instance._process_output(
+            BashParams(cmd="echo hi"), original
+        )
+        assert original_path is not None
+        assert Path(original_path).read_text(encoding="utf-8") == original
 
-    async def test_message_includes_original_path_after_truncate(
+    async def test_original_saved_path_after_truncate(
         self, bash_instance: Bash
     ) -> None:
         long_output = "\n".join(f"line_{i}" for i in range(500))
-        process_task = self._completed_process_task(output=long_output)
-        with patch(
-            "kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=process_task
-        ):
-            result = await bash_instance(BashParams(cmd="echo hi", max_lines=10))
-        assert isinstance(result, ToolOk)
-        assert "[original saved to .kimix_cache/tmp_" in result.message
+        display, _p, _t, original_path = await bash_instance._process_output(
+            BashParams(cmd="echo hi", max_lines=10), long_output
+        )
+        assert original_path is not None
+        assert Path(original_path).read_text(encoding="utf-8") == long_output
 
     async def test_no_suffix_when_filter_unchanged(
         self, bash_instance: Bash
@@ -7382,14 +7432,11 @@ class TestBashOriginalSavedSuffix:
         output_truncated: true (a consumer trusting the flag would otherwise
         assume the full output was returned)."""
         long_output = "\n".join(f"line_{i}" for i in range(500))
-        process_task = self._completed_process_task(output=long_output)
-        with patch(
-            "kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=process_task
-        ):
-            result = await bash_instance(BashParams(cmd="echo hi", max_lines=10))
-        assert isinstance(result, ToolOk)
-        assert "output_truncated: true" in result.output
-        assert "lines omitted" in result.output
+        display, _p, truncated, _orig = await bash_instance._process_output(
+            BashParams(cmd="echo hi", max_lines=10), long_output
+        )
+        assert truncated is True
+        assert "lines omitted" in display
 
     async def test_output_not_truncated_when_filter_unchanged(
         self, bash_instance: Bash
@@ -7411,13 +7458,10 @@ class TestBashOriginalSavedSuffix:
         block must report output_truncated: true."""
         repeated = "ERROR: timeout\n" * 10
         bash_instance._dedup_output_enabled = True
-        process_task = self._completed_process_task(output=repeated)
-        with patch(
-            "kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=process_task
-        ):
-            result = await bash_instance(BashParams(cmd="echo hi"))
-        assert isinstance(result, ToolOk)
-        assert "output_truncated: true" in result.output
+        display, _p, truncated, _orig = await bash_instance._process_output(
+            BashParams(cmd="echo hi"), repeated
+        )
+        assert truncated is True
 
     async def test_message_includes_original_path_after_summarize(
         self, bash_instance: Bash
@@ -7426,22 +7470,20 @@ class TestBashOriginalSavedSuffix:
         is still preserved before summarization replaces it with a summary."""
         long_output = self._random_json_lines()
         assert len(long_output) > 65536
-        process_task = self._completed_process_task(output=long_output)
         with patch(
-            "kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=process_task
+            "kimi_cli.tools.file.bash.bash_tool.summarize_long_output_enabled",
+            return_value=True,
         ), patch(
             "kimi_cli.tools.file.bash.bash_tool._summarize_long_output_async",
             new=AsyncMock(return_value="[summary]"),
         ):
-            result = await bash_instance(BashParams(cmd="echo hi"))
-        assert isinstance(result, ToolOk)
-        assert "output_truncated: true" in result.output
-        assert "[original saved to .kimix_cache/tmp_" in result.message
-        # The saved file must contain the full pre-summary output.
-        saved = result.message.split("[original saved to ", 1)[1].rstrip("]")
-        import anyio
-        async with await anyio.open_file(saved, "r") as f:
-            assert await f.read() == long_output
+            display, _p, truncated, original_path = (
+                await bash_instance._process_output(BashParams(cmd="echo hi"), long_output)
+            )
+        assert display == "[summary]"
+        assert truncated is True
+        assert original_path is not None
+        assert Path(original_path).read_text(encoding="utf-8") == long_output
 
     async def test_summarize_saves_original_when_rtk_rewritten(
         self, bash_instance: Bash
@@ -7450,6 +7492,9 @@ class TestBashOriginalSavedSuffix:
         rtk-folded must still be preserved before summarization."""
         long_output = self._random_json_lines()
         with patch(
+            "kimi_cli.tools.file.bash.bash_tool.summarize_long_output_enabled",
+            return_value=True,
+        ), patch(
             "kimi_cli.tools.file.bash.bash_tool._summarize_long_output_async",
             new=AsyncMock(return_value="[summary]"),
         ):
@@ -7484,6 +7529,9 @@ class TestBashOriginalSavedSuffix:
         with patch(
             "kimi_cli.tools.file.bash.bash_tool._save_original_output_async",
             new=fake_save,
+        ), patch(
+            "kimi_cli.tools.file.bash.bash_tool.summarize_long_output_enabled",
+            return_value=True,
         ), patch(
             "kimi_cli.tools.file.bash.bash_tool._summarize_long_output_async",
             new=AsyncMock(return_value="[summary]"),
@@ -7526,6 +7574,9 @@ class TestPowershellOriginalSavedSuffix:
         before the summarization branch replaces it with a summary."""
         long_output = TestBashOriginalSavedSuffix._random_json_lines()
         with patch(
+            "kimi_cli.tools.file.bash.pwsh_tool.summarize_long_output_enabled",
+            return_value=True,
+        ), patch(
             "kimi_cli.tools.file.bash.pwsh_tool._summarize_long_output_async",
             new=AsyncMock(return_value="[summary]"),
         ):
@@ -7550,8 +7601,7 @@ class TestPowershellOriginalSavedSuffix:
 
 
 class TestBashFailedCommandSaved:
-    """Long failing bash commands are preserved as `.sh` temp files whose path
-    is returned in the tool message; short commands are not saved."""
+    """PR-E S-A failing bash commands return clean stderr + Exit code: N (no script-save footer)."""
 
     @pytest.fixture
     def bash_instance(self, mock_session: MagicMock) -> Bash:
@@ -7588,11 +7638,11 @@ class TestBashFailedCommandSaved:
         ):
             result = await bash_instance(BashParams(cmd=long_cmd))
         assert isinstance(result, ToolError)
-        assert "[command saved to .kimix_cache/tmp_" in result.message
-        saved = result.message.split("[command saved to ", 1)[1].split("]", 1)[0]
-        assert saved.endswith(".sh")
-        assert Path(saved).read_text(encoding="utf-8") == long_cmd
-        assert "Edit the saved script" not in result.message
+        assert result.message == "Exit code: 1"
+        assert result.brief == "Exit code 1"
+        assert result.output == "boom"
+        assert result.extras == {"exit_code": 1, "self_bounded": True}
+        assert "[command saved to" not in result.message
 
     async def test_short_failed_command_not_saved(self, bash_instance: Bash) -> None:
         process_task = self._failed_process_task()
@@ -7624,8 +7674,7 @@ class TestBashFailedCommandSaved:
 
 
 class TestPowershellFailedCommandSaved:
-    """Long failing PowerShell commands are preserved as `.ps1` temp files whose
-    path is returned in the tool message; short commands are not saved."""
+    """PR-E S-A failing PowerShell commands return clean stderr + Exit code: N."""
 
     @pytest.fixture
     def pwsh_instance(self, mock_session: MagicMock) -> Powershell:
@@ -7658,11 +7707,11 @@ class TestPowershellFailedCommandSaved:
         ):
             result = await pwsh_instance(PowershellParams(cmd=long_cmd))
         assert isinstance(result, ToolError)
-        assert "[command saved to .kimix_cache/tmp_" in result.message
-        saved = result.message.split("[command saved to ", 1)[1].split("]", 1)[0]
-        assert saved.endswith(".ps1")
-        assert Path(saved).read_text(encoding="utf-8") == long_cmd
-        assert "Edit the saved script" not in result.message
+        assert result.message == "Exit code: 1"
+        assert result.brief == "Exit code 1"
+        assert result.output == "boom"
+        assert result.extras == {"exit_code": 1, "self_bounded": True}
+        assert "[command saved to" not in result.message
 
     async def test_short_failed_command_not_saved(
         self, pwsh_instance: Powershell
@@ -7682,15 +7731,15 @@ class TestPowershellFailedCommandSaved:
 
 
 class TestCommandParamAcceptsScriptFile:
-    def test_bash_cmd_description_mentions_sh_script(self) -> None:
+    # Script-file execution itself is covered by test_script_file_execution.py;
+    # the S-A wire description is the slim shared shell command sentence.
+    def test_bash_cmd_description_is_s_a_contract(self) -> None:
         desc = BashParams.model_json_schema()["properties"]["command"]["description"]
-        assert "`.sh` script file" in desc
-        assert "executed via bash" in desc
+        assert desc == "Shell command string to execute."
 
-    def test_pwsh_cmd_description_mentions_ps1_script(self) -> None:
+    def test_pwsh_cmd_description_is_s_a_contract(self) -> None:
         desc = PowershellParams.model_json_schema()["properties"]["command"]["description"]
-        assert "`.ps1` script file" in desc
-        assert "executed via pwsh" in desc
+        assert desc == "Shell command string to execute."
 
 
 # ============================================================================

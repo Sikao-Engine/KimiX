@@ -28,11 +28,8 @@ async def test_replace_single_occurrence(
     )
 
     assert not result.is_error
-    assert "successfully edited" in result.message
-    # The diff is intentionally not attached to the result display: it was
-    # already shown during approval, and the streamed old/new arguments are
-    # printed live by the CLI printer (see kimix.base).
-    assert result.display == []
+    assert result.output == "Edited test.txt (1 replacement)"
+    assert result.message == ""
     assert await file_path.read_text() == "Hello universe! This is a test."
 
 
@@ -52,7 +49,7 @@ async def test_replace_all_occurrences(
     )
 
     assert not result.is_error
-    assert "successfully edited" in result.message
+    assert result.output.startswith("Edited ") and result.message == ""
     assert await file_path.read_text() == "fruit banana fruit cherry fruit"
 
 
@@ -75,7 +72,7 @@ async def test_replace_multiple_edits(
     )
 
     assert not result.is_error
-    assert "successfully edited" in result.message
+    assert result.output.startswith("Edited ") and result.message == ""
     assert await file_path.read_text() == "Hi world! See you world!"
 
 
@@ -95,7 +92,7 @@ async def test_replace_multiline_content(
     )
 
     assert not result.is_error
-    assert "successfully edited" in result.message
+    assert result.output.startswith("Edited ") and result.message == ""
     assert await file_path.read_text() == "Line 1\nModified line 2\nModified line 3\n"
 
 
@@ -112,7 +109,7 @@ async def test_replace_unicode_content(
     )
 
     assert not result.is_error
-    assert "successfully edited" in result.message
+    assert result.output.startswith("Edited ") and result.message == ""
     assert await file_path.read_text() == "Hello 地球! café"
 
 
@@ -123,12 +120,15 @@ async def test_replace_no_match(edit_file_tool: EditFile, temp_work_dir: KaosPat
     await file_path.write_text(original_content)
 
     result = await edit_file_tool(
-        Params(path=str(file_path), edit=Edit(old="notfound", new="replacement"))
+        Params(path=str(file_path), old_string="notfound", new_string="replacement")
     )
 
     assert result.is_error
-    assert "No replacements were made" in result.message
-    assert await file_path.read_text() == original_content  # Content unchanged
+    assert result.message == (
+        "Could not find old_string in test.txt. "
+        "It must match exactly, including whitespace and indentation."
+    )
+    assert await file_path.read_text() == original_content
 
 
 async def test_call_with_string_edit_is_repaired_and_succeeds(
@@ -144,16 +144,15 @@ async def test_call_with_string_edit_is_repaired_and_succeeds(
     original_content = "  // OpCopyMemory is core — no capabilities needed\nvoid foo() {}\n"
     await file_path.write_text(original_content)
 
-    # This is how the broken tool call looked: `edit` is a string, not an object.
     result = await edit_file_tool.call(
         {
             "path": str(file_path),
-            "edit": '{"old": "  // OpCopyMemory is core — no capabilities needed", "new": "  // OpCopyMemory is core - no capabilities needed"}',
+            "edits": [{"old_string": "  // OpCopyMemory is core — no capabilities needed", "new_string": "  // OpCopyMemory is core - no capabilities needed"}],
         }
     )
 
     assert not result.is_error
-    assert "successfully edited" in result.message
+    assert result.output.startswith("Edited ") and result.message == ""
     assert (
         await file_path.read_text()
         == "  // OpCopyMemory is core - no capabilities needed\nvoid foo() {}\n"
@@ -213,30 +212,28 @@ async def test_replace_outside_work_directory_with_prefix(
 async def test_replace_nonexistent_file(
     edit_file_tool: EditFile, temp_work_dir: KaosPath
 ):
-    """Test replacing in a non-existent file."""
+    """Test editing a non-existent file."""
     file_path = temp_work_dir / "nonexistent.txt"
-
     result = await edit_file_tool(
         Params(path=str(file_path), edit=Edit(old="old", new="new"))
     )
-
     assert result.is_error
-    assert "does not exist" in result.message
+    assert result.brief == "File not found"
+    assert result.message == "File not found: nonexistent.txt"
 
 
 async def test_replace_directory_instead_of_file(
     edit_file_tool: EditFile, temp_work_dir: KaosPath
 ):
-    """Test replacing in a directory instead of a file."""
+    """Test editing a directory instead of a file."""
     dir_path = temp_work_dir / "directory"
     await dir_path.mkdir()
-
     result = await edit_file_tool(
         Params(path=str(dir_path), edit=Edit(old="old", new="new"))
     )
-
     assert result.is_error
-    assert "is not a file" in result.message
+    assert result.message == "Path is a directory, not a file: directory"
+    assert result.brief == "Invalid path"
 
 
 async def test_replace_mixed_multiple_edits(
@@ -260,18 +257,14 @@ async def test_replace_mixed_multiple_edits(
     )
 
     assert not result.is_error
-    assert "successfully edited" in result.message
+    assert result.output.startswith("Edited ") and result.message == ""
     assert await file_path.read_text() == "fruit fruit tasty fruit cherry"
 
 
 async def test_replace_ambiguous_edit_fails_even_when_another_edit_succeeds(
     edit_file_tool: EditFile, temp_work_dir: KaosPath
 ) -> None:
-    """One ambiguous anchor must fail the call although another edit matches.
-
-    The per-edit results are collected: the successful replacement must not
-    swallow the ambiguous one, and nothing is written.
-    """
+    """One ambiguous anchor aborts the whole batch without writing anything."""
     target = temp_work_dir / "mixed.txt"
     await target.write_text("x x x z\n")
     result = await edit_file_tool(
@@ -285,8 +278,11 @@ async def test_replace_ambiguous_edit_fails_even_when_another_edit_succeeds(
     )
     assert result.is_error
     assert result.brief == "Ambiguous match"
-    assert "ambiguous" in result.message.lower()
-    assert "replace_all" in result.message
+    assert result.message == (
+        "No replacements were made in mixed.txt: edit #1 has multiple matches. "
+        "0 of 2 edits applied; file unchanged."
+    )
+    assert "Matches:" in result.output
     assert await target.read_text() == "x x x z\n"
 
 
@@ -303,7 +299,7 @@ async def test_replace_empty_strings(
     )
 
     assert not result.is_error
-    assert "successfully edited" in result.message
+    assert result.output.startswith("Edited ") and result.message == ""
     assert await file_path.read_text() == "Hello !"
 
 
@@ -351,7 +347,7 @@ async def test_replace_approval_rejected(runtime: Runtime, session: Session, tem
 
 
 async def test_replace_invalid_json(edit_file_tool: EditFile, temp_work_dir: KaosPath):
-    """Test editing a JSON file to make it invalid returns a format error."""
+    """Unrepairable invalid JSON is written and reported as advisory ToolOk warning."""
     file_path = temp_work_dir / "test.json"
     await file_path.write_text('{"key": "value"}')
 
@@ -363,9 +359,11 @@ async def test_replace_invalid_json(edit_file_tool: EditFile, temp_work_dir: Kao
             )
         )
 
-    assert result.is_error
-    assert "successfully edited" in result.message
-    assert "JSON decode error" in result.message
+    assert not result.is_error
+    assert result.message == ""
+    assert result.output.startswith("Edited test.json (1 replacement)\n")
+    assert "Warning: format check reported an issue (file was written):" in result.output
+    assert "JSON decode error" in result.output
     assert await file_path.read_text() == '{"key": broken}'
 
 
@@ -382,12 +380,12 @@ async def test_replace_valid_json(edit_file_tool: EditFile, temp_work_dir: KaosP
     )
 
     assert not result.is_error
-    assert "successfully edited" in result.message
+    assert result.output.startswith("Edited ") and result.message == ""
     assert await file_path.read_text() == '{"key": "new"}'
 
 
 async def test_replace_invalid_xml(edit_file_tool: EditFile, temp_work_dir: KaosPath):
-    """Test editing an XML file to make it invalid returns a format error."""
+    """Invalid XML edit is written and reported as advisory ToolOk warning."""
     file_path = temp_work_dir / "test.xml"
     await file_path.write_text("<root>old</root>")
 
@@ -398,9 +396,11 @@ async def test_replace_invalid_xml(edit_file_tool: EditFile, temp_work_dir: Kaos
         )
     )
 
-    assert result.is_error
-    assert "successfully edited" in result.message
-    assert "XML parse error" in result.message
+    assert not result.is_error
+    assert result.message == ""
+    assert result.output.startswith("Edited test.xml (1 replacement)\n")
+    assert "Warning: format check reported an issue (file was written):" in result.output
+    assert "XML parse error" in result.output
     assert await file_path.read_text() == "<root><broken</root>"
 
 
@@ -417,12 +417,12 @@ async def test_replace_valid_xml(edit_file_tool: EditFile, temp_work_dir: KaosPa
     )
 
     assert not result.is_error
-    assert "successfully edited" in result.message
+    assert result.output.startswith("Edited ") and result.message == ""
     assert await file_path.read_text() == "<root>new</root>"
 
 
 async def test_replace_edit_empty_old(edit_file_tool: EditFile, temp_work_dir: KaosPath):
-    """Test that an edit with an empty old string results in no replacements."""
+    """Empty old_string returns its distinct template, not a false 'not found'."""
     file_path = temp_work_dir / "test.txt"
     await file_path.write_text("Hello world!")
 
@@ -431,13 +431,16 @@ async def test_replace_edit_empty_old(edit_file_tool: EditFile, temp_work_dir: K
     )
 
     assert result.is_error
-    assert "No replacements were made" in result.message
+    assert result.message == (
+        "old_string must not be empty in test.txt. Use write to create or overwrite a file."
+    )
+    assert await file_path.read_text() == "Hello world!"
 
 
 async def test_replace_edit_old_equals_new(
     edit_file_tool: EditFile, temp_work_dir: KaosPath
 ):
-    """Test that an edit where old equals new results in no replacements."""
+    """old_string == new_string returns its distinct no-changes template."""
     file_path = temp_work_dir / "test.txt"
     await file_path.write_text("Hello world!")
 
@@ -446,31 +449,28 @@ async def test_replace_edit_old_equals_new(
     )
 
     assert result.is_error
-    assert "No replacements were made" in result.message
+    assert result.message == (
+        "No changes to apply to test.txt: old_string and new_string are identical."
+    )
+    assert await file_path.read_text() == "Hello world!"
 
 
 async def test_replace_all_no_match(edit_file_tool: EditFile, temp_work_dir: KaosPath):
     """Test replace_all when the old string is not found."""
     file_path = temp_work_dir / "test.txt"
     await file_path.write_text("Hello world!")
-
     result = await edit_file_tool(
         Params(path=str(file_path), edit=Edit(old="notfound", new="X", replace_all=True))
     )
-
     assert result.is_error
-    assert "No replacements were made" in result.message
+    assert result.message.startswith("Could not find old_string in test.txt.")
+    assert await file_path.read_text() == "Hello world!"
 
 
 async def test_replace_all_repeat_same_edit_reports_no_replacements(
     edit_file_tool: EditFile, temp_work_dir: KaosPath
 ):
-    """Re-running an identical replace_all edit must not report phantom replacements.
-
-    Regression: after replacing all `line` -> `LINE`, repeating the same edit
-    used to replay against the recorded snapshot and report "4 total
-    replacement(s)" even though the file content did not change.
-    """
+    """Repeating an already-applied replace_all fails cleanly."""
     file_path = temp_work_dir / "test.txt"
     original = "line one\nline two\nline three\nline four\n"
     await file_path.write_text(original)
@@ -479,18 +479,16 @@ async def test_replace_all_repeat_same_edit_reports_no_replacements(
         Params(path=str(file_path), edit=Edit(old="line", new="LINE", replace_all=True))
     )
     assert not first.is_error
-    assert "4 total replacement" in first.message
+    assert first.output == "Edited test.txt (4 replacements)"
     expected = "LINE one\nLINE two\nLINE three\nLINE four\n"
     assert await file_path.read_text() == expected
 
-    # Re-run the exact same edit: no lowercase `line` remains, so this is a
-    # no-op and must be reported as such — not as another 4 replacements.
     second = await edit_file_tool(
         Params(path=str(file_path), edit=Edit(old="line", new="LINE", replace_all=True))
     )
     assert second.is_error
-    assert "No replacements were made" in second.message
-    assert "total replacement" not in second.message
+    assert second.message.startswith("Could not find old_string in test.txt.")
+    assert "Edited " not in second.output
     assert await file_path.read_text() == expected
 
 
@@ -595,13 +593,17 @@ def test_apply_edit_replace_all_no_match():
 async def test_edit_outside_work_dir_has_warning(
     edit_file_tool: EditFile, outside_file: Path
 ):
-    """Editing outside work-dir should include [out of work-dir] in success message."""
+    """Editing outside work-dir reports the forward-slash absolute path."""
     outside_file.write_text("original content", encoding="utf-8")
     result = await edit_file_tool(
         Params(path=str(outside_file), edit=Edit(old="original", new="modified"))
     )
     assert not result.is_error
-    assert "[out of work-dir]" in result.message
+    assert result.message == ""
+    assert result.output.startswith("Edited ")
+    assert result.output.endswith(" (1 replacement)")
+    assert outside_file.name in result.output
+    assert "\\" not in result.output
 
 
 async def test_edit_inside_work_dir_no_warning(
@@ -620,44 +622,36 @@ async def test_edit_inside_work_dir_no_warning(
 async def test_edit_outside_work_dir_nonexistent_has_warning(
     edit_file_tool: EditFile, outside_file: Path
 ):
-    """Error editing non-existent outside file should include [out of work-dir]."""
+    """Non-existent outside file error uses forward-slash absolute path."""
     result = await edit_file_tool(
         Params(path=str(outside_file), edit=Edit(old="foo", new="bar"))
     )
     assert result.is_error
-    assert "[out of work-dir]" in result.message
+    assert result.message.startswith("File not found: ")
+    assert "\\" not in result.message
+    assert outside_file.name in result.message
 
 
 async def test_edit_outside_work_dir_directory_has_warning(
     edit_file_tool: EditFile
 ):
-    """Editing a directory outside work-dir should include [out of work-dir]."""
+    """Directory outside work-dir error template."""
     import tempfile
     with tempfile.TemporaryDirectory() as tmpdir:
         result = await edit_file_tool(
             Params(path=tmpdir, edit=Edit(old="foo", new="bar"))
         )
         assert result.is_error
-        assert "[out of work-dir]" in result.message
-
-
-# --- mark_dirty / external modification tests ---
+        assert result.message.startswith("Path is a directory, not a file: ")
 
 
 async def test_edit_after_external_modification_succeeds(
     edit_file_tool: EditFile, temp_work_dir: KaosPath, session
 ):
-    """Editing a file modified externally since the last read succeeds.
-
-    The FileMTime guard was removed: EditFile no longer refuses to edit a
-    file whose mtime changed externally. The edit applies to the current
-    on-disk content.
-    """
+    """Editing a file modified externally succeeds (with drift note in output)."""
     file_path = temp_work_dir / "changed.txt"
     await file_path.write_text("original content")
 
-    # Simulate an external modification: pre-populate a stale read baseline
-    # so the recorded read time is older than the file's current mtime.
     from kimi_cli.utils.path import kaos_path_from_user_input
     key = str(kaos_path_from_user_input(str(file_path)).canonical())
     st = await file_path.stat()
@@ -669,14 +663,15 @@ async def test_edit_after_external_modification_succeeds(
     )
 
     assert not result.is_error
-    assert "successfully edited" in result.message
+    assert result.output.startswith("Edited changed.txt (1 replacement)")
+    assert result.message == ""
     assert await file_path.read_text() == "modified content"
 
 
 async def test_edit_new_file_not_in_dict_succeeds(
     edit_file_tool: EditFile, temp_work_dir: KaosPath
 ):
-    """Editing a file not in tracker dict should succeed normally."""
+    """Editing a file not in tracker dict succeeds normally."""
     file_path = temp_work_dir / "new_untracked.txt"
     await file_path.write_text("original content")
 
@@ -685,5 +680,6 @@ async def test_edit_new_file_not_in_dict_succeeds(
     )
 
     assert not result.is_error
-    assert "successfully edited" in result.message
+    assert result.output == "Edited new_untracked.txt (1 replacement)"
+    assert result.message == ""
     assert await file_path.read_text() == "modified content"

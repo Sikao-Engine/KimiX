@@ -756,9 +756,10 @@ def _compaction_export_missing(prompt: str, work_dir: Any) -> bool:
 _COMPACTION_MIN_PROGRESS_RATIO: float = 0.10
 """Minimum relative reduction for a compaction to count as progress.
 
-A compaction that leaves the context above the threshold *and* cuts less than
-this fraction is treated as "no progress": the next attempt escalates and the
-auto path is eventually suppressed instead of repeating the same call.
+A compaction that leaves the context at or above 85% of the threshold *and*
+cuts less than this fraction is treated as "no progress": the next attempt
+escalates and the auto path is eventually suppressed instead of repeating the
+same call.
 """
 
 
@@ -1080,6 +1081,7 @@ class KimiSoul:
             micro_compress_min_saved_chars=self._loop_control.prune_micro_compress_min_saved_chars,
             min_cache_prefix_depth=self._loop_control.prune_min_cache_prefix_depth,
             cache_loss_penalty=self._loop_control.prune_cache_loss_penalty,
+            session=self._runtime.session,
         )
         with suppress(Exception):
             self._pruner.seed_ref_counter(self._history_index.max_prune_ref_index())
@@ -1212,7 +1214,7 @@ class KimiSoul:
 
         self._compact_cache_dir: list[Path] = []
         # Auto-compaction hysteresis: a compaction that does not bring the
-        # context below the threshold (or does not cut it by at least
+        # context below 85% of the threshold (or cut it by at least
         # ``_COMPACTION_MIN_PROGRESS_RATIO``) must not be retried blindly.
         self._compaction_no_progress: int = 0
         self._compaction_in_progress: bool = False
@@ -2536,10 +2538,16 @@ class KimiSoul:
         The threshold is usage-independent (output reserve + free-space floors
         vs. the policy ratio), so it can be computed once per step and reused
         for the pruning comparison and the post-compaction progress check.
-        Without an LLM there is no window to fill: never trigger.
+        Without an LLM, or with an unknown/invalid context window, there is no
+        trustworthy window to fill: never trigger.
         """
         llm = self._runtime.llm
-        if llm is None:
+        if (
+            llm is None
+            or not isinstance(llm.max_context_size, int)
+            or isinstance(llm.max_context_size, bool)
+            or llm.max_context_size <= 0
+        ):
             return sys.maxsize
         return compaction_threshold(
             llm.max_context_size,
@@ -2602,8 +2610,9 @@ class KimiSoul:
     ) -> None:
         """Update the no-progress streak after an auto-compaction."""
         self._last_auto_compaction_step = step_no
+        relieved = after < threshold * 0.85
         reduced = before > 0 and after <= before * (1 - _COMPACTION_MIN_PROGRESS_RATIO)
-        if after < threshold or reduced:
+        if relieved or reduced:
             self._compaction_no_progress = 0
             self._compaction_suppressed_logged = False
             logger.debug(
@@ -3386,6 +3395,14 @@ class KimiSoul:
             logger.debug("Failed to refresh skill catalog for live prompt", exc_info=True)
 
     def _build_live_system_prompt(self) -> str:
+        def _append_block(text: str, block: str) -> str:
+            # Keep a trailing <env> footer as the very last block so volatile
+            # OS/WORK_DIR/PID lines never break cross-task prefix caching.
+            if "\n\n<env>" in text:
+                head, tail = text.rsplit("\n\n<env>", 1)
+                return f"{head}\n\n{block}\n\n<env>{tail}"
+            return f"{text}\n\n{block}"
+
         self._refresh_skill_catalog_if_dirty()
         prompt = self._agent.get_system_prompt()
         if isinstance(self._agent.toolset, KimiToolset) and self._agent.toolset.deferred_tools:
@@ -3394,12 +3411,12 @@ class KimiSoul:
                     max_tokens=self._loop_control.tool_search_catalog_max_tokens
                 )
                 if catalog:
-                    prompt = f"{prompt}\n\n{catalog}"
+                    prompt = _append_block(prompt, catalog)
         # Session-start RepoMem snapshot is computed at most once per session
         # (before prefix freeze) so the frozen system prompt is byte-stable.
         snapshot = self._get_repomem_session_snapshot_for_prompt()
         if snapshot and snapshot not in prompt:
-            prompt = f"{prompt}\n\n{snapshot}"
+            prompt = _append_block(prompt, snapshot)
         return prompt
 
     # ── RepoMem convergence helpers (off-loop, failure-isolated) ──────────

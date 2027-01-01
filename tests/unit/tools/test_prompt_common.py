@@ -97,11 +97,15 @@ def test_shared_fragments_identical() -> None:
         }
         assert len(set(values.values())) == 1, f"{field} descs diverged: {values}"
 
-    # timeout: all four shell/python tools use seconds; pwsh keeps an extra
-    # executor sentence but shares the same unit/range as the shared field.
-    for model in (BashParams, PyParams, RunParams):
+    # timeout: python/Run keep the shared factory default 30; PR-E S-A gives
+    # shell tools (bash and pwsh) their own default 120 with the same 1..1200 range.
+    for model in (PyParams, RunParams):
         assert desc(model, "timeout") == "Timeout in seconds."
-    assert desc(PowershellParams, "timeout").startswith("Timeout in seconds")
+    for model in (BashParams, PowershellParams):
+        assert desc(model, "timeout") == "Timeout in seconds (default 120, max 1200)."
+        tprop = model.model_json_schema()["properties"]["timeout"]
+        assert tprop["default"] == 120
+        assert (tprop["minimum"], tprop["maximum"]) == (1, 1200)
     assert "timeout" in PowershellParams.model_json_schema()["properties"]
     assert "timeoutMs" not in PowershellParams.model_json_schema()["properties"]
 
@@ -117,11 +121,17 @@ def test_shared_fragments_identical() -> None:
         assert "deduplicate_output" not in model.model_json_schema()["properties"]
         assert "token_kill" not in model.model_json_schema()["properties"]
 
-    # cwd/workdir: Bash and Run accept it; Powershell/Python keep cd / process cwd.
-    assert "cwd" in BashParams.model_json_schema()["properties"]
-    assert "workdir" not in BashParams.model_json_schema()["properties"]  # alias
-    assert "cwd" not in PowershellParams.model_json_schema()["properties"]
+    # workdir (S-A): Bash and Powershell expose workdir (cwd is a hidden alias);
+    # Python has neither; Run keeps its own cwd parameter.
+    for model in (BashParams, PowershellParams):
+        props = model.model_json_schema()["properties"]
+        assert "workdir" in props
+        assert "cwd" not in props
+        # aliases still map to the field
+    assert BashParams.model_validate({"command": "x", "cwd": "a"}).cwd == "a"
+    assert PowershellParams.model_validate({"command": "x", "cwd": "a"}).workdir == "a"
     assert "cwd" not in PyParams.model_json_schema()["properties"]
+    assert "workdir" not in PyParams.model_json_schema()["properties"]
     assert "cwd" in RunParams.model_json_schema()["properties"]
 
     # mode: execute/send/interactive modes documented; deprecated aliases are
@@ -165,41 +175,40 @@ def test_normalize_mode_validator() -> None:
 # ── Layer-2(b) description snapshots ──────────────────────────────────────
 
 def test_descriptions_unchanged() -> None:
-    """The four composed descriptions must match the expected snapshots.
-
-    Snapshot reflects the post-Layer-2(b) wire text: the generic conventions
-    (fold, dedup, ``rtk``, ``cwd``/``workdir`` aliases) were deleted from the
-    descriptions — they now live once in the system.md conventions block —
-    and only tool-specific sentences remain.
-    """
+    """Shell descriptions match the PR-E S-A static snapshots; python/Run unchanged."""
     tools = _build_tools()
 
-    # Proactive self-kill hint appended by the shell tools at init time; the
-    # PID is the live process PID, so the snapshot interpolates it.
-    self_kill_hint_text = (
-        f" Safety: runs in the agent process (PID {os.getpid()}); never stop that PID, "
-        "its parents, or this process's image — the agent-process guard blocks it."
+    bash_win_desc = (
+        "Execute a command in Git Bash and return its combined stdout and stderr. "
+        "Commands run on Windows in bash using POSIX shell syntax (not PowerShell cmdlets). "
+        "Each call starts a fresh shell process; set workdir instead of cd when possible. "
+        "Quote paths containing spaces and discard output with /dev/null (never nul). "
+        "Prefer read, edit, write, and grep over shell equivalents. "
+        "Commands still running after timeout move to the background; monitor them with job_output. "
+        "Non-zero exits append Exit code: N at the end."
     )
+    assert len(bash_win_desc) == 510
+    assert tools["bash"].description == bash_win_desc
 
-    assert tools["bash"].description == (
-        "Execute a bash command, ALWAYS native POSIX syntax. "
-        "For long sessions: mode='send' or mode='interactive', then task_id=<id> to continue; "
-        "wait_for_pattern to block; job_output to monitor; send 'exit' to close."
-          " On Windows prefer the `pwsh` tool. Git Bash `cmd` is auto-fixed before it runs:"
-          " unquoted `\\`→`/`, `/tmp/…`, `/c/…`→native paths, `nul`→`/dev/null`, `cd /d`→`cd`,"
-          " msiexec-style `//flag`→`/flag` (MSYS path conversion is off; `/flag` passes"
-          " verbatim), missing POSIX tools (`open`, `watch`, `sudo`, …)"
-          "→fallbacks, cmd.exe forms→bash; unfixable commands are rejected with the reason."
-          + self_kill_hint_text
+    pwsh_strict_desc = (
+        "Execute a PowerShell command and return its combined stdout and stderr. "
+        "Runs on Windows in PowerShell 7+ (pwsh). Each call starts a fresh shell process; "
+        "set workdir instead of Set-Location when possible. Use $env:NAME for variables and "
+        "$null or Out-Null (never nul) to discard output. Quote paths with spaces. "
+        "Prefer read, edit, write, and grep over shell equivalents. "
+        "Commands still running after timeout move to the background; check them with job_output. "
+        "Non-zero exits append Exit code: N."
     )
+    assert len(pwsh_strict_desc) == 493
+    assert tools["pwsh"].description == pwsh_strict_desc
 
-    assert tools["pwsh"].description == (
-        "<PWSH_MD> "
-        "For long sessions: mode='send' or mode='interactive', then task_id=<id> to continue; "
-        "wait_for_pattern to block; job_output to monitor; send 'exit' to close. "
-        "Windows paths must use backslashes (`\\`) instead of forward slashes (`/`)."
-        + self_kill_hint_text
-    )
+    # _base snapshot must match instance description (no post-super drift) and carry no PID.
+    for name in ("bash", "pwsh"):
+        assert tools[name].base.description == tools[name].description
+        assert f"PID {os.getpid()}" not in tools[name].base.description
+        assert "$env:DSH" not in tools[name].base.description
+        assert "[sandbox:" not in tools[name].base.description
+        assert "[exit code:" not in tools[name].base.description
 
     assert tools["python"].description == (
         "Execute Python code or a .py file. "
@@ -221,40 +230,29 @@ def test_descriptions_unchanged() -> None:
     )
 
 
-def test_bash_windows_description_mentions_fix_rules() -> None:
-    """On Windows the Bash description states the automatic Git Bash fix rules.
-
-    The tool rewrites every ``cmd`` (unquoted backslashes + ``fix_bash_command``)
-    before running it, so the wire text must say so — and stay short enough to
-    travel with every request.  It must also point the model at the ``pwsh``
-    tool first, because PowerShell is the native Windows shell.
-    """
+def test_bash_windows_description_s_a_contract() -> None:
+    """Windows opt-in Bash uses the exact 510-char S-A Git Bash description."""
     from kimi_cli.tools.file.bash import bash_tool as bt
 
     tools = _build_tools()
     desc = tools["bash"].description
+    assert desc == bt._BASH_SA_WINDOWS_DESCRIPTION
+    assert len(desc) == 510
     for fragment in (
-        "auto-fixed",
-        "unquoted",  # `_prepare_bash_cmd`: unquoted `\` -> `/`
-        "/tmp/",  # Git Bash virtual POSIX path -> native temp dir
-        "/c/",  # drive-letter spelling -> `C:/`
-          "/dev/null",  # `nul` rewrite
-          "cd /d",
-          "//flag",  # doubled-slash native-tool flag rewrite
-          "rejected",  # BashFix.unsupported gate
+        "Git Bash",
+        "POSIX shell syntax",
+        "workdir",
+        "/dev/null (never nul)",
+        "move to the background",
+        "job_output",
+        "Exit code: N at the end.",
     ):
-        assert fragment in desc, f"Windows bash description missing {fragment!r}"
-    note = bt._WINDOWS_BASH_FIX_DESCRIPTION
-    assert note.startswith(" ")
-    # Windows preference: point at the native-shell tool before the fix rules.
-    assert "prefer the `pwsh` tool" in note
-    assert note.index("`pwsh`") < note.index("auto-fixed")
-    # Concise: one short paragraph, no line breaks, no doubled spaces.
-    assert "\n" not in note and len(note) < 420
+        assert fragment in desc, f"Windows bash S-A description missing {fragment!r}"
+    assert "\n" not in desc and "auto-fixed" not in desc
 
 
 def test_bash_non_windows_description_omits_fix_rules() -> None:
-    """Off Windows the fix note is absent: nothing rewrites the command there."""
+    """On POSIX Bash uses the clean POSIX S-A description (no Git Bash-specific text)."""
     from kimi_cli.tools.file.bash import bash_tool as bt
     from kimi_cli.tools.file.bash.bash_tool import Bash
 
@@ -262,15 +260,19 @@ def test_bash_non_windows_description_omits_fix_rules() -> None:
         bt, "_should_enable_bash", return_value=True
     ), mock.patch.object(bt, "find_bash", return_value="/bin/bash"):
         tool = Bash(_FakeSession())
-    assert tool.description.startswith("Execute a bash command, ALWAYS native POSIX syntax. ")
+    assert tool.description == bt._BASH_SA_POSIX_DESCRIPTION
+    assert tool.description.startswith(
+        "Execute a command in bash and return its combined stdout and stderr using POSIX shell syntax."
+    )
+    assert "Git Bash" not in tool.description
     assert "auto-fixed" not in tool.description
-    assert "/dev/null" not in tool.description
+    assert "Set-Location" not in tool.description
 
 
 def test_generic_conventions_removed_from_tool_text() -> None:
-    """Layer 2(b): generic conventions no longer repeat inside each tool."""
+    """Layer 2(b) + S-A: generic conventions removed; shell schemas slim to 3 params."""
     tools = _build_tools()
-    for tool in tools.values():
+    for name, tool in tools.items():
         desc = tool.description
         assert "head+tail fold" not in desc
         assert "token_kill" not in desc
@@ -278,12 +280,17 @@ def test_generic_conventions_removed_from_tool_text() -> None:
         assert "`cwd`/`workdir` sets" not in desc
         assert "Accepts `cmd` or `command` parameter" not in desc
         assert "Accepts `command` or `cmd` parameter" not in desc
-        # per-tool param schemas keep only the minimal, tool-specific text
         schema = tool.params.model_json_schema()
-        timeout_prop = "timeout"
-        assert schema["properties"][timeout_prop]["description"]
-        assert schema["properties"]["max_lines"]["description"] == "Max lines to return. None = unlimited."
-        assert schema["properties"]["wait_for_pattern"]["description"] == "Pattern to wait for in the tool output."
+        assert schema["properties"]["timeout"]["description"]
+        if name in ("bash", "pwsh"):
+            assert set(schema["properties"]) == {"command", "workdir", "timeout"}
+            assert schema["required"] == ["command"]
+            # Hidden compatibility fields still exist as model fields.
+            for hidden in ("mode", "task_id", "wait_for_pattern", "max_lines"):
+                assert hidden in tool.params.model_fields
+        else:
+            assert schema["properties"]["max_lines"]["description"] == "Max lines to return. None = unlimited."
+            assert schema["properties"]["wait_for_pattern"]["description"] == "Pattern to wait for in the tool output."
 
 
 def test_conventions_block_in_system_prompt() -> None:
@@ -400,8 +407,11 @@ def test_pwsh_legacy_timeout_ms_converts_to_seconds() -> None:
     assert PowershellParams(cmd="echo hi", timeoutMs=30000).timeout == 30
     # Canonical `timeout` wins when both spellings are supplied.
     assert PowershellParams(cmd="echo hi", timeout=5, timeoutMs=30000).timeout == 5
-    # Sub-second legacy values floor to the 1s minimum.
+    # Legacy values round UP (ceil) to whole seconds and clamp to [1, 1200].
     assert PowershellParams(cmd="echo hi", timeoutMs=500).timeout == 1
+    assert PowershellParams(cmd="echo hi", timeoutMs=1500).timeout == 2
+    assert PowershellParams(cmd="echo hi", timeoutMs=10_000_000).timeout == 1200
+    assert PowershellParams(cmd="echo hi", timeoutMs=0).timeout == 1
 
 
 def test_shell_cmd_required_validator_shared() -> None:
@@ -409,14 +419,25 @@ def test_shell_cmd_required_validator_shared() -> None:
     from kimi_cli.tools.file.bash.bash_tool import BashParams
     from kimi_cli.tools.file.bash.pwsh_tool import PowershellParams
 
-    for model, field in ((BashParams, "cmd"), (PowershellParams, "command")):
-        with pytest.raises(ValidationError, match=rf"{field} cannot be empty when mode='execute'"):
+    for model in (BashParams, PowershellParams):
+        # Missing `command` fails Pydantic's required check on the wire key.
+        with pytest.raises(ValidationError) as exc_info:
             model.model_validate({"mode": "execute"})
-        with pytest.raises(ValidationError, match=rf"{field} cannot be empty when continuing"):
-            model.model_validate({"mode": "send", "task_id": "abc"})
-        ok = model.model_validate({"mode": "send", "task_id": "abc", "cmd": "echo hi"})
+        assert any("command" in str(err["loc"]) for err in exc_info.value.errors())
+        # Empty string passes required check and hits _validate_cmd, which
+        # always names the wire key `command` (never Python field `cmd`).
+        with pytest.raises(ValidationError, match=r"command cannot be empty when mode='execute'"):
+            model.model_validate({"mode": "execute", "command": ""})
+        with pytest.raises(ValidationError, match=r"command cannot be empty when continuing"):
+            model.model_validate({"mode": "send", "task_id": "abc", "command": ""})
+        # interactive mode allows command=""
+        assert model.model_validate({"mode": "interactive", "command": ""}).mode == "interactive"
+        ok = model.model_validate({"mode": "send", "task_id": "abc", "command": "echo hi"})
         assert ok.task_id == "abc"
         assert ok.mode == "send"
+        # Bash also accepts `cmd` via populate_by_name and maps workdir/cwd.
+    assert BashParams.model_validate({"cmd": "x", "workdir": "/tmp"}).cmd == "x"
+    assert BashParams.model_validate({"cmd": "x", "workdir": "/tmp"}).cwd == "/tmp"
 
 
 def test_python_params_still_validate_source() -> None:
@@ -436,12 +457,10 @@ def test_timeout_cap_shared_by_all_long_running_tools() -> None:
     """bash / pwsh / python / Run advertise one cap (1200s).
 
     ``MAX_TIMEOUT_SECONDS`` in ``prompt_common`` is the single source of truth
-    for the *process-spawning* tools: ``timeout_field()`` (bash, python, Run)
-    and the hand-written ``Field`` of ``pwsh`` all bind their ``le=`` to it, so
-    the schema maximum cannot drift per tool.  ``job_output`` only observes an
-    already-running task instead of spawning one, so it intentionally documents
-    its own (longer) cap, ``background.MAX_JOB_OUTPUT_TIMEOUT_SECONDS``, which
-    is pinned here as well.
+    for the *process-spawning* tools' 1200s ceiling: ``timeout_field()`` (python, Run)
+    and the shell-specific ``Field``s of bash/pwsh (default 120, cap 1200) share
+    that ceiling. ``job_output`` documents its own (longer) cap,
+    ``background.MAX_JOB_OUTPUT_TIMEOUT_SECONDS``, which is pinned here as well.
     """
     from kimi_cli.tools.background import MAX_JOB_OUTPUT_TIMEOUT_SECONDS, TaskOutputParams
     from kimi_cli.tools.file.bash.bash_tool import BashParams
@@ -458,6 +477,11 @@ def test_timeout_cap_shared_by_all_long_running_tools() -> None:
     probe = _TimeoutProbe.model_json_schema()["properties"]["timeout"]
     assert probe["default"] == 30
     assert (probe["minimum"], probe["maximum"]) == (1, MAX_TIMEOUT_SECONDS)
+    # PR-E shell timeout default is 120; shared timeout_field() stays default 30.
+    assert BashParams.model_json_schema()["properties"]["timeout"]["default"] == 120
+    assert PowershellParams.model_json_schema()["properties"]["timeout"]["default"] == 120
+    assert PyParams.model_json_schema()["properties"]["timeout"]["default"] == 30
+    assert RunParams.model_json_schema()["properties"]["timeout"]["default"] == 30
     models = (BashParams, PowershellParams, PyParams, RunParams)
     for model in models:
         prop = model.model_json_schema()["properties"]["timeout"]

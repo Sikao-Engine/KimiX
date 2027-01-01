@@ -73,6 +73,8 @@ def _output_text(result: ToolResult) -> str:
 
 @pytest.mark.asyncio
 async def test_worker_initial_tool_surface_is_slim(runtime: Runtime) -> None:
+    import sys
+
     agent = await load_agent(WORKER_MANIFEST, runtime, mcp_configs=[])
     toolset = agent.toolset
     tools = toolset.sorted_tools
@@ -84,8 +86,9 @@ async def test_worker_initial_tool_surface_is_slim(runtime: Runtime) -> None:
     assert demoted.isdisjoint(names), f"second-class tools leaked: {demoted & names}"
     assert demoted <= set(toolset.second_class_tools)
     # Core coding tools stay first class.
+    primary_shell = "pwsh" if sys.platform == "win32" else "bash"
     for core in (
-        "read", "edit", "write", "grep", "bash", "tool_search",
+        "read", "edit", "write", "grep", primary_shell, "tool_search",
         "job_output", "python", "subagent", "todo_list",
     ):
         assert core in names, f"missing first-class core tool: {core}"
@@ -95,10 +98,13 @@ async def test_worker_initial_tool_surface_is_slim(runtime: Runtime) -> None:
     assert "todo_list" not in toolset.second_class_tools
     assert not toolset.is_deferred("subagent")
     assert not toolset.is_deferred("todo_list")
-    assert len({name for name in names if name != "pwsh"}) <= 10
+    if sys.platform == "win32":
+        assert "bash" not in names
+        assert "pwsh" not in toolset.second_class_tools
+    assert len({name for name in names if name not in ("pwsh", "bash")}) <= 10
     total_chars = len(orjson.dumps([tool.model_dump() for tool in tools]))
-    # Slimmed first-class `todo_list` (~2.3K schema chars): measured total is
-    # 15,586 chars, so the cap is 16_000.
+    # PR-E S-A slim shell schemas/descriptions bring the worker toolset down to
+    # ~14.8k chars; keep the tightened 16,000 char budget.
     assert total_chars <= 16_000, f"initial tool schema too large: {total_chars} chars"
 
 
@@ -201,10 +207,15 @@ def test_non_interactive_applies_worker_cost_defaults() -> None:
 
     from kimi_cli.config import LoopControl
 
+    assert _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 0
+    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 0
+
     lc = LoopControl(non_interactive=True)
     _apply_worker_cost_defaults(lc, {})
-    assert lc.prune_soft_token_threshold == _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD
-    assert lc.compaction_soft_token_threshold == _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD
+    assert lc.prune_soft_token_threshold == _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 0
+    assert lc.compaction_soft_token_threshold == _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 0
+    assert lc.async_compaction_enabled is False
+    assert lc.tool_output_max_bytes == 51_200
     # Never early stop a normal run: the worker defaults must NOT pin a task
     # budget (a budget hard-stops the turn while the provider is still fine).
     assert lc.task_token_budget is None
@@ -249,13 +260,14 @@ def test_apply_cli_env_overrides_populates_worker_defaults(monkeypatch: pytest.M
     )
     lc = cfg.loop_control
     assert lc.non_interactive is True
-    assert lc.prune_soft_token_threshold == 24_000
-    assert lc.compaction_soft_token_threshold == 50_000
+    assert lc.prune_soft_token_threshold == 0
+    assert lc.compaction_soft_token_threshold == 0
     # Unlimited task budget: the model quits the session, not a hard stop.
     assert lc.task_token_budget is None
     assert lc.adaptive_reasoning_enabled is False
     assert lc.async_compaction_enabled is False
-    assert lc.tool_output_max_bytes == 32_768
+    assert lc.tool_output_max_bytes == 51_200
+
     assert lc.adaptive_reasoning_max_effort == "high"
     assert lc.exploration_nudge_steps == 0
 
@@ -756,7 +768,12 @@ def test_worker_prompt_carries_defection_guidance() -> None:
     prompt_fn = get_system_prompt(yolo=True, work_dir="C:/ws", agent_role=SystemPromptType.Worker)
     prompt = prompt_fn(
         SimpleNamespace(
-            config=SimpleNamespace(loop_control=SimpleNamespace(worker_guidance_enabled=True)),
+            config=SimpleNamespace(
+                loop_control=SimpleNamespace(
+                    worker_guidance_enabled=True,
+                    tool_guidance_enabled=False,
+                )
+            ),
             builtin_args=SimpleNamespace(KIMI_OS="Windows", KIMI_WORK_DIR="C:/ws", KIMI_SKILLS="")
         )
     )
@@ -764,10 +781,12 @@ def test_worker_prompt_carries_defection_guidance() -> None:
     assert "Once a targeted test passes after your last edit, stop" in prompt
     # K-1: stateful class contract + repeated-call self-test.
     assert "Stateful classes: consume or reset state per call" in prompt
-    # K-5 / K-7: explore with grep, narrow reads, batched shell steps.
+    # K-5 / K-7: explore with grep, narrow reads, parallel tool calls.
     assert "Grep the symbol or test name first, then read a narrow span" in prompt
+    assert "batch shell steps" not in prompt
     # K-2 (T27): edits go through edit/write; scripted replaces must assert.
-    assert "Edit files with `edit`/`write`, never a silent string replace in bash" in prompt
+    # PR-E: Windows default shell is pwsh, so default guidance names pwsh.
+    assert "Edit files with `edit`/`write`, never a silent string replace in pwsh" in prompt
     # K-2 (T27): verify the prompt's acceptance examples, not just repo tests.
     assert "run the acceptance examples the prompt states" in prompt
     # K-6: concise final answer.
@@ -776,8 +795,82 @@ def test_worker_prompt_carries_defection_guidance() -> None:
     assert "mvn -o -q" in prompt
     # Deferred tools are discoverable through tool_search.
     assert "Deferred tools" in prompt and "tool_search(exact_name=...)" in prompt
+    assert "# Tool guidance" not in prompt
+    assert "one action per turn" not in prompt
     # The prompt stays compact (the tool schemas carry the bulk of the budget).
     assert len(prompt) < 2_500
+
+    # Explicit bash preference still renders bash guidance (POSIX / opt-in).
+    bash_prompt = get_system_prompt(yolo=True, work_dir="C:/ws", agent_role=SystemPromptType.Worker)(
+        SimpleNamespace(
+            config=SimpleNamespace(
+                loop_control=SimpleNamespace(
+                    worker_guidance_enabled=True,
+                    tool_guidance_enabled=False,
+                )
+            ),
+            builtin_args=SimpleNamespace(
+                KIMI_OS="Windows", KIMI_WORK_DIR="C:/ws", KIMI_SKILLS="", KIMI_SHELL="bash"
+            ),
+        )
+    )
+    assert "Edit files with `edit`/`write`, never a silent string replace in bash" in bash_prompt
+
+
+def test_worker_prompt_with_tool_guidance_budget() -> None:
+    from kimix.utils.system_prompt import SystemPromptType, get_system_prompt
+
+    def render(wg: bool, tg: bool, shell: str | None = None) -> str:
+        builtin_kwargs = {"KIMI_OS": "Windows", "KIMI_WORK_DIR": "C:/ws", "KIMI_SKILLS": ""}
+        if shell is not None:
+            builtin_kwargs["KIMI_SHELL"] = shell
+        prompt_fn = get_system_prompt(yolo=True, work_dir="C:/ws", agent_role=SystemPromptType.Worker)
+        return prompt_fn(
+            SimpleNamespace(
+                config=SimpleNamespace(
+                    loop_control=SimpleNamespace(
+                        worker_guidance_enabled=wg,
+                        tool_guidance_enabled=tg,
+                    )
+                ),
+                builtin_args=SimpleNamespace(**builtin_kwargs),
+            )
+        )
+
+    full = render(True, True)
+    assert "# Tool guidance" in full
+    assert "Run independent tool calls in one turn for parallel execution" in full
+    assert "Deferred tools" in full and "tool_search(exact_name=...)" in full
+    # Deduplicated against sp_worker_core and sp_worker_tools.
+    assert "Parallel tool calls." not in full
+    assert full.count("tool_search(exact_name=...)") == 1
+    assert "one action per turn" not in full
+    assert "batch shell steps" not in full
+    assert "Persist until done; finish the turn only when the task is complete." in full
+    assert "mvn -o -q" in full
+    # Volatile environment block sits at the very end.
+    assert full.endswith("</env>")
+    assert full.rfind("<env>") > full.index("# Tool guidance")
+    assert len(full) < 4_000
+
+    # Explicit bash shell renders bash guidance.
+    bash_prompt = render(True, True, shell="bash")
+    assert "`bash` takes `command`" in bash_prompt
+
+    # Pure Tool guidance ablation arm (worker_guidance off, tool_guidance on).
+    pure_tg = render(False, True)
+    assert "# Tool guidance" in pure_tg
+    assert "Persist until done" not in pure_tg
+    assert "Verify with tests" not in pure_tg
+    assert "Don't repeat yourself." not in pure_tg
+    assert len(pure_tg) < 2_000
+
+    # pwsh-first shell parameterizes both sp_worker_core and Tool guidance.
+    pwsh_prompt = render(True, True, shell="pwsh")
+    assert "Use `pwsh`/`python` for long commands" in pwsh_prompt
+    assert "never a silent string replace in pwsh" in pwsh_prompt
+    assert "`cmd /c mvn.cmd ...`" in pwsh_prompt
+    assert "`pwsh` takes `command` (PowerShell:" in pwsh_prompt
 
 
 # ── Regression: the convergence gate must never quit a tool-calling step ──────

@@ -258,7 +258,7 @@ async def test_edit_recovers_against_recorded_head(
         )
     )
     assert not result.is_error, result.message
-    assert "since read" in result.message.lower()
+    assert "since read" in result.output.lower()
     assert await f.read_text() == "keep\nREPLACED\nkeep2\n"
 
 
@@ -398,7 +398,7 @@ async def test_write_drift_note_after_external_change(
         WriteParams(file_path=str(f), content="v2\n", mode="overwrite")
     )
     assert not result.is_error, result.message
-    assert "file changed since last read" in result.message
+    assert "file changed since last read" in result.output
     # snapshot recorded the pre-overwrite (drifted) content
     head = get_file_snapshot_store(session).head(str(f))
     assert head is not None
@@ -425,7 +425,7 @@ async def test_edit_drift_note_after_external_change(
         EditParams(file_path=str(f), edit=[ReplaceEditItem(old="keep me", new="KEPT")])
     )
     assert not result.is_error, result.message
-    assert "file changed since last read" in result.message
+    assert "file changed since last read" in result.output
     assert await f.read_text() == "aaa\nKEPT\nccc\nextra\n"
 
 

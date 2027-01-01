@@ -97,7 +97,7 @@ async def test_read_symbol_exact_lines_and_fallbacks(
     assert "return z" in result.output
     assert "def baz" not in result.output
     # Line-numbered output starts at or before the bar line (2 lines context).
-    assert f"{bar_line:6d}\t" in result.output
+    assert f"{bar_line}: " in result.output
     assert f"{baz_line:6d}\t" not in result.output
     assert "symbol `Foo.bar`" in result.message
 
@@ -113,11 +113,12 @@ async def test_read_symbol_exact_lines_and_fallbacks(
     assert "unavailable" in fallback.output.lower() or "unavailable" in fallback.message.lower()
 
 
-async def test_read_cache_dedup_pointer_force_reread_and_edit_invalidation(
+async def test_read_cache_records_but_never_replaces_content_by_default(
     read_file_tool, write_file_tool, runtime, session, temp_work_dir: KaosPath
 ) -> None:
-    # Cross-turn read dedup is active inside an active conversation context
-    # (KimiSoul attaches runtime.soul + live Context).
+    """Default read always returns real file lines while still recording ReadCache entries."""
+    from kimi_cli.tools.file.read_cache import get_read_cache
+
     runtime.soul = SimpleNamespace(
         _current_turn_id="turn-1",
         _context=SimpleNamespace(history=[object()]),
@@ -128,32 +129,19 @@ async def test_read_cache_dedup_pointer_force_reread_and_edit_invalidation(
     )
     f.write_text(base_content, encoding="utf-8")
 
-    first = await read_file_tool(ReadParams(path=str(f)))
+    first = await read_file_tool(ReadParams(path=str(f), connect=False))
     assert not first.is_error
     assert "alpha line" in first.output
-    assert not first.output.startswith("[unchanged")
+    assert first.output.startswith("Read file dedup.txt, lines 1-")
+    assert first.message == ""
 
-    second = await read_file_tool(ReadParams(path=str(f)))
+    second = await read_file_tool(ReadParams(path=str(f), connect=False))
     assert not second.is_error
-    assert second.output.startswith("[unchanged since turn ")
-    assert "xxh=" in second.output
-    assert "lines," in second.output and "bytes)" in second.output
-    assert "already in context" in second.output
-    assert "force_reread=true" in second.output
-    assert count_tokens(second.output) < count_tokens(first.output)
+    assert second.output == first.output
+    assert "[unchanged" not in second.output
+    cache = get_read_cache(session)
+    assert cache is not None and len(cache.entries) > 0, "ReadCache.record must still run"
 
-    # force_reread=True bypasses the pointer.
-    forced = await read_file_tool(ReadParams(path=str(f), force_reread=True))
-    assert not forced.is_error
-    assert forced.output == first.output
-
-    # Dedup hit is recorded in retrieval telemetry with tokens saved.
-    calls = [r for r in read_retrieval_metrics(session) if r.get("type") == "retrieval_call"]
-    read_calls = [r for r in calls if r["tool"] == "read"]
-    assert any(r["duplicate_read_saved_tokens"] > 0 for r in read_calls)
-
-    # Editing via the write tool invalidates the cache (mtime/size/hash and
-    # explicit post-write hook).
     written = await write_file_tool(
         WriteParams(
             file_path=str(f),
@@ -162,41 +150,72 @@ async def test_read_cache_dedup_pointer_force_reread_and_edit_invalidation(
         )
     )
     assert not written.is_error, written.message
-    after_edit = await read_file_tool(ReadParams(path=str(f)))
+    after_edit = await read_file_tool(ReadParams(path=str(f), connect=False))
     assert not after_edit.is_error
-    assert not after_edit.output.startswith("[unchanged")
     assert "beta CHANGED" in after_edit.output
     assert "delta line" in after_edit.output
 
-    # Compaction / context reset clears the cache.
-    again = await read_file_tool(ReadParams(path=str(f)))
-    assert again.output.startswith("[unchanged since turn ")
+
+async def test_read_cache_pointer_opt_in_still_works(
+    read_file_tool, runtime, session, temp_work_dir: KaosPath, monkeypatch
+) -> None:
+    """Explicit opt-in via config_json read.dedup_pointer enables pointer hits."""
+    session.custom_config = {"config_json": {"read": {"dedup_pointer": True}}}
+    runtime.soul = SimpleNamespace(
+        _current_turn_id="turn-1",
+        _context=SimpleNamespace(history=[object()]),
+    )
+    f = Path(str(temp_work_dir)) / "dedup_optin.txt"
+    base_content = "alpha line\nbeta line\ngamma line\n" + "".join(
+        f"padding content line {i}\n" for i in range(60)
+    )
+    f.write_text(base_content, encoding="utf-8")
+
+    first = await read_file_tool(ReadParams(path=str(f), connect=False))
+    assert not first.is_error
+    assert "alpha line" in first.output
+
+    second = await read_file_tool(ReadParams(path=str(f), connect=False))
+    assert not second.is_error
+    assert second.output.startswith("[unchanged since turn ")
+    assert "force_reread=true" in second.output
+    assert count_tokens(second.output) < count_tokens(first.output)
+
+    forced = await read_file_tool(ReadParams(path=str(f), force_reread=True, connect=False))
+    assert not forced.is_error
+    assert forced.output == first.output
+
+    calls = [r for r in read_retrieval_metrics(session) if r.get("type") == "retrieval_call"]
+    read_calls = [r for r in calls if r["tool"] == "read"]
+    assert any(r["duplicate_read_saved_tokens"] > 0 for r in read_calls)
+
     clear_read_cache(session)
-    after_clear = await read_file_tool(ReadParams(path=str(f)))
+    after_clear = await read_file_tool(ReadParams(path=str(f), connect=False))
     assert not after_clear.output.startswith("[unchanged")
-    assert "beta CHANGED" in after_clear.output
 
 
 async def test_read_cache_subrange_covering_pointer(
-    read_file_tool, runtime, temp_work_dir: KaosPath
+    read_file_tool, runtime, temp_work_dir: KaosPath, monkeypatch
 ) -> None:
+    from kimi_cli.tools.file import read as read_mod
+
+    monkeypatch.setattr(read_mod, "_READ_POINTER_DEDUP_ENABLED", True)
     runtime.soul = SimpleNamespace(
         _current_turn_id="turn-1",
         _context=SimpleNamespace(history=[object()]),
     )
     f = Path(str(temp_work_dir)) / "range.txt"
     f.write_text("".join(f"line {i} content\n" for i in range(1, 301)), encoding="utf-8")
-    first = await read_file_tool(ReadParams(path=str(f), offset=1, limit=300))
+    first = await read_file_tool(ReadParams(path=str(f), offset=1, limit=300, connect=False))
     assert not first.is_error
     assert "line 100 content" in first.output
-    # Sub-range of an already-cached unchanged read returns the cached pointer.
-    second = await read_file_tool(ReadParams(path=str(f), offset=100, limit=100))
+    # With pointer opt-in, sub-range of an already-cached read returns cached pointer.
+    second = await read_file_tool(ReadParams(path=str(f), offset=100, limit=100, connect=False))
     assert not second.is_error
     assert second.output.startswith("[unchanged since turn ")
-    assert "already in context" in second.output
-    # force_reread bypasses both exact and covering lookups.
+    # force_reread bypasses covering lookups.
     forced = await read_file_tool(
-        ReadParams(path=str(f), offset=100, limit=100, force_reread=True)
+        ReadParams(path=str(f), offset=100, limit=100, force_reread=True, connect=False)
     )
     assert not forced.is_error
     assert "line 100 content" in forced.output

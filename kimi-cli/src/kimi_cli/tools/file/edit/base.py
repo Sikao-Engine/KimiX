@@ -142,9 +142,11 @@ class BaseEditTool:
             # Lossless local ANSI (e.g. cp936/GBK) or verified fallback codec.
             formats[key] = (info.encoding, False, info.newline)
             return info.text
-        # Plain UTF-8 (or legacy non-UTF-8 byte sequences) keep the historical
-        # UTF-8 errors="replace" read/write contract byte-for-byte.
-        formats.pop(key, None)
+        # Plain UTF-8 keeps its prevailing line-ending style (LF or CRLF) on write.
+        if info.encoding == "utf-8" and not info.lossy:
+            formats[key] = ("utf-8", False, info.newline)
+        else:
+            formats.pop(key, None)
         return await path.read_text(errors="replace")
 
     async def _write_text(

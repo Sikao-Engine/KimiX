@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 lazy import mimetypes
 from dataclasses import dataclass
 from pathlib import Path, PurePath
@@ -339,3 +341,26 @@ def check_path_protected(
             continue
 
     return None
+
+
+def workspace_rel_path(
+    path: str | Path | KaosPath,
+    work_dir: str | Path | KaosPath,
+) -> str:
+    """Return a forward-slash path relative to ``work_dir`` when inside it.
+
+    Paths outside ``work_dir`` (or unresolvable paths) return a forward-slash
+    absolute path. Shared by ``read``/``edit``/``write``/``grep`` output templates.
+    """
+    p_raw = str(path)
+    try:
+        p_real = os.path.realpath(p_raw)
+        wd_real = os.path.realpath(str(work_dir))
+        wd_norm = os.path.normcase(wd_real)
+        common = os.path.commonpath([os.path.normcase(p_real), wd_norm])
+        if common == wd_norm:
+            rel = os.path.relpath(p_real, wd_real)
+            return rel.replace("\\", "/")
+    except Exception:
+        pass
+    return p_raw.replace("\\", "/")

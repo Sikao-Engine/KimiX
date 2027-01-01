@@ -609,3 +609,39 @@ def test_kimisoul_load_todo_states_for_reminder_converts_slim_tree(runtime: Runt
             "children": [{"title": "Child", "status": "pending", "children": []}],
         }
     ]
+
+
+
+# ── extract_exit_code / is_result_error plain-text Exit code rules (PR-A) ────
+
+
+def test_extract_exit_code_trailing_line_beats_mid_body_mentions() -> None:
+    from kimi_cli.soul.verification_classifier import extract_exit_code
+
+    assert extract_exit_code("exit code 0\nsome output\nExit code: 1") == 1
+    assert extract_exit_code("Exit code: 0\nmiddle\nExit code: 42\n\n") == 42
+    assert extract_exit_code("body Exit code: 5 is mentioned\nExit code: -2") == -2
+    # Fallbacks still work when there is no trailing Exit code line.
+    assert extract_exit_code("exit_code: 7\noutput: hi") == 7
+    assert extract_exit_code("plain output without codes") is None
+
+
+def test_is_result_error_plain_text_and_trailing_exit_code() -> None:
+    from kimi_cli.soul.verification_classifier import is_result_error
+
+    err_plain = Message(role="tool", content=[TextPart(text="ERROR: bad things")], tool_call_id="a")
+    assert is_result_error(err_plain) is True
+
+    err_exit = Message(role="tool", content=[TextPart(text="output\nExit code: 1\n")], tool_call_id="b")
+    assert is_result_error(err_exit) is True
+
+    ok_exit = Message(role="tool", content=[TextPart(text="output\nExit code: 0")], tool_call_id="c")
+    assert is_result_error(ok_exit) is False
+
+    mid_only = Message(role="tool", content=[TextPart(text="Exit code: 1\ndone")], tool_call_id="d")
+    assert is_result_error(mid_only) is False
+
+    legacy_sys = Message(
+        role="tool", content=[TextPart(text="<system>ERROR: legacy</system>")], tool_call_id="e"
+    )
+    assert is_result_error(legacy_sys) is True

@@ -111,6 +111,28 @@ class TestSystemPromptBudget:
         from kimi_cli.utils.tokens import count_tokens
         assert count_tokens(prompt) <= 4_000
 
+    @pytest.mark.parametrize("tool_guidance", [False, True])
+    def test_tool_guidance_flag_stays_within_token_budget(
+        self, tmp_path: Path, tool_guidance: bool
+    ):
+        prompt_func = get_system_prompt(
+            work_dir=tmp_path,
+            agent_role=SystemPromptType.Worker,
+            max_system_prompt_tokens=2_000,
+        )
+        runtime = _make_runtime(tmp_path)
+        runtime.config = SimpleNamespace(
+            loop_control=SimpleNamespace(
+                worker_guidance_enabled=True,
+                tool_guidance_enabled=tool_guidance,
+            )
+        )
+        prompt = prompt_func(runtime)
+        from kimi_cli.utils.tokens import count_tokens
+
+        assert ("# Tool guidance" in prompt) is tool_guidance
+        assert count_tokens(prompt) <= 2_000
+
 
 class TestSubAgentPrompt:
     """Sub-agent prompt includes the sub-agent clauses; the worker prompt does not."""

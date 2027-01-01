@@ -44,6 +44,10 @@ _SYSTEM_RE = re.compile(r'^<system>(?P<body>.*)</system>$', re.DOTALL)
 #: (``kimi_cli.soul.message.tool_result_to_message``).
 _ERROR_PREFIX = 'ERROR:'
 
+#: OpenCode-style shell exit line placed on the last non-empty line of a plain
+#: tool result (``kimi_cli.soul.message.tool_result_to_message``).
+_TRAILING_EXIT_CODE_RE = re.compile(r'^Exit code:\s*(-?\d+)$')
+
 #: :attr:`ToolInvocation.status` values.
 STATUS_OK = 'ok'
 STATUS_FAILED = 'failed'
@@ -232,6 +236,26 @@ def split_tool_result(message: Any) -> tuple[str | None, str | None, bool]:
             continue
         body = _system_body(text)
         if body is None:
+            stripped_text = text.strip()
+            if stripped_text[:6].upper() == _ERROR_PREFIX:
+                is_error = True
+                first_line, _, rest = stripped_text.partition("\n")
+                head = first_line[len(_ERROR_PREFIX):].lstrip(" :").strip()
+                if head:
+                    metadata.append(head)
+                rest_text = rest.strip("\n")
+                if rest_text.strip():
+                    output.append(rest_text)
+                continue
+            last_line = ""
+            for line in reversed(text.splitlines()):
+                if line.strip():
+                    last_line = line.strip()
+                    break
+            m_exit = _TRAILING_EXIT_CODE_RE.match(last_line)
+            if m_exit and int(m_exit.group(1)) != 0:
+                is_error = True
+                metadata.append(last_line)
             output.append(text)
             continue
         body = body.strip()

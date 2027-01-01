@@ -27,9 +27,9 @@ class ToolParseError(ToolError):
 class ToolValidateError(ToolError):
     """The arguments of the tool are not valid."""
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, already_prefixed: bool = False):
         super().__init__(
-            message=f"Error validating JSON arguments: {message}",
+            message=message if already_prefixed else f"Error validating JSON arguments: {message}",
             brief="Invalid arguments",
         )
 

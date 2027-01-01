@@ -260,11 +260,12 @@ async def test_exact_name_resolves_a_capitalized_class_name() -> None:
     assert payload["activated"] == ["broadcast"]
 
 
-async def test_search_page_and_server_listing_activate_hits() -> None:
+async def test_search_page_and_server_listing_do_not_activate_hits() -> None:
+    """AGENTS.md:25 — query/server list candidates only; only exact_name unlocks."""
     toolset = KimiToolset()
     calls: list[str] = []
     for name in ("research", "recall", "memory"):
-        toolset.add(_SecondClassSpyTool(name, f"{name} description.", calls), source="builtin")
+        toolset.add(_SecondClassSpyTool(name, f"{name} description. Extra detail.", calls), source="builtin")
 
     page = await _handle(
         toolset, _call("tool_search", {"query": "deep research", "page_size": 1}, "tc-q")
@@ -272,13 +273,39 @@ async def test_search_page_and_server_listing_activate_hits() -> None:
     assert not page.return_value.is_error
     page_payload = orjson.loads(page.return_value.output)
     listed = [entry["name"] for entry in page_payload["tools"]]
-    assert page_payload["activated"] == listed
+    assert listed
+    assert "activated" not in page_payload
+    assert "schema_hint" not in page_payload
+    assert page_payload["next"] == (
+        'Run tool_search(exact_name="<name>") for the tool(s) you want to unlock '
+        "and get their full schema."
+    )
+    for entry in page_payload["tools"]:
+        assert set(entry) <= {"name", "brief_description", "namespace", "score"}
+        assert {"name", "brief_description", "namespace"} <= set(entry)
+        assert entry["brief_description"]
+    assert toolset.activated_tools == frozenset()
+
+    # A query hit is NOT directly callable until exact_name unlocks it.
+    blocked = await _handle(toolset, _call(listed[0], {"text": "hi"}, "tc-block"))
+    assert blocked.return_value.is_error is True
+    assert blocked.return_value.brief == "Call tool_search first"
+    assert calls == []
 
     server = await _handle(toolset, _call("tool_search", {"server": "builtin"}, "tc-s"))
     server_payload = orjson.loads(server.return_value.output)
-    # `research` was already activated by the previous page.
-    assert set(server_payload["activated"]) == {"recall", "memory"}
-    assert set(toolset.activated_tools) == {"research", "recall", "memory"}
+    assert "activated" not in server_payload
+    assert "schema_hint" not in server_payload
+    assert toolset.activated_tools == frozenset()
+
+    # exact_name unlocks only the requested tool and returns its full schema.
+    exact = await _handle(
+        toolset, _call("tool_search", {"exact_name": listed[0]}, "tc-exact")
+    )
+    exact_payload = orjson.loads(exact.return_value.output)
+    assert exact_payload["activated"] == [listed[0]]
+    assert "parameters" in exact_payload["tools"][0]
+    assert set(toolset.activated_tools) == {listed[0]}
 
 
 # ── 6./7. no bypass through mcp_invoke or Python PTC ─────────────────────────

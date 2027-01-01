@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import inspect
 import sys
 import uuid
@@ -40,6 +41,7 @@ from kimi_cli.subagents.store import SubagentStore
 from kimi_cli.utils.environment import (
     Environment,
     configured_agent_shell_name,
+    resolve_effective_shell_preference,
     resolve_platform_shell_name,
 )
 from kimi_cli.utils.logging import logger
@@ -78,7 +80,9 @@ class BuiltinSystemPromptArgs:
             )
 
 
-def render_skill_catalog_for_runtime(runtime: Runtime) -> str:
+def render_skill_catalog_for_runtime(
+    runtime: Runtime, *, skill_tool_deferred: bool | None = None
+) -> str:
     """Render ``runtime.skills`` using the configured startup catalog budget."""
     lc = runtime.config.loop_control
     max_ctx = runtime.llm.max_context_size if runtime.llm is not None else None
@@ -91,6 +95,11 @@ def render_skill_catalog_for_runtime(runtime: Runtime) -> str:
             usage_scores = runtime.skill_usage_store.scores()
         except Exception:  # noqa: BLE001 — usage ranking is best-effort
             pass
+    deferred = (
+        bool(getattr(runtime, "skill_tool_deferred", False))
+        if skill_tool_deferred is None
+        else skill_tool_deferred
+    )
     skills = list(runtime.skills.values())
     try:
         return format_skills_for_prompt(
@@ -99,16 +108,21 @@ def render_skill_catalog_for_runtime(runtime: Runtime) -> str:
             max_budget_tokens=max(128, max_budget),
             max_description_chars=lc.skill_description_max_chars,
             usage_scores=usage_scores,
+            skill_tool_deferred=deferred,
         )
     except TypeError:
         # Compatibility for tests monkeypatching the 1-arg formatter.
         return format_skills_for_prompt(skills)
 
 
-def refresh_runtime_skill_catalog(runtime: Runtime) -> None:
+def refresh_runtime_skill_catalog(
+    runtime: Runtime, *, skill_tool_deferred: bool | None = None
+) -> None:
     """Recompute ``builtin_args.KIMI_SKILLS`` from ``runtime.skills`` (failure-isolated)."""
     try:
-        text = render_skill_catalog_for_runtime(runtime)
+        text = render_skill_catalog_for_runtime(
+            runtime, skill_tool_deferred=skill_tool_deferred
+        )
         runtime.builtin_args = replace(runtime.builtin_args, KIMI_SKILLS=text or "")
     except Exception:  # noqa: BLE001 — catalog refresh must never break a turn
         logger.debug("Failed to refresh skill catalog", exc_info=True)
@@ -134,6 +148,8 @@ class Runtime:
     skills_dirs: list[KaosPath]
     skill_roots_loader: SkillRootsLoader | None = None
     """Resolve current skill roots when the skill tool refreshes its index."""
+    skill_tool_deferred: bool = False
+    """Whether the `skill` tool is withheld/second-class (use `read` on SKILL.md paths)."""
     subagent_store: SubagentStore | None = None
     approval_runtime: ApprovalRuntime | None = None
     root_wire_hub: RootWireHub | None = None
@@ -204,6 +220,14 @@ class Runtime:
     soul's context and provider; the runtime carries them without importing
     ``KimiSoul`` (which imports this module).
     """
+    _kx_toolset: Any = field(default=None, repr=False, compare=False)
+    """Fully populated ``KimiToolset`` attached by ``load_agent`` so session-start
+    system prompt rendering can inspect first-class tool schemas."""
+    agent_shell_preference: str | None = field(default=None, repr=False, compare=False)
+    """Per-session ``agent_spec.shell`` recorded by ``load_agent`` before
+    ``load_tools`` so ``Bash``/``Powershell`` constructors and shell policy
+    resolution see the active manifest's shell preference."""
+
     def __post_init__(self) -> None:
         if self.subagent_store is None:
             self.subagent_store = SubagentStore(self.session)
@@ -637,6 +661,20 @@ async def load_agent(
     """
     logger.info("Loading agent: {agent_file}", agent_file=agent_file)
     agent_spec = load_agent_spec(agent_file)
+    # Record the active manifest's shell preference on Runtime BEFORE
+    # toolset.load_tools(...) so tool __init__ gates see it (not just the global
+    # default agent file), and keep KIMI_SHELL aligned with it.
+    runtime.agent_shell_preference = agent_spec.shell
+    with contextlib.suppress(Exception):
+        runtime.builtin_args = replace(
+            runtime.builtin_args,
+            KIMI_SHELL=resolve_platform_shell_name(
+                runtime.builtin_args.KIMI_OS,
+                None,
+                runtime=runtime,
+                agent_spec=agent_spec,
+            ),
+        )
     custom_system_prompt = custom_arguments.get('custom_system_prompt')
     if custom_system_prompt is not None:
         system_prompt: str | Callable[[Runtime, bool], str] = custom_system_prompt
@@ -670,7 +708,7 @@ async def load_agent(
             )
         )
 
-    toolset = KimiToolset() # Add by maxwell
+    toolset = KimiToolset(runtime=runtime)
     tool_deps = {
         KimiToolset: toolset,
         Runtime: runtime,
@@ -727,6 +765,10 @@ async def load_agent(
             continue
         toolset.add(plugin_tool, source="plugin")
 
+    # Expose the populated toolset before any lazy system_prompt_func(runtime, ...)
+    # render (invoked later via Agent.get_system_prompt()).
+    runtime._kx_toolset = toolset
+
     if mcp_configs:
         validated_mcp_configs: list[MCPConfig] = []
         if mcp_configs:
@@ -746,6 +788,25 @@ async def load_agent(
         else:
             toolset.defer_mcp_tool_loading(validated_mcp_configs, runtime)
 
+    # Keep the startup skill catalog honest about whether `skill` is directly
+    # callable or withheld behind tool_search: a deferred `skill` cannot be
+    # called, so point the model at each SKILL.md path via first-class `read`.
+    skill_tool = toolset.find("skill")
+    skill_tool_deferred = (
+        skill_tool is None
+        or toolset.is_second_class("skill")
+        or toolset.is_deferred("skill")
+        or not bool(getattr(skill_tool, "is_first_class", True))
+    )
+    runtime.skill_tool_deferred = skill_tool_deferred
+    refresh_runtime_skill_catalog(runtime, skill_tool_deferred=skill_tool_deferred)
+    if custom_system_prompt is None:
+        system_prompt = _load_system_prompt(
+            agent_spec.system_prompt_path,
+            agent_spec.system_prompt_args,
+            runtime.builtin_args,
+        )
+
     return Agent(
         name=agent_spec.name,
         system_prompt=system_prompt,
@@ -755,10 +816,21 @@ async def load_agent(
 
 
 def _apply_windows_shell_policy(toolset: KimiToolset, agent_spec: Any, runtime: Runtime) -> None:
-    """Enforce a single primary shell on Windows (bash first, pwsh second-class)."""
+    """Enforce Windows shell preference alignment (pwsh default, bash on opt-in).
+
+    Uses ``resolve_effective_shell_preference`` (``loop_control.default_shell``
+    > ``agent_spec.shell`` > global default manifest) so Bash's ``SkipThisTool``
+    gate and the first-class/second-class demotion never disagree.
+    """
     names = {name for name in ("bash", "pwsh") if toolset.find(name) is not None}
-    if len(names) < 2:
+    if not names:
         return
+    if "bash" not in names:
+        # pwsh is the only loaded shell: ensure it is first-class even if a
+        # manifest listed it under second_class_tools.
+        toolset.mark_first_class(["pwsh"])
+        return
+
     enable_both = False
     try:
         session = getattr(runtime, "session", None)
@@ -768,16 +840,28 @@ def _apply_windows_shell_policy(toolset: KimiToolset, agent_spec: Any, runtime: 
             if isinstance(config_json, dict):
                 shell_cfg = config_json.get("shell")
                 if isinstance(shell_cfg, dict):
-                    enable_both = bool(shell_cfg.get("enable_both_shells", False))
+                    enable_both = bool(
+                        shell_cfg.get("enable_both_shells", False)
+                        or shell_cfg.get("allow_both_shells", False)
+                    )
     except Exception:
         enable_both = False
     if enable_both:
+        toolset.mark_first_class(list(names))
         return
-    preferred = (getattr(agent_spec, "shell", None) or "").strip().lower()
-    if preferred in ("powershell", "pwsh"):
-        toolset.mark_second_class(["bash"])
-    else:
+
+    if "pwsh" not in names:
+        toolset.mark_first_class(["bash"])
+        return
+
+    preferred = resolve_effective_shell_preference(runtime, agent_spec)
+    if preferred == "bash":
         toolset.mark_second_class(["pwsh"])
+        toolset.mark_first_class(["bash"])
+    else:
+        # "powershell" or None: pwsh is the Windows default first-class shell.
+        toolset.mark_second_class(["bash"])
+        toolset.mark_first_class(["pwsh"])
 
 
 def _resolve_tool_entry_class(entry: str) -> type | None:
@@ -810,13 +894,26 @@ def _filter_excluded_tools(tools: list[str], excluded: list[str]) -> list[str]:
         for entry in excluded
         if (cls := _resolve_tool_entry_class(entry)) is not None
     }
+    bare_excluded = {
+        entry.strip().lower()
+        for entry in excluded
+        if isinstance(entry, str) and entry.strip() and ":" not in entry
+    }
     kept: list[str] = []
     for tool in tools:
-        if tool in excluded_entries:
+        if tool in excluded_entries or tool.strip().lower() in bare_excluded:
             continue
         cls = _resolve_tool_entry_class(tool)
-        if cls is not None and cls in excluded_classes:
-            continue
+        if cls is not None:
+            if cls in excluded_classes:
+                continue
+            if bare_excluded:
+                cls_names = {
+                    str(getattr(cls, "name", "") or "").strip().lower(),
+                    cls.__name__.strip().lower(),
+                }
+                if cls_names & bare_excluded:
+                    continue
         kept.append(tool)
     return kept
 

@@ -233,7 +233,7 @@ class TestArgumentsAreNeverMutated:
         assert res.is_error, res.message
         assert "unexpected field 'description'" in res.message, res.message
         assert "unexpected field 'notes'" in res.message, res.message
-        # The echoed `Received:` payload keeps the caller's original keys/values.
+        # The echoed `Last arguments:` JSON keeps the caller's original keys/values.
         assert '"description":"detail"' in res.message, res.message
         assert '"notes":"keep me"' in res.message, res.message
 

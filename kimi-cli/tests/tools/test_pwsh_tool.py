@@ -164,6 +164,8 @@ def test_find_pwsh_where_exe_first(
         "kimi_cli.tools.file.bash.pwsh_tool._common_fixed_pwsh_paths", lambda: [fixed]
     )
     monkeypatch.setattr("os.path.exists", lambda p: p in (where_hit, fixed))
+    # Avoid host shutil.which _winapi calls when simulating win32 on POSIX.
+    monkeypatch.setattr("shutil.which", lambda cmd, *a, **k: cmd)
     assert find_pwsh() == where_hit
 
 
@@ -182,6 +184,7 @@ def test_find_pwsh_where_candidate_needs_version_7(
         "kimi_cli.tools.file.bash.pwsh_tool._common_fixed_pwsh_paths", lambda: [fixed]
     )
     monkeypatch.setattr("os.path.exists", lambda p: p in (old, fixed))
+    monkeypatch.setattr("shutil.which", lambda cmd, *a, **k: cmd)
     monkeypatch.setattr(
         "kimi_cli.tools.file.bash.pwsh_tool._pwsh_major_version", lambda p: 5
     )
@@ -200,6 +203,7 @@ def test_find_pwsh_fixed_path_when_where_finds_nothing(
         "kimi_cli.tools.file.bash.pwsh_tool._common_fixed_pwsh_paths", lambda: [fake]
     )
     monkeypatch.setattr("os.path.exists", lambda p: p == fake)
+    monkeypatch.setattr("shutil.which", lambda cmd, *a, **k: cmd)
     assert find_pwsh() == fake
 
 
@@ -314,15 +318,21 @@ def test_find_powershell_fallback_posix_skips_where(
 def test_params_defaults() -> None:
     p = PowershellParams(command="Get-Location")
     assert p.command == "Get-Location"
-    assert p.timeout == 30
+    assert p.timeout == 120
     assert p.mode == "execute"
     assert p.task_id is None
     assert p.wait_for_pattern is None
 
 
-def test_params_workdir_parameter_removed() -> None:
-    assert "workdir" not in PowershellParams.model_fields
-    assert "workdir" not in PowershellParams.model_json_schema()["properties"]
+def test_params_s_a_schema_contract() -> None:
+    schema = PowershellParams.model_json_schema()
+    assert set(schema["properties"]) == {"command", "workdir", "timeout"}
+    assert schema["required"] == ["command"]
+    assert schema["properties"]["timeout"]["default"] == 120
+    assert "workdir" in PowershellParams.model_fields
+    for wd_key in ("workdir", "cwd", "working_directory"):
+        assert PowershellParams.model_validate({"command": "x", wd_key: "/tmp"}).workdir == "/tmp"
+    assert Powershell.timeout_promotes_to_background is True
 
 
 def test_params_cmd_alias() -> None:
@@ -333,6 +343,7 @@ def test_params_cmd_alias() -> None:
 def test_params_timeout_ms_alias_converted_to_seconds() -> None:
     p = PowershellParams(command="Get-Date", timeoutMs=90_000)
     assert p.timeout == 90
+    assert PowershellParams(command="Get-Date", timeoutMs=1500).timeout == 2
 
 
 def test_params_legacy_run_in_background_maps_to_send_mode() -> None:
@@ -403,7 +414,10 @@ def test_maybe_encode_command_long() -> None:
 
 
 def _make_tool(session: Session) -> Powershell:
-    return Powershell(session)
+    try:
+        return Powershell(session)
+    except SkipThisTool:
+        pytest.skip("PowerShell 7+ (pwsh) not available on this platform")
 
 
 def test_tool_enabled_when_pwsh_exists(session: Session) -> None:
@@ -411,9 +425,10 @@ def test_tool_enabled_when_pwsh_exists(session: Session) -> None:
     assert tool._pwsh_path is not None or tool._pwsh_fallback_path is not None
 
 
-def test_tool_skip_when_no_powershell_anywhere(
+def test_tool_skip_on_posix_when_no_powershell_anywhere(
     session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(
         "kimi_cli.tools.file.bash.pwsh_tool.find_pwsh", lambda: None
     )
@@ -422,9 +437,50 @@ def test_tool_skip_when_no_powershell_anywhere(
         Powershell(session)
 
 
+def test_tool_strict_windows_missing_pwsh_raises_runtime_error(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        "kimi_cli.tools.file.bash.pwsh_tool.find_pwsh", lambda: None
+    )
+    monkeypatch.setattr(shell_common, "find_powershell_fallback", lambda: None)
+    monkeypatch.setattr(
+        "kimi_cli.tools.file.bash.bash_tool._configured_shell", lambda: None
+    )
+    with pytest.raises(RuntimeError, match=r"PowerShell 7\+ \(pwsh\.exe\) is required on Windows"):
+        Powershell(session)
+
+
+def test_tool_skip_on_windows_when_bash_explicitly_preferred(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        "kimi_cli.tools.file.bash.pwsh_tool.find_pwsh", lambda: None
+    )
+    monkeypatch.setattr(shell_common, "find_powershell_fallback", lambda: None)
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(
+            loop_control=SimpleNamespace(
+                default_shell="bash",
+                allow_windows_powershell_fallback=False,
+            )
+        )
+    )
+    with pytest.raises(SkipThisTool):
+        Powershell(session, runtime)
+
+
 def test_tool_fallback_to_powershell_5_1(
     session: Session, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    from types import SimpleNamespace
+
+    # Windows-only fallback path (POSIX raises SkipThisTool instead of using 5.1).
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(
         "kimi_cli.tools.file.bash.pwsh_tool.find_pwsh", lambda: None
     )
@@ -433,28 +489,35 @@ def test_tool_fallback_to_powershell_5_1(
         "find_powershell_fallback",
         lambda: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
     )
-    tool = Powershell(session)
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(
+            loop_control=SimpleNamespace(allow_windows_powershell_fallback=True)
+        )
+    )
+    tool = Powershell(session, runtime)
     assert tool._pwsh_path is None
     assert tool._pwsh_fallback_path is not None
     assert "falling back to Windows PowerShell 5.1" in capsys.readouterr().err
+    assert len(tool.description) == 540
+    assert "Windows PowerShell 5.1 if pwsh is unavailable" in tool.description
 
 
-def test_tool_description_mentions_pid(session: Session) -> None:
+def test_tool_description_has_no_dynamic_pid_and_synced_base(session: Session) -> None:
     tool = _make_tool(session)
-    assert str(__import__("os").getpid()) in tool.description
+    assert str(__import__("os").getpid()) not in tool.description
+    assert "(PID " not in tool.description
+    assert tool.base.description == tool.description
 
 
 def test_tool_description_names_pwsh(session: Session) -> None:
-    """The description/prompt calls the tool ``pwsh``, never ``Powershell``."""
+    """The S-A description calls the executable ``pwsh`` and never ``Powershell``."""
     tool = _make_tool(session)
-    # Prompt (``pwsh_tool.md``) leads with the tool name.
-    assert "Execute a pwsh command" in tool.description
-    # ``command`` parameter description names the tool the same way.
-    assert "pwsh command" in PowershellParams.model_fields["command"].description
-    # The old ``Powershell`` spelling of the tool name must not resurface in
-    # the model-facing description.  (Language/version references such as
-    # "Windows PowerShell 5.1" live in comments and warnings, not here.)
+    if tool._pwsh_path is not None:
+        assert len(tool.description) == 493
+        assert "PowerShell 7+ (pwsh)" in tool.description
+        assert "workdir" in tool.description
     assert "Powershell" not in tool.description
+    assert PowershellParams.model_fields["command"].description == "Shell command string to execute."
 
 
 # ── Safety gates ──────────────────────────────────────────────────────────────
@@ -532,10 +595,22 @@ async def test_call_simple_command(session: Session) -> None:
 
 @pytest.mark.asyncio
 async def test_call_failing_command_reports_error(session: Session) -> None:
+    from kimi_cli.soul.message import tool_result_to_message
+    from types import SimpleNamespace
+
     tool = _make_tool(session)
     result = await tool(PowershellParams(command="exit 3"))
     assert isinstance(result, ToolError)
-    assert "exit_code" in result.output
+    assert result.is_error is True
+    assert result.message == "Exit code: 3"
+    assert result.brief == "Exit code 3"
+    assert "exit_code:" not in result.output
+    assert result.extras["exit_code"] == 3
+    assert result.extras["self_bounded"] is True
+    msg = tool_result_to_message(
+        SimpleNamespace(return_value=result, tool_call_id="t1")
+    )
+    assert msg.extract_text("\n").endswith("Exit code: 3")
 
 
 @pytest.mark.asyncio
@@ -596,9 +671,18 @@ async def test_background_uses_ps5_transform(
     class FakeProcessTask:
         stream = None
 
-        def __init__(self, executable: str, args: list[str], cwd: Any, env: Any) -> None:
+        def __init__(
+            self,
+            executable: str,
+            args: list[str],
+            cwd: Any = None,
+            env: Any = None,
+            **kwargs: Any,
+        ) -> None:
             captured["executable"] = executable
             captured["args"] = args
+            captured["cwd"] = cwd
+            captured.update(kwargs)
 
         async def start(self, session: Session, kind: str) -> str:
             return "pwsh_fake"

@@ -33,6 +33,7 @@ from kosong.tooling import (
     ToolError,
     ToolOk,
     Toolset,
+    _parameters_schema,
     normalize_tool_name,
     require_second_class_brief,
     resolve_tool_by_arguments,
@@ -50,14 +51,24 @@ from kosong.utils.typing import JsonType
 from kimi_cli import logger
 from kimi_cli.config import cli_goal_mode
 from kimi_cli.exception import InvalidToolError, MCPRuntimeError
+from kimi_cli.soul.arg_key_repair import normalize_arg_keys_stage_a
 from kimi_cli.soul.context_budget import context_reserve, safety_margin_for_window
+from kimi_cli.soul.tool_concurrency import classify_tool_admission
+from kimi_cli.soul.tool_name_repair import resolve_tool_name_v2
 from kimi_cli.hooks.engine import HookEngine
 from kimi_cli.native_loader import get_compat as _native_get_compat
 from kimi_cli.tools import RETIRED_TODO_TOOL_NAMES
 from kimi_cli.safety_check import sanitize_for_tokenizer
 from kimi_cli.tools import SkipThisTool, resolve_tool_class
+from kimi_cli.tools.file.micro_compress import (
+    MicroCompressConfig,
+    compress as _mc_compress_str,
+    looks_like_readfile_output as _looks_like_readfile_output,
+)
 from kimi_cli.tools.file.output_utils import FoldPreview, fold_text_preview
+from kimi_cli.tools.prompt_common import MAX_TIMEOUT_SECONDS
 from kimi_cli.tools.utils import repair_json_schema_arguments, repair_tool_arguments
+from kimi_cli.utils.keyed_lock import keyed_lock
 from kimi_cli.wire.types import (
     AudioURLPart,
     ContentPart,
@@ -99,6 +110,9 @@ print_tool_func = print
 
 
 _DEFAULT_TOOL_OUTPUT_MAX_BYTES = 128 << 10  # 128 KiB fallback when context size is unknown
+_CLEAN_TEXT_TOOLS = frozenset({"read", "edit", "write", "grep", "bash", "pwsh"})
+"""Tools whose text output must stay byte-verbatim (no NFC/repeat dedupe or micro-compression)."""
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _TOOL_OUTPUT_BYTES_PER_TOKEN = 4  # conservative UTF-8 bytes/token estimate
 _TOOL_OUTPUT_CONTEXT_FRACTION = 0.5  # budget derived from total context size
 
@@ -462,9 +476,7 @@ _MICRO_COMPRESS_MIN_TEXT = 2_000
 
 def _looks_like_readfile_text(text: str) -> bool:
     """True when *text* is ReadFile-style (every substantial line is ``N\t…``)."""
-    from kimi_cli.tools.file.micro_compress import looks_like_readfile_output
-
-    return looks_like_readfile_output(text)
+    return _looks_like_readfile_output(text)
 
 
 def _prefilter_tool_result_text(text: str, tool_name: str) -> str:
@@ -482,6 +494,16 @@ def _prefilter_tool_result_text(text: str, tool_name: str) -> str:
             return text
         raise
     return prefilter_tool_result(text, tool_name=tool_name)
+
+
+def _strip_invalid_surrogates(text: str) -> str:
+    """Strip only invalid/lone UTF-16 surrogates, leaving everything else verbatim.
+
+    Unlike ``sanitize_for_tokenizer`` this does no NFC normalization, no
+    whitespace trimming, no noncharacter/control stripping and no
+    ``max_repeat=100`` repeat collapsing (120 ``=`` characters stay 120).
+    """
+    return _SURROGATE_RE.sub("", text)
 
 
 def _sanitize_tool_output_text(text: str) -> str:
@@ -512,11 +534,6 @@ def _micro_compress_parts(parts: list[ContentPart]) -> list[ContentPart]:
 
     Idempotent — re-running on already-compressed text is a no-op.
     """
-    from kimi_cli.tools.file.micro_compress import (
-        MicroCompressConfig,
-        compress as _mc_compress,
-    )
-
     result: list[ContentPart] = []
     for part in parts:
         if isinstance(part, TextPart) and len(part.text) >= _MICRO_COMPRESS_MIN_TEXT:
@@ -525,7 +542,7 @@ def _micro_compress_parts(parts: list[ContentPart]) -> list[ContentPart]:
                 result.append(part)
                 continue
             kind = "code" if _looks_like_readfile_text(text) else "log"
-            compressed = _mc_compress(
+            compressed = _mc_compress_str(
                 text, kind=kind, config=MicroCompressConfig()
             )
             if len(compressed) < len(text):
@@ -1354,6 +1371,39 @@ def _append_reminder_to_return_value(
     return return_value.model_copy(update={"output": new_output})
 
 
+def _format_repair_system_warning(notes: list[str]) -> str | None:
+    """Combine name/arg repair notes into ONE model-visible <system-warning> block (or None)."""
+    uniq = list(dict.fromkeys(n for n in notes if n))
+    if not uniq:
+        return None
+    if len(uniq) == 1:
+        body = uniq[0]
+        return f"\n\n<system-warning>\n{body}\n</system-warning>"
+    items = "\n".join(f"- {n}" for n in uniq)
+    return f"\n\n<system-warning>\nRepair notes for this call:\n{items}\n</system-warning>"
+
+
+def _append_text_preserving_exit_code(rv: Any, suffix_text: str) -> Any:
+    """Append suffix text to a ToolReturnValue without breaking trailing `Exit code: N` line."""
+    if not suffix_text or not isinstance(rv, ToolReturnValue):
+        return rv
+    output = rv.output
+    if isinstance(output, str):
+        m = re.search(r"(?:^|\n)(Exit code: -?\d+)\s*$", output)
+        if m:
+            body = output[: m.start()].rstrip("\n")
+            exit_line = m.group(1)
+            if body:
+                merged = f"{body}{suffix_text}\n{exit_line}"
+            else:
+                merged = f"{suffix_text.lstrip()}\n{exit_line}"
+        else:
+            merged = output + suffix_text
+        return rv.model_copy(update={"output": merged})
+    # Non-str (list of parts): reuse existing helper's last-TextPart append semantics.
+    return _append_reminder_to_return_value(rv, suffix_text)
+
+
 # ── Unsupported tool-call argument detection ────────────────────────────────
 # When a tool call carries argument keys the called tool does not support,
 # pydantic already ignores them (extra="ignore") or kosong's argument repair
@@ -1476,6 +1526,20 @@ def _supported_argument_keys(params_model: type[BaseModel]) -> frozenset[str]:
         return frozenset(_LEGACY_ARGUMENT_KEYS)
 
 
+@lru_cache(maxsize=256)
+def _visible_argument_keys(params_model: type[BaseModel]) -> frozenset[str] | None:
+    """Wire-visible argument names from cached JSON schema properties (excludes SkipJsonSchema internals)."""
+    try:
+        if isinstance(params_model, type) and issubclass(params_model, BaseModel):
+            schema = _parameters_schema(params_model)
+            props = schema.get("properties") if isinstance(schema, dict) else None
+            if isinstance(props, dict):
+                return frozenset(k for k in props if isinstance(k, str))
+    except Exception:
+        pass
+    return None
+
+
 def _unsupported_argument_keys(params_model: Any, arguments: Any) -> list[str]:
     """Argument keys the model does not support, sorted; [] when exempt.
 
@@ -1517,6 +1581,58 @@ def _suggest_argument_key(unsupported_key: str, supported_keys: Iterable[str]) -
     return None
 
 
+def _preferred_wire_key_for_field(fname: str, fi: Any, visible: set[str] | frozenset[str]) -> str:
+    cands: list[str] = []
+    va = getattr(fi, "validation_alias", None)
+    if isinstance(va, str):
+        cands.append(va)
+    elif isinstance(va, AliasChoices):
+        cands.extend(c for c in va.choices if isinstance(c, str))
+    if isinstance(fi.alias, str):
+        cands.append(fi.alias)
+    cands.append(fname)
+    for c in cands:
+        if c in visible:
+            return c
+    return cands[0]
+
+
+def _suggest_wire_argument_key(
+    params_model: Any,
+    unsupported_key: str,
+    visible: set[str] | frozenset[str],
+) -> str | None:
+    """Suggest a wire-visible parameter key, matching Python field names/aliases too.
+
+    Only wire-visible targets are eligible so SkipJsonSchema hidden fields are
+    never advertised via `did you mean`.
+    """
+    if not isinstance(params_model, type) or not issubclass(params_model, BaseModel):
+        return None
+    if not visible:
+        return None
+    pairs: dict[str, set[str]] = {}
+    for fname, fi in params_model.model_fields.items():
+        wk = _preferred_wire_key_for_field(fname, fi, visible)
+        if wk not in visible:
+            continue
+        srcs: list[str] = [fname]
+        if isinstance(fi.alias, str):
+            srcs.append(fi.alias)
+        srcs.extend(sorted(_field_alias_keys(fi)))
+        for src in srcs:
+            if isinstance(src, str):
+                pairs.setdefault(src, set()).add(wk)
+    for wk in visible:
+        pairs.setdefault(wk, set()).add(wk)
+    if not pairs:
+        return None
+    best = process.extractOne(unsupported_key, sorted(pairs.keys()), scorer=fuzz.ratio)
+    if not best or best[1] < _UNSUPPORTED_ARG_SUGGEST_CUTOFF:
+        return None
+    return sorted(pairs[best[0]])[0]
+
+
 def _make_unsupported_args_warning(
     tool_name: str, params_model: Any, unsupported_keys: list[str]
 ) -> str:
@@ -1526,12 +1642,22 @@ def _make_unsupported_args_warning(
     names = ", ".join(f"`{key}`" for key in listed)
     if len(unsupported_keys) > _UNSUPPORTED_ARGS_MAX_LISTED:
         names += f", … and {len(unsupported_keys) - _UNSUPPORTED_ARGS_MAX_LISTED} more"
-    accepted = sorted(_supported_argument_keys(params_model) - _LEGACY_ARGUMENT_KEYS)
-    accepted_text = ", ".join(f"`{key}`" for key in accepted)
+    is_model = isinstance(params_model, type) and issubclass(params_model, BaseModel)
+    vis = _visible_argument_keys(params_model) if is_model else None
+    accepted = (
+        sorted(vis)
+        if vis is not None
+        else sorted(_supported_argument_keys(params_model) - _LEGACY_ARGUMENT_KEYS)
+    )
+    accepted_text = ", ".join(f"`{key}`" for key in accepted) or "(none)"
     verb = "was" if len(unsupported_keys) == 1 else "were"
     suggestion = ""
     if len(unsupported_keys) == 1:
-        hit = _suggest_argument_key(unsupported_keys[0], accepted)
+        hit = (
+            _suggest_wire_argument_key(params_model, unsupported_keys[0], vis)
+            if is_model and vis is not None
+            else _suggest_argument_key(unsupported_keys[0], accepted)
+        )
         if hit is not None:
             suggestion = f" did you mean `{hit}`?"
     return (
@@ -2032,6 +2158,42 @@ class KimiToolset:
                 self._notify_mutation("tool_added", name, self.get_tool_source(name))
         return marked
 
+    def mark_first_class(self, tool_names: Iterable[str]) -> list[str]:
+        """Promote already-loaded second-class tools back to first-class.
+
+        Used at session startup (before prefix freeze) to guarantee the primary
+        shell is inline and callable without ``tool_search``.  Returns the names
+        that were actually promoted from ``_second_class_tools``.
+        """
+        promoted: list[str] = []
+        for raw in tool_names:
+            name = str(raw or "").strip()
+            if not name:
+                continue
+            if name not in self._tool_dict and ":" in name:
+                try:
+                    from kimi_cli.tools import resolve_tool_class
+
+                    module_name, _, attr = name.rpartition(":")
+                    import importlib
+
+                    module = importlib.import_module(module_name)
+                    cls = resolve_tool_class(module, attr)
+                    name = str(getattr(cls, "name", "") or name)
+                except Exception:
+                    pass
+            if name not in self._tool_dict:
+                continue
+            if name in self._second_class_tools:
+                self._second_class_tools.discard(name)
+                self._activated_tools.discard(name)
+                promoted.append(name)
+        if promoted:
+            self._sync_search_tool_registration()
+            for name in promoted:
+                self._notify_mutation("tool_added", name, self.get_tool_source(name))
+        return promoted
+
     def _sync_search_tool_registration(self) -> None:
         """Keep ``tool_search`` registered/visible *iff* something is searchable.
 
@@ -2088,10 +2250,9 @@ class KimiToolset:
             output="",
             message=(
                 f"Tool `{tool_name}` is a second-class tool and is not loaded in this "
-                "session yet; no tool logic was executed. Call `tool_search` first — e.g. "
-                f'`tool_search({{"exact_name": "{tool_name}"}})` or '
-                f'`tool_search({{"query": "{tool_name}"}})` — then call `{tool_name}` '
-                "with the schema it returns."
+                "session yet; no tool logic was executed. Call `tool_search` with `exact_name` "
+                f'first to unlock it and get its schema — e.g. `tool_search({{"exact_name": "{tool_name}"}})` — '
+                f"then call `{tool_name}` directly."
             ),
             brief="Call tool_search first",
         )
@@ -2787,7 +2948,6 @@ class KimiToolset:
             tool_name = tool_call.function.name
             original_tool_name = tool_name
             self._step_tool_name_by_id[tool_call.id] = tool_name
-            warning_text: str | None = None
 
             from kosong.utils.jsonx import loads_relaxed
 
@@ -2810,89 +2970,137 @@ class KimiToolset:
                         "Tool arguments must be a JSON object"
                     ),
                 )
+            name_note: str | None = None
+            arg_repair_notes: list[str] = []
+
+            def _current_repair_warning() -> str | None:
+                if for_ptc:
+                    return None  # PTC machine-parsed output must never get <system-warning>.
+                parts: list[str] = []
+                if name_note:
+                    parts.append(name_note)
+                parts.extend(arg_repair_notes)
+                return _format_repair_system_warning(parts)
+
+            def _wrap_sync_result(
+                tr: ToolResult, custom_warning: str | None = None
+            ) -> ToolResult:
+                w = custom_warning if custom_warning is not None else _current_repair_warning()
+                if not w or for_ptc:
+                    return tr
+                return ToolResult(
+                    tool_call_id=tr.tool_call_id,
+                    return_value=_append_text_preserving_exit_code(tr.return_value, w),
+                    started_at=tr.started_at,
+                )
+
+            sent_tool_name = tool_name
             if tool_name not in self._tool_dict:
-                # Step 0: Resolve unambiguous bare MCP alias (backward compatibility
-                # with mcp__<server>__<tool> namespacing when no builtin conflicts).
-                alias_target = self.resolve_mcp_alias(tool_name)
-                if alias_target is not None:
-                    tool_name = alias_target
-                else:
-                    # Step 1: Collect candidates from cached redirect map + fuzzy matching.
-                    candidates = _collect_candidates(
-                        tool_name, self._tool_dict.keys(), _PLATFORM_REDIRECTS_NORM
+                # Tools callable right now without tool_search: non-hidden AND
+                # (not second-class OR already activated).
+                callable_first_class = {
+                    n
+                    for n in self._tool_dict
+                    if not self.is_hidden(n)
+                    and (not self.is_second_class(n) or self.is_activated(n))
+                }
+                name_res = resolve_tool_name_v2(
+                    tool_name,
+                    loaded_names=list(self._tool_dict.keys()),
+                    first_class_names=callable_first_class,
+                    platform=sys.platform,
+                    resolve_mcp_alias=self.resolve_mcp_alias,
+                    use_damerau=True,
+                    extra_aliases=_PLATFORM_REDIRECTS_NORM,
+                )
+                if name_res.name is None:
+                    extra_lines: list[str] = []
+                    # Static guidance for well-known foreign tool names: hint only,
+                    # NEVER auto-execute subcommand tools.
+                    if sent_tool_name.lower().replace("-", "_") in (
+                        "str_replace_editor",
+                        "str_replace_based_edit_tool",
+                        "text_editor",
+                    ):
+                        cmd_hint = (
+                            arguments.get("command") if isinstance(arguments, dict) else None
+                        )
+                        if cmd_hint == "view":
+                            extra_lines.append(
+                                "For viewing/reading files use `read` instead of `str_replace_editor`."
+                            )
+                        elif cmd_hint in ("str_replace", "insert"):
+                            extra_lines.append(
+                                "For replacing or inserting text use `edit` instead of `str_replace_editor`."
+                            )
+                        elif cmd_hint == "create":
+                            extra_lines.append(
+                                "For creating files use `write` instead of `str_replace_editor`."
+                            )
+                        else:
+                            extra_lines.append(
+                                "Use `read` to view files, `edit` to modify text, and `write` "
+                                "to create files instead of `str_replace_editor`."
+                            )
+                    if name_res.suggestions:
+                        # ToolNotFoundError already formats `did you mean ...` from suggestions.
+                        pass
+                    elif callable_first_class:
+                        menu = ", ".join(sorted(callable_first_class))
+                        extra_lines.append(f"Available tools in this session: {menu}.")
+                    err = ToolNotFoundError(sent_tool_name, name_res.suggestions)
+                    if extra_lines:
+                        err = err.model_copy(
+                            update={"message": f"{err.message}\n" + "\n".join(extra_lines)}
+                        )
+                    return ToolResult(tool_call_id=tool_call.id, return_value=err)
+
+                if name_res.corrected and name_res.name != sent_tool_name:
+                    logger.info(
+                        "Auto-corrected tool name: {original} -> {target}",
+                        original=sent_tool_name,
+                        target=name_res.name,
                     )
-
-                    # Step 2: Try argument-based disambiguation.
-                    arg_resolution = None
-                    if arguments and candidates:
-                        arg_resolution = resolve_tool_by_arguments(
-                            tool_name, arguments, candidates, self._tool_dict
-                        )
-
-                    if arg_resolution is not None:
-                        # High-confidence resolution from argument fit.
-                        resolution = arg_resolution
-                    else:
-                        # Fall back to name-only resolution (redirects + fuzzy).
-                        resolution = resolve_tool_name(
-                            tool_name,
-                            self._tool_dict.keys(),
-                            auto_correct_cutoff=_AUTO_CORRECT_CUTOFF,
-                            redirects=_PLATFORM_REDIRECTS_NORM,
-                        )
-
-                    if resolution.name is None:
-                        # No close enough match — return suggestions error.
-                        return ToolResult(
-                            tool_call_id=tool_call.id,
-                            return_value=ToolNotFoundError(tool_name, resolution.suggestions),
-                        )
-                    if resolution.corrected:
-                        logger.info(
-                            "Auto-corrected tool name: {original} -> {target}",
-                            original=tool_name,
-                            target=resolution.name,
-                        )
-                        warning_text = (
-                            f"\n\n<system-warning>\n"
-                            f"Tool `{tool_name}` was not found. "
-                            f"Auto-corrected to `{resolution.name}`.\n"
-                            f"</system-warning>"
-                        )
-                    tool_name = resolution.name
+                    name_note = name_res.note
+                tool_name = name_res.name
+                self._step_tool_name_by_id[tool_call.id] = tool_name
 
             # ── PTC recursion / allowlist gate ────────────────────────────────
             # Runs after alias/redirect/fuzzy name resolution so a PTC subcall
             # cannot slip past the recursion (`python`) or ptc_tools allowlist
             # guards by calling through an alias, redirect or fuzzy-matched typo.
             if blocked_tools is not None and tool_name in blocked_tools:
-                return ToolResult(
-                    tool_call_id=tool_call.id,
-                    return_value=ToolError(
-                        output="",
-                        message=f"Tool `{tool_name}` is blocked in PTC mode.",
-                        brief=(
-                            "Recursion blocked"
-                            if tool_name == "python"
-                            else "Tool blocked"
+                return _wrap_sync_result(
+                    ToolResult(
+                        tool_call_id=tool_call.id,
+                        return_value=ToolError(
+                            output="",
+                            message=f"Tool `{tool_name}` is blocked in PTC mode.",
+                            brief=(
+                                "Recursion blocked"
+                                if tool_name == "python"
+                                else "Tool blocked"
+                            ),
                         ),
-                    ),
+                    )
                 )
             if (
                 allowed_tools is not None
                 and tool_name not in allowed_tools
                 and original_tool_name not in allowed_tools
             ):
-                return ToolResult(
-                    tool_call_id=tool_call.id,
-                    return_value=ToolError(
-                        output="",
-                        message=(
-                            f"Tool `{original_tool_name}` (resolved to `{tool_name}`) is not in "
-                            "ptc_tools allowlist. Call `tools.list_names()` to see available tools."
+                return _wrap_sync_result(
+                    ToolResult(
+                        tool_call_id=tool_call.id,
+                        return_value=ToolError(
+                            output="",
+                            message=(
+                                f"Tool `{original_tool_name}` (resolved to `{tool_name}`) is not in "
+                                "ptc_tools allowlist. Call `tools.list_names()` to see available tools."
+                            ),
+                            brief="Tool not allowed",
                         ),
-                        brief="Tool not allowed",
-                    ),
+                    )
                 )
 
             # ── Second-class gate ─────────────────────────────────────────────
@@ -2907,10 +3115,35 @@ class KimiToolset:
                         "Rejected early call to second-class tool {tool_name}",
                         tool_name=tool_name,
                     )
-                    return ToolResult(tool_call_id=tool_call.id, return_value=rejection)
+                    custom_warning: str | None = None
+                    if name_note is not None:
+                        matched_note = (
+                            f"Tool `{sent_tool_name}` matched second-class tool `{tool_name}`; "
+                            "it was not executed. Unlock via the rejection's tool_search "
+                            "instructions first."
+                        )
+                        custom_warning = _format_repair_system_warning(
+                            [matched_note, *arg_repair_notes]
+                        )
+                    return _wrap_sync_result(
+                        ToolResult(tool_call_id=tool_call.id, return_value=rejection),
+                        custom_warning=custom_warning,
+                    )
 
             tool = self._tool_dict[tool_name]
             arguments = _maybe_unwrap_nested_arguments(arguments, tool)
+            # Stage A key normalization runs BEFORE dedup call_key, unsupported-arg
+            # warnings, and PreToolUse hooks (only for schema-backed CallableTool2).
+            if isinstance(tool, CallableTool2) and isinstance(arguments, dict):
+                props = tool.base.parameters.get("properties", {})
+                stage_a = normalize_arg_keys_stage_a(
+                    tool.params,
+                    arguments,
+                    wire_properties=props if isinstance(props, dict) else None,
+                    max_timeout_seconds=MAX_TIMEOUT_SECONDS,
+                )
+                arguments = stage_a.arguments
+                arg_repair_notes.extend(stage_a.notes)
             canonical_args = _canonical_tool_arguments(arguments)
             call_key = (tool_name, canonical_args)
             self._step_call_key_by_id[tool_call.id] = call_key
@@ -2938,6 +3171,7 @@ class KimiToolset:
                     return ToolResult(
                         tool_call_id=tool_call.id,
                         return_value=original_result.return_value,
+                        started_at=original_result.started_at,
                     )
 
                 return asyncio.create_task(_await_dup())
@@ -2995,15 +3229,17 @@ class KimiToolset:
                     or tool_name.startswith("mcp__")
                 )
             ):
-                return ToolResult(
-                    tool_call_id=tool_call.id,
-                    return_value=ToolError(
-                        message=(
-                            f"Tool '{tool_name}' is not available in read-only mode. "
-                            "The agent should end the conversation immediately."
+                return _wrap_sync_result(
+                    ToolResult(
+                        tool_call_id=tool_call.id,
+                        return_value=ToolError(
+                            message=(
+                                f"Tool '{tool_name}' is not available in read-only mode. "
+                                "The agent should end the conversation immediately."
+                            ),
+                            brief="Unavailable in read-only mode",
                         ),
-                        brief="Unavailable in read-only mode",
-                    ),
+                    )
                 )
 
             async def _call():
@@ -3035,6 +3271,7 @@ class KimiToolset:
 
                 # --- Execute tool ---
                 t0 = time.monotonic()
+                exec_started_at: float | None = None
                 try:
                     if isinstance(tool, CallableTool2):
                         repaired_arguments = repair_tool_arguments(tool.params, arguments)
@@ -3091,28 +3328,71 @@ class KimiToolset:
                             **repaired_arguments,
                             "force_reread": True,
                         }
-                    ret = await tool.call(repaired_arguments)
-                    ret.message = _prefilter_tool_result_text(ret.message, tool_name)
+                    async def _invoke_tool() -> ToolReturnValue:
+                        nonlocal exec_started_at
+                        exec_started_at = time.time()
+                        if isinstance(tool, CallableTool2):
+                            return await tool.call(
+                                repaired_arguments, report_repairs=not for_ptc
+                            )
+                        return await tool.call(repaired_arguments)
+
+                    # Lightweight concurrency admission (after PreToolUse hook
+                    # and argument repair, immediately before tool.call).  All
+                    # lock awaits happen inside this spawned coroutine — never
+                    # in _handle_impl's synchronous dispatch segment.
+                    session_id = _get_session_id()
+                    if not session_id and self._runtime is not None:
+                        session_id = str(
+                            getattr(getattr(self._runtime, "session", None), "id", "")
+                            or ""
+                        )
+                    _admission_category, admission_lock_key = classify_tool_admission(
+                        tool_name, repaired_arguments, session_id
+                    )
+                    if admission_lock_key is not None:
+                        async with keyed_lock(admission_lock_key):
+                            ret = await _invoke_tool()
+                    else:
+                        ret = await _invoke_tool()
+                    if ret.message:
+                        ret.message = _prefilter_tool_result_text(ret.message, tool_name)
                     if ret.is_error and not ret.message:
                         # ToolResult's message converter otherwise falls back to
                         # the unfiltered display brief for an empty error message.
                         ret.message = "Tool call failed; its message was not text-safe."
+                    clean_text_tool = tool_name in _CLEAN_TEXT_TOOLS
                     if isinstance(ret.output, str):
                         ret.output = _prefilter_tool_result_text(ret.output, tool_name)
-                        ret.output = _sanitize_tool_output_text(ret.output)
+                        if clean_text_tool:
+                            ret.output = _strip_invalid_surrogates(ret.output)
+                        elif len(ret.output) >= 8192:
+                            ret.output = await asyncio.to_thread(
+                                _sanitize_tool_output_text, ret.output
+                            )
+                        else:
+                            ret.output = _sanitize_tool_output_text(ret.output)
                     elif isinstance(ret.output, list):
                         sanitized_parts: list[ContentPart] = []
                         for part in ret.output:
                             if isinstance(part, TextPart):
                                 cleaned = _prefilter_tool_result_text(part.text, tool_name)
-                                cleaned = sanitize_for_tokenizer(cleaned)
-                                if cleaned:
+                                cleaned = (
+                                    _strip_invalid_surrogates(cleaned)
+                                    if clean_text_tool
+                                    else sanitize_for_tokenizer(cleaned)
+                                )
+                                if cleaned or clean_text_tool:
                                     part.text = cleaned
                                     sanitized_parts.append(part)
                             elif isinstance(part, ThinkPart):
                                 cleaned = _prefilter_tool_result_text(part.think, tool_name)
-                                cleaned = sanitize_for_tokenizer(cleaned)
-                                if cleaned:
+                                cleaned = (
+                                    _strip_invalid_surrogates(cleaned)
+                                    if clean_text_tool
+                                    else sanitize_for_tokenizer(cleaned)
+                                )
+                                if cleaned or clean_text_tool:
                                     part.think = cleaned
                                     sanitized_parts.append(part)
                             else:
@@ -3121,32 +3401,43 @@ class KimiToolset:
                     if not for_ptc:
                         # Layer 1 belt-and-suspenders micro-compression:
                         # cover tools that never integrated Layer 0 (MCP tools).
-                        if isinstance(ret.output, str):
-                            if len(ret.output) >= _MICRO_COMPRESS_MIN_TEXT:
-                                from kimi_cli.tools.file.micro_compress import (
-                                    MicroCompressConfig,
-                                    compress as _mc_compress_str,
-                                )
-
-                                kind = (
-                                    "code"
-                                    if _looks_like_readfile_text(ret.output)
-                                    else "log"
-                                )
-                                ret.output = _mc_compress_str(
-                                    ret.output,
-                                    kind=kind,
-                                    config=MicroCompressConfig(),
-                                )
-                        elif isinstance(ret.output, list):
-                            ret.output = _micro_compress_parts(ret.output)
+                        # Clean text tools (read/edit/write/grep/bash/pwsh) skip
+                        # micro-compression so file/output bytes stay verbatim.
+                        disable_layer1_mc = clean_text_tool or bool(
+                            getattr(tool, "disable_layer1_micro_compress", False)
+                        )
+                        if not disable_layer1_mc:
+                            if isinstance(ret.output, str):
+                                if len(ret.output) >= _MICRO_COMPRESS_MIN_TEXT:
+                                    kind = (
+                                        "code"
+                                        if _looks_like_readfile_text(ret.output)
+                                        else "log"
+                                    )
+                                    mc_config = MicroCompressConfig()
+                                    if len(ret.output) >= 8192:
+                                        ret.output = await asyncio.to_thread(
+                                            _mc_compress_str,
+                                            ret.output,
+                                            kind=kind,
+                                            config=mc_config,
+                                        )
+                                    else:
+                                        ret.output = _mc_compress_str(
+                                            ret.output,
+                                            kind=kind,
+                                            config=mc_config,
+                                        )
+                            elif isinstance(ret.output, list):
+                                ret.output = _micro_compress_parts(ret.output)
+                        self_bounded = bool((ret.extras or {}).get("self_bounded"))
                         max_bytes = self._get_max_output_bytes()
                         if isinstance(ret.output, str):
                             output_size = len(ret.output.encode("utf-8"))
                         else:
                             parts = ret.output if isinstance(ret.output, list) else [ret.output]
                             output_size = sum(_part_byte_size(p) for p in parts)
-                        if output_size > max_bytes:
+                        if output_size > max_bytes and not self_bounded:
                             # Keep ToolOk/ToolError status and return a bounded
                             # head+tail preview (at least ~1 KiB) plus persistence pointers.
                             preview_budget = max(max_bytes, 1024)
@@ -3154,7 +3445,16 @@ class KimiToolset:
                                 ret.output, tool_name
                             )
                             display_path = dump_info.display_path
-                            artifact_marker = dump_info.artifact_marker
+                            recall_callable = (
+                                self.find("recall") is not None
+                                and (
+                                    not self.is_second_class("recall")
+                                    or self.is_activated("recall")
+                                )
+                            )
+                            artifact_marker = (
+                                dump_info.artifact_marker if recall_callable else ""
+                            )
                             if isinstance(ret.output, str):
                                 preview = _fold_text_preview_bytes(
                                     ret.output, preview_budget
@@ -3180,26 +3480,26 @@ class KimiToolset:
                                     TextPart(text=preview.text),
                                 ]
                             base_message = ret.message.strip() if ret.message else ""
-                            saved_parts: list[str] = []
                             if display_path:
                                 if output_size <= _OUTPUT_DUMP_MAX_BYTES:
-                                    saved_parts.append(
-                                        f"Full output saved to `{display_path}`"
+                                    notice = (
+                                        f"[Output truncated; full output saved to {display_path}. "
+                                        "Read that path with read (offset/limit) or grep to inspect the rest.]"
                                     )
                                 else:
-                                    saved_parts.append(
-                                        f"Only the first {_OUTPUT_DUMP_MAX_BYTES} bytes "
-                                        f"were saved to `{display_path}`"
+                                    notice = (
+                                        f"[Output truncated; only the first {_OUTPUT_DUMP_MAX_BYTES} bytes "
+                                        f"were saved to {display_path} ({output_size} bytes total). "
+                                        "Read that path with read (offset/limit) or grep to inspect the rest.]"
                                     )
-                            if artifact_marker:
-                                saved_parts.append(artifact_marker)
-                            if saved_parts:
+                                if artifact_marker:
+                                    notice = f"{notice} {artifact_marker}"
+                            elif artifact_marker:
                                 notice = (
                                     f"Tool output exceeded {output_size} bytes "
                                     f"(limit {max_bytes}); returned a head+tail preview. "
-                                    f"{' '.join(saved_parts)}; use `read` (offset/limit) "
-                                    f"or `grep` to inspect it. Next time narrow the command "
-                                    f"itself with `| head`/`| tail` or `grep`."
+                                    f"{artifact_marker}; use `read` (offset/limit) "
+                                    f"or `grep` to inspect it."
                                 )
                             else:
                                 notice = (
@@ -3207,15 +3507,33 @@ class KimiToolset:
                                     f"(limit {max_bytes}); returned a head+tail preview inline. "
                                     f"Narrow the command itself with `| head`/`| tail` or `grep`."
                                 )
-                            new_message = (
-                                f"{base_message}\n{notice}" if base_message else notice
-                            )
-                            ret = ret.model_copy(
-                                update={
-                                    "output": preview_output,
-                                    "message": new_message,
-                                }
-                            )
+                            if base_message.startswith("Exit code:"):
+                                # Keep `Exit code: N` as ret.message untouched so
+                                # tool_result_to_message places it on the final line.
+                                extra_text = notice
+                                if isinstance(preview_output, str):
+                                    preview_output = f"{preview_output}\n\n{extra_text}"
+                                else:
+                                    preview_output = [
+                                        *preview_output,
+                                        TextPart(text=extra_text),
+                                    ]
+                                ret = ret.model_copy(
+                                    update={
+                                        "output": preview_output,
+                                        "message": ret.message,
+                                    }
+                                )
+                            else:
+                                new_message = (
+                                    f"{base_message}\n{notice}" if base_message else notice
+                                )
+                                ret = ret.model_copy(
+                                    update={
+                                        "output": preview_output,
+                                        "message": new_message,
+                                    }
+                                )
                 except Exception as e:
                     # Argument-coercion failures are reported as a *value*
                     # (ToolValidateError) so the model can re-format its call.
@@ -3244,6 +3562,7 @@ class KimiToolset:
                             return_value=ToolValidateError(
                                 f"Invalid arguments for tool `{tool_name}`: {e}"
                             ),
+                            started_at=exec_started_at,
                         )
                     tool_elapsed = time.monotonic() - t0
                     logger.exception(
@@ -3270,6 +3589,7 @@ class KimiToolset:
                         return_value=ToolRuntimeError(
                             _prefilter_tool_result_text(str(e), tool_name)
                         ),
+                        started_at=exec_started_at,
                     )
 
                 tool_elapsed = time.monotonic() - t0
@@ -3294,7 +3614,11 @@ class KimiToolset:
                     ),
                 )
 
-                return ToolResult(tool_call_id=tool_call.id, return_value=ret)
+                return ToolResult(
+                    tool_call_id=tool_call.id,
+                    return_value=ret,
+                    started_at=exec_started_at,
+                )
 
             async def _call_bound():
                 """Bind the active tool session so persisted outputs route to
@@ -3329,13 +3653,13 @@ class KimiToolset:
 
             task = asyncio.create_task(_call_bound())
 
-            # Combine warning (auto-correct), unsupported-args warning and reminder (dedup) texts.
-            # PTC subcalls never get text appended: `<system-warning>` or reminder
-            # blocks would corrupt machine-parsed output such as JSON.
+            # Combine repair warning (name + Stage A arg notes), unsupported-args warning and reminder (dedup) texts.
+            # PTC subcalls never get text appended: `<system-warning>` or reminder blocks would corrupt machine-parsed JSON.
             append_text = ""
             if not for_ptc:
-                if warning_text is not None:
-                    append_text += warning_text
+                repair_warning = _current_repair_warning()
+                if repair_warning is not None:
+                    append_text += repair_warning
                 if unsupported_args_text is not None:
                     append_text += unsupported_args_text
                 if reminder_text is not None:
@@ -3349,7 +3673,8 @@ class KimiToolset:
                     tr = await inner_task
                     return ToolResult(
                         tool_call_id=tr.tool_call_id,
-                        return_value=_append_reminder_to_return_value(tr.return_value, text),
+                        return_value=_append_text_preserving_exit_code(tr.return_value, text),
+                        started_at=tr.started_at,
                     )
 
                 task = asyncio.create_task(_wrap_with_text(task, append_text))

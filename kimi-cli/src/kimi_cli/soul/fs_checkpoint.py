@@ -33,6 +33,7 @@ from typing import Any
 import orjson
 import xxhash
 
+from kimi_cli.tools.concurrency import file_lock_keys
 from kimi_cli.utils.io import atomic_write_bytes, atomic_write_bytes_async
 from kimi_cli.utils.keyed_lock import keyed_locks
 from kimi_cli.utils.logging import logger
@@ -630,7 +631,7 @@ class FsCheckpointStore:
                     report.errors.append(f"backup blob hash mismatch for {key}")
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
-                async with keyed_locks([str(target)]):
+                async with keyed_locks(file_lock_keys(str(target))):
                     await atomic_write_bytes_async(
                         target, data, preserve_mode=entry.mode is not None
                     )

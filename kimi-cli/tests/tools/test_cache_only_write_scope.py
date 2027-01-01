@@ -265,7 +265,7 @@ async def test_write_saves_a_relative_name_under_the_session_sandbox(tmp_path: P
     # The path is recorded for the research tool to report back.
     assert cache_written_files(session) == [_rel("notes/findings.md")]
     # The model is told where the file actually lives.
-    assert _display(_rel("notes/findings.md")) in result.message
+    assert "notes/findings.md" in result.output
 
 
 async def test_cache_write_is_not_marked_out_of_work_dir(tmp_path: Path):
@@ -415,7 +415,7 @@ async def test_edit_replaces_text_in_a_cache_report(tmp_path: Path):
     target = _sandbox(tmp_path) / "notes" / "findings.md"
     assert target.read_text(encoding="utf-8") == "alpha\ngamma\n"
     assert cache_written_files(session) == [_rel("notes/findings.md")]
-    assert _display(_rel("notes/findings.md")) in result.message
+    assert "notes/findings.md" in result.output
 
 
 async def test_edit_sloppy_mode_is_also_confined_to_the_cache(tmp_path: Path):

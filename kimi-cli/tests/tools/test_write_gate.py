@@ -96,8 +96,13 @@ def test_dead_sandbox_permissions_param_removed() -> None:
     props = Params.model_json_schema()["properties"]
     assert "sandbox_permissions" not in props
     assert "sandbox_permissions" not in Params.model_fields
-    # `justification` stays (it decorates the approval prompt).
-    assert "justification" in props
+    # `justification` and `mode` stay in model_fields (decorating approval / append)
+    # but are hidden from wire JSON schema via SkipJsonSchema.
+    assert "justification" not in props
+    assert "mode" not in props
+    assert "justification" in Params.model_fields
+    assert "mode" in Params.model_fields
+    assert set(props) == {"file_path", "content"}
 
 
 def test_unknown_keys_are_silently_ignored() -> None:

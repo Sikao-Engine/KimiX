@@ -424,7 +424,7 @@ async def test_write_whole_file_rewrite_warns_and_records_waste_telemetry(
 
     result = await write_file_tool(WriteParams(path=str(target), content=new))
     assert not result.is_error, result.message
-    assert "whole-file rewrite detected" in result.message
+    assert "whole-file rewrite detected" in result.output
     records = read_retrieval_metrics(session)
     assert any(
         record.get("tool") == "edit_waste"
@@ -451,7 +451,7 @@ async def test_scope_allowlist_warns_on_out_of_scope_mutation(
         WriteParams(path=str(root / "outside.py"), content="x = 1\n")
     )
     assert not outside.is_error
-    assert "editable_allowlist" in outside.message
+    assert "editable_allowlist" in outside.output
 
     inside = await write_file_tool(
         WriteParams(path=str(root / "src" / "ok.py"), content="x = 1\n")
@@ -492,7 +492,7 @@ async def test_formatter_disabled_by_default_and_runs_when_configured(
     off = await write_file_tool(WriteParams(path=str(target), content="x=1\n"))
     assert not off.is_error, off.message
     assert target.read_text(encoding="utf-8") == "x=1\n"
-    assert "post-edit formatter" not in off.message
+    assert "post-edit formatter" not in off.output and "post-edit formatter" not in off.message
 
     script = root / "fmt_fixture.py"
     script.write_text(
@@ -508,7 +508,7 @@ async def test_formatter_disabled_by_default_and_runs_when_configured(
     # Configured via .kimix/config.json: write hook formats the edited file.
     on = await write_file_tool(WriteParams(path=str(target), content="x=1\n"))
     assert not on.is_error, on.message
-    assert "post-edit formatter" in on.message
+    assert "post-edit formatter" in on.output
     assert target.read_text(encoding="utf-8") == "x = 1\n"
 
     # Edit hook also formats only the edited file.
@@ -518,7 +518,7 @@ async def test_formatter_disabled_by_default_and_runs_when_configured(
         EditParams(path=str(edit_target), old_string="y=1", new_string="y=2")
     )
     assert not edited.is_error, edited.message
-    assert "post-edit formatter" in edited.message
+    assert "post-edit formatter" in edited.output
     assert edit_target.read_text(encoding="utf-8") == "y=2\nx = 1\n"
 
 
@@ -542,7 +542,7 @@ async def test_formatter_unparsable_output_is_reverted(
     )
     assert not result.is_error, result.message
     assert target.read_text(encoding="utf-8") == "z = 1\n"
-    assert "post-edit formatter" not in result.message
+    assert "post-edit formatter" not in result.output and "post-edit formatter" not in result.message
 
 
 # ═══════════════════════════════════════════════════════════════════════════

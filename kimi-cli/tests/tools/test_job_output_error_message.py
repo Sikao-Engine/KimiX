@@ -223,4 +223,5 @@ async def test_empty_message_error_is_sendable() -> None:
     assert result.is_error
 
     message = await asyncio.to_thread(_convert_error, result)
-    assert message == "ERROR: Task 'bash_34' failed (exit code 2)."
+    assert message.startswith("ERROR: Task 'bash_34' failed (exit code 2).\n\n")
+    assert "[retrieved from finished-task history]" in message

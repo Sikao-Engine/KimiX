@@ -247,7 +247,7 @@ async def test_overwrite_with_new_markers_allow_conflicts(write_file_tool, wdir)
         WriteParams(path=str(p), content=block("a", "b") + "\n", allow_conflicts=True)
     )
     assert not result.is_error
-    assert "Warning" in result.message
+    assert "Warning" in result.output
     assert OURS_M in p.read_text(encoding="utf-8")
 
 
@@ -303,5 +303,5 @@ async def test_append_clean_to_conflicted_file_warns(write_file_tool, wdir):
         WriteParams(path=str(p), content="appended\n", mode="append")
     )
     assert not result.is_error
-    assert "Note" in result.message
-    assert "unresolved conflict marker block" in result.message
+    assert "Note" in result.output
+    assert "unresolved conflict marker block" in result.output

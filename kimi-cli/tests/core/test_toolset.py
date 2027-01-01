@@ -1348,9 +1348,9 @@ async def test_oversized_string_output_is_dumped_to_session_dir(tmp_path):
     assert "chars /" in output and "lines omitted" in output
     assert len(output.encode("utf-8")) <= max(max_bytes, 1024)
     message = tr.return_value.message
-    assert "Tool output exceeded" in message
-    assert "head+tail preview" in message
-    assert "Full output saved to" in message
+    assert message.startswith("[Output truncated; full output saved to ")
+    assert "Read that path with read (offset/limit) or grep to inspect the rest.]" in message
+    assert "<system>" not in message
     dumps = list((session_dir / _OUTPUT_DUMP_SUBDIR).glob("*.txt"))
     assert len(dumps) == 1
     assert dumps[0].name in message
@@ -1376,7 +1376,8 @@ async def test_oversized_content_part_output_is_dumped_to_session_dir(tmp_path):
     assert preview_text.startswith("HEAD-MARK-")
     assert preview_text.endswith("-TAIL-MARK")
     assert len(preview_text.encode("utf-8")) <= max(max_bytes, 1024)
-    assert "Full output saved to" in tr.return_value.message
+    assert "full output saved to" in tr.return_value.message
+    assert "Read that path with read (offset/limit)" in tr.return_value.message
     dumps = list((session_dir / _OUTPUT_DUMP_SUBDIR).glob("*.txt"))
     assert len(dumps) == 1
     assert len(dumps[0].read_text(encoding="utf-8").encode("utf-8")) > max_bytes
@@ -1541,7 +1542,8 @@ async def test_dump_message_mentions_cut_when_output_exceeds_ceiling(tmp_path, m
     ts.add(_EchoTool())
     tr = await _call_echo(ts, "EchoTool", _non_compressible(200_000), "tc-dump-cut")
     assert isinstance(tr.return_value, ToolOk)
-    assert "Only the first 1000 bytes were saved to" in tr.return_value.message
+    assert "only the first 1000 bytes were saved to" in tr.return_value.message
+    assert "Read that path with read (offset/limit)" in tr.return_value.message
 
 
 # ══════════════════════════════════════════════════════════════════════════════

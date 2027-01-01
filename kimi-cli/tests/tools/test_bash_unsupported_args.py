@@ -1,8 +1,9 @@
-"""Integration: the real bash tool ignores unsupported args but warns about them.
+"""Integration: the real bash tool warns about unsupported args, not repaired aliases.
 
-Reference case from the requirement: bash has no ``work_dir`` parameter. A call
-``{"cmd": "echo hi", "work_dir": "."}`` must still run ``echo hi`` and the
-result must carry a <system-warning> naming ``work_dir`` as unsupported/ignored.
+A genuinely unknown argument (``unsupported_param_xyz``) still runs the command
+and appends a <system-warning> naming it as ignored. In contrast ``work_dir`` is
+a Stage-A workdir synonym normalized to the shell workdir key and honored, so it
+must NOT produce an unsupported-argument warning.
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ def _output_text(return_value: Any) -> str:
     return "".join(parts)
 
 
-async def test_bash_runs_and_warns_about_unsupported_work_dir(session: Session) -> None:
+async def _run_bash(session: Session, args: dict[str, Any], call_id: str) -> ToolResult | None:
     try:
         tool = Bash(session)
     except SkipThisTool:
@@ -44,19 +45,37 @@ async def test_bash_runs_and_warns_about_unsupported_work_dir(session: Session) 
     ts.add(tool)
 
     tool_call = ToolCall(
-        id="tc-1",
+        id=call_id,
         function=ToolCall.FunctionBody(
             name="bash",
-            arguments=json.dumps({"cmd": "echo hi", "work_dir": "."}),
+            arguments=json.dumps(args),
         ),
     )
     result = ts.handle(tool_call)
     assert isinstance(result, asyncio.Task)
-    tr: ToolResult = await result
+    return await result
 
+
+async def test_bash_runs_and_warns_about_unsupported_param(session: Session) -> None:
+    tr = await _run_bash(
+        session,
+        {"cmd": "echo hi", "unsupported_param_xyz": "."},
+        "tc-unsupported",
+    )
+    assert tr is not None
     assert not tr.return_value.is_error
     text = _output_text(tr.return_value)
     assert "hi" in text
     assert "<system-warning>" in text
-    assert "`work_dir`" in text
+    assert "`unsupported_param_xyz`" in text
     assert "Ignored unsupported argument(s)" in text
+
+
+async def test_bash_work_dir_alias_normalized_without_ignored_warning(session: Session) -> None:
+    tr = await _run_bash(session, {"cmd": "echo hi", "work_dir": "."}, "tc-workdir-alias")
+    assert tr is not None
+    assert not tr.return_value.is_error
+    text = _output_text(tr.return_value)
+    assert "hi" in text
+    assert "Ignored unsupported argument(s)" not in text
+    assert "`work_dir`" in text  # Stage-A rename transparency note names the original key

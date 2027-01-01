@@ -4,6 +4,8 @@
 import asyncio
 import contextlib
 import functools
+import inspect
+import math
 import ntpath
 import os
 import shutil
@@ -40,6 +42,8 @@ from kimi_cli.tools.common import (
     _save_original_output_async,
     _subprocess_elapsed,
     _summarize_long_output_async,
+    summarize_long_output_enabled,
+    stop_process_task_and_wait,
     _token_filter_output,
     read_text_auto_encoding,
     resolve_shell_output_limit,
@@ -92,6 +96,8 @@ from kimi_cli.tools.prompt_common import (
 from kimi_cli.utils.environment import (
     EXECUTABLE_PROBE_TIMEOUT_SECONDS,
     is_windows_apps_stub as _is_windows_apps_stub,
+    refresh_env_from_registry_throttled,
+    resolve_effective_shell_preference,
     where_exe,
 )
 
@@ -186,12 +192,11 @@ def _bash_argv_env(
     env[_PAYLOAD_ENV_VAR] = _encode_startup_script(script)
     return ["-c", _payload_eval_command()], env
 
-# Default Windows shell policy: "Git Bash first, PowerShell as fallback".  The
-# Bash tool is enabled whenever a real bash (typically shipped with Git for
-# Windows) is installed, and the Powershell tool is enabled only when no bash
-# exists (no git install).  Set to True to always prefer PowerShell on Windows
-# (disabling the Bash tool there).
-USE_SYSTEM_PWSH_ON_WINDOWS = False
+# Default Windows shell policy: PowerShell 7+ (`pwsh`) is the first-class shell
+# on Windows and `bash` is skipped unless explicitly opted in via
+# `loop_control.default_shell` / `agent.shell` or by setting this constant to False.
+# On POSIX, `bash` remains the default shell regardless of this constant.
+USE_SYSTEM_PWSH_ON_WINDOWS = True
 
 
 def _msys_path_conversion_disabled(command: str | None) -> bool:
@@ -233,6 +238,9 @@ def _bash_subprocess_env(*, disable_path_conversion: bool = True) -> dict[str, s
     locale settings).
     """
     env = _env_with_rg_bin_path()
+    # Never inherit a stale payload variable from an outer payload-run bash
+    # (e.g. when pytest itself was launched from a payload-transported shell).
+    env.pop(_PAYLOAD_ENV_VAR, None)
     if sys.platform == "win32":
         if disable_path_conversion:
             # Opt out only for commands invoking slash-flag native tools.
@@ -565,33 +573,31 @@ def _configured_shell() -> str | None:
     return None
 
 
-def _should_enable_bash() -> bool:
+def _should_enable_bash(runtime: "Runtime | None" = None) -> bool:
     """Return True when the Bash tool should be enabled on this platform.
 
-    The ``agent.shell`` config key (e.g. ``"shell": "bash"`` in
-    ``agent_worker.json``) takes precedence over the platform heuristics:
-    ``"bash"`` enables Bash wherever it is installed; ``"powershell"``
-    disables Bash on Windows.
+    Preference resolution uses ``resolve_effective_shell_preference(runtime)``:
+    ``loop_control.default_shell`` > ``agent_spec.shell`` / runtime preference >
+    global default agent manifest ``agent.shell``.
 
-    With no explicit config on Windows, Git Bash is preferred: Bash is enabled
-    whenever a real bash (typically shipped with Git for Windows) is found.
-    Set ``USE_SYSTEM_PWSH_ON_WINDOWS`` to True to always prefer PowerShell on
-    Windows instead.
+    * Explicit ``"bash"`` opt-in enables Bash wherever ``find_bash()`` finds it.
+    * Explicit ``"powershell"``/``"pwsh"`` disables Bash on Windows.
+    * With no explicit preference on Windows, ``USE_SYSTEM_PWSH_ON_WINDOWS=True``
+      keeps Bash disabled (PowerShell ``pwsh`` is the Windows default shell).
+    * On POSIX (Linux/macOS), ``bash`` remains the default shell whenever
+      ``find_bash()`` finds it.
     """
     if not USE_SYSTEM_SHELL:
         return False
-    configured = _configured_shell()
     platform: str = sys.platform
-    if configured == "powershell":
-        if platform == "win32":
-            return False
+    if platform != "win32":
         return find_bash() is not None
+    configured = resolve_effective_shell_preference(runtime)
+    if configured == "powershell":
+        return False
     if configured == "bash":
         return find_bash() is not None
-    # No explicit config: legacy platform-based behavior.
-    if platform == "win32" and USE_SYSTEM_PWSH_ON_WINDOWS:
-        return False
-    return find_bash() is not None
+    return not USE_SYSTEM_PWSH_ON_WINDOWS
 
 
 # The unquoted-backslash scanner (``_process_unquoted`` + helpers) is the
@@ -783,25 +789,32 @@ class BashParams(BaseModel):
     model_config = {"populate_by_name": True}
 
     cmd: str = Field(
-        default="",
-        alias="command",  # LLM can use "command" instead of "cmd"
-        description="Bash command or path to an existing `.sh` script file (executed via bash).",
+        ...,
+        alias="command",
+        description="Shell command string to execute.",
     )
-    mode: Literal["execute", "send", "interactive"] = mode_field(execute_desc="run now.", send_desc="background.", interactive_desc="REPL.")
-    timeout: int = timeout_field()
-    task_id: str | None = task_id_field("cmd")
-    wait_for_pattern: str | None = wait_for_pattern_field()
-    max_lines: int | None = max_lines_field()
+    cwd: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("workdir", "cwd", "working_directory"),
+        description="Working directory for the command. Defaults to the session working directory.",
+    )
+    timeout: int = Field(
+        default=120,
+        ge=1,
+        le=1200,
+        description="Timeout in seconds (default 120, max 1200).",
+    )
+    mode: SkipJsonSchema[Literal["execute", "send", "interactive"]] = mode_field(
+        execute_desc="run now.", send_desc="background.", interactive_desc="REPL."
+    )
+    task_id: SkipJsonSchema[str | None] = task_id_field("cmd")
+    wait_for_pattern: SkipJsonSchema[str | None] = wait_for_pattern_field()
+    max_lines: SkipJsonSchema[int | None] = max_lines_field()
     max_output_tokens: SkipJsonSchema[int | None] = Field(
         default=None,
         description="Accepted for compatibility; ignored (use max_lines to bound output).",
     )
-    cwd: str | None = Field(
-        default=None,
-        validation_alias=AliasChoices("cwd", "workdir"),
-        description="Working directory for the command (alias: workdir).",
-    )
-    match_expectation: Literal["present", "absent"] | None = Field(
+    match_expectation: SkipJsonSchema[Literal["present", "absent"] | None] = Field(
         default=None,
         description="Assert a standalone foreground grep/rg must match or must find no matches.",
     )
@@ -810,27 +823,22 @@ class BashParams(BaseModel):
     @classmethod
     def _normalize_mode(cls, data: dict[str, Any]) -> dict[str, Any]:
         """Convert deprecated boolean flags and mode aliases to canonical names."""
-        return normalize_mode_validator(data)
+        data = normalize_mode_validator(data)
+        if isinstance(data, dict):
+            if "timeout" not in data and data.get("timeoutMs") is not None:
+                try:
+                    secs = math.ceil(float(data["timeoutMs"]) / 1000.0)
+                except (TypeError, ValueError):
+                    return data
+                data = {**data, "timeout": min(1200, max(1, secs))}
+        return data
 
     _validate_cmd = shell_cmd_required_validator("cmd")
 
 
-#: Windows-only suffix appended to the Bash tool description.  The tool
-#: rewrites every ``cmd`` through ``_prepare_bash_cmd`` (unquoted backslash
-#: paths) + ``fix_bash_command`` (Git Bash fallbacks, path/nul rewrites) before
-#: it runs, so the model must know which spellings are translated automatically
-#: — and that an unfixable command is rejected up front instead of silently
-#: failing with "command not found".  It also points at the ``pwsh`` tool first:
-#: on Windows PowerShell is the native shell, and this tool only exists because
-#: Git Bash is installed.  Kept to one short sentence pair: the description
-#: travels with every request.
-_WINDOWS_BASH_FIX_DESCRIPTION = (
-    " On Windows prefer the `pwsh` tool. Git Bash `cmd` is auto-fixed before it runs:"
-    " unquoted `\\`→`/`, `/tmp/…`, `/c/…`→native paths, `nul`→`/dev/null`, `cd /d`→`cd`,"
-    " msiexec-style `//flag`→`/flag` (MSYS path conversion is off; `/flag` passes"
-    " verbatim), missing POSIX tools (`open`, `watch`, `sudo`, …)"
-    "→fallbacks, cmd.exe forms→bash; unfixable commands are rejected with the reason."
-)
+_BASH_SA_WINDOWS_DESCRIPTION = "Execute a command in Git Bash and return its combined stdout and stderr. Commands run on Windows in bash using POSIX shell syntax (not PowerShell cmdlets). Each call starts a fresh shell process; set workdir instead of cd when possible. Quote paths containing spaces and discard output with /dev/null (never nul). Prefer read, edit, write, and grep over shell equivalents. Commands still running after timeout move to the background; monitor them with job_output. Non-zero exits append Exit code: N at the end."
+
+_BASH_SA_POSIX_DESCRIPTION = "Execute a command in bash and return its combined stdout and stderr using POSIX shell syntax. Each call starts a fresh shell process; set workdir instead of cd when possible. Quote paths containing spaces and discard output with /dev/null (never nul). Prefer read, edit, write, and grep over shell equivalents. Commands still running after timeout move to the background; monitor them with job_output. Non-zero exits append Exit code: N at the end."
 
 
 class Bash(CallableTool2[BashParams]):
@@ -838,16 +846,21 @@ class Bash(CallableTool2[BashParams]):
 
     name: str = "bash"
     brief_description: ClassVar[str] = "Execute a bash command with background support."
-    description: str = (
-        "Execute a bash command, ALWAYS native POSIX syntax. "
-        + _interactive_scope_text("mode='send' or mode='interactive'")
-    )
+    timeout_promotes_to_background: ClassVar[bool] = True
+    description: str = _BASH_SA_POSIX_DESCRIPTION
     params: type[BashParams] = BashParams
 
     def __init__(self, session: Session, runtime: "Runtime | None" = None):
-        super().__init__()
-        if not _should_enable_bash():
+        if not _should_enable_bash(runtime):
             raise SkipThisTool()
+        # Compose the complete static S-A description BEFORE super().__init__()
+        # so `self._base` snapshots the exact same text (no PID in tools[]).
+        desc = (
+            _BASH_SA_WINDOWS_DESCRIPTION
+            if sys.platform == "win32"
+            else _BASH_SA_POSIX_DESCRIPTION
+        )
+        super().__init__(description=desc)
         self._session = session
         self._runtime = runtime
         bash = find_bash()
@@ -883,19 +896,6 @@ class Bash(CallableTool2[BashParams]):
             self._dedup_output_enabled = False
             self._rtk_rewrite_enabled = False
 
-        # Windows-only: state the automatic Git Bash fix rules so the model does
-        # not hand-roll Windows spellings the fixer already handles (and knows
-        # why an unfixable command comes back as an error).
-        if sys.platform == "win32":
-            self.description += _WINDOWS_BASH_FIX_DESCRIPTION
-
-        # Proactive self-kill hint: make the agent's own PID visible up front
-        # so the model avoids targeting it; the guard below blocks attempts.
-        self.description += (
-            f" Safety: runs in the agent process (PID {os.getpid()}); never stop that PID, "
-            "its parents, or this process's image — the agent-process guard blocks it."
-        )
-
     def _is_read_only_shell(self) -> bool:
         """True when this tool instance serves a read-only / explore runtime."""
         runtime = self._runtime
@@ -926,42 +926,16 @@ class Bash(CallableTool2[BashParams]):
     @staticmethod
     def _resolve_workdir(raw: str | None) -> tuple[str | None, ToolError | None]:
         """Validate the optional ``cwd``/``workdir`` parameter."""
-        if raw is None:
+        if raw is None or not str(raw).strip():
             return None, None
-        text = str(raw).strip()
-        if not text:
-            return None, None
-        if os.name == "nt":
-            # Accept a Git-Bash style ``/d/path`` spelling as ``D:/path``.
-            match = re.match(r"^/([A-Za-z])(?:/(.*))?$", text)
-            if match:
-                text = f"{match.group(1).upper()}:/{match.group(2) or ''}"
-        try:
-            path = Path(text).expanduser()
-            if not path.is_absolute():
-                path = Path(os.getcwd()) / path
-            if not path.exists():
-                return None, ToolError(
-                    output="",
-                    message=f"Working directory does not exist: `{raw}`.",
-                    brief="Invalid workdir",
-                )
-            if not path.is_dir():
-                return None, ToolError(
-                    output="",
-                    message=f"Working directory is not a directory: `{raw}`.",
-                    brief="Invalid workdir",
-                )
-            return str(path), None
-        except OSError as exc:
-            return None, ToolError(
-                output="",
-                message=f"Invalid working directory `{raw}`: {exc}",
-                brief="Invalid workdir",
-            )
+        from kimi_cli.tools.file.bash.shell_common import resolve_tool_workdir
+
+        return resolve_tool_workdir(None, raw)
 
     def _effective_cwd(self, params: "BashParams") -> str:
-        workdir, _error = self._resolve_workdir(params.cwd)
+        from kimi_cli.tools.file.bash.shell_common import resolve_tool_workdir
+
+        workdir, _error = resolve_tool_workdir(self._session, params.cwd)
         return workdir or os.getcwd()
 
     def _workspace_dir(self) -> str | None:
@@ -1066,7 +1040,15 @@ class Bash(CallableTool2[BashParams]):
         if params.task_id is not None:
             return await self._continue_session(params)
 
-        workdir, workdir_error = self._resolve_workdir(params.cwd)
+        from kimi_cli.tools.file.bash.shell_common import (
+            MAX_SHELL_RESULT_BYTES,
+            build_shell_timeout_background_result,
+            format_shell_foreground_completion,
+            read_stream_output_async,
+            resolve_tool_workdir,
+        )
+
+        workdir, workdir_error = resolve_tool_workdir(self._session, params.cwd)
         if workdir_error is not None:
             return workdir_error
 
@@ -1087,8 +1069,7 @@ class Bash(CallableTool2[BashParams]):
         # Refresh PATH/PATHEXT from registry so that tools installed
         # since the last command (e.g. via WinGet) are discoverable.
         if sys.platform == "win32":
-            from kimix.utils.windows_env import refresh_env_from_registry
-            refresh_env_from_registry()
+            refresh_env_from_registry_throttled()
 
         if params.mode == "interactive":
             rtk_rewritten = False
@@ -1184,7 +1165,7 @@ class Bash(CallableTool2[BashParams]):
         # Pre-flight: reject a literal `cd`/`cat` of a missing path with the
         # nearest existing candidate instead of spawning a doomed process
         # (kimix_defection.md K-5).  Anything ambiguous falls through to bash.
-        effective_cwd = workdir or os.getcwd()
+        effective_cwd = workdir
         preflight = preflight_error(safe_cmd, effective_cwd)
         if preflight is not None:
             return ToolError(
@@ -1204,21 +1185,17 @@ class Bash(CallableTool2[BashParams]):
         blocked = self._self_kill_blocked(rtk_cmd)
         if blocked is not None:
             return blocked
-        # Advisory edit verification: snapshot the workspace before an
-        # edit-like command so a silent no-op replacement is caught.
-        workspace_root = self._workspace_dir()
-        workspace_before = None
-        if workspace_root is not None and is_edit_like_command(rtk_cmd):
-            try:
-                workspace_before = await asyncio.to_thread(
-                    snapshot_workspace, workspace_root
-                )
-            except Exception:
-                workspace_before = None
         one_shot_argv, one_shot_env = _bash_argv_env(
             _with_msystem_neutralized(_PIPEFAIL_PREFIX + rtk_cmd, self._bash)
         )
-        process_task = ProcessTask(self._bash, one_shot_argv, workdir, one_shot_env)
+        process_task = ProcessTask(
+            self._bash,
+            one_shot_argv,
+            workdir,
+            one_shot_env,
+            close_stdin=True,
+            tag_stderr=False,
+        )
         task_id = await process_task.start(self._session, "bash")
         if process_task.stream is not None:
             process_task.stream.format_output = functools.partial(
@@ -1278,201 +1255,56 @@ class Bash(CallableTool2[BashParams]):
                     await process_task.wait_with_monitor(params.timeout)
                 )
         except asyncio.CancelledError:
-            # The tool call was cancelled (e.g. by a tool-level timeout or
-            # shutdown). Stop the subprocess and return a tool error so the
-            # conversation stream can continue.
-            with contextlib.suppress(asyncio.CancelledError):
-                await process_task.stop()
-            from kimi_cli.tools.background.utils import remove_task_id
-            remove_task_id(self._session, task_id)
-            output = await process_task.stream.pop_output() if process_task.stream else ""
-            output = await _maybe_export_output_async(
-                output, source=self._runtime or self._session
-            )
-            return ToolError(
-                output=output,
-                message="Cancelled",
-                brief="Command cancelled",
-            )
+            # External cancellation (turn/steer/step cancel): stop and reap the
+            # subprocess and remove its registration, then propagate
+            # CancelledError rather than swallowing it into a ToolError.
+            try:
+                await stop_process_task_and_wait(process_task)
+            finally:
+                from kimi_cli.tools.background.utils import remove_task_id
+                remove_task_id(self._session, task_id)
+            raise
 
         if await process_task.thread_is_alive():
-            output = await process_task.stream.pop_output() if process_task.stream else ""
-            guidance = foreground_background_guidance(params.cmd)
-            if guidance is not None:
-                # Long-running command (server/watcher/trailing `&`): keep the
-                # process running and hand the task id to the model so it can
-                # wait for it with ``job_output`` (or stop it).
-                output = await _maybe_export_output_async(
-                    output, source=self._runtime or self._session
-                )
-                return ToolError(
-                    output=output,
-                    message=f"Running in background. task_id: `{task_id}`. {guidance}",
-                    brief="Timeout",
-                )
-            if not output:
-                # The command is still running and produced no output at all.
-                # That is the signature of a quiet long-running task (build,
-                # install, watcher), so keep it in the background and hand the
-                # task id over — the model can wait for it with ``job_output``
-                # instead of losing the work to a kill.
-                waited = waited_seconds if waited_seconds is not None else params.timeout
-                return ToolError(
-                    output="",
-                    message=(
-                        f"No output after {waited:.0f}s; command still running. "
-                        f"task_id: `{task_id}`. Use `job_output` (wait=true) to "
-                        "wait for it."
-                    ),
-                    brief="Timeout",
-                )
-            # The command produced output and then stalled: it may be stuck
-            # forever (e.g. a pipeline whose EOF is held open by a reparented
-            # grandchild never completes on its own), so leaving it running
-            # would create a zombie background task that ``job_output`` reports
-            # as "running" indefinitely.  Kill the tree and report a definitive
-            # timeout instead of silently handing off.
-            return await self._stop_after_timeout(
-                process_task,
-                task_id,
-                output,
-                f"Command timed out after {params.timeout}s",
+            # Unified S-A timeout-to-background: keep the process running, leave
+            # its registration and buffered output intact for job_output, and
+            # return a non-error receipt with the real job_id.
+            partial_output = await read_stream_output_async(
+                process_task.stream, non_destructive=True
+            )
+            return build_shell_timeout_background_result(
+                task_id=task_id,
+                partial_output=partial_output,
+                max_bytes=MAX_SHELL_RESULT_BYTES,
             )
 
         from kimi_cli.tools.background.utils import remove_task_id
         remove_task_id(self._session, task_id)
 
-        output = await process_task.stream.pop_output() if process_task.stream else ""
+        output = await read_stream_output_async(
+            process_task.stream, non_destructive=False
+        )
         stream = process_task.stream
-        success = await stream.success() if stream else False
+        success = False
         real_exit_code = stream.exit_code if stream else None
-        # Real sub-process "spent time": the runtime recorded when the child
-        # exited, falling back to the measured wait for either monitor path.
-        spent_seconds = _subprocess_elapsed(stream, elapsed_seconds, waited_seconds)
-
-        # Exit-code semantics + failure hints run on the raw output (the
-        # redacted text is what gets displayed/exported below).
-        reason, meaning = classify_exit(params.cmd, real_exit_code)
-        meaning = neutralize_tool_text(meaning)
-        hint = neutralize_tool_text(shell_failure_hint("bash", params.cmd, real_exit_code, output))
-        suggestion = neutralize_tool_text(suggest_failure_hint(output, params.cmd, effective_cwd))
-        if suggestion:
-            hint = f"{hint} {suggestion}" if hint else suggestion
-        recovery = neutralize_tool_text(suggest_recovery_hint(output, params.cmd))
-        if recovery:
-            hint = f"{hint} {recovery}" if hint else recovery
-        failed = not success and reason is None
-        if params.match_expectation is not None:
-            required_code = 0 if params.match_expectation == "present" else 1
-            failed = real_exit_code != required_code
-            if failed and real_exit_code in (0, 1):
-                reason = None
-                meaning = (
-                    "Expected a match, found none" if required_code == 0
-                    else "Expected no matches, found a match"
-                )
-        extras = exit_metadata(real_exit_code, reason, params.match_expectation)
-
-        # Unify success/error path: always pass the real exit code.
-        processed, output_path, output_truncated, original_path = await self._process_output(
-            params, output, rtk_rewritten=rtk_rewritten
+        if stream is not None:
+            sval = stream.success()
+            success = bool(await sval) if inspect.isawaitable(sval) else bool(sval)
+        code = (
+            real_exit_code
+            if isinstance(real_exit_code, int) and not isinstance(real_exit_code, bool)
+            else (0 if success else 1)
         )
-        block = _build_session_output_block(
-            task_id=task_id,
-            status="completed",
-            output=processed,
-            exit_code=real_exit_code,
-            exit_code_meaning=meaning,
-            failure_hint=hint,
-            wait_matched=wait_matched,
-            elapsed_seconds=spent_seconds,
-            output_path=output_path,
-            output_truncated=output_truncated,
-            original_path=original_path,
+        return await format_shell_foreground_completion(
+            code=code,
+            raw_output=output,
+            session=self._session,
+            runtime=self._runtime,
+            tool_name="bash",
+            redact=self._redact_secrets,
+            max_bytes=MAX_SHELL_RESULT_BYTES,
+            match_expectation=params.match_expectation,
         )
-        # Append the structured diagnostics footer and
-        # repeated-command delta summary (failure-isolated; normal output kept).
-        try:
-            from kimi_cli.tools.file.cmd_diff import attach_output_footer
-
-            diagnostic_output = (
-                redact_sensitive_output(output) if self._redact_secrets else output
-            )
-            block = await attach_output_footer(
-                params.cmd,
-                diagnostic_output,
-                real_exit_code,
-                block,
-                self._session,
-            )
-        except Exception:
-            pass
-        if (
-            workspace_before is not None
-            and workspace_root is not None
-            and real_exit_code == 0
-        ):
-            try:
-                workspace_after = await asyncio.to_thread(
-                    snapshot_workspace, workspace_root
-                )
-                if workspace_after is not None:
-                    changed = diff_workspace_snapshots(
-                        workspace_before, workspace_after
-                    )
-                    if changed:
-                        workspace_note = workspace_change_note(changed)
-                    elif should_skip_noop_warning(rtk_cmd, workspace_root):
-                        # The command legitimately targets pruned dirs or paths
-                        # outside the workspace: the snapshot cannot see them.
-                        workspace_note = ""
-                    else:
-                        workspace_note = workspace_change_note([])
-                    if workspace_note:
-                        block_text = block.rstrip("\n")
-                        block = (
-                            f"{block_text}\n\n{workspace_note}"
-                            if block_text
-                            else workspace_note
-                        )
-            except Exception:
-                pass
-        suffix = _original_saved_message(original_path)
-        if failed:
-            msg = "failed" + (f" Hint: {hint}" if hint else "")
-            # Long failing commands are preserved as a re-runnable `.sh` script
-            # in the shared temp folder so the exact source is never lost.
-            cmd_suffix = _command_saved_message(params.cmd, ".sh", "bash")
-            if cmd_suffix:
-                msg = f"{msg} {cmd_suffix}"
-            if suffix:
-                msg = f"{msg} {suffix}"
-            error = ToolError(
-                output=block,
-                message=_append_elapsed(msg, spent_seconds),
-                brief="Command execution failed",
-            )
-            error.extras = extras
-            return error
-
-        if not success:
-            # Expected/benign non-zero exit (grep "no matches", diff "files
-            # differ", truncated pipeline): report the meaning instead of
-            # "failed ... run it again" so the agent does not retry a command
-            # that ran exactly as intended.
-            msg = meaning or "expected non-zero exit"
-        else:
-            msg = "[rtk] success" if rtk_rewritten else ""
-        if suffix:
-            msg = f"{msg} {suffix}" if msg else suffix
-        result = ToolOk(
-            output=block,
-            message=_append_elapsed(msg, spent_seconds) if msg else "",
-            brief="Command executed successfully",
-            display_block=ShellDisplayBlock(language="shell"),
-        )
-        result.extras = extras
-        return result
 
     def _forbidden_error(
         self, command: str, *, display_command: str | None = None
@@ -1606,7 +1438,20 @@ class Bash(CallableTool2[BashParams]):
             # conservative opt-out because that input is not known here.
             disable_path_conversion=True,
         )
-        process_task = ProcessTask(self._bash, background_argv, workdir, background_env)
+        if workdir is None:
+            from kimi_cli.tools.file.bash.shell_common import resolve_tool_workdir
+
+            workdir, workdir_error = resolve_tool_workdir(self._session, params.cwd)
+            if workdir_error is not None:
+                return workdir_error
+        process_task = ProcessTask(
+            self._bash,
+            background_argv,
+            workdir,
+            background_env,
+            close_stdin=True,
+            tag_stderr=False,
+        )
         task_id = await process_task.start(self._session, "bash")
         if process_task.stream is not None:
             process_task.stream.format_output = functools.partial(
@@ -1765,18 +1610,17 @@ class Bash(CallableTool2[BashParams]):
         summarize_threshold = resolve_shell_output_limit(
             65536, self._runtime or self._session, max_factor=8.0
         )
-        if len(output) > summarize_threshold:
-            # Preserve the full stream before replacing it with a summary: the
-            # token filter may have left the output unchanged, so no original
-            # has been saved yet and the summary would otherwise destroy it.
+        if len(output) > summarize_threshold and summarize_long_output_enabled(self._session):
             original_path = await _save_original_output_async(output, original_path)
-            output = await _summarize_long_output_async(
+            summarized = await _summarize_long_output_async(
                 self._session,
                 params.cmd,
                 output,
                 max_context_size=resolve_max_context_size(self._runtime),
             )
-            output_truncated = True
+            if summarized is not None:
+                output = summarized
+                output_truncated = True
         output = await _maybe_export_output_async(
             output, source=self._runtime or self._session
         )

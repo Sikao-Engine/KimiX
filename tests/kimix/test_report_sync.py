@@ -24,33 +24,33 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
         "class": "ReadFile",
         "canonical": ["file_path", "offset", "limit"],
         "aliases": {"path": "file_path", "line_offset": "offset", "n_lines": "limit"},
-        "desc_lead": "Read a UTF-8 text file and return line-numbered content.",
+        "desc_lead": "Read a text file and return each line as <line>: <content>",
         "param_desc": {
-            "file_path": "Path(s) to read (string or list).",
-            "offset": "First line (1-based; negative = end).",
-            "limit": "Max lines.",
+            "file_path": "File path to read (or list of up to 32 paths; alias: path).",
+            "offset": "Start line (1-based; negative = end). Default 1.",
+            "limit": "Max lines (1-2000, also capped at 50 KiB). Default 2000.",
         },
     },
     "write": {
         "class": "WriteFile",
-        "canonical": ["file_path", "content", "justification"],
+        "canonical": ["file_path", "content"],
         "aliases": {"path": "file_path", "text": "content"},
-        "desc_lead": "Create or fully replace a UTF-8 text file.",
+        "desc_lead": "Writes a file to the local filesystem, overwriting if one exists.",
         "param_desc": {
-            "file_path": "File path.",
-            "content": "UTF-8 content.",
+            "file_path": "Path to the file to write (alias: path).",
+            "content": "Content to write to the file.",
         },
     },
     "edit": {
         "class": "EditFile",
-        "canonical": ["file_path", "old_string", "new_string", "replace_all", "justification"],
+        "canonical": ["file_path", "old_string", "new_string", "replace_all"],
         "aliases": {"path": "file_path"},
-        "desc_lead": "Edit an existing UTF-8 text file by replacing literal text.",
+        "desc_lead": "Edit an existing text file by replacing exact text.",
         "param_desc": {
-            "file_path": "File path. Accepts `file_path` or `path`.",
-            "old_string": "Shorthand old text.",
-            "new_string": "Shorthand new text.",
-            "replace_all": "Shorthand flag.",
+            "file_path": "Path to the file to edit (alias: path).",
+            "old_string": "Exact text to find (no line-number prefix).",
+            "new_string": "Replacement text (must differ from old_string).",
+            "replace_all": "Replace all occurrences instead of one. Default false.",
         },
     },
     "grep": {
@@ -59,8 +59,8 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
         "aliases": {"glob": "include"},
         "desc_lead": "Search file contents with a ripgrep regular expression.",
         "param_desc": {
-            "pattern": "Regex pattern (ripgrep syntax).",
-            "include": "Glob filter (e.g. `*.ts`).",
+            "pattern": "Ripgrep regex pattern (non-empty).",
+            "include": 'Filename glob filter, e.g. "*.py" (alias: glob).',
         },
     },
     "read_image": {
@@ -74,12 +74,14 @@ REPORT_TOOLS: dict[str, dict[str, Any]] = {
     },
     "pwsh": {
         "class": "Powershell",
-        "canonical": ["command", "timeout", "mode", "task_id", "wait_for_pattern", "max_lines"],
+        # PR-E S-A slim 3-param schema (mode/task_id/wait_for_pattern/max_lines hidden).
+        "canonical": ["command", "workdir", "timeout"],
         "aliases": {"cmd": "command", "timeoutMs": "timeout"},
-        "desc_lead": "Execute a pwsh command",
+        "desc_lead": "Execute a PowerShell command and return its combined stdout and stderr.",
         "param_desc": {
-            "command": "pwsh command or path to an existing `.ps1` script file (executed via pwsh). Accepts `command` or `cmd`.",
-            "timeout": "Timeout in seconds; stops the command on expiry. Accepts `timeout` or `timeoutMs`.",
+            "command": "Shell command string to execute.",
+            "workdir": "Working directory for the command.",
+            "timeout": "Timeout in seconds (default 120, max 1200).",
         },
     },
     "web_search": {

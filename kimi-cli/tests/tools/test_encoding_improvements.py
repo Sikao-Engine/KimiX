@@ -331,12 +331,13 @@ async def test_read_tool_decodes_unicode_formats(
     assert "third line" in out
     assert "\x00" not in out
     assert "\ufffd" not in out
+    assert result.message == ""
     if encoding == "utf-8":
         # Normal UTF-8 (with or without BOM) has no non-UTF-8 encoding note.
-        assert "encoding:" not in result.message
+        assert "encoding:" not in out
         assert "\ufeff" not in out
     else:
-        assert "encoding:" in result.message and encoding in result.message
+        assert "encoding:" in out and encoding in out
 
 
 async def test_read_tool_decodes_gbk_and_preserves_utf8_exact_output(
@@ -360,8 +361,8 @@ async def test_read_tool_decodes_gbk_and_preserves_utf8_exact_output(
         ReadParams(path=str(utf8_file), show_line_numbers=False)
     )
     assert not res_utf8.is_error
-    assert _output_text(res_utf8) == "hello world\nsecond line\n"
-    assert "encoding:" not in res_utf8.message
+    assert _output_text(res_utf8) == "Read file plain_utf8.txt, lines 1-2\nhello world\nsecond line"
+    assert "encoding:" not in res_utf8.message and "encoding:" not in res_utf8.output
 
 
 async def test_read_tool_still_rejects_real_binary(

@@ -475,7 +475,8 @@ class TestSuggestFailureHint:
 class TestBashWorkdir:
     def test_schema_accepts_cwd_alias_and_hides_max_output_tokens(self) -> None:
         props = BashParams.model_json_schema()["properties"]
-        assert "cwd" in props
+        assert "workdir" in props
+        assert "cwd" not in props
         assert "max_output_tokens" not in props
         assert BashParams(cmd="echo hi", workdir=".").cwd == "."
         assert BashParams(cmd="echo hi", max_output_tokens=2048).max_output_tokens == 2048
@@ -669,10 +670,14 @@ class TestBashNoopWarningIntegration:
             "open(p, 'w', encoding='utf-8').write(s)\n"
             "PY\n"
         )
-        tool = Bash(session=_session(tmp_path))
+        # PR-E S-A: shell foreground output is clean combined text (no injected
+        # <system-warning> noop notes); workspace_change pure helpers remain
+        # covered by TestWorkspaceSnapshot above.
+        tool = _make_bash(_session(tmp_path))
         result = await tool(BashParams(cmd=command, cwd=str(tmp_path)))
         assert isinstance(result, ToolOk), result
-        assert "no file in the workspace changed" in result.output
+        assert "<system" not in result.output
+        assert result.message == ""
         # The file is really unchanged (wrong indentation).
         assert "return null" in target.read_text(encoding="utf-8")
 
@@ -696,16 +701,17 @@ class TestBashNoopWarningIntegration:
             "open(p, 'w', encoding='utf-8').write(s)\n"
             "PY\n"
         )
-        tool = Bash(session=_session(tmp_path))
+        tool = _make_bash(_session(tmp_path))
         result = await tool(BashParams(cmd=command, cwd=str(tmp_path)))
         assert isinstance(result, ToolOk), result
-        assert "src/mod.js" in result.output
+        assert "<system" not in result.output
+        assert result.brief == "Command succeeded"
         assert "  if (!flag) return fallback" in target.read_text(encoding="utf-8")
 
     @pytest.mark.asyncio
     async def test_write_to_pruned_directory_does_not_warn(self, tmp_path: Path) -> None:
         (tmp_path / "dist").mkdir()
-        tool = Bash(session=_session(tmp_path))
+        tool = _make_bash(_session(tmp_path))
         result = await tool(
             BashParams(cmd="echo hi > dist/out.txt", cwd=str(tmp_path))
         )
@@ -716,7 +722,7 @@ class TestBashNoopWarningIntegration:
     @pytest.mark.asyncio
     async def test_workdir_executes_in_directory(self, tmp_path: Path) -> None:
         (tmp_path / "sub").mkdir()
-        tool = Bash(session=_session(tmp_path))
+        tool = _make_bash(_session(tmp_path))
         result = await tool(BashParams(cmd="pwd", cwd=str(tmp_path / "sub")))
         assert isinstance(result, ToolOk), result
         assert "sub" in result.output
@@ -724,19 +730,15 @@ class TestBashNoopWarningIntegration:
 
 class TestWorkspaceSnapshotsOffEventLoop:
     @pytest.mark.asyncio
-    async def test_snapshots_run_in_a_worker_thread(
+    async def test_sa_foreground_skips_workspace_snapshot_scan(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import threading
-
+        # PR-E S-A clean returns no longer append workspace-diff footers to
+        # shell stdout, so the foreground hot path never snapshots the workspace.
         from kimi_cli.tools.file.bash import bash_tool
 
-        main_thread = threading.get_ident()
-        seen_threads: list[int] = []
-
         def fake_snapshot(work_dir: Any) -> dict[str, tuple[int, int, str]]:
-            seen_threads.append(threading.get_ident())
-            return {}
+            raise AssertionError("S-A foreground must not snapshot workspace")
 
         monkeypatch.setattr(bash_tool, "is_edit_like_command", lambda command: True)
         monkeypatch.setattr(bash_tool, "snapshot_workspace", fake_snapshot)
@@ -745,5 +747,4 @@ class TestWorkspaceSnapshotsOffEventLoop:
             _configure_process_task(mock_pt)
             result = await tool(BashParams(cmd="echo hi", cwd=str(tmp_path)))
         assert isinstance(result, ToolOk), result
-        assert len(seen_threads) == 2
-        assert all(thread_id != main_thread for thread_id in seen_threads)
+        assert result.output == "mock output"

@@ -459,6 +459,9 @@ class TestOriginalSavedSuffix:
         long_output = _long_output()
         assert len(long_output) > 65536
         _fake_process_task(monkeypatch, output=long_output)
+        tool._session.custom_config = {
+            "config_json": {"python": {"summarize_long_output": True}}
+        }
         monkeypatch.setattr(
             "kimi_cli.tools.py._summarize_long_output_async",
             um.AsyncMock(return_value="[summary]"),
@@ -609,7 +612,7 @@ class TestSummarizeGate:
         assert "output_truncated:" in str(result.output)
 
     @pytest.mark.asyncio
-    async def test_summarize_enabled_by_default_calls_summarizer(
+    async def test_summarize_disabled_by_default_skips_summarizer(
         self, tool: python, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         calls: list[tuple] = []
@@ -619,6 +622,26 @@ class TestSummarizeGate:
             return "SUMMARY"
 
         monkeypatch.setattr("kimi_cli.tools.py._summarize_long_output_async", fake_summarize)
+        long_output = _long_output()
+        _fake_process_task(monkeypatch, output=long_output)
+        result = await tool(PythonParams(code="print('x')"))
+        assert isinstance(result, ToolOk)
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_summarize_explicit_opt_in_calls_summarizer(
+        self, tool: python, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[tuple] = []
+
+        async def fake_summarize(session, context: str, output: str) -> str:
+            calls.append((session, context, output))
+            return "SUMMARY"
+
+        monkeypatch.setattr("kimi_cli.tools.py._summarize_long_output_async", fake_summarize)
+        tool._session.custom_config = {
+            "config_json": {"python": {"summarize_long_output": True}}
+        }
         long_output = _long_output()
         _fake_process_task(monkeypatch, output=long_output)
         result = await tool(PythonParams(code="print('x')"))
@@ -747,6 +770,9 @@ class TestBackgroundFormatter:
         import unittest.mock as um
 
         long_output = _long_output()
+        tool._session.custom_config = {
+            "config_json": {"python": {"summarize_long_output": True}}
+        }
         monkeypatch.setattr(
             "kimi_cli.tools.py._summarize_long_output_async",
             um.AsyncMock(return_value="[summary]"),

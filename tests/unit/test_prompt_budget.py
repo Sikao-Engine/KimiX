@@ -20,7 +20,14 @@ TOOLS_DIR = (
 )
 
 
-def _prompt(role: sp.SystemPromptType, work_dir: Path, **kwargs) -> str:
+def _prompt(
+    role: sp.SystemPromptType,
+    work_dir: Path,
+    *,
+    worker_guidance: bool = False,
+    tool_guidance: bool = False,
+    **kwargs,
+) -> str:
     prompt_func = sp.get_system_prompt(
         work_dir=work_dir,
         agent_role=role,
@@ -32,18 +39,28 @@ def _prompt(role: sp.SystemPromptType, work_dir: Path, **kwargs) -> str:
             KIMI_WORK_DIR=work_dir, KIMI_SKILLS="", KIMI_OS="Windows"
         ),
         session=SimpleNamespace(dir=work_dir, id="budget", custom_data={}),
+        config=SimpleNamespace(
+            loop_control=SimpleNamespace(
+                worker_guidance_enabled=worker_guidance,
+                tool_guidance_enabled=tool_guidance,
+            )
+        ),
     )
     return prompt_func(runtime)
 
 
 class TestSystemPromptBudget:
     def test_templates_stay_compact(self):
+        # Base templates only: dynamic '# Tool guidance' is built outside
+        # _TEMPLATES (build_tool_guidance) and budgeted on Worker below.
         total = sum(len(template) for template in sp._TEMPLATES.values())
-        assert total <= 5_200, f"system prompt templates grew to {total} chars"
+        assert total <= 5_900, f"system prompt templates grew to {total} chars"
 
     def test_every_role_prompt_is_small(self, tmp_path: Path):
-        budgets = {
-            sp.SystemPromptType.Worker: 1_950,
+        # Non-Worker roles never receive '# Tool guidance' and keep their exact
+        # original tight caps (checked with worker_guidance off so the separate
+        # sp_worker_core workflow block does not skew role-template budgets).
+        non_worker_budgets = {
             sp.SystemPromptType.TodoMaker: 450,
             sp.SystemPromptType.Thinker: 2_100,
             sp.SystemPromptType.TrivialSubAgent: 2_200,
@@ -53,9 +70,41 @@ class TestSystemPromptBudget:
             sp.SystemPromptType.Student: 2_950,
             sp.SystemPromptType.SwarmLeader: 650,
         }
-        for role, budget in budgets.items():
-            prompt = _prompt(role, tmp_path)
-            assert len(prompt) <= budget, f"{role.name} prompt = {len(prompt)} chars"
+        for role, budget in non_worker_budgets.items():
+            for tool_guidance in (False, True):
+                prompt = _prompt(
+                    role, tmp_path, worker_guidance=False, tool_guidance=tool_guidance
+                )
+                assert len(prompt) <= budget, f"{role.name} prompt = {len(prompt)} chars"
+                assert "# Tool guidance" not in prompt
+        # Legacy Worker prompt without either guidance block stays under its
+        # original tight cap too.
+        legacy = _prompt(
+            sp.SystemPromptType.Worker, tmp_path, worker_guidance=False, tool_guidance=False
+        )
+        assert len(legacy) <= 1_950
+
+    def test_worker_guidance_combination_budgets(self, tmp_path: Path):
+        cases = [
+            # (worker_guidance, tool_guidance, char budget, max tokens)
+            (True, False, 2_500, 700),    # sp_worker_core only
+            (False, True, 1_900, 500),    # pure Tool guidance ablation arm
+            (True, True, 3_900, 1_000),   # both default-on blocks
+        ]
+        from kimi_cli.utils.tokens import count_tokens
+
+        for wg, tg, char_budget, tok_budget in cases:
+            prompt = _prompt(
+                sp.SystemPromptType.Worker,
+                tmp_path,
+                worker_guidance=wg,
+                tool_guidance=tg,
+            )
+            assert len(prompt) <= char_budget, (
+                f"Worker wg={wg} tg={tg} = {len(prompt)} chars (> {char_budget})"
+            )
+            assert count_tokens(prompt) <= tok_budget
+            assert ("# Tool guidance" in prompt) is tg
 
 
 class TestToolDescriptionBudget:

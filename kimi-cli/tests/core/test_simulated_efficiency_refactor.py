@@ -235,12 +235,13 @@ async def test_t3_oversized_tool_output_preview_shortest_path(
         await soul._turn(Message(role="user", content="run the echo"))
         assert len(provider.requests) == 2
         provider.assert_consumed()
-        # The second request's tool message carries the preview + pointer and
-        # the result stayed a successful tool result.
+        # The second request's tool message is a single clean TextPart carrying
+        # the head+tail preview plus the clean read/grep cut note.
         tool_texts = provider.requests[1].tool_message_texts()
         assert len(tool_texts) == 1
-        assert "Tool output exceeded" in tool_texts[0]
-        assert "head+tail preview" in tool_texts[0]
+        assert "[Output truncated; full output saved to" in tool_texts[0]
+        assert "Read that path with read (offset/limit)" in tool_texts[0]
+        assert "<system>" not in tool_texts[0]
         assert "EchoBig" in str(tool_texts[0])
     finally:
         await soul.close()

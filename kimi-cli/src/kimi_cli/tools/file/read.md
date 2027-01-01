@@ -1,3 +1,1 @@
-Read a UTF-8 text file and return line-numbered content.
-file_path: path or list; offset/limit: scalar or one value per file.
-Unchanged re-reads return a cached pointer instead of the whole file.
+Read a text file and return each line as <line>: <content> (1-based line number; the prefix is not part of the file, so omit it when copying into edit). Use offset (1-based, negative = end) and limit to page large files. Pages stop at limit or 50 KiB and append the next offset when more lines remain. Files only; use grep to find text in large files.

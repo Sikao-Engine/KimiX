@@ -355,6 +355,10 @@ define a skill with the same name.
 
 
 _SKILL_TOOL_HINT = "Use the `skill` tool with a skill name to read its full SKILL.md document."
+_SKILL_READ_HINT = (
+    "The `skill` tool is currently deferred (locked); read a skill's SKILL.md file "
+    "directly with the `read` tool using the Path listed for that skill."
+)
 DEFAULT_SKILL_CATALOG_MAX_TOKENS = 1_200
 DEFAULT_SKILL_CATALOG_RATIO = 0.02
 DEFAULT_SKILL_DESCRIPTION_MAX_CHARS = 120
@@ -385,6 +389,7 @@ def format_skills_for_prompt(
     max_budget_tokens: int | None = None,
     max_description_chars: int = DEFAULT_SKILL_DESCRIPTION_MAX_CHARS,
     usage_scores: Mapping[str, float] | None = None,
+    skill_tool_deferred: bool = False,
 ) -> str:
     """Render *skills* grouped by scope for injection into the system prompt.
 
@@ -438,20 +443,29 @@ def format_skills_for_prompt(
                     lines.append(f"- {skill.name}")
                     desc = _cap_skill_description(skill.description, max_description_chars)
                     lines.append(f"  - Description: {desc}")
+                    if skill_tool_deferred:
+                        lines.append(f"  - Path: {skill.skill_md_file}")
                 elif norm_name in name_only_names:
                     emitted_any = True
-                    overflow_names.append(skill.name)
+                    if skill_tool_deferred:
+                        lines.append(f"- {skill.name} (Path: {skill.skill_md_file})")
+                    else:
+                        overflow_names.append(skill.name)
             if overflow_names:
                 lines.append(f"- Additional (name-only): {', '.join(overflow_names)}")
             if emitted_any:
                 sections.append("\n".join(lines))
         if not sections and omitted_count > 0:
-            sections.append(f"({omitted_count} skill(s) available; call `skill(name=\"\")` to browse)")
+            if skill_tool_deferred:
+                sections.append(f"({omitted_count} skill(s) available)")
+            else:
+                sections.append(f"({omitted_count} skill(s) available; call `skill(name=\"\")` to browse)")
         elif omitted_count > 0:
             sections.append(f"(+{omitted_count} more skill(s) omitted due to budget)")
         if not sections:
             return "No skills found."
-        return "\n\n".join(sections) + "\n\n" + _SKILL_TOOL_HINT
+        hint = _SKILL_READ_HINT if skill_tool_deferred else _SKILL_TOOL_HINT
+        return "\n\n".join(sections) + "\n\n" + hint
 
     # Fast path: try rendering all skills with capped descriptions first.
     all_names = {normalize_skill_name(s.name) for s in skill_list}

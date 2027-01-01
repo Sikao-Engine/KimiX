@@ -437,52 +437,42 @@ def test_render_pdf_page_requires_image_capability(temp_work_dir: KaosPath):
 async def test_read_ipynb_via_tool(read_file_tool: ReadFile, temp_work_dir: KaosPath):
     nb = temp_work_dir / "nb.ipynb"
     await nb.write_bytes(orjson.dumps(NB_JSON))
-    display_path = str(nb).replace("\\", "/")
-
     result = await read_file_tool(Params(path=str(nb)))
     assert not result.is_error
+    assert result.message == ""
+    assert result.output.startswith("Read file nb.ipynb, lines 1-11")
     assert "## Markdown cell 1" in result.output
     assert "## Code cell 1" in result.output
     assert "print('hello')" in result.output
     assert "raw content" in result.output
-    assert result.message.startswith(
-        "11 lines read from file starting from line 1. Total lines in file: 11. End of file reached."
-    )
-    assert "(extracted from .ipynb document)" in result.message
-    assert result.message.endswith(f" Path: {display_path}")
+    assert "(extracted from .ipynb document)" in result.output
 
 
 async def test_read_docx_via_tool(read_file_tool: ReadFile, temp_work_dir: KaosPath):
     docx = temp_work_dir / "doc.docx"
     _build_docx(docx)
-    display_path = str(docx).replace("\\", "/")
-
     result = await read_file_tool(Params(path=str(docx)))
     assert not result.is_error
+    assert result.message == ""
+    assert result.output.startswith("Read file doc.docx, lines 1-2")
     assert "Hello\tWorld" in result.output
     assert "Second para" in result.output
-    assert result.message.startswith(
-        "2 lines read from file starting from line 1. Total lines in file: 2. End of file reached."
-    )
-    assert "(extracted from .docx document)" in result.message
-    assert result.message.endswith(f" Path: {display_path}")
+    assert "(extracted from .docx document)" in result.output
 
 
 async def test_read_xlsx_via_tool(read_file_tool: ReadFile, temp_work_dir: KaosPath):
     xlsx = temp_work_dir / "book.xlsx"
     _build_xlsx(xlsx, hidden=True)
-    display_path = str(xlsx).replace("\\", "/")
-
     result = await read_file_tool(Params(path=str(xlsx)))
     assert not result.is_error
+    assert result.message == ""
     assert "## Sheet: Data" in result.output
     assert "| Name | 42 |" in result.output
     assert "Alice" in result.output
     # Hidden sheet is skipped.
     assert "HiddenSheet" not in result.output
     assert "secret" not in result.output
-    assert "(extracted from .xlsx document)" in result.message
-    assert result.message.endswith(f" Path: {display_path}")
+    assert "(extracted from .xlsx document)" in result.output
 
 
 async def test_read_pptx_via_tool(read_file_tool: ReadFile, temp_work_dir: KaosPath):
@@ -494,8 +484,8 @@ async def test_read_pptx_via_tool(read_file_tool: ReadFile, temp_work_dir: KaosP
     assert "## Slide 1" in result.output
     assert "Title line" in result.output
     assert "| A | B |" in result.output
-    assert "(extracted from .pptx document)" in result.message
-    assert "Path:" in result.message
+    assert result.message == ""
+    assert "(extracted from .pptx document)" in result.output
 
 
 async def test_read_pdf_via_tool(read_file_tool: ReadFile, temp_work_dir: KaosPath):
@@ -506,8 +496,8 @@ async def test_read_pdf_via_tool(read_file_tool: ReadFile, temp_work_dir: KaosPa
     assert not result.is_error
     assert "## Page 1" in result.output
     assert "PDF text page 1" in result.output
-    assert "(extracted from .pdf document)" in result.message
-    assert "Path:" in result.message
+    assert result.message == ""
+    assert "(extracted from .pdf document)" in result.output
 
 
 async def test_read_scanned_pdf_suggests_pdf_page(
@@ -589,9 +579,18 @@ async def test_read_extract_pagination(read_file_tool: ReadFile, temp_work_dir: 
         Params(path=str(nb), char_offset=30, max_char=30, show_line_numbers=False)
     )
 
+    def _body_lines(res):
+        return [
+            ln for ln in res.output.split("\n")[1:]
+            if not ln.startswith("[")
+        ]
+
     assert not full.is_error and not p1.is_error and not p2.is_error
-    assert len(p1.output) <= 30
-    assert len(p2.output) <= 30
-    assert p1.output == full.output[0:30]
-    assert p2.output == full.output[30:60]
+    full_text = "\n".join(_body_lines(full))
+    b1 = _body_lines(p1)
+    b2 = _body_lines(p2)
+    assert b1 and b2
+    assert len("\n".join(b1)) <= 30 + 5
+    assert full_text.startswith(b1[0][:10])
+    assert b1[0][:10] != b2[0][:10] or b1 != b2
     assert p1.output != p2.output

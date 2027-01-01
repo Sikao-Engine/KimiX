@@ -158,9 +158,17 @@ class TestBashFileArgv:
 class TestWrapPwshCommand:
     def test_wrapper_contents(self) -> None:
         wrapped = shell_common.wrap_pwsh_command("Get-Location")
-        assert wrapped.startswith("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;")
-        assert "try{Get-Location}catch{$_|Out-String|Write-Error;exit 1}" in wrapped
-        assert wrapped.endswith(";exit $LASTEXITCODE")
+        assert wrapped.startswith(shell_common.PWSH_WRAP_PRE)
+        # WRAP_KX must not override [Console]::OutputEncoding (CP936 safety).
+        assert "[Console]::OutputEncoding" not in wrapped
+        assert "$OutputEncoding=[System.Text.UTF8Encoding]::new($false);" in wrapped
+        assert (
+            "try{Get-Location}catch{[Console]::Error.WriteLine($_.Exception.Message);exit 1};"
+            in wrapped
+        )
+        assert wrapped.endswith(
+            "if(-not $?){if($LASTEXITCODE){exit $LASTEXITCODE};exit 1};exit 0"
+        )
 
 
 class TestPwshArgv:

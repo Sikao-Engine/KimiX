@@ -15,7 +15,6 @@ corpus notes that quote rendered strings).
 """
 
 import regex as re
-import unicodedata
 from pathlib import Path
 
 from kimi_cli.native_loader import (
@@ -96,6 +95,11 @@ _TOOL_RESULT_PREFILTER_TOOLS = frozenset({
 })
 
 
+# C0/C1 control characters except tab, LF, and CR (character-identical to
+# ``unicodedata.category(ch) != "Cc"`` after ``_strip_invalid_unicode``).
+_TOOL_RESULT_CC_RE = re.compile(r"(?![\t\n\r])\p{Cc}")
+
+
 def prefilter_tool_result(text: str, *, tool_name: str) -> str:
     """Remove tokenizer-hostile characters from arbitrary process output.
 
@@ -113,9 +117,7 @@ def prefilter_tool_result(text: str, *, tool_name: str) -> str:
         return text
 
     text = _strip_invalid_unicode(text)
-    return "".join(
-        ch for ch in text if ch in "\t\n\r" or unicodedata.category(ch) != "Cc"
-    )
+    return _TOOL_RESULT_CC_RE.sub("", text)
 
 
 # Factored out the common suffix so the alternation is shorter and the regex

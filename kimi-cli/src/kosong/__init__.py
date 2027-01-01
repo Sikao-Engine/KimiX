@@ -111,6 +111,7 @@ async def step(
     *,
     on_message_part: Callback[[StreamedMessagePart], None] | None = None,
     on_tool_result: Callable[[ToolResult], None] | None = None,
+    on_tool_call: Callable[[ToolCall], None] | None = None,
 ) -> StepResult:
     """
     Run one agent "step". In one step, the function generates LLM response based on the given
@@ -143,8 +144,10 @@ async def step(
             except asyncio.CancelledError:
                 return
 
-    async def on_tool_call(tool_call: ToolCall):
+    async def _on_tool_call(tool_call: ToolCall):
         tool_calls.append(tool_call)
+        if on_tool_call is not None:
+            on_tool_call(tool_call)
         result = toolset.handle(tool_call)
 
         if isinstance(result, ToolResult):
@@ -163,9 +166,9 @@ async def step(
             toolset.tools,
             history,
             on_message_part=on_message_part,
-            on_tool_call=on_tool_call,
+            on_tool_call=_on_tool_call,
         )
-    except ChatProviderError, asyncio.CancelledError:
+    except BaseException:
         # cancel all the futures to avoid hanging tasks
         for future in tool_result_futures.values():
             future.remove_done_callback(future_done_callback)

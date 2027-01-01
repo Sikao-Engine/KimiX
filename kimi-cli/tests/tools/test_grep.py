@@ -1,6 +1,7 @@
 """Tests for the grep tool."""
 
 from __future__ import annotations
+from pydantic import ValidationError
 
 import asyncio
 import os
@@ -226,68 +227,42 @@ async def test_grep_with_type_filter(grep_tool: Grep, temp_test_files):
 
 
 async def test_grep_head_limit(grep_tool: Grep, temp_test_files):
-    """Test limiting number of results."""
-    temp_dir, test_files = temp_test_files
-
+    """head_limit=2 limits files_with_matches and appends clean truncation footer."""
+    temp_dir, _ = temp_test_files
     result = await grep_tool(
         Params.model_validate(
-            {
-                "pattern": "hello",
-                "path": temp_dir,
-                "output_mode": "files_with_matches",
-                "head_limit": 2,
-                "-i": True,
-            }
+            {"pattern": "hello", "path": temp_dir, "output_mode": "files_with_matches", "head_limit": 2, "-i": True}
         )
     )
     assert not result.is_error
-    assert isinstance(result.output, str)
-
-    # Should limit results to 2 files
-    lines = [
-        line for line in result.output.split("\n") if line.strip() and not line.startswith("...")
-    ]
-    assert len(lines) <= 2
-    assert "Results truncated to 2 lines" in result.message
+    assert result.message == ""
+    body_lines = [ln for ln in result.output.split("\n") if ln and not ln.startswith("(Results are truncated:")]
+    assert len(body_lines) == 2
+    assert "(Results are truncated: showing first 2 results." in result.output
+    assert "offset" not in result.output.lower()
+    assert "max_output_lines" not in result.output
 
 
 async def test_grep_output_truncation(grep_tool: Grep):
-    """Ensure extremely long output is truncated/deduplicated automatically."""
+    """Huge content results are bounded by the single 50 KiB byte budget on whole lines."""
     with tempfile.TemporaryDirectory() as temp_dir:
         test_file = Path(temp_dir) / "big.txt"
         test_file.write_text(
             "match line with filler content that keeps growing for truncation purposes\n" * 2000
         )
-
         result = await grep_tool(
-            Params.model_validate(
-                {
-                    "pattern": "match",
-                    "path": temp_dir,
-                    "output_mode": "content",
-                    "head_limit": 0,
-                    "-n": True,
-                }
-            )
+            Params(pattern="match", path=temp_dir, output_mode="content", head_limit=0)
         )
-
         assert not result.is_error
         assert isinstance(result.output, str)
-        # rtk (when active) deduplicates the repeated lines and folds the
-        # rest; the tool strips rtk protocol lines and summarizes them in the
-        # message instead of leaking them into the output stream. Without
-        # rtk the local fold/byte-cap fallbacks apply instead.
+        assert result.message == ""
+        assert result.extras == {"self_bounded": True}
+        assert len(result.output.encode("utf-8")) <= 50 * 1024
+        assert "(Results are truncated: showing first " in result.output
         assert "matches in" not in result.output
-        assert "[see remaining:" not in result.output
-        assert any(
-            token in result.message
-            for token in (
-                "Found 2000 matches in 1 files.",  # rtk content summary
-                "Results folded to",  # local fold fallback (no rtk)
-                "Output truncated to 102400 bytes",  # byte cap fallback
-            )
-        )
-        assert len(result.output) < DEFAULT_MAX_CHARS + 100
+        assert "[prefix:" not in result.output
+        assert "max_output_lines" not in result.output
+        assert "Use offset" not in result.output
 
 
 async def test_grep_multiline_mode(grep_tool: Grep):
@@ -442,24 +417,22 @@ async def test_grep_auto_multiline_crlf_file(grep_tool: Grep):
 
 
 async def test_grep_no_matches(grep_tool: Grep):
-    """Test when no matches are found."""
+    """0 matches is a normal success with exact 'No matches found' output."""
     with tempfile.TemporaryDirectory() as temp_dir:
-        test_file = Path(temp_dir) / "empty.py"
-        test_file.write_text("# This file has no matching content\n")
-
-        result = await grep_tool(
-            Params(pattern="nonexistent_pattern", path=temp_dir, output_mode="files_with_matches")
-        )
+        (Path(temp_dir) / "empty.py").write_text("# This file has no matching content\n")
+        result = await grep_tool(Params(pattern="nonexistent_pattern", path=temp_dir))
         assert not result.is_error
-        assert result.output == ""
-        assert "No matches found" in result.message
+        assert result.output == "No matches found"
+        assert result.message == ""
+        assert result.brief == "No matches found"
+        assert result.extras == {"self_bounded": True}
 
 
 async def test_grep_invalid_pattern(grep_tool: Grep):
-    """Test with invalid regex pattern."""
-    result = await grep_tool(Params(pattern="[invalid", path=".", output_mode="files_with_matches"))
+    """Invalid regex pattern is classified cleanly."""
+    result = await grep_tool(Params(pattern="[invalid", path="."))
     assert result.is_error
-    assert "Failed to grep" in result.message
+    assert result.message.startswith("Invalid regex pattern: ")
 
 
 async def test_grep_single_file(grep_tool: Grep):
@@ -533,133 +506,76 @@ async def test_grep_before_after_context(grep_tool: Grep, temp_test_files):
 # === Tests for new features ===
 
 async def test_grep_default_head_limit(grep_tool: Grep):
-    """Default head_limit=500 truncates large result sets."""
+    """Default head_limit=500 truncates large result sets with clean footer (no offset hint)."""
     with tempfile.TemporaryDirectory() as temp_dir:
         for i in range(600):
             (Path(temp_dir) / f"file_{i:03d}.txt").write_text("marker\n")
-
-        # head_limit defaults to 500; with max_output_lines=500 the fold
-        # budget matches the pagination limit, so no fold marker appears.
-        result = await grep_tool(
-            Params(pattern="marker", path=temp_dir, output_mode="files_with_matches")
-        )
-        output = result.output.split("\n")
-        assert len(output) == 500
-        lines = [x for x in result.output.split("\n") if x.strip()]
-        assert len(lines) == 500
-        assert "lines omitted" not in result.output
-        assert "Results truncated to 500 lines" in result.message
-        assert "total: 600" in result.message
-        assert "Use offset=500 to see more" in result.message
-        assert "Results folded" not in result.message
+        result = await grep_tool(Params(pattern="marker", path=temp_dir, output_mode="files_with_matches"))
+        assert result.message == ""
+        assert "(Results are truncated: showing first 500 results." in result.output
+        body = [
+            ln for ln in result.output.split("\n")
+            if ln and not ln.startswith("(Results are truncated:")
+        ]
+        assert len(body) == 500
+        assert "Use offset" not in result.output
+        assert "max_output_lines" not in result.output
 
 
 async def test_grep_head_limit_zero_unlimited(grep_tool: Grep):
-    """head_limit=0 keeps all results; the display fold budget is 500 by default."""
+    """head_limit=0 keeps all results within the byte budget with no fold marker."""
     with tempfile.TemporaryDirectory() as temp_dir:
         for i in range(300):
             (Path(temp_dir) / f"file_{i:03d}.txt").write_text("marker\n")
-
-        result = await grep_tool(
-            Params(pattern="marker", path=temp_dir, output_mode="files_with_matches", head_limit=0)
-        )
+        result = await grep_tool(Params(pattern="marker", path=temp_dir, output_mode="files_with_matches", head_limit=0))
         assert not result.is_error
-        assert isinstance(result.output, str)
-        lines = [x for x in result.output.split("\n") if x.strip()]
-        # All 300 collected; 300 <= max_output_lines=500 so no folding.
+        assert result.message == ""
+        lines = [ln for ln in result.output.split("\n") if ln]
         assert len(lines) == 300
         assert "lines omitted" not in result.output
-        assert "Results folded" not in result.message
-        assert "Found 300 files matching 'marker'." in result.message
-        assert "truncated" not in result.message.lower()
+        assert "Results are truncated" not in result.output
 
 
 async def test_grep_offset_pagination(grep_tool: Grep):
-    """offset skips the first N results; combined with head_limit enables pagination."""
+    """Hidden offset compat paginates disjointly while footer never advertises offset."""
     with tempfile.TemporaryDirectory() as temp_dir:
-        # Use a single file with many lines to avoid mtime sort instability
-        (Path(temp_dir) / "data.txt").write_text(
-            "\n".join(f"line{i} word" for i in range(10)) + "\n"
-        )
+        (Path(temp_dir) / "data.txt").write_text("\n".join(f"line{i} word" for i in range(10)) + "\n")
 
-        # Page 1: first 3
-        r1 = await grep_tool(
-            Params(
-                pattern="word",
-                path=temp_dir,
-                output_mode="content",
-                head_limit=3,
-                offset=0,
-            )
-        )
-        assert isinstance(r1.output, str)
-        lines1 = [x for x in r1.output.split("\n") if x.strip()]
-        assert len(lines1) == 3
-        assert "Use offset=3 to see more" in r1.message
+        r1 = await grep_tool(Params(pattern="word", path=temp_dir, output_mode="content", head_limit=3, offset=0))
+        assert r1.message == ""
+        assert "Use offset" not in r1.output and "offset=" not in r1.output
+        m1 = [ln for ln in r1.output.split("\n") if ln.startswith("  Line ")]
+        assert len(m1) == 3
 
-        # Page 2: next 3
-        r2 = await grep_tool(
-            Params(
-                pattern="word",
-                path=temp_dir,
-                output_mode="content",
-                head_limit=3,
-                offset=3,
-            )
-        )
-        assert isinstance(r2.output, str)
-        lines2 = [x for x in r2.output.split("\n") if x.strip()]
-        assert len(lines2) == 3
-        # No overlap between pages (content mode has stable line order)
-        assert set(lines1).isdisjoint(set(lines2))
+        r2 = await grep_tool(Params(pattern="word", path=temp_dir, output_mode="content", head_limit=3, offset=3))
+        assert r2.message == ""
+        m2 = [ln for ln in r2.output.split("\n") if ln.startswith("  Line ")]
+        assert len(m2) == 3
+        assert set(m1).isdisjoint(set(m2))
 
 
 async def test_grep_offset_content_mode(grep_tool: Grep):
-    """offset works correctly with content mode output."""
+    """Hidden offset skips the requested number of match lines in content mode."""
     with tempfile.TemporaryDirectory() as temp_dir:
         (Path(temp_dir) / "a.txt").write_text("\n".join(f"line{i} match" for i in range(10)) + "\n")
 
-        # Get all results
-        r_all = await grep_tool(
-            Params(pattern="match", path=temp_dir, output_mode="content", head_limit=0)
-        )
-        assert isinstance(r_all.output, str)
-        all_lines = [x for x in r_all.output.split("\n") if x.strip()]
-        assert len(all_lines) == 10
+        r_all = await grep_tool(Params(pattern="match", path=temp_dir, output_mode="content", head_limit=0))
+        all_matches = [ln for ln in r_all.output.split("\n") if ln.startswith("  Line ")]
+        assert len(all_matches) == 10
 
-        # Get with offset=5
-        r_offset = await grep_tool(
-            Params(
-                pattern="match",
-                path=temp_dir,
-                output_mode="content",
-                head_limit=3,
-                offset=5,
-            )
-        )
-        assert isinstance(r_offset.output, str)
-        offset_lines = [x for x in r_offset.output.split("\n") if x.strip()]
-        assert len(offset_lines) == 3
-        # Should be lines 5,6,7 from original
-        assert offset_lines[0] == all_lines[5]
-        assert offset_lines[2] == all_lines[7]
+        r_offset = await grep_tool(Params(pattern="match", path=temp_dir, output_mode="content", head_limit=3, offset=5))
+        offset_matches = [ln for ln in r_offset.output.split("\n") if ln.startswith("  Line ")]
+        assert offset_matches == all_matches[5:8]
 
 
 async def test_grep_offset_beyond_results(grep_tool: Grep):
-    """offset larger than total results returns no matches."""
+    """offset larger than total results returns exact 'No matches found'."""
     with tempfile.TemporaryDirectory() as temp_dir:
         (Path(temp_dir) / "only.txt").write_text("data\n")
-
-        result = await grep_tool(
-            Params(
-                pattern="data",
-                path=temp_dir,
-                output_mode="files_with_matches",
-                offset=100,
-            )
-        )
+        result = await grep_tool(Params(pattern="data", path=temp_dir, output_mode="files_with_matches", offset=100))
         assert not result.is_error
-        assert "No matches found" in result.message
+        assert result.output == "No matches found"
+        assert result.message == ""
 
 
 async def test_grep_hidden_files(grep_tool: Grep):
@@ -693,7 +609,7 @@ async def test_grep_vcs_exclusion(grep_tool: Grep):
 
 
 async def test_grep_mtime_sorting(grep_tool: Grep):
-    """files_with_matches returns most recently modified files first."""
+    """files_with_matches returns most recently modified files first (absolute outside work_dir)."""
     import os as _os
     import time
 
@@ -706,181 +622,151 @@ async def test_grep_mtime_sorting(grep_tool: Grep):
         new_file = Path(temp_dir) / "new.txt"
         new_file.write_text("sortme\n")
 
-        result = await grep_tool(
-            Params(pattern="sortme", path=temp_dir, output_mode="files_with_matches")
-        )
+        result = await grep_tool(Params(pattern="sortme", path=temp_dir, output_mode="files_with_matches"))
         assert not result.is_error
-        assert isinstance(result.output, str)
-        lines = [x for x in result.output.split("\n") if x.strip()]
+        lines = [ln for ln in result.output.split("\n") if ln]
         assert len(lines) == 2
-        assert lines[0] == "new.txt"
-        assert lines[1] == "old.txt"
+        assert Path(lines[0]).name == "new.txt"
+        assert Path(lines[1]).name == "old.txt"
+        assert "\\" not in result.output
 
 
 @pytest.mark.parametrize("output_mode", ["files_with_matches", "content", "count_matches"])
 async def test_grep_relative_paths(grep_tool: Grep, temp_test_files, output_mode: str):
-    """All output modes return relative paths, not absolute."""
+    """Outside-work_dir targets render forward-slash absolute paths; G1 has clean headers."""
     temp_dir, _ = temp_test_files
-
     result = await grep_tool(
-        Params.model_validate(
-            {"pattern": "hello", "path": temp_dir, "output_mode": output_mode, "-i": True}
-        )
+        Params.model_validate({"pattern": "hello", "path": temp_dir, "output_mode": output_mode, "-i": True})
     )
     assert not result.is_error
     assert isinstance(result.output, str)
+    assert result.message == ""
+    assert "\\" not in result.output
     for line in result.output.split("\n"):
-        if not line.strip():
+        if not line.strip() or line.startswith("(Results are truncated:"):
             continue
-        # For content/count, check the path part before first ':'
-        if output_mode in ("content", "count_matches") and ":" in line:
-            path_part = line.split(":")[0]
+        if output_mode == "content":
+            if line.startswith("  Line ") or line.strip().endswith(":") and line.startswith("  ") is False:
+                if line.startswith("  "):
+                    continue
+                assert Path(line.rstrip(":")).is_absolute(), f"Expected absolute group header, got: {line}"
+        elif output_mode == "count_matches":
+            idx = line.rfind(":")
+            assert idx > 0 and Path(line[:idx]).is_absolute(), line
         else:
-            path_part = line
-        assert not Path(path_part).is_absolute(), f"Expected relative path, got: {line}"
+            assert Path(line).is_absolute(), line
+
+
+async def test_grep_workspace_relative_paths_inside_work_dir(grep_tool: Grep, temp_work_dir):
+    """Targets inside work_dir render workspace-relative forward-slash paths in all modes."""
+    sub = Path(str(temp_work_dir)) / "pkg_sub"
+    sub.mkdir(exist_ok=True)
+    (sub / "mod.py").write_text("needle one\nneedle two\n")
+    for mode in ("content", "files_with_matches", "count_matches"):
+        r = await grep_tool(Params(pattern="needle", path="pkg_sub", output_mode=mode))
+        assert not r.is_error, r.message
+        assert "pkg_sub/mod.py" in r.output
+        for line in r.output.split("\n"):
+            assert not Path(line).is_absolute(), (mode, line)
 
 
 async def test_grep_content_default_line_numbers(grep_tool: Grep):
-    """content mode includes line numbers by default (without explicit -n)."""
+    """content mode (default output_mode) returns G1 grouped lines with line numbers."""
     with tempfile.TemporaryDirectory() as temp_dir:
         (Path(temp_dir) / "a.txt").write_text("hello\nworld\n")
-
-        result = await grep_tool(Params(pattern="hello", path=temp_dir, output_mode="content"))
+        result = await grep_tool(Params(pattern="hello", path=temp_dir))
         assert not result.is_error
-        assert isinstance(result.output, str)
-        for line in result.output.split("\n"):
-            if line.strip() and not line.startswith("--"):
-                parts = line.split(":")
-                assert len(parts) >= 3, f"Expected path:line:content, got: {line}"
-                assert parts[1].strip().isdigit(), f"Expected line number, got: {parts[1]}"
+        lines = [ln for ln in result.output.split("\n") if ln]
+        assert lines[0].startswith("Found 1 match")
+    assert lines[1].endswith("a.txt:")
+    assert lines[2].startswith("  Line 1: ")
+    assert "hello" in lines[2]
 
 
 async def test_grep_content_disable_line_numbers(grep_tool: Grep):
-    """content mode can opt-out of line numbers with -n=false."""
+    """Line numbers are always shown even when hidden line_number=False is passed."""
     with tempfile.TemporaryDirectory() as temp_dir:
         (Path(temp_dir) / "a.txt").write_text("hello\nworld\n")
-
         result = await grep_tool(
-            Params.model_validate(
-                {"pattern": "hello", "path": temp_dir, "output_mode": "content", "-n": False}
-            )
+            Params.model_validate({"pattern": "hello", "path": temp_dir, "output_mode": "content", "line_number": False})
         )
         assert not result.is_error
-        assert isinstance(result.output, str)
-        for line in result.output.split("\n"):
-            if line.strip() and not line.startswith("--"):
-                parts = line.split(":")
-                # path:content (2 parts), NOT path:linenum:content (3 parts)
-                assert len(parts) == 2, f"Expected path:content without linenum, got: {line}"
+        assert "  Line 1: hello" in result.output
+        assert "line_number" not in Grep.params.model_json_schema()["properties"]
 
 
 async def test_grep_count_summary(grep_tool: Grep):
-    """count_matches: summary in message (not output), accurate on full results."""
+    """count_matches outputs clean path:count lines plus optional truncation footer."""
     with tempfile.TemporaryDirectory() as temp_dir:
         for i in range(10):
             (Path(temp_dir) / f"f{i}.txt").write_text("word\nword\nword\n")
-
-        result = await grep_tool(
-            Params(pattern="word", path=temp_dir, output_mode="count_matches", head_limit=3)
-        )
+        result = await grep_tool(Params(pattern="word", path=temp_dir, output_mode="count_matches", head_limit=3))
         assert not result.is_error
-        assert isinstance(result.output, str)
-
-        # Output is pure path:count (no summary text)
-        output_lines = [x for x in result.output.split("\n") if x.strip()]
-        assert len(output_lines) == 3
-        for line in output_lines:
-            assert "Found" not in line, f"Summary leaked into output: {line}"
-
-        # Summary in message reflects ALL 10 files x 3 matches = 30
-        assert "Found 30 total occurrences across 10 files" in result.message
-        # Pagination info also present
-        assert "Results truncated to 3 lines" in result.message
+        assert result.message == ""
+        body = [ln for ln in result.output.split("\n") if ln and not ln.startswith("(Results are truncated:")]
+        assert len(body) == 3
+        for line in body:
+            assert line.endswith(":3"), line
+        assert "(Results are truncated: showing first 3 results." in result.output
+        assert "offset" not in result.output.lower()
 
 
 async def test_grep_content_with_context_lines(grep_tool: Grep):
-    """content mode with context: both match and context lines have relative paths."""
+    """Context lines render clearly inside G1 file groups."""
     with tempfile.TemporaryDirectory() as temp_dir:
         (Path(temp_dir) / "a.txt").write_text("aaa\nbbb\nccc\n")
-
-        result = await grep_tool(
-            Params.model_validate(
-                {"pattern": "bbb", "path": temp_dir, "output_mode": "content", "-C": 1}
-            )
-        )
+        result = await grep_tool(Params.model_validate({"pattern": "bbb", "path": temp_dir, "output_mode": "content", "-C": 1}))
         assert not result.is_error
-        assert isinstance(result.output, str)
-        assert "bbb" in result.output
-        # ALL lines (match and context) should have relative paths
+        assert "  Line 2: bbb" in result.output
+        assert "  1- aaa" in result.output and "  3- ccc" in result.output
         for line in result.output.split("\n"):
-            if line.strip() and line != "--":
-                assert not Path(line).is_absolute(), f"Line has absolute path: {line}"
+            if not line.strip():
+                continue
+            if line.startswith("Found ") or line.startswith("(Results"):
+                continue
+            if not line.startswith(" "):
+                assert line.endswith(":") and Path(line[:-1]).is_absolute(), line
 
 
 async def test_grep_single_file_relative_path(grep_tool: Grep):
-    """Searching a single file still returns relative paths."""
+    """Single-file content search also carries the file group header and Line numbers."""
     with tempfile.TemporaryDirectory() as temp_dir:
         test_file = Path(temp_dir) / "target.py"
         test_file.write_text("def foo():\n    pass\n")
-
-        result = await grep_tool(Params(pattern="foo", path=str(test_file), output_mode="content"))
+        result = await grep_tool(Params(pattern="foo", path=str(test_file)))
         assert not result.is_error
-        assert isinstance(result.output, str)
-        for line in result.output.split("\n"):
-            if line.strip() and not line.startswith("--"):
-                assert not Path(line).is_absolute(), f"Expected relative path, got: {line}"
+        assert result.output.startswith("Found 1 matches\n\n")
+        assert "target.py:\n" in result.output
+        assert "  Line 1: def foo():" in result.output
+        assert "\\" not in result.output
 
 
 # === Unit tests for internal functions ===
 
 
 def test_build_rg_args_defaults():
-    """Default mode (files_with_matches): fixed params and output mode flag."""
+    """Default mode is content; explicit flags map correctly."""
     args = _build_rg_args("rg", Params(pattern="test", path="/tmp"))
-
-    # Fixed params always present
     assert "--no-config" in args
     assert "--hidden" in args
-    assert "--max-columns" in args
     for vcs in (".git", ".svn", ".hg", ".bzr", ".jj", ".sl"):
         assert f"!{vcs}" in args
+    assert "--files-with-matches" not in args
+    assert "--count-matches" not in args
+    assert "--max-columns" not in args
+    assert "--line-number" in args
+    assert "--max-count" in args
+    assert args[args.index("--max-count") + 1] == "1500"
 
-    # Default output mode flag
-    assert "--files-with-matches" in args
+    fm_args = _build_rg_args("rg", Params(pattern="test", path="/tmp", output_mode="files_with_matches"))
+    assert "--files-with-matches" in fm_args
+    assert "--max-columns" in fm_args
 
-    # content mode: no --max-columns, no --files-with-matches
-    content_args = _build_rg_args(
-        "/usr/bin/rg", Params(pattern="x", path="/tmp", output_mode="content")
-    )
-    assert "--max-columns" not in content_args
-    assert "--files-with-matches" not in content_args
-    # default head_limit=500 adds --max-count with margin
-    assert "--max-count" in content_args
-    idx = content_args.index("--max-count")
-    assert content_args[idx + 1] == "1500"  # 0 + 500 + 1000
-
-    # head_limit=0 (unlimited): no --max-count
-    unlimited_args = _build_rg_args(
-        "/usr/bin/rg",
-        Params(pattern="x", path="/tmp", output_mode="content", head_limit=0),
-    )
+    unlimited_args = _build_rg_args("rg", Params(pattern="x", path="/tmp", head_limit=0))
     assert "--max-count" not in unlimited_args
 
-    # content mode with head_limit + offset: adds --max-count including both
-    limited_args = _build_rg_args(
-        "/usr/bin/rg",
-        Params(pattern="x", path="/tmp", output_mode="content", head_limit=30, offset=5),
-    )
-    assert "--max-count" in limited_args
-    idx = limited_args.index("--max-count")
-    assert limited_args[idx + 1] == "1035"  # 5 + 30 + 1000
-
-    # count_matches mode: has --count-matches
-    count_args = _build_rg_args(
-        "/usr/bin/rg", Params(pattern="x", path="/tmp", output_mode="count_matches")
-    )
-    assert "--count-matches" in count_args
-    assert "--max-columns" in count_args
+    limited_args = _build_rg_args("rg", Params(pattern="x", path="/tmp", head_limit=30, offset=5))
+    assert limited_args[limited_args.index("--max-count") + 1] == "1035"
 
 
 def test_build_rg_args_flag_mapping():
@@ -1056,21 +942,19 @@ def test_build_rg_args_include_ignored():
 
 
 async def test_grep_filters_sensitive_files_always(grep_tool: Grep):
-    """Sensitive files (.env, SSH keys) are always filtered, even without include_ignored."""
+    """Sensitive files (.env, SSH keys) are filtered and noted in output."""
     with tempfile.TemporaryDirectory() as temp_dir:
-        # No git repo — .env is not gitignored, just a normal dotfile
         (Path(temp_dir) / ".env").write_text("SECRET=hunter2\n")
         (Path(temp_dir) / "id_rsa").write_text("SECRET=private_key\n")
         (Path(temp_dir) / "visible.txt").write_text("SECRET=visible\n")
 
-        result = await grep_tool(
-            Params(pattern="SECRET", path=temp_dir, output_mode="files_with_matches")
-        )
+        result = await grep_tool(Params(pattern="SECRET", path=temp_dir, output_mode="files_with_matches"))
         assert not result.is_error
+        assert result.message == ""
         assert "visible.txt" in result.output
-        assert ".env" not in result.output
-        assert "id_rsa" not in result.output
-        assert "protected" in result.message.lower()
+        assert ".env" not in result.output.splitlines()[0]
+        assert "hunter2" not in result.output and "private_key" not in result.output
+        assert "protected" in result.output.lower()
 
 
 async def test_grep_filters_sensitive_in_content_mode(grep_tool: Grep):
@@ -1082,8 +966,9 @@ async def test_grep_filters_sensitive_in_content_mode(grep_tool: Grep):
         result = await grep_tool(Params(pattern="SECRET", path=temp_dir, output_mode="content"))
         assert not result.is_error
         assert "visible.txt" in result.output
-        assert ".env" not in result.output
-        assert "protected" in result.message.lower()
+        assert "hunter2" not in result.output
+        assert not any(ln.endswith("/.env:") or ln == ".env:" for ln in result.output.split("\n"))
+        assert "protected" in result.output.lower()
 
 
 async def test_grep_filters_sensitive_context_lines(grep_tool: Grep):
@@ -1092,50 +977,40 @@ async def test_grep_filters_sensitive_context_lines(grep_tool: Grep):
         (Path(temp_dir) / ".env").write_text("line1\nSECRET=hunter2\nline3\n")
         (Path(temp_dir) / "visible.txt").write_text("lineA\nSECRET=visible\nlineC\n")
 
-        result = await grep_tool(
-            Params.model_validate(
-                {"pattern": "SECRET", "path": temp_dir, "output_mode": "content", "-C": 1}
-            )
-        )
+        result = await grep_tool(Params.model_validate({"pattern": "SECRET", "path": temp_dir, "output_mode": "content", "-C": 1}))
         assert not result.is_error
         assert "visible.txt" in result.output
-        # Neither match lines nor context lines from .env should appear
-        assert ".env" not in result.output
         assert "hunter2" not in result.output
-        assert "protected" in result.message.lower()
+        assert not any(ln.endswith("/.env:") or ln == ".env:" for ln in result.output.split("\n"))
+        assert "protected" in result.output.lower()
 
 
 async def test_grep_filters_sensitive_hyphenated_path(grep_tool: Grep):
-    """Sensitive file in a hyphenated directory should be correctly filtered in content mode."""
+    """Sensitive file in a hyphenated directory is filtered in G1 content mode."""
     with tempfile.TemporaryDirectory() as temp_dir:
         sub = Path(temp_dir) / "my-project"
         sub.mkdir()
         (sub / ".env").write_text("SECRET=leaked\n")
         (Path(temp_dir) / "safe.txt").write_text("SECRET=ok\n")
 
-        result = await grep_tool(
-            Params.model_validate(
-                {"pattern": "SECRET", "path": temp_dir, "output_mode": "content", "-C": 1}
-            )
-        )
+        result = await grep_tool(Params.model_validate({"pattern": "SECRET", "path": temp_dir, "output_mode": "content", "-C": 1}))
         assert not result.is_error
-        assert "safe.txt" in result.output
-        assert ".env" not in result.output
+        assert "safe.txt:" in result.output
         assert "leaked" not in result.output
+        assert not any("my-project/.env" in ln for ln in result.output.split("\n"))
 
 
 async def test_grep_all_sensitive_preserves_warning(grep_tool: Grep):
-    """When all results are sensitive, warning should not be lost to 'No matches found'."""
+    """When all results are sensitive, warning accompanies 'No matches found' in output."""
     with tempfile.TemporaryDirectory() as temp_dir:
         (Path(temp_dir) / ".env").write_text("ONLY_IN_ENV=secret\n")
-
-        result = await grep_tool(
-            Params(pattern="ONLY_IN_ENV", path=temp_dir, output_mode="files_with_matches")
-        )
+        result = await grep_tool(Params(pattern="ONLY_IN_ENV", path=temp_dir, output_mode="files_with_matches"))
         assert not result.is_error
-        assert "No matches found" in result.message
-        assert "protected" in result.message.lower()
-        assert ".env" in result.message
+        assert result.message == ""
+        assert "No matches found" in result.output
+        assert "protected" in result.output.lower()
+        assert ".env" in result.output
+        assert "secret" not in result.output
 
 
 async def test_grep_allows_env_example(grep_tool: Grep):
@@ -1153,16 +1028,10 @@ async def test_grep_allows_env_example(grep_tool: Grep):
 # --- Comprehensive backup_grep and internal function tests ---
 
 
-async def test_backup_grep_empty_pattern(grep_tool: Grep, temp_work_dir: KaosPath):
-    """backup_grep rejects empty patterns."""
-    grep_tool._rg_path = None
-    grep_tool._rg_path_task = None
-
-    result = await grep_tool(
-        Params(pattern="", path=str(temp_work_dir), output_mode="files_with_matches")
-    )
-    assert result.is_error
-    assert "Pattern cannot be empty" in result.message
+async def test_backup_grep_empty_pattern(grep_tool: Grep):
+    """Empty pattern is rejected by schema minLength=1 validation."""
+    with pytest.raises(ValidationError):
+        Params(pattern="")
 
 
 async def test_backup_grep_invalid_pattern(grep_tool: Grep, temp_work_dir: KaosPath):
@@ -1258,77 +1127,44 @@ async def test_backup_grep_content_mode(grep_tool: Grep, temp_work_dir: KaosPath
 
 
 async def test_backup_grep_content_no_line_numbers(grep_tool: Grep, temp_work_dir: KaosPath):
-    """backup_grep content mode without line numbers."""
-    await (temp_work_dir / "a.py").write_text("hello world\n")
-
-    grep_tool._rg_path = None
-    grep_tool._rg_path_task = None
-
-    result = await grep_tool(
-        Params.model_validate(
-            {
-                "pattern": "hello",
-                "path": str(temp_work_dir),
-                "output_mode": "content",
-                "-i": True,
-                "-n": False,
-            }
-        )
+    """backup_grep also always renders line numbers in G1 format."""
+    p = temp_work_dir / "a.txt"
+    await p.write_text("foo bar\nbaz\n")
+    result = await grep_tool.backup_grep(
+        Params(pattern="foo", path=str(p), output_mode="content", line_number=False)
     )
     assert not result.is_error
-    for line in result.output.split("\n"):
-        if line.strip() and line != "--":
-            parts = line.split(":")
-            assert len(parts) == 2, f"Expected path:content, got: {line}"
+    assert "  Line 1: foo bar" in result.output
 
 
 async def test_backup_grep_count_matches(grep_tool: Grep, temp_work_dir: KaosPath):
-    """backup_grep count_matches mode."""
-    await (temp_work_dir / "a.py").write_text("hello\nhello\n")
-
-    grep_tool._rg_path = None
-    grep_tool._rg_path_task = None
-
-    result = await grep_tool(
-        Params.model_validate(
-            {
-                "pattern": "hello",
-                "path": str(temp_work_dir),
-                "output_mode": "count_matches",
-                "-i": True,
-            }
-        )
+    """backup_grep count_matches outputs clean path:count lines."""
+    (Path(str(temp_work_dir)) / "a.py").write_text("x\nx\n")
+    (Path(str(temp_work_dir)) / "b.py").write_text("x\n")
+    result = await grep_tool.backup_grep(
+        Params(pattern="x", path=str(temp_work_dir), output_mode="count_matches")
     )
     assert not result.is_error
-    assert "a.py" in result.output
-    assert "Found" in result.message
+    assert result.message == ""
+    lines = [ln for ln in result.output.split("\n") if ln]
+    assert len(lines) == 2
+    assert any(ln.endswith(":2") and "a.py" in ln for ln in lines)
+    assert any(ln.endswith(":1") and "b.py" in ln for ln in lines)
 
 
 async def test_backup_grep_with_context(grep_tool: Grep, temp_work_dir: KaosPath):
-    """backup_grep content mode with before/after context."""
-    # Add gap between matches so intervals don't merge
-    await (temp_work_dir / "a.py").write_text(
-        "line1\nTestClass\nline3\nline4\nline5\nTestClass2\nline7\n"
+    """backup_grep context lines render inside G1 file group without `--` noise."""
+    (Path(str(temp_work_dir)) / "a.py").write_text(
+        "line1\nline2 TestClass\nline3\nline4\nline5\nline6 TestClass2\nline7\n"
     )
-
-    grep_tool._rg_path = None
-    grep_tool._rg_path_task = None
-
-    result = await grep_tool(
-        Params.model_validate(
-            {
-                "pattern": "TestClass",
-                "path": str(temp_work_dir),
-                "output_mode": "content",
-                "-C": 1,
-                "-n": True,
-            }
-        )
+    result = await grep_tool.backup_grep(
+        Params(pattern="TestClass", path=str(temp_work_dir), output_mode="content", context=1)
     )
     assert not result.is_error
-    assert "TestClass" in result.output
-    # Two match groups separated by gap should produce '--'
-    assert "--" in result.output
+    assert "a.py:" in result.output
+    assert "  Line 2: line2 TestClass" in result.output
+    assert "  1- line1" in result.output
+    assert "\n--\n" not in result.output
 
 
 async def test_backup_grep_multiline(grep_tool: Grep, temp_work_dir: KaosPath):
@@ -1351,21 +1187,14 @@ async def test_backup_grep_multiline(grep_tool: Grep, temp_work_dir: KaosPath):
 
 
 async def test_backup_grep_no_matches(grep_tool: Grep, temp_work_dir: KaosPath):
-    """backup_grep returns no matches message."""
-    await (temp_work_dir / "a.py").write_text("nothing here\n")
-
-    grep_tool._rg_path = None
-    grep_tool._rg_path_task = None
-
-    result = await grep_tool(
-        Params(
-            pattern="nonexistent_xyz",
-            path=str(temp_work_dir),
-            output_mode="files_with_matches",
-        )
+    """backup_grep empty result is exact 'No matches found'."""
+    (Path(str(temp_work_dir)) / "a.py").write_text("hello\n")
+    result = await grep_tool.backup_grep(
+        Params(pattern="zzzz", path=str(temp_work_dir), output_mode="content")
     )
     assert not result.is_error
-    assert "No matches found" in result.message
+    assert result.output == "No matches found"
+    assert result.message == ""
 
 
 async def test_backup_grep_glob_filter(grep_tool: Grep, temp_work_dir: KaosPath):
@@ -1417,42 +1246,30 @@ async def test_backup_grep_type_filter(grep_tool: Grep, temp_work_dir: KaosPath)
 
 
 async def test_backup_grep_offset_pagination(grep_tool: Grep, temp_work_dir: KaosPath):
-    """backup_grep offset + head_limit pagination."""
+    """backup_grep offset + head_limit paginates cleanly with non-hidden footer."""
     for i in range(10):
-        await (temp_work_dir / f"f{i}.txt").write_text(f"word{i}\n")
-
-    grep_tool._rg_path = None
-    grep_tool._rg_path_task = None
-
-    result = await grep_tool(
-        Params(
-            pattern=r"word\d",
-            path=str(temp_work_dir),
-            output_mode="files_with_matches",
-            head_limit=3,
-            offset=2,
-        )
+        (Path(str(temp_work_dir)) / f"f{i}.txt").write_text("needle\n")
+    result = await grep_tool.backup_grep(
+        Params(pattern="needle", path=str(temp_work_dir), output_mode="files_with_matches", head_limit=3, offset=5)
     )
     assert not result.is_error
-    lines = [x for x in result.output.split("\n") if x.strip()]
-    assert len(lines) == 3
+    body = [ln for ln in result.output.split("\n") if ln and not ln.startswith("(Results")]
+    assert len(body) == 3
+    assert "(Results are truncated: showing first 3 results." in result.output
+    assert "Use offset" not in result.output
 
 
 async def test_backup_grep_sensitive_file_filter(grep_tool: Grep, temp_work_dir: KaosPath):
-    """backup_grep filters sensitive files."""
-    await (temp_work_dir / ".env").write_text("SECRET=x\n")
-    await (temp_work_dir / "ok.txt").write_text("SECRET=y\n")
-
-    grep_tool._rg_path = None
-    grep_tool._rg_path_task = None
-
-    result = await grep_tool(
-        Params(pattern="SECRET", path=str(temp_work_dir), output_mode="files_with_matches")
+    """backup_grep filters sensitive files from body and appends protected note."""
+    (Path(str(temp_work_dir)) / ".env").write_text("needle secret\n")
+    (Path(str(temp_work_dir)) / "ok.txt").write_text("needle ok\n")
+    result = await grep_tool.backup_grep(
+        Params(pattern="needle", path=str(temp_work_dir), output_mode="content")
     )
     assert not result.is_error
     assert "ok.txt" in result.output
-    assert ".env" not in result.output
-    assert "protected" in result.message.lower()
+    assert "secret" not in result.output
+    assert "protected" in result.output.lower()
 
 
 async def test_backup_grep_ignored_dirs(grep_tool: Grep, temp_work_dir: KaosPath):
@@ -1888,64 +1705,91 @@ def test_rtk_fold_note_with_original_path():
 
 
 @pytest.mark.asyncio
-async def test_grep_rtk_active_by_default(grep_tool: Grep, temp_test_files, captured_exec):
-    """Default params wrap the bare rg command with the absolute share/bin rtk path."""
+async def test_grep_rtk_not_active_by_default(grep_tool: Grep, temp_test_files, captured_exec, monkeypatch):
+    """Default: rtk is NEVER used, even when rtk binary is present (no 25-line collapse)."""
+    monkeypatch.delenv("KIMI_GREP_RTK", raising=False)
     temp_dir, _ = temp_test_files
     grep_tool._rtk_path = _share_bin_rtk()
     grep_tool._rtk_path_task = None
 
-    result = await grep_tool(Params(pattern="Hello", path=temp_dir))
+    result = await grep_tool(Params(pattern="Hello", path=temp_dir, output_mode="files_with_matches"))
+    assert not result.is_error
+
+    args = captured_exec["args"]
+    assert args[0] == "rg"
+    assert result.brief.startswith("rg ")
+
+
+@pytest.mark.asyncio
+async def test_grep_rtk_active_when_explicitly_opted_in(grep_tool: Grep, temp_test_files, captured_exec, monkeypatch):
+    """Opt-in via KIMI_GREP_RTK=1 + deduplicate_output=True wraps rg with rtk."""
+    monkeypatch.setenv("KIMI_GREP_RTK", "1")
+    temp_dir, _ = temp_test_files
+    grep_tool._rtk_path = _share_bin_rtk()
+    grep_tool._rtk_path_task = None
+
+    result = await grep_tool(
+        Params(pattern="Hello", path=temp_dir, output_mode="files_with_matches", deduplicate_output=True)
+    )
     assert not result.is_error
 
     args = captured_exec["args"]
     share_bin = str(get_share_dir() / "bin")
-    # [<share>/bin/rtk, rg, --no-config, ...] — rtk absolute, rg bare name
     assert args[0] == _share_bin_rtk()
     assert args[1] == "rg"
     assert Path(args[0]).is_absolute()
     assert args[0].startswith(share_bin)
-    # PATH is rewritten so the bare ``rg`` resolves to the managed binary.
     assert "env" in captured_exec["kwargs"]
-    path_entries = captured_exec["kwargs"]["env"]["PATH"].split(os.pathsep)
-    assert path_entries[0] == share_bin
-    # Display brief shows ``rtk`` instead of the absolute share/bin path.
+    assert captured_exec["kwargs"]["env"]["PATH"].split(os.pathsep)[0] == share_bin
     assert result.brief.startswith("rtk ")
 
 
 @pytest.mark.asyncio
 async def test_grep_rich_ranged_runs_plain_rg_and_brief_matches(
-    grep_tool: Grep, temp_test_files, captured_exec
+    grep_tool: Grep, temp_test_files, monkeypatch
 ):
-    """Ranged (selector) searches run plain rg — no rtk folding — and the
-    brief describes the argv that actually ran, in both rich flavours."""
+    """Ranged searches never use rtk; default non-ranged also runs plain rg."""
     temp_dir, test_files = temp_test_files
+    target = test_files[0]
     grep_tool._rtk_path = _share_bin_rtk()
     grep_tool._rtk_path_task = None
-    target = test_files[0]
 
-    # Ranged selector: rtk is dropped from the argv AND from the display.
+    captured: dict = {}
+
+    async def fake_exec(*args, **kwargs):
+        captured["args"] = list(args)
+        return _FakeProcess(stdout=f"{target.as_posix()}:2:hello\n".encode(), returncode=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.delenv("KIMI_GREP_RTK", raising=False)
+
     ranged = await grep_tool(
-        Params(
-            pattern="hello",
-            path=f"{target.as_posix()}:1-3",
-            output_mode="content",
-        )
+        Params(pattern="hello", path=f"{target.as_posix()}:1-3", output_mode="content", deduplicate_output=True)
     )
     assert not ranged.is_error
-    assert captured_exec["args"][0] == "rg"
+    assert captured["args"][0] == "rg"
     assert ranged.brief.startswith("rg ")
 
-    # Multi-entry rich search (no ranges): rtk still wraps rg.
+    # Default multi-entry also uses plain rg (rtk opt-in required).
     multi = await grep_tool(
-        Params(
-            pattern="hello",
-            path=[str(target), str(test_files[1])],
-            output_mode="content",
-        )
+        Params(pattern="hello", path=[str(target), str(test_files[1])], output_mode="content")
     )
     assert not multi.is_error
-    assert captured_exec["args"][0] == _share_bin_rtk()
-    assert multi.brief.startswith("rtk ")
+    assert captured["args"][0] == "rg"
+
+    # Explicit rtk opt-in: multi uses rtk, ranged still stays plain rg.
+    monkeypatch.setenv("KIMI_GREP_RTK", "1")
+    multi_rtk = await grep_tool(
+        Params(pattern="hello", path=[str(target), str(test_files[1])], output_mode="content", deduplicate_output=True, force_reread=True)
+    )
+    assert not multi_rtk.is_error
+    assert captured["args"][0] == _share_bin_rtk()
+
+    ranged_rtk = await grep_tool(
+        Params(pattern="hello", path=f"{target.as_posix()}:1-3", output_mode="content", deduplicate_output=True, force_reread=True)
+    )
+    assert not ranged_rtk.is_error
+    assert captured["args"][0] == "rg"
 
 
 @pytest.mark.asyncio
@@ -2011,7 +1855,8 @@ async def test_grep_rtk_download_failure_falls_back(
 async def test_grep_rtk_preserves_no_match_exit_code(
     grep_tool: Grep, temp_test_files, monkeypatch
 ):
-    """Exit code 1 (no matches) through rtk keeps 'No matches found' semantics."""
+    """Exit code 1 (no matches) returns clean 'No matches found' without rtk."""
+    monkeypatch.delenv("KIMI_GREP_RTK", raising=False)
     temp_dir, _ = temp_test_files
     grep_tool._rtk_path = _share_bin_rtk()
     grep_tool._rtk_path_task = None
@@ -2026,8 +1871,9 @@ async def test_grep_rtk_preserves_no_match_exit_code(
 
     result = await grep_tool(Params(pattern="Hello", path=temp_dir))
     assert not result.is_error
-    assert "No matches found" in result.message
-    assert captured["args"][0] == _share_bin_rtk()
+    assert result.output == "No matches found"
+    assert result.message == ""
+    assert captured["args"][0] == "rg"
 
 
 # === Tests for output shaping (rtk protocol cleanup / local dedup / fold) ===
@@ -2037,7 +1883,7 @@ async def test_grep_rtk_preserves_no_match_exit_code(
 async def test_grep_rtk_markers_stripped_and_summarized(
     grep_tool: Grep, monkeypatch
 ):
-    """rtk protocol lines are stripped from the output and summarized in message."""
+    """Opt-in rtk protocol lines are stripped and summarized cleanly."""
     fake_stdout = (
         b"42 matches in 1 files:\n"
         b"\n"
@@ -2049,119 +1895,74 @@ async def test_grep_rtk_markers_stripped_and_summarized(
     async def fake_exec(*args, **kwargs):
         return _FakeProcess(stdout=fake_stdout, returncode=0)
 
+    monkeypatch.setenv("KIMI_GREP_RTK", "1")
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-
-    # Force the plain-rg path so the fake stdout flows into post-processing.
     grep_tool._rg_path = "rg"
     grep_tool._rg_path_task = None
-    grep_tool._rtk_path = None
+    grep_tool._rtk_path = _share_bin_rtk()
     grep_tool._rtk_path_task = None
 
     result = await grep_tool(
-        Params(
-            pattern="def",
-            path=".",
-            output_mode="content",
-            head_limit=0,
-            deduplicate_output=True,
-        )
+        Params(pattern="def", path=".", output_mode="content", head_limit=0, deduplicate_output=True, force_reread=True)
     )
     assert not result.is_error
     assert isinstance(result.output, str)
-    # Protocol lines must never appear in the result output.
-    assert "matches in 1 files" not in result.output
+    assert result.message == ""
     assert "see remaining" not in result.output
     assert "+40 more in" not in result.output
     assert "+5 more files" not in result.output
-    # The real content survives; counts and fold notes land in the message.
-    assert "src/a.py:10:def foo():" in result.output
-    assert "Found 42 matches in 1 files." in result.message
-    assert "rtk folded output: 40 more lines in src\\a.py" in result.message
-    assert "5 more files" in result.message
-    assert "Full log: tail -n +2 C:\\log\\tee.log" in result.message
-    # The original rtk stream (including protocol lines) was exported.
-    # The path is backtick-quoted (else the message's sentence-final "." would
-    # look like part of the filename on POSIX, where trailing dots are real).
-    assert "Original output: `" in result.message
-    original_path = result.message.split("Original output: `", 1)[1].split("`", 1)[0]
-    assert Path(original_path).is_file()
-    saved = Path(original_path).read_text(encoding="utf-8")
-    assert "42 matches in 1 files" in saved
-    assert "+40 more in" in saved
-    assert "+5 more files" in saved
+    assert "  Line 10: def foo():" in result.output
+    assert "Found 42 matches in 1 files." in result.output
+    assert "rtk folded output:" in result.output
+    assert "5 more files" in result.output
 
 
 @pytest.mark.asyncio
 async def test_grep_local_dedup_fallback(grep_tool: Grep, monkeypatch):
-    """With rtk unavailable, local dedup collapses repeated content lines."""
-    monkeypatch.setattr(grep_local, "_find_existing_rtk", lambda bin_name: None)
-    grep_tool._rtk_path = None
-    grep_tool._rtk_path_task = None
-
+    """Line numbers are always preserved by default (no silent line collapsing)."""
     with tempfile.TemporaryDirectory() as temp_dir:
         test_file = Path(temp_dir) / "repeats.txt"
-        test_file.write_text("match line\n" * 500)
+        test_file.write_text("match line\n" * 50)
 
         result = await grep_tool(
-            Params(
-                pattern="match",
-                path=temp_dir,
-                output_mode="content",
-                head_limit=0,
-                line_number=False,
-                deduplicate_output=True,
-            )
+            Params(pattern="match", path=temp_dir, output_mode="content", head_limit=0)
         )
         assert not result.is_error
-        assert isinstance(result.output, str)
-        lines = [x for x in result.output.split("\n") if x.strip()]
-        # 500 identical "repeats.txt:match line" lines collapse to one.
-        assert len(lines) == 1
-        assert "(499 repeats)" in lines[0]
-        assert "Removed 499 repeated line(s) via dedup." in result.message
+        lines = [ln for ln in result.output.split("\n") if ln.startswith("  Line ")]
+        assert len(lines) == 50
+        assert "(499 repeats)" not in result.output
+        assert "Recorded" not in result.output
 
 
 @pytest.mark.asyncio
 async def test_grep_fold_output(grep_tool: Grep):
-    """head_limit=0 with 500 matches folds to max_output_lines=200."""
+    """Legacy max_output_lines does not trigger head+tail folding or hidden-param hints."""
     with tempfile.TemporaryDirectory() as temp_dir:
-        (Path(temp_dir) / "data.txt").write_text(
-            "\n".join(f"line{i} word" for i in range(500)) + "\n"
-        )
+        (Path(temp_dir) / "data.txt").write_text("\n".join(f"line{i} word" for i in range(500)) + "\n")
         result = await grep_tool(
-            Params(
-                pattern="word",
-                path=temp_dir,
-                output_mode="content",
-                head_limit=0,
-                max_output_lines=200,
-                deduplicate_output=False,  # keep lines unique & un-deduped
-            )
+            Params(pattern="word", path=temp_dir, output_mode="content", head_limit=100, max_output_lines=50)
         )
         assert not result.is_error
-        assert isinstance(result.output, str)
-        lines = [x for x in result.output.split("\n") if x.strip()]
-        assert len(lines) == 201  # 200 real lines + fold marker
-        assert "… (300 lines omitted) …" in result.output
-        assert "Results folded to 200 lines (300 omitted)" in result.message
-        assert "Use max_output_lines=0 or offset to see more" in result.message
+        assert result.message == ""
+        assert "… (" not in result.output
+        assert "Results folded" not in result.output
+        assert "max_output_lines" not in result.output
+        assert "(Results are truncated: showing first 100 results." in result.output
+        match_lines = [ln for ln in result.output.split("\n") if ln.startswith("  Line ")]
+        assert len(match_lines) == 100
 
 
 @pytest.mark.asyncio
 async def test_grep_files_mode_summary(grep_tool: Grep):
-    """files_with_matches always reports Found N files in the message."""
+    """files_with_matches lists matching files cleanly with message=''."""
     with tempfile.TemporaryDirectory() as temp_dir:
         for name in ("a.py", "b.py", "c.py"):
             (Path(temp_dir) / name).write_text("def marker():\n pass\n")
-        result = await grep_tool(
-            Params(
-                pattern="marker",
-                path=temp_dir,
-                output_mode="files_with_matches",
-            )
-        )
+        result = await grep_tool(Params(pattern="marker", path=temp_dir, output_mode="files_with_matches"))
         assert not result.is_error
-        assert "Found 3 files matching 'marker'." in result.message
+        assert result.message == ""
+        lines = [ln for ln in result.output.split("\n") if ln]
+        assert len(lines) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -2174,7 +1975,7 @@ async def test_grep_files_mode_summary(grep_tool: Grep):
 
 
 async def test_grep_postprocess_truncates_giant_single_line(grep_tool: Grep):
-    """_postprocess truncates a huge content line before micro-compress."""
+    """Giant single-line match stays bounded by line cap and 50 KiB budget quickly."""
     giant = "C:/tmp/big.json:1:" + "x" * 500_000
     result = await grep_tool._postprocess(
         params=Params(pattern="x", path=".", output_mode="content", head_limit=10),
@@ -2186,28 +1987,26 @@ async def test_grep_postprocess_truncates_giant_single_line(grep_tool: Grep):
         message="",
     )
     assert not result.is_error
+    assert result.message == ""
     assert result.output
+    assert len(result.output.encode("utf-8")) <= 50 * 1024
     for ln in result.output.splitlines():
-        assert len(ln) <= 600  # truncate_line caps at 500 chars + marker
+        assert len(ln) <= 2100
 
 
 async def test_grep_giant_single_line_file_completes(grep_tool: Grep):
-    """End-to-end content grep on a 300KB single-line file stays bounded."""
+    """End-to-end content grep on a 300KB single-line file stays bounded and fast."""
     with tempfile.TemporaryDirectory() as temp_dir:
         big = Path(temp_dir) / "big.json"
         big.write_text("x" * 300_000 + " def lint")
         result = await grep_tool(
-            Params(
-                pattern=r"def.*lint",
-                path=temp_dir,
-                output_mode="content",
-                head_limit=10,
-            )
+            Params(pattern=r"def.*lint", path=temp_dir, output_mode="content", head_limit=10)
         )
         assert not result.is_error
         assert result.output
+        assert len(result.output.encode("utf-8")) <= 50 * 1024
         for ln in result.output.splitlines():
-            assert len(ln) <= 600
+            assert len(ln) <= 2100
 
 
 async def test_grep_postprocessing_timeout(grep_tool: Grep, monkeypatch):

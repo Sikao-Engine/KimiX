@@ -8,6 +8,8 @@ import os
 import platform
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from functools import lru_cache
 from types import ModuleType
@@ -215,19 +217,82 @@ def is_windows() -> bool:
     return platform.system() == "Windows"
 
 
+def _lookup_field(obj: object, name: str) -> object:
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
+def _normalize_shell_preference(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    if normalized == "bash":
+        return "bash"
+    if normalized in ("pwsh", "powershell"):
+        return "powershell"
+    return None
+
+
+def resolve_effective_shell_preference(
+    runtime: object = None, agent_spec: object = None
+) -> str | None:
+    """Resolve the effective shell preference as ``"bash"``, ``"powershell"`` or ``None``.
+
+    Coupling Matrix #8 single source of truth (shared by ``_should_enable_bash``,
+    ``_apply_windows_shell_policy`` and prompt ``KIMI_SHELL`` derivation):
+
+    1. ``runtime.config.loop_control.default_shell`` (when non-empty);
+    2. ``agent_spec.shell`` or ``runtime.agent_shell_preference`` (set by
+       ``load_agent`` from ``agent_spec.shell`` before ``load_tools``);
+    3. ``_configured_shell()`` (global default agent manifest ``agent.shell``).
+
+    ``None`` means no explicit preference: callers apply their platform default
+    (``pwsh`` on Windows, ``bash`` on POSIX).
+    """
+    loop_control = _lookup_field(_lookup_field(runtime, "config"), "loop_control")
+    configured = _normalize_shell_preference(
+        _lookup_field(loop_control, "default_shell")
+    )
+    if configured is not None:
+        return configured
+
+    spec_shell = _normalize_shell_preference(_lookup_field(agent_spec, "shell"))
+    if spec_shell is not None:
+        return spec_shell
+    runtime_shell = _normalize_shell_preference(
+        _lookup_field(runtime, "agent_shell_preference")
+    )
+    if runtime_shell is not None:
+        return runtime_shell
+    legacy_rt_shell = _normalize_shell_preference(
+        _lookup_field(runtime, "agent_spec_shell")
+    )
+    if legacy_rt_shell is not None:
+        return legacy_rt_shell
+
+    from kimi_cli.tools.file.bash.bash_tool import _configured_shell
+
+    return _configured_shell()
+
+
 def resolve_platform_shell_name(
-    os_kind: str, configured_shell: str | None = None
+    os_kind: str,
+    configured_shell: str | None = None,
+    runtime: object = None,
+    agent_spec: object = None,
 ) -> Literal["bash", "pwsh"]:
     """Resolve the platform-appropriate shell tool name (``bash`` or ``pwsh``).
 
     Resolution order:
       1. An explicit ``configured_shell`` wins: ``"bash"`` -> ``"bash"``;
          ``"powershell"`` / ``"pwsh"`` -> ``"pwsh"``.
-      2. Otherwise ``os_kind == "Windows"`` -> ``"pwsh"``; any POSIX OS
+      2. Effective runtime/manifest shell preference (when ``runtime`` or
+         ``agent_spec`` is supplied).
+      3. Otherwise ``os_kind == "Windows"`` -> ``"pwsh"``; any POSIX OS
          (``"Linux"``, ``"macOS"``, ...) -> ``"bash"``.
-
-    Used for ``BuiltinSystemPromptArgs.KIMI_SHELL`` so agent prompts name the
-    platform's default shell tool instead of a generic "Shell".
     """
     if configured_shell:
         normalized = configured_shell.strip().lower()
@@ -235,18 +300,27 @@ def resolve_platform_shell_name(
             return "bash"
         if normalized in ("powershell", "pwsh"):
             return "pwsh"
+    if runtime is not None or agent_spec is not None:
+        effective = resolve_effective_shell_preference(runtime, agent_spec)
+        if effective == "bash":
+            return "bash"
+        if effective == "powershell":
+            return "pwsh"
     return "pwsh" if os_kind == "Windows" else "bash"
 
 
-def configured_agent_shell_name() -> str | None:
-    """Return the shell configured under ``agent.shell``, or ``None``.
+def configured_agent_shell_name(
+    runtime: object = None, agent_spec: object = None
+) -> str | None:
+    """Return the configured shell (``"bash"`` / ``"powershell"`` / ``"pwsh"``), or ``None``.
 
-    Reads the default agent manifest (``kimix.base._default_agent_file``,
-    e.g. ``src/kimix/agent_worker.json``) lazily so ``kimi_cli`` never
-    imports ``kimix`` at module load.  Only ``"bash"`` and
-    ``"powershell"`` / ``"pwsh"`` are recognized; a missing key, unreadable
-    manifest, or unknown value returns ``None`` (platform default applies).
+    With ``runtime`` or ``agent_spec`` supplied, honors the unified effective
+    shell preference chain (``loop_control.default_shell`` > session
+    ``agent_spec.shell`` > global manifest).  With neither supplied, reads the
+    default agent manifest (``kimix.base._default_agent_file``) lazily.
     """
+    if runtime is not None or agent_spec is not None:
+        return resolve_effective_shell_preference(runtime, agent_spec)
     try:
         import orjson
 
@@ -338,6 +412,44 @@ def refresh_windows_env() -> None:
 
 # Backward-compatibility alias matching the kimix naming convention.
 refresh_env_from_registry = refresh_windows_env
+
+# TTL throttling for per-tool-call registry refreshes.  Reading HKLM/HKCU and
+# rewriting ``os.environ`` on every shell invocation is wasteful; throttle to at
+# most once per TTL window while keeping ``refresh_windows_env`` unthrottled.
+_env_refresh_lock = threading.Lock()
+_last_refresh_monotonic: float | None = None
+
+
+def refresh_env_from_registry_throttled(ttl_s: float = 30.0) -> bool:
+    """Refresh PATH/PATHEXT from the registry at most once per *ttl_s* seconds.
+
+    Returns ``True`` when a refresh was performed and ``False`` when skipped
+    because the last refresh is still within *ttl_s*.  ``refresh_windows_env``
+    (and its alias ``refresh_env_from_registry``) remains available for forced,
+    unthrottled refreshes.
+    """
+    global _last_refresh_monotonic
+    with _env_refresh_lock:
+        now = time.monotonic()
+        if (
+            ttl_s > 0
+            and _last_refresh_monotonic is not None
+            and now - _last_refresh_monotonic < ttl_s
+        ):
+            return False
+        refresh_windows_env()
+        _last_refresh_monotonic = time.monotonic()
+        return True
+
+
+def reset_env_refresh_throttle() -> None:
+    """Reset the throttled registry-refresh timestamp (used by tests)."""
+    global _last_refresh_monotonic
+    with _env_refresh_lock:
+        _last_refresh_monotonic = None
+
+
+_reset_refresh_throttle_for_tests = reset_env_refresh_throttle
 
 
 # ── PATH lookups ─────────────────────────────────────────────────────────

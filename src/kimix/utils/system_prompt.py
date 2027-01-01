@@ -9,6 +9,7 @@ from kimi_cli.soul.agent import BuiltinSystemPromptArgs
 from kimi_cli.soul.agent import Runtime
 from kimi_cli.tools.reason import ToolCallReason
 from kimi_cli.utils.tokens import count_tokens
+from kimix.utils.tool_guidance import build_tool_guidance, resolve_first_class_shell_and_schemas
 
 # Prompt string templates. Multi-line item lists use one bullet per line.
 _TEMPLATES: dict[str, str] = {
@@ -25,16 +26,16 @@ _TEMPLATES: dict[str, str] = {
     'sp_worker_core': '''\
 Parallel tool calls.
 Read files/skills first; act on evidence.
-Persist until done; one action per turn.
-Use `bash`/`python` for long commands; on error retry, adjust, or decompose.
+Persist until done; finish the turn only when the task is complete.
+Use `{shell_name}`/`python` for long commands; on error retry, adjust, or decompose.
 Verify with tests/checks — never declare done from reading alone; run the acceptance examples the prompt states, not only repo tests.
 Never claim a test/command passed unless you ran it in this session and observed exit 0; never claim an edit is in place without evidence (re-read or diff).
 Bug fixes: turn each requirement sentence into a check, reproduce the failure first (red), fix, rerun the same check + the visible suite; never weaken or rewrite a test expectation to match the implementation.
-Edit files with `edit`/`write`, never a silent string replace in bash; scripted edits (bash sed/python replace) must assert the old text existed and replacements > 0, then re-read the changed lines.
+Edit files with `edit`/`write`, never a silent string replace in {shell_name}; scripted edits ({shell_script} replace) must assert the old text existed and replacements > 0, then re-read the changed lines.
 Make minimal, idiomatic fixes using standard semantics; never subclass built-ins or override __eq__ to mask edge-case ambiguity.
 Avoid re-reading unchanged files or re-running full test suites when targeted checks suffice.
-Grep the symbol or test name first, then read a narrow span — not shell cat/find; batch shell steps.
-Maven: `mvn -o -q` offline, targeted `-Dtest=`; on Windows use `cmd //c mvn.cmd ...` (the POSIX `mvn` script fails with a classworlds ClassNotFoundException).
+Grep the symbol or test name first, then read a narrow span — not shell cat/find.
+Maven: `mvn -o -q` offline, targeted `-Dtest=`; on Windows use {mvn_cmd} (the POSIX `mvn` script fails with a classworlds ClassNotFoundException).
 Stateful classes: consume or reset state per call (buffers/stacks consumed or cleared at entry and exit) so repeated and cross-method calls are clean; self-test repeated calls on one instance.
 Once a targeted test passes after your last edit, stop — do not re-run it or the full suite.
 Final answer: what changed + how it was verified; cite only commands/tests actually run in this session with their observed exit codes (say unverified if not run); no code or output dumps.
@@ -233,11 +234,15 @@ def get_system_prompt(
         (name, work_dir_path / name) for name in _AGENT_MD_FILES
     )
     yolo = yolo if yolo is not None else base._default_yolo
+    # Resolved once per prompt factory on first render and never mutated
+    # mid-session (even if tool_search later activates deferred tools).
+    _cached_guidance: list[tuple[str, str]] = []
 
     def system_prompt_func(runtime: Runtime, is_compacting: bool = False, compact_export_path: str | None = None) -> str:
         args = runtime.builtin_args
         tool_conventions = ''
         items: list[str] = []
+        env_items: list[str] = []
         agent_md_doc = ''
         skill_doc = ''
         use_agent_md = False
@@ -248,8 +253,28 @@ def get_system_prompt(
         # Default ON: concise workflow guidance is plain prompt text (no gate,
         # no forced continuation). Explicit False keeps the ablation path.
         guidance = getattr(control, "worker_guidance_enabled", True) is True
-        items.extend(_load_items('sp_base_items', KIMI_OS=args.KIMI_OS,
-                     KIMI_WORK_DIR=str(args.KIMI_WORK_DIR)))
+        # Independent flag controlling the dynamic '# Tool guidance' block
+        # (Worker role only; never injected into other roles).
+        tool_guidance_enabled = getattr(control, "tool_guidance_enabled", True) is True
+        if not _cached_guidance:
+            schemas, resolved_shell, shell_tool_obj, has_deferred = (
+                resolve_first_class_shell_and_schemas(runtime)
+            )
+            resolved_shell_name = resolved_shell if resolved_shell in ('bash', 'pwsh') else 'bash'
+            guidance_block = (
+                build_tool_guidance(
+                    first_class_schemas=schemas,
+                    shell_name=resolved_shell_name,
+                    shell_tool_obj=shell_tool_obj,
+                    has_deferred_tools=has_deferred,
+                )
+                if tool_guidance_enabled and agent_role is SystemPromptType.Worker
+                else ''
+            )
+            _cached_guidance.append((guidance_block, resolved_shell_name))
+        tool_guidance_block, shell_name = _cached_guidance[0]
+        env_items.extend(_load_items('sp_base_items', KIMI_OS=args.KIMI_OS,
+                         KIMI_WORK_DIR=str(args.KIMI_WORK_DIR)))
         if args.KIMI_OS == 'Windows':
             items.extend(_load_items('sp_windows_item'))
         # Workspace without .git metadata: `git` always fails (exit 128).
@@ -261,15 +286,29 @@ def get_system_prompt(
 
         def worker_logic(role: str, is_sub_agent: bool = False, *, supervised: bool = False):
             nonlocal tool_conventions
-            tool_conventions = _TOOL_CONVENTIONS
+            if tool_guidance_block:
+                tool_conventions = _TOOL_CONVENTIONS.rstrip('\n') + '\n\n' + tool_guidance_block + '\n\n'
+            else:
+                tool_conventions = _TOOL_CONVENTIONS
             nonlocal role_doc, use_agent_md, use_skills
             use_agent_md = True
             use_skills = True
             role_doc = role
-            items.extend(_load_items('sp_worker_process', PID=str(os.getpid())))
-            items.extend(_load_items('sp_worker_tools'))
+            env_items.extend(_load_items('sp_worker_process', PID=str(os.getpid())))
+            if not tool_guidance_block:
+                items.extend(_load_items('sp_worker_tools'))
             if guidance:
-                items.extend(_load_items('sp_worker_core'))
+                mvn_cmd = '`cmd //c mvn.cmd ...`' if shell_name == 'bash' else '`cmd /c mvn.cmd ...`'
+                shell_script = 'bash sed/python' if shell_name == 'bash' else 'PowerShell/python'
+                core_items = _load_items(
+                    'sp_worker_core',
+                    shell_name=shell_name,
+                    shell_script=shell_script,
+                    mvn_cmd=mvn_cmd,
+                )
+                if tool_guidance_block:
+                    core_items = [it for it in core_items if it != 'Parallel tool calls.']
+                items.extend(core_items)
             subs = {'YOLO': '', 'SUBAGENT': '', 'TRIVIAL': ''}
             if is_sub_agent:
                 subs['SUBAGENT'] = _WORKER_OPTIONAL_CLAUSES['SUBAGENT']
@@ -404,7 +443,7 @@ def get_system_prompt(
             return ''.join(docs)
 
         if compact_export_path:
-            items.append(f"Pre-compaction context exported to: {compact_export_path}")
+            env_items.append(f"Pre-compaction context exported to: {compact_export_path}")
 
         if use_skills and args.KIMI_SKILLS:
             skill_doc = _load('sp_skills').replace('{skills}', args.KIMI_SKILLS)
@@ -417,13 +456,21 @@ def get_system_prompt(
         agent_md_doc = _build_agent_md_doc(agent_md_files)
         if count_tokens(agent_md_doc) >= max_system_prompt_tokens:
             agent_md_doc = _read_hint([name for name, _ in agent_md_files])
-        prompt = _SYSTEM_PROMP.format(
-            TOOL_CONVENTIONS=tool_conventions,
-            AGENT_ROLE=role_doc.strip(),
-            NUMBERED=numbered_block,
-            AGENTS_MD=agent_md_doc,
-            SKILLS=skill_doc,
-        ).strip()
+        # Explicit str.replace on the fixed slots only: dynamic blocks (guidance,
+        # AGENTS.md content, shell names) are never re-parsed by str.format.
+        prompt = (
+            _SYSTEM_PROMP
+            .replace('{TOOL_CONVENTIONS}', tool_conventions)
+            .replace('{AGENT_ROLE}', role_doc.strip())
+            .replace('{NUMBERED}', numbered_block)
+            .replace('{AGENTS_MD}', agent_md_doc)
+            .replace('{SKILLS}', skill_doc)
+            .strip()
+        )
+        if env_items:
+            # Trailing volatile <env> footer keeps cross-task prefixes stable.
+            env_block = '<env>\n' + ''.join(f'- {item}\n' for item in env_items) + '</env>'
+            prompt = f'{prompt}\n\n{env_block}' if prompt else env_block
         if extra_system_prompt and extra_system_prompt.prompt_override:
             overridden = extra_system_prompt.prompt_override(agent_role, prompt)
             if isinstance(overridden, str):

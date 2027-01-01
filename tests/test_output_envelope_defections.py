@@ -103,6 +103,7 @@ async def test_bash_preserves_json_ast_braces_no_dedup(
 
 @pytest.mark.asyncio
 async def test_bash_sync_success_compact_envelope(mock_session: MagicMock) -> None:
+    # PR-E S-A: foreground completion returns raw combined text (no YAML envelope).
     bash = _bash(mock_session)
     process_task = _completed_process_task("all good")
     with patch(
@@ -111,27 +112,17 @@ async def test_bash_sync_success_compact_envelope(mock_session: MagicMock) -> No
         result = await bash(BashParams(cmd="echo hi"))
     assert isinstance(result, ToolOk)
     output = result.output
-    assert "exit_code: 0" in output
-    for null_field in (
-        "exit_code_meaning: null",
-        "failure_hint: null",
-        "wait_matched: null",
-        "output_path: null",
-        "original_path: null",
-        "output_truncated: false",
-        "task_id:",
-        "status:",
-        "elapsed_seconds:",
-    ):
-        assert null_field not in output, f"unexpected {null_field!r} in compact block"
-    # Clean success emits NO <system> tag.
+    assert output == "all good"
     assert result.message == ""
+    assert result.brief == "Command succeeded"
+    assert result.extras == {"exit_code": 0, "self_bounded": True}
     from types import SimpleNamespace
 
     msg = tool_result_to_message(
         SimpleNamespace(return_value=result, tool_call_id="call-1")
     )
     rendered = msg.extract_text("\n")
+    assert rendered == "all good"
     assert "<system>" not in rendered
 
 

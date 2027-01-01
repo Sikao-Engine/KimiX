@@ -168,10 +168,18 @@ def test_grep_schema_uses_deduplicate_output_not_legacy_alias() -> None:
     from kimi_cli.tools.file.grep_local import Params
 
     props = Params.model_json_schema()["properties"]
-    assert "deduplicate_output" in props
+    # PR-B: deduplicate_output is a hidden compat field; wire keys use clean names.
+    assert "deduplicate_output" not in props
     assert "token_kill" not in props
-    # Legacy input still validates.
+    assert "ignore_case" in props and "context" in props
+    assert "-i" not in props and "-C" not in props
+    assert "pattern" in props
+    # Legacy aliases and hidden flags still validate cleanly.
     assert Params(pattern="x", token_kill=False).deduplicate_output is False
+    legacy = Params.model_validate(
+        {"pattern": "x", "glob": "*.py", "-C": 2, "-i": True, "-n": False}
+    )
+    assert legacy.include == "*.py" and legacy.context == 2 and legacy.ignore_case is True
 
 
 def test_shell_block_and_exit_text_is_neutralized() -> None:

@@ -33,19 +33,14 @@ def test_tool_ok_with_string_output():
 
 
 def test_tool_ok_with_message():
-    """Test ToolOk with explanatory message."""
+    """ToolOk note + plain body coalesce into one plain-text TextPart."""
     tool_ok = ToolOk(output="Result", message="Operation completed")
     tool_result = ToolResult(tool_call_id="call_123", return_value=tool_ok)
     message = tool_result_to_message(tool_result)
-    assert message == snapshot(
-        Message(
-            role="tool",
-            content=[
-                TextPart(text="<system>Operation completed</system>"),
-                TextPart(text="Result"),
-            ],
-            tool_call_id="call_123",
-        )
+    assert message == Message(
+        role="tool",
+        content=[TextPart(text="Operation completed\n\nResult")],
+        tool_call_id="call_123",
     )
 
 
@@ -67,12 +62,10 @@ def test_tool_ok_with_sequence_of_parts():
     tool_ok = ToolOk(output=[text_part, text_part_2])
     tool_result = ToolResult(tool_call_id="call_123", return_value=tool_ok)
     message = tool_result_to_message(tool_result)
-    assert message == snapshot(
-        Message(
-            role="tool",
-            content=[TextPart(text="Text content"), TextPart(text="Text content 2")],
-            tool_call_id="call_123",
-        )
+    assert message == Message(
+        role="tool",
+        content=[TextPart(text="Text content\nText content 2")],
+        tool_call_id="call_123",
     )
 
 
@@ -81,12 +74,10 @@ def test_tool_ok_with_empty_output():
     tool_ok = ToolOk(output="")
     tool_result = ToolResult(tool_call_id="call_123", return_value=tool_ok)
     message = tool_result_to_message(tool_result)
-    assert message == snapshot(
-        Message(
-            role="tool",
-            content=[TextPart(text="<system>Tool output is empty.</system>")],
-            tool_call_id="call_123",
-        )
+    assert message == Message(
+        role="tool",
+        content=[TextPart(text="Tool output is empty.")],
+        tool_call_id="call_123",
     )
 
 
@@ -95,12 +86,10 @@ def test_tool_ok_with_message_but_empty_output():
     tool_ok = ToolOk(output="", message="Just a message")
     tool_result = ToolResult(tool_call_id="call_123", return_value=tool_ok)
     message = tool_result_to_message(tool_result)
-    assert message == snapshot(
-        Message(
-            role="tool",
-            content=[TextPart(text="<system>Just a message</system>")],
-            tool_call_id="call_123",
-        )
+    assert message == Message(
+        role="tool",
+        content=[TextPart(text="Just a message")],
+        tool_call_id="call_123",
     )
 
 
@@ -114,9 +103,10 @@ def test_tool_error_result():
     assert isinstance(message, Message)
     assert message.role == "tool"
     assert message.tool_call_id == "call_123"
-    assert len(message.content) == 2  # System message + error output
-    assert message.content[0] == system("ERROR: Error occurred")
-    assert message.content[1] == TextPart(text="Error details")
+    assert message.content == [TextPart(text="ERROR: Error occurred\n\nError details")]
+    assert message.model_dump(exclude_none=True)["content"] == (
+        "ERROR: Error occurred\n\nError details"
+    )
 
 
 def test_tool_error_without_output():
@@ -128,8 +118,7 @@ def test_tool_error_without_output():
 
     assert isinstance(message, Message)
     assert message.role == "tool"
-    assert len(message.content) == 1  # Only system message
-    assert message.content[0] == system("ERROR: Error occurred")
+    assert message.content == [TextPart(text="ERROR: Error occurred")]
 
 
 def test_tool_ok_with_text_only():
@@ -142,10 +131,52 @@ def test_tool_ok_with_text_only():
     assert isinstance(message, Message)
     assert message.role == "tool"
     assert message.tool_call_id == "call_123"
-    # Should have system message from ToolOk + text output
-    assert len(message.content) == 2
-    assert message.content[0] == system("Done")
-    assert message.content[1] == TextPart(text="Simple output")
+    assert message.content == [TextPart(text="Done\n\nSimple output")]
+
+
+def test_tool_error_shell_exit_code_layout() -> None:
+    from kimi_cli.soul.verification_classifier import extract_exit_code, is_result_error
+
+    rv = ToolError(message="Exit code: 1", brief="Exit code 1", output="boom\nline2\n")
+    msg = tool_result_to_message(ToolResult(tool_call_id="c-exit", return_value=rv))
+    assert len(msg.content) == 1
+    assert msg.content[0] == TextPart(text="boom\nline2\nExit code: 1")
+    assert msg.extract_text("\n").splitlines()[-1] == "Exit code: 1"
+    assert is_result_error(msg) is True
+    assert extract_exit_code(msg.extract_text("\n")) == 1
+
+
+def test_tool_error_shell_exit_code_empty_output() -> None:
+    rv = ToolError(message="Exit code: 3", brief="Exit code 3", output="")
+    msg = tool_result_to_message(ToolResult(tool_call_id="c-exit0", return_value=rv))
+    assert msg.content == [TextPart(text="(no output)\nExit code: 3")]
+
+
+def test_tool_error_runtime_and_prefix_handling() -> None:
+    from kosong.tooling.error import ToolRuntimeError
+
+    rt = ToolRuntimeError("kaboom")
+    msg = tool_result_to_message(ToolResult(tool_call_id="c-rt", return_value=rt))
+    assert msg.content == [
+        TextPart(
+            text="ERROR: Error running tool: kaboom\n(Unexpected internal tool error.)"
+        )
+    ]
+
+    already = ToolError(message="ERROR: already tagged", brief="bad", output="detail")
+    msg2 = tool_result_to_message(ToolResult(tool_call_id="c-p", return_value=already))
+    assert msg2.content == [TextPart(text="ERROR: already tagged\n\ndetail")]
+
+    empty_err = ToolError(message="", brief="brief reason")
+    msg3 = tool_result_to_message(ToolResult(tool_call_id="c-b", return_value=empty_err))
+    assert msg3.content == [TextPart(text="ERROR: brief reason")]
+
+
+def test_tool_error_with_media_keeps_multimedia_branch() -> None:
+    image_part = ImageURLPart(image_url=ImageURLPart.ImageURL(url="https://example.com/e.png"))
+    rv = ToolError(message="screenshot failed", brief="bad", output=[image_part])
+    msg = tool_result_to_message(ToolResult(tool_call_id="c-m", return_value=rv))
+    assert msg.content == [system("ERROR: screenshot failed"), image_part]
 
 
 def test_tool_ok_with_non_text_parts():

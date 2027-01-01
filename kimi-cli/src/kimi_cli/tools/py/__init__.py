@@ -33,7 +33,9 @@ from kimi_cli.tools.common import (
     _save_original_output_async,
     _subprocess_elapsed,
     _summarize_long_output_async,
+    summarize_long_output_enabled,
     _token_filter_output,
+    stop_process_task_and_wait,
 )
 from kimi_cli.tools.prompt_common import (
     accepts_alias_text,
@@ -683,8 +685,10 @@ class python(CallableTool2[Params]):  # noqa: N801
                     await process_task.wait_with_monitor(params.timeout)
                 )
             except asyncio.CancelledError:
-                await process_task.stop()
-                remove_task_id(self._session, task_id)
+                try:
+                    await stop_process_task_and_wait(process_task)
+                finally:
+                    remove_task_id(self._session, task_id)
                 raise
 
             if await process_task.thread_is_alive():
@@ -952,16 +956,14 @@ class python(CallableTool2[Params]):  # noqa: N801
                     await process_task.wait_with_monitor(params.timeout)
                 )
         except asyncio.CancelledError:
-            await process_task.stop()
-            from kimi_cli.tools.background.utils import remove_task_id
-            remove_task_id(self._session, task_id)
-            output = await process_task.stream.get_output() if process_task.stream else ""
-            output = await _maybe_export_output_async(output, source=self._runtime or self._session)
-            return ToolError(
-                output=output,
-                message="Cancelled.",
-                brief="Execution cancelled",
-            )
+            # External cancellation: clean up the subprocess and registration,
+            # then propagate CancelledError instead of returning a ToolError.
+            try:
+                await stop_process_task_and_wait(process_task)
+            finally:
+                from kimi_cli.tools.background.utils import remove_task_id
+                remove_task_id(self._session, task_id)
+            raise
 
         if await process_task.thread_is_alive():
             output = await process_task.stream.pop_output() if process_task.stream else ""
@@ -1160,18 +1162,15 @@ class python(CallableTool2[Params]):  # noqa: N801
             original_path = rtk_original_path
         output_truncated = filter_truncated or rtk_truncated
         if len(output) > resolve_shell_output_limit(65536, self._runtime or self._session, max_factor=8.0):
-            if self._python_config().get("summarize_long_output", True):
-                # Use the source (file path or inline code) as context for summarization
+            if self._python_config().get("summarize_long_output", False) and summarize_long_output_enabled(self._session):
                 source_context = params.code
-                # Preserve the full stream before replacing it with a summary:
-                # the token filter may have left the output unchanged, so no
-                # original has been saved yet and the summary would destroy it.
                 original_path = await _save_original_output_async(output, original_path)
-                output = await _summarize_long_output_async(self._session, source_context, output)
+                summarized = await _summarize_long_output_async(self._session, source_context, output)
+                if summarized is not None:
+                    output = summarized
                 output_truncated = True
             else:
-                # Summarization disabled by config: still export, but don't
-                # burn an LLM call on the (already token-filtered) output.
+                # Summarization disabled by default: deterministic export/truncation only.
                 output_truncated = True
         output = await _maybe_export_output_async(output, source=self._runtime or self._session)
         output_path = _extract_export_path(output)

@@ -61,9 +61,10 @@ def test_builder_max_chars_adapts_to_context():
     assert large.n_chars > default_result.n_chars * 2
 
 
-async def test_read_default_window_scales_with_context(
+async def test_read_default_window_fixed_50kib_budget(
     runtime: Runtime, session, temp_work_dir: KaosPath, monkeypatch: pytest.MonkeyPatch
 ):
+    """Read page byte budget stays fixed at 50 KiB regardless of context window."""
     monkeypatch.delenv("KIMI_IMAGE_READ_BYTE_BUDGET", raising=False)
     assert runtime.llm is not None
 
@@ -83,16 +84,19 @@ async def test_read_default_window_scales_with_context(
     large_res = await large_tool(ReadParams(file_path=str(p), connect=False))
     assert not large_res.is_error
 
-    assert large_tool._max_bytes > small_tool._max_bytes
-    assert large_tool._default_max_char > small_tool._default_max_char
-    assert len(large_res.output) > len(small_res.output) * 5
+    assert small_tool._max_bytes == 50 * 1024
+    assert large_tool._max_bytes == 50 * 1024
+    assert len(small_res.output.encode("utf-8")) <= 50 * 1024
+    assert len(large_res.output.encode("utf-8")) <= 50 * 1024
+    # Fixed budget: both windows page the exact same byte-bounded amount.
+    assert large_res.output == small_res.output
 
-    # Explicit caller max_char still wins on a large-context model.
+    # Explicit caller max_char still windows on a large-context model.
     explicit = await large_tool(
         ReadParams(file_path=str(p), max_char=1000, connect=False)
     )
     assert not explicit.is_error
-    assert len(explicit.output) < 3000
+    assert "max_char=1000" in explicit.output and "NOTE: output window shows head chars" in explicit.output
 
 
 async def test_hash_limits_scale_with_context(runtime: Runtime, session):
@@ -108,10 +112,10 @@ async def test_hash_limits_scale_with_context(runtime: Runtime, session):
 
 
 def test_grep_keeps_fixed_limits():
-    """Grep keeps its fixed inline cap to avoid flooding context."""
+    """Grep keeps its fixed 50 KiB inline cap to avoid flooding context."""
     from kimi_cli.tools.file.grep_local import MAX_BYTES as GREP_MAX_BYTES
 
-    assert GREP_MAX_BYTES == 100 << 10
+    assert GREP_MAX_BYTES == 50 * 1024
 
 
 async def test_grep_saves_folded_results_to_temp_file(
@@ -119,43 +123,26 @@ async def test_grep_saves_folded_results_to_temp_file(
     runtime: Runtime,
     temp_work_dir: KaosPath,
 ):
-    """Huge grep results stay bounded inline and full results go to a temp file."""
-    from pathlib import Path
-
+    """Huge grep results stay bounded within the single 50 KiB budget (no fold/temp-file bloat)."""
+    assert runtime.llm is not None
+    runtime.llm.max_context_size = 1_000_000
     from kimi_cli.tools.file.grep_local import Params as GrepParams
 
-    assert runtime.llm is not None
-    runtime.llm.max_context_size = 1_000_000  # even huge context keeps grep bounded
-
-    for i in range(120):
-        await (temp_work_dir / f"file_{i:03d}.txt").write_text(
-            f"needle item {i:03d}\n", encoding="utf-8"
+    for i in range(1500):
+        await (temp_work_dir / f"file_{i:04d}.txt").write_text(
+            f"needle item {i:04d} with extra padding text to reach byte budget quickly\n", encoding="utf-8"
         )
 
     result = await grep_tool(
-        GrepParams(
-            pattern="needle item",
-            path=str(temp_work_dir),
-            output_mode="content",
-            max_output_lines=20,
-        )
+        GrepParams(pattern="needle item", path=str(temp_work_dir), head_limit=0)
     )
     assert not result.is_error
-    assert "Results folded to" in result.message
-    assert "Full results saved to `" in result.message
-
-    saved_path = result.message.split("Full results saved to `", 1)[1].split("`", 1)[0]
-    saved_file = Path(saved_path)
-    try:
-        assert saved_file.is_file()
-        saved_lines = saved_file.read_text(encoding="utf-8").splitlines()
-        assert len(saved_lines) >= 120
-        assert any("needle item 000" in ln for ln in saved_lines)
-        assert any("needle item 119" in ln for ln in saved_lines)
-        # Inline output stays folded (small), not the full 120+ matches.
-        assert result.output.count("needle item") < 120
-    finally:
-        saved_file.unlink(missing_ok=True)
+    assert result.message == ""
+    assert result.extras == {"self_bounded": True}
+    assert len(result.output.encode("utf-8")) <= 50 * 1024
+    assert "(Results are truncated: showing first " in result.output
+    assert "max_output_lines" not in result.output
+    assert "offset" not in result.output.lower()
 
 
 def test_shell_export_threshold_scales_with_context():

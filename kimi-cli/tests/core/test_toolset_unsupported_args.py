@@ -119,7 +119,30 @@ async def _run(ts: KimiToolset, tool_call: ToolCall) -> ToolResult:
 
 
 async def test_work_dir_warning_appended_and_command_still_runs() -> None:
-    """Reference case: bash has no work_dir; ls must run and warn about work_dir."""
+    """A genuinely unsupported key is warned about while ls still runs."""
+    tool = BashEchoTool()
+    ts = _make_toolset(tool)
+
+    tr = await _run(ts, _call("bash_echo", {"cmd": "ls", "bogus_flag_xyz": "/tmp"}))
+
+    assert isinstance(tr.return_value, ToolOk)
+    output = tr.return_value.output
+    assert isinstance(output, str)
+    assert output.startswith("ls")
+    assert "<system-warning>" in output
+    assert "Ignored unsupported argument(s)" in output
+    assert "`bogus_flag_xyz`" in output
+    # accepted-parameters list advertises only wire-visible property names
+    accepted_line = next(
+        line for line in output.splitlines() if "accepted parameters:" in line
+    )
+    assert "`command`" in accepted_line
+    assert "`timeout`" in accepted_line
+    assert "`cmd`" not in accepted_line
+
+
+async def test_work_dir_alias_normalized_and_honored() -> None:
+    """`work_dir` is legitimately normalized to the shell workdir wire key by Stage A."""
     tool = BashEchoTool()
     ts = _make_toolset(tool)
 
@@ -129,12 +152,9 @@ async def test_work_dir_warning_appended_and_command_still_runs() -> None:
     output = tr.return_value.output
     assert isinstance(output, str)
     assert output.startswith("ls")
-    assert "<system-warning>" in output
-    assert "Ignored unsupported argument(s)" in output
-    assert "`work_dir`" in output
-    # accepted-parameters list is advertised
-    assert "`cmd`" in output
-    assert "`timeout`" in output
+    assert "Ignored unsupported argument(s)" not in output
+    assert len(tool.seen_params) == 1
+    assert tool.seen_params[0].cwd == "/tmp"
 
 
 async def test_no_warning_for_supported_arguments() -> None:
@@ -216,8 +236,7 @@ async def test_did_you_mean_suggestion() -> None:
     assert isinstance(tr.return_value, ToolOk)
     output = tr.return_value.output
     assert isinstance(output, str)
-    assert "did you mean" in output
-    assert "`cmd`" in output
+    assert "did you mean `command`?" in output
 
 
 async def test_extra_allow_model_is_exempt() -> None:
@@ -299,7 +318,7 @@ async def test_logger_warning_emitted(monkeypatch: Any) -> None:
     monkeypatch.setattr("kimi_cli.soul.toolset.logger", _LogStub())
     ts = _make_toolset(BashEchoTool())
 
-    await _run(ts, _call("bash_echo", {"cmd": "ls", "work_dir": "/tmp"}))
+    await _run(ts, _call("bash_echo", {"cmd": "ls", "unsupported_param_xyz": "/tmp"}))
 
     assert len(captured) == 1
     message, kwargs = captured[0]
@@ -308,7 +327,7 @@ async def test_logger_warning_emitted(monkeypatch: Any) -> None:
     assert kwargs["call_id"] == "tc-1"
     rendered = message.format(**kwargs)
     assert "Ignoring unsupported argument(s) for tool bash_echo" in rendered
-    assert "work_dir" in rendered
+    assert "unsupported_param_xyz" in rendered
 
 
 # ── Helper-level: schema-derived supported keys ──────────────────────────────
@@ -446,3 +465,58 @@ def test_legacy_allowlist_is_disjoint_from_suggestions() -> None:
     advertised = sorted(supported - _LEGACY_ARGUMENT_KEYS)
     assert "interactive" not in advertised
     assert "old_string" not in advertised
+
+    # The actual warning formatter advertises only wire-visible parameters,
+    # never SkipJsonSchema internal fields.
+    edit_warn = _make_unsupported_args_warning("edit", EditParams, ["bogus_key"])
+    for hidden in ("resolved_mode", "connect", "expected_hash", "allow_conflicts"):
+        assert hidden not in edit_warn
+    bash_warn = _make_unsupported_args_warning("bash_echo", BashParams, ["bogus_key"])
+    assert "max_output_tokens" not in bash_warn
+
+
+
+def test_visible_argument_keys_match_wire_properties_and_hide_internals() -> None:
+    from kimi_cli.soul.toolset import _visible_argument_keys
+
+    edit_vis = _visible_argument_keys(EditParams)
+    assert "resolved_mode" not in edit_vis
+    assert "connect" not in edit_vis
+    assert "edit" not in edit_vis and "edits" not in edit_vis
+    # PR-B: wire properties expose only the canonical 4 fields.
+    assert edit_vis == {"file_path", "old_string", "new_string", "replace_all"}
+
+    # Permissive acceptance still honors hidden fields (no unsupported warning).
+    assert "resolved_mode" in _supported_argument_keys(EditParams)
+    assert "edits" in _supported_argument_keys(EditParams)
+    assert _unsupported_argument_keys(EditParams, {"file_path": "a", "resolved_mode": "replace"}) == []
+    assert _unsupported_argument_keys(EditParams, {"path": "a", "edits": [{"old": "x", "new": "y"}]}) == []
+
+    warn = _make_unsupported_args_warning("edit", EditParams, ["bogus_key"])
+    accepted_line = next(
+        line for line in warn.splitlines() if "accepted parameters:" in line
+    )
+    for hidden in ("resolved_mode", "connect", "`edit`", "allow_conflicts"):
+        assert hidden not in accepted_line
+    for visible in ("`file_path`", "`old_string`", "`replace_all`"):
+        assert visible in accepted_line
+    assert "was ignored" in warn
+
+    bash_warn = _make_unsupported_args_warning("bash", BashParams, ["bogus_key"])
+    bash_accepted = next(
+        line for line in bash_warn.splitlines() if "accepted parameters:" in line
+    )
+    assert "max_output_tokens" not in bash_accepted
+    assert "`command`" in bash_accepted
+
+
+def test_visible_argument_keys_suggestion_never_suggests_hidden_fields() -> None:
+    from kimi_cli.soul.toolset import _visible_argument_keys
+
+    vis = _visible_argument_keys(EditParams)
+    text = _make_unsupported_args_warning("edit", EditParams, ["resolved_mod"])
+    assert "did you mean" not in text or "resolved_mode" not in text
+    # `cmds` maps via BashParams field `cmd` back to its wire alias `command`.
+    bash_text = _make_unsupported_args_warning("bash", BashParams, ["cmds"])
+    assert "did you mean `command`?" in bash_text
+    assert set(vis) <= set(_visible_argument_keys(EditParams))

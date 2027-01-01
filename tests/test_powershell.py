@@ -129,7 +129,7 @@ class TestPowershellArgumentBuilding:
             assert isinstance(args[0][3], dict) and "PATH" in args[0][3]
             assert args.kwargs.get("append_newline", False) is False
 
-    async def test_non_interactive_failure_gets_shell_exit_hint(
+    async def test_non_interactive_failure_reports_clean_exit_code(
         self, mock_session: MagicMock
     ) -> None:
         with patch(
@@ -157,8 +157,11 @@ class TestPowershellArgumentBuilding:
             mock_pt.return_value = mock_instance
             result = await pwsh(PowershellParams(cmd='throw "boom"'))
         assert isinstance(result, ToolError)
-        assert "Exit 1 is PowerShell's generic failure code" in result.message
-        assert result.extras == {"exit_code": 1, "expected_exit_reason": None}
+        assert result.message == "Exit code: 1"
+        assert result.brief == "Exit code 1"
+        assert "Write-Error: Exception: boom" in result.output
+        assert "exit_code:" not in result.output
+        assert result.extras == {"exit_code": 1, "self_bounded": True}
 
     async def test_no_match_retains_expected_exit(self, mock_session: MagicMock) -> None:
         with (
@@ -174,8 +177,10 @@ class TestPowershellArgumentBuilding:
             task.stream.exit_code = 1
             task.stream.process_elapsed = None
             result = await Powershell(session=mock_session)(PowershellParams(cmd="rg missing file"))
-        assert isinstance(result, ToolOk)
-        assert result.extras == {"exit_code": 1, "expected_exit_reason": "no_match"}
+        assert isinstance(result, ToolError)
+        assert result.is_error is True
+        assert result.message == "Exit code: 1"
+        assert result.extras == {"exit_code": 1, "self_bounded": True}
 
     async def test_interactive_args_with_cmd(self, mock_session: MagicMock) -> None:
         with patch("kimi_cli.tools.file.bash.pwsh_tool.find_pwsh", return_value=r"C:\pwsh\pwsh.exe"):
@@ -552,7 +557,9 @@ class TestPowershellRtkRewrite:
                 assert isinstance(result, ToolOk)
                 args = mock_pt.call_args
                 assert "& rtk git status" in args[0][1][-1]
-                assert "rtk" in result.message
+                # S-A clean return: message is empty and output is plain combined text.
+                assert result.message == ""
+                assert result.output == "mock output"
 
     async def test_pwsh_compound_command_skips_rtk_for_safety(
         self, mock_session: MagicMock
@@ -615,32 +622,31 @@ class TestPowershellSafetyWiring:
             return Powershell(session=mock_session)
 
     def test_removed_params_are_not_exposed(self) -> None:
-        """Dead / duplicate / retired params are gone from the pwsh schema.
-
-        ``cwd`` / ``workdir`` / ``deduplicate_output`` / ``token_kill`` were
-        retired earlier; ``description`` / ``sandbox_permissions`` /
-        ``justification`` were never read by this tool, and ``run_in_background``
-        was only an alias of ``mode='send'`` (the legacy boolean stays accepted
-        as an input shape, not as a schema field).
-        """
-        props = PowershellParams.model_json_schema()["properties"]
+        """PR-E S-A exposes only command/workdir/timeout; compat keys stay accepted."""
+        schema = PowershellParams.model_json_schema()
+        props = schema["properties"]
+        assert set(props) == {"command", "workdir", "timeout"}
+        assert schema["required"] == ["command"]
         for gone in (
             "cwd",
-            "workdir",
             "deduplicate_output",
             "token_kill",
             "description",
             "sandbox_permissions",
             "justification",
             "run_in_background",
+            "mode",
+            "task_id",
+            "wait_for_pattern",
+            "max_lines",
         ):
-            assert gone not in props, f"{gone} must be removed from PowershellParams"
-        # `mode` is the only declared background/interactive switch.
-        assert "mode" in props
+            assert gone not in props, f"{gone} must not be advertised in PowershellParams"
+        # Hidden compat params still validate and normalize.
         assert PowershellParams(command="x", run_in_background=True).mode == "send"
+        assert PowershellParams(command="x", mode="send").mode == "send"
 
-    async def test_process_task_runs_without_cwd(self, pwsh_instance: Powershell) -> None:
-        """No working directory is passed to the subprocess anymore."""
+    async def test_process_task_uses_session_workdir_by_default(self, pwsh_instance: Powershell) -> None:
+        """Default workdir resolves to the session working directory (never None cwd)."""
         mock_instance = MagicMock()
         mock_instance.start = AsyncMock(return_value="pwsh-cwd-id")
         mock_instance.wait_with_monitor = AsyncMock(return_value=(False, 0.0, False))
@@ -656,7 +662,7 @@ class TestPowershellSafetyWiring:
         ) as mock_pt:
             result = await pwsh_instance(PowershellParams(cmd="Get-Location"))
         assert isinstance(result, ToolOk)
-        assert mock_pt.call_args.args[2] is None
+        assert mock_pt.call_args.args[2] == os.getcwd()
 
     async def test_hardline_blocked_before_process_task(
         self, pwsh_instance: Powershell

@@ -396,6 +396,46 @@ async def test_load_agent_invalid_tools(agent_file_invalid_tools: Path, runtime:
         await load_agent(agent_file_invalid_tools, runtime, mcp_configs=[])
 
 
+async def test_load_agent_attaches_toolset_for_system_prompt(runtime: Runtime):
+    """runtime._kx_toolset is attached before any lazy system_prompt_func call."""
+    from kimix.utils.system_prompt import SystemPromptType, get_system_prompt
+
+    inner_prompt_fn = get_system_prompt(
+        yolo=True, work_dir=runtime.session.work_dir, agent_role=SystemPromptType.Worker
+    )
+    calls: list[Any] = []
+
+    def custom_prompt(rt: Runtime, is_compacting: bool = False, compact_export_path=None) -> str:
+        calls.append(rt)
+        assert rt._kx_toolset is not None
+        return inner_prompt_fn(rt, is_compacting, compact_export_path)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir = Path(tmpdir)
+        (tmpdir / "system.md").write_text("Main agent prompt", encoding="utf-8")
+        agent_yaml = tmpdir / "agent.yaml"
+        agent_yaml.write_text(
+            'version: 1\nagent:\n  name: "Main"\n'
+            "  system_prompt_path: ./system.md\n"
+            "  tools:\n"
+            '    - "kimi_cli.tools.file:ReadFile"\n',
+            encoding="utf-8",
+        )
+
+        agent = await load_agent(
+            agent_yaml, runtime, mcp_configs=[], custom_system_prompt=custom_prompt
+        )
+        # Lazy: load_agent did not call system_prompt_func, but already attached toolset.
+        assert calls == []
+        assert runtime._kx_toolset is agent.toolset
+        rendered = agent.get_system_prompt()
+        assert len(calls) == 1
+        # ReadFile is the only loaded tool -> only read + parallel + (no shell/deferred
+        # unless registered) guidance bullets derived from that real first-class schema.
+        assert "`read`: pass `file_path`" in rendered
+        assert "`bash` takes `command`" not in rendered  # bash not in this manifest
+
+
 async def test_load_agent_registers_builtin_subagent_types(runtime: Runtime):
     """Agent loading should register builtin subagent types without instantiating them."""
     with tempfile.TemporaryDirectory() as tmpdir:

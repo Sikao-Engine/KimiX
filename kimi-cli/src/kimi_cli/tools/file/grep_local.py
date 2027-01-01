@@ -49,11 +49,7 @@ from kimi_cli.tools.file.grep_archive import (
     materialize_archive_members,
     parse_archive_path_candidates,
 )
-from kimi_cli.tools.file.grep_output import (
-    format_grouped_output,
-    group_lines_by_file,
-    should_group,
-)
+from kimi_cli.tools.file.grep_output import should_group
 from kimi_cli.tools.file.grep_recorder import record_grep_files
 from kimi_cli.tools.file.grep_selectors import (
     GrepPathSpec,
@@ -63,22 +59,14 @@ from kimi_cli.tools.file.grep_selectors import (
     selector_line_ranges,
     split_path_and_sel,
 )
-from kimi_cli.tools.file.micro_compress import (
-    MicroCompressConfig,
-)
 from kimi_cli.tools.common import (
     SmartStreamDecoder,
     detect_file_encoding_info,
     looks_like_plausible_text,
 )
-from kimi_cli.tools.file.micro_compress import (
-    compress_lines as _mc_compress_lines,
-)
 from kimi_cli.tools.file.output_utils import (
     dedup_lines,
-    fold_lines,
     parse_rtk_rg_output,
-    truncate_line,
 )
 from kimi_cli.tools.result_dedup_cache import (
     DedupEntry,
@@ -92,12 +80,12 @@ from kimi_cli.tools.result_dedup_cache import (
     make_runtime_scope,
     record_dedup_saved_tokens,
 )
-from kimi_cli.tools.utils import ToolResultBuilder
 from kimi_cli.utils.logging import logger
 from kimi_cli.utils.path import (
     local_path_for_cwd,
     normalize_user_path,
 )
+from kimi_cli.tools.file.utils import workspace_rel_path
 from kimi_cli.utils.retrieval_ignore import (
     evaluate_outside_workspace_read,
     get_outside_workspace_policy,
@@ -161,42 +149,84 @@ def _multiline_pattern(pattern: str) -> str:
     return p.replace("\n", r"\r?\n")
 
 
+def _rtk_wrapper_enabled(config_json: dict[str, Any] | None = None) -> bool:
+    """Whether rtk may wrap rg for grep. Default False (rtk folds 25 lines/file)."""
+    env = os.environ.get("KIMI_GREP_RTK", "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    cfg = config_json if isinstance(config_json, dict) else {}
+    grep_cfg = cfg.get("grep") if isinstance(cfg.get("grep"), dict) else {}
+    return bool(grep_cfg.get("rtk", False) or cfg.get("grep_rtk", False))
+
+
+def _self_bounded_grep_ok(output: str, brief: str) -> ToolOk:
+    ret = ToolOk(output=output, message="", brief=brief)
+    ret.extras = {**(ret.extras or {}), "self_bounded": True}
+    return ret
+
+
+def _rg_error_message(
+    stderr_str: str, params: Params, path_label: str, returncode: int | None = None
+) -> str:
+    """Classify an rg failure (exit code > 1) into a clean error message."""
+    raw = (stderr_str or "").strip()
+    lower_raw = raw.lower()
+
+    def _first_line(text: str) -> str:
+        for ln in text.splitlines():
+            s = ln.strip()
+            if s:
+                if s.startswith("rg: "):
+                    s = s[4:]
+                return s[:400]
+        return f"ripgrep exited with code {returncode}" if returncode is not None else "ripgrep failed"
+
+    if "regex parse error" in lower_raw:
+        core = None
+        m = re.search(r"^error:\s*(.+)$", raw, re.MULTILINE)
+        if m:
+            core = m.group(1).strip()
+        if not core:
+            core = _first_line(raw)
+        return f"Invalid regex pattern: {core}"
+
+    if params.include is not None and "glob" in lower_raw and (
+        "parsing glob" in lower_raw or "invalid" in lower_raw or "error" in lower_raw
+    ):
+        reason = None
+        mg = re.search(r"error parsing glob.*?:\s*(.+)", raw)
+        if mg:
+            reason = mg.group(1).strip()
+        if not reason:
+            reason = _first_line(raw)
+        return f"Invalid glob in include {params.include}: {reason}"
+
+    return f"Unable to search {path_label}: {_first_line(raw)}"
+
+
 class Params(BaseModel):
     model_config = {"populate_by_name": True}
 
-    pattern: str = Field(
-        description="Regex pattern (ripgrep syntax)."
-    )
-    path: str | list[str] = Field(
-        description="File/dir to search.",
-        default=".",
-    )
+    pattern: str = Field(..., min_length=1, description="Ripgrep regex pattern (non-empty).")
+    path: str | list[str] = Field(default=".", description='File/dir to search (str or list). Default ".".')
     grouped: SkipJsonSchema[bool | None] = Field(
-        description=(
-            "Group by file (None = auto)."
-        ),
         default=None,
     )
-    record: SkipJsonSchema[bool] = Field(
-        description=(
-            "Persist matched files."
-        ),
-        default=True,
-    )
+    record: SkipJsonSchema[bool] = Field(default=False)
     force_reread: SkipJsonSchema[bool] = Field(
         default=False,
         description=("Bypass grep result dedup cache."),
     )
     include: str | None = Field(
-        validation_alias=AliasChoices("include", "glob"),
-        description=(
-            "Glob filter (e.g. `*.ts`)."
-        ),
         default=None,
+        validation_alias=AliasChoices("include", "glob"),
+        description='Filename glob filter, e.g. "*.py" (alias: glob).',
     )
     output_mode: Literal["files_with_matches", "count_matches", "content"] = Field(
-        description="'files_with_matches', 'count_matches', or 'content'.",
-        default="files_with_matches",
+        default="content",
+        description="'content' (default), 'files_with_matches', or 'count_matches'.",
     )
 
     @field_validator("output_mode", mode="before")
@@ -223,27 +253,23 @@ class Params(BaseModel):
     )
     context: int | None = Field(
         default=None,
-        alias="-C",
-        description="Lines around match."
+        validation_alias=AliasChoices("context", "-C"),
+        description="Lines around match (alias: -C).",
     )
-    line_number: bool = Field(
+    line_number: SkipJsonSchema[bool] = Field(
         default=True,
-        alias="-n",
-        description="Show line numbers."
+        validation_alias=AliasChoices("line_number", "-n"),
     )
     ignore_case: bool = Field(
         default=False,
-        alias="-i",
-        description="Case-insensitive search."
+        validation_alias=AliasChoices("ignore_case", "-i"),
+        description="Case-insensitive search (alias: -i). Default false.",
     )
-    type: str | None = Field(
-        description="File type filter.",
-        default=None,
-    )
+    type: SkipJsonSchema[str | None] = None
     head_limit: int | None = Field(
-        description="Max results (0 = unlimited).",
         default=500,
         ge=0,
+        description="Max results (0 = unlimited). Default 500.",
     )
     offset: SkipJsonSchema[int] = Field(
         description="Skip first N results.",
@@ -264,9 +290,8 @@ class Params(BaseModel):
         ge=1,
     )
     deduplicate_output: SkipJsonSchema[bool] = Field(
-        default=True,
+        default=False,
         validation_alias=AliasChoices("deduplicate_output", "token_kill"),  # backward compat
-        description="Deduplicate repeated lines.",
     )
     max_output_lines: SkipJsonSchema[int] = Field(
         default=500,
@@ -280,7 +305,10 @@ class Params(BaseModel):
 
 RG_MAX_BUFFER = 20_000_000  # 20MB stdout/stderr buffer limit
 RG_KILL_GRACE = 5  # seconds: SIGTERM -> SIGKILL
-MAX_BYTES = 100 << 10  # 100KB
+MAX_BYTES = 50 * 1024  # single hard budget: 50 KiB (51,200 bytes)
+MAX_GREP_LINE_CHARS = 2000  # per-line display cap so giant minified lines never blow up
+_G1_FOOTER_PREFIX = "(Results are truncated: showing first "
+_G1_FOOTER_SUFFIX = " results. Consider using a more specific path or pattern.)"
 _RG_HEAD_LIMIT_MARGIN = 1000  # extra matches for content-mode --max-count
 RG_RANGE_FETCH_CAP = 200_000  # per-file fetch cap when line ranges are used
 _RG_DOWNLOAD_LOCK = asyncio.Lock()
@@ -489,13 +517,8 @@ def _build_rg_args(
             args.extend(["--after-context", str(params.after_context)])
         if params.context is not None:
             args.extend(["--context", str(params.context)])
-        # Always be explicit about line numbers: raw rg defaults to off, but
-        # rtk's ``rg`` subcommand defaults to on.  Passing the flag explicitly
-        # keeps behavior consistent whether rg is invoked bare or via rtk.
-        if params.line_number:
-            args.append("--line-number")
-        else:
-            args.append("--no-line-number")
+        # Line numbers are always shown (canonical contract); line_number is hidden.
+        args.append("--line-number")
         # Stop ripgrep early once we have enough matches for the requested
         # page. A generous margin is included so that sensitive-file
         # filtering still leaves enough results in the common case.
@@ -1128,10 +1151,11 @@ def _entries_are_rich(entries: list[str]) -> bool:
 class Grep(CallableTool2[Params]):
     name: str = "grep"
     description: str = (
-        "Search file contents with a ripgrep regular expression. "
-        "Returns matching lines with line numbers, grouped by file. "
-        "Use read on a matched file for surrounding context. "
-        "Multiline patterns match across line boundaries."
+        "Search file contents with a ripgrep regular expression. By default returns "
+        "matching lines with line numbers grouped by file; 'No matches found' is a "
+        "normal empty result, not an error. Narrow with path or include (a filename "
+        "glob like '*.py'). Escape metacharacters for literal text; patterns containing "
+        "\\n match across lines (CRLF included)."
     )
     params: type[Params] = Params
     field_aliases = {
@@ -1167,25 +1191,38 @@ class Grep(CallableTool2[Params]):
             with contextlib.suppress(RuntimeError):
                 self._rg_path_task = asyncio.create_task(_ensure_rg_path())
 
-        rtk_bin_name = _rtk_binary_name()
-        existing_rtk = _find_existing_rtk(rtk_bin_name)
-        self._rtk_path: str | None = str(existing_rtk) if existing_rtk else None
+        # rtk is opt-in only (it silently folds per-file output to 25 lines).
+        self._rtk_path: str | None = None
         self._rtk_path_task: asyncio.Task[str] | None = None
-        if self._rtk_path is None:
-            with contextlib.suppress(RuntimeError):
-                self._rtk_path_task = asyncio.create_task(_ensure_rtk_path())
+        if self._rtk_enabled():
+            existing_rtk = _find_existing_rtk(_rtk_binary_name())
+            self._rtk_path = str(existing_rtk) if existing_rtk else None
+
+    def _rtk_enabled(self) -> bool:
+        try:
+            return _rtk_wrapper_enabled(self._config_json())
+        except Exception:
+            return _rtk_wrapper_enabled(None)
 
     async def _resolve_rtk_path(self) -> str | None:
-        """Resolve the absolute rtk binary path, or None on any failure.
+        """Resolve the absolute rtk binary path when explicitly opted in.
 
-        rtk is an optional output-dedup wrapper: when it cannot be resolved
-        (missing binary, failed download) the caller silently falls back to
-        plain rg, which is fully functional alone.
+        rtk is never resolved or downloaded by default; only an explicit env
+        (``KIMI_GREP_RTK=1``) or config opt-in (``grep.rtk: true``) enables it.
         """
+        if not self._rtk_enabled():
+            return None
         if self._rtk_path is not None:
             return self._rtk_path
         if self._rtk_path_task is None:
-            return None
+            existing = _find_existing_rtk(_rtk_binary_name())
+            if existing is not None:
+                self._rtk_path = str(existing)
+                return self._rtk_path
+            try:
+                self._rtk_path_task = asyncio.create_task(_ensure_rtk_path())
+            except RuntimeError:
+                return None
         try:
             rtk_path = await self._rtk_path_task
         except Exception as e:
@@ -1618,12 +1655,10 @@ class Grep(CallableTool2[Params]):
             else:
                 return await self.backup_grep(params)
 
-        # Resolve rtk (output dedup wrapper) before building argv. Any
-        # failure degrades silently to plain rg — never backup_grep, never an
-        # error. When deduplicate_output is False the argv is byte-for-byte
-        # identical to the plain-rg invocation.
+        # rtk is disabled by default; only explicit env/config opt-in plus
+        # deduplicate_output=True ever wraps rg.
         rtk_path: str | None = None
-        if params.deduplicate_output:
+        if params.deduplicate_output and self._rtk_enabled():
             rtk_path = await self._resolve_rtk_path()
 
         if _entries_are_rich(entries):
@@ -1653,6 +1688,12 @@ class Grep(CallableTool2[Params]):
             # search target is never rejected for living outside the work
             # directory (the other read-only tools share this policy).
             logger.debug("Grep search path: {path}", path=str(search_path))
+
+            if not search_path.exists():
+                return ToolError(
+                    message=f"Unable to search {path_input}: path does not exist",
+                    brief="Path not found",
+                )
 
             logger.debug("Using ripgrep binary: {rg_bin}", rg_bin=rg_path)
             if rtk_path is not None:
@@ -1700,8 +1741,8 @@ class Grep(CallableTool2[Params]):
                     logger.warning("rg EAGAIN error, retrying with -j 1")
                     return await self._call_inner(params, _retry=True)
                 return ToolError(
-                    message=f"Failed to grep. Error: {stderr_str}",
-                    brief=f"Failed to grep | {_format_cmd(params, rtk_path=rtk_path, path_input=path_input)}",
+                    message=_rg_error_message(stderr_str, params, path_input, returncode),
+                    brief="Grep failed",
                 )
 
             ctx = _plain_ctx(search_path)
@@ -1910,8 +1951,10 @@ class Grep(CallableTool2[Params]):
                             params, entries, rtk_path, _retry=True
                         )
                     return ToolError(
-                        message=f"Failed to grep. Error: {stderr_str}",
-                        brief=f"Failed to grep | {brief_cmd}",
+                        message=_rg_error_message(
+                            stderr_str, params, str(params.path), returncode
+                        ),
+                        brief="Grep failed",
                     )
                 if output.strip():
                     # Bare rg omits the path prefix for single-file targets;
@@ -1973,51 +2016,48 @@ class Grep(CallableTool2[Params]):
         ctx: _GrepCtx | None = None,
         search_path: Path | None = None,
     ) -> ToolReturnValue:
-        """Run the post-subprocess output pipeline and build the final result.
-
-        Extracted from ``__call__`` so it can be bounded by ``params.timeout``:
-        the micro-compression stage is CPU-heavy and previously ran with no
-        timeout, so a pathological single-line match could hang the tool for
-        minutes.
-        """
+        """Filter, group (G1 for content) and budget output into one clean string."""
         if ctx is None:
-            # Back-compat: callers passing only ``search_path`` get the
-            # legacy (selector-free) context.
             ctx = _plain_ctx(search_path if search_path is not None else Path("."))
-        builder = ToolResultBuilder()
-        # --- Post-processing pipeline ---
+
         lines = output.splitlines()
         if lines and lines[-1] == "":
             lines.pop()
 
-        files_truncated_early = False
-        total_raw_files = 0
+        is_plain_single = (
+            ctx.prefix_base_is_file and not ctx.display_map and not ctx.ranges
+        )
+        if is_plain_single and params.output_mode == "content":
+            # Bare rg omits filename on single-file content searches; re-attach.
+            lines = _reattach_single_file_prefix(lines, str(ctx.prefix_base))
+        elif is_plain_single and params.output_mode == "count_matches":
+            lines = [
+                f"{ctx.prefix_base}:{ln}" if ln.strip() and ":" not in ln else ln
+                for ln in lines
+            ]
 
-        # Step 0: strip rtk protocol lines (content mode only) and keep
-        # their metadata for the summary message. Other modes pass through
-        # untouched (rtk does not emit protocol lines for them).
+        files_truncated_early = False
+
+        # rtk protocol stripping (only relevant when rtk was explicitly enabled).
         rtk_meta: dict[str, Any] = {}
-        rtk_original_path: str | None = None
+        rtk_fold_note_text = ""
         if params.output_mode == "content":
             lines, rtk_meta = parse_rtk_rg_output(lines)
-            # When rtk truly truncated output (per-file folds or skipped
-            # files), preserve the original stream so the model can page
-            # through the full results.
-            if rtk_meta.get("folded_files") or rtk_meta.get("skipped_files"):
-                from kimi_cli.tools.common import _export_to_temp_file_async
-
-                rtk_original_path, _ = await _export_to_temp_file_async(
-                    key=None, content=output, ext=".txt"
+            if rtk_meta.get("total_matches") is not None and rtk_path is not None:
+                rtk_fold_note_text = (
+                    f"Found {rtk_meta['total_matches']} matches in "
+                    f"{rtk_meta['total_files']} files."
                 )
+                fn = _rtk_fold_note(rtk_meta)
+                if fn:
+                    rtk_fold_note_text = f"{rtk_fold_note_text} {fn}"
 
         # Step 1: mtime sorting (files_with_matches only, skip on timeout)
         if not timed_out and params.output_mode == "files_with_matches":
             lines = [ln for ln in lines if ln.strip()]
-            total_raw_files = len(lines)
             mtimes = await asyncio.gather(*[_safe_getmtime_async(p) for p in lines])
-
             k = params.offset + (params.head_limit or 0)
-            if k and len(lines) > k:
+            if params.head_limit and k and len(lines) > k:
                 lines = [
                     p for _, p in heapq.nlargest(
                         k, zip(mtimes, lines, strict=True), key=lambda x: x[0]
@@ -2031,44 +2071,33 @@ class Grep(CallableTool2[Params]):
                     )
                 ]
 
-        # Step 2: shorten paths to relative (prefix stripping)
+        # Step 2: shorten paths relative to search_base (and remap rich keys).
         search_base = ctx.prefix_base
         if ctx.prefix_base_is_file:
             search_base = str(Path(ctx.prefix_base).parent)
         lines = _strip_path_prefix(lines, search_base)
 
-        # Rich searches (selectors/archives): normalize separators, remap
-        # archive scratch paths to their ``archive:member`` display form.
-        # Both happen BEFORE sensitive filtering and range filtering so the
-        # keys match.
         is_rich = bool(ctx.display_map) or bool(ctx.ranges)
         if is_rich:
             lines = _normalize_slashes_content(lines, params.output_mode)
             lines = _remap_display(lines, ctx.display_map)
 
-        # Step 3: filter sensitive files from output (now on a clean
-        # stream: rtk fold markers can no longer be mistaken for paths)
+        # Step 3: filter sensitive files from output.
         filtered_paths: list[str] = []
         kept_lines: list[str] = []
         sensitive_path_set: set[str] = set()
         for line in lines:
             if params.output_mode == "content":
-                # Match lines: "file.py:10:matched text"
-                # Context lines: "file.py-10-context text"
-                # Separator: "--"
                 if line == "--":
                     kept_lines.append(line)
                     continue
                 m = _RG_LINE_RE.match(line)
                 file_path = m.group(1) if m else line
             elif params.output_mode == "count_matches":
-                # Count lines: "file.py:42"
                 idx = line.rfind(":")
                 file_path = line[:idx] if idx > 0 else line
             else:
-                # files_with_matches: pure path per line
                 file_path = line
-
             if file_path and _is_sensitive_cached(file_path):
                 if file_path not in sensitive_path_set:
                     sensitive_path_set.add(file_path)
@@ -2076,25 +2105,20 @@ class Grep(CallableTool2[Params]):
             else:
                 kept_lines.append(line)
 
+        note_parts: list[str] = []
+        if message.strip():
+            note_parts.append(message.strip())
         if filtered_paths:
-            # Remove trailing "--" separators left after filtering
-            while kept_lines and kept_lines[-1] == "--":
-                kept_lines.pop()
-            warning = sensitive_file_warning(filtered_paths)
-            message = f"{message} {warning}" if message else warning
+            note_parts.append(sensitive_file_warning(filtered_paths))
 
         lines = kept_lines
 
-        # Line-range post-filter (rich searches): drop out-of-range matches
-        # and context, then prune orphan separators.
+        # Line-range post-filter (rich searches).
         if ctx.ranges and params.output_mode == "content":
             lines = _range_filter_lines(lines, ctx.ranges)
 
-        # File recorder: persist deduplicated matched files on the session.
-        # The note is appended EARLY (before summaries/fold notes) so
-        # existing tests that parse the message tail (e.g. "Original
-        # output: <path>") still find their anchor as the last token.
-        record_note = ""
+        # File recorder: side effect only when explicitly requested (record=True).
+        # Never emit a `Recorded ...` note into model-facing text.
         if params.record and lines:
             record_files = _collect_record_files(lines, params.output_mode)
             if record_files:
@@ -2103,180 +2127,310 @@ class Grep(CallableTool2[Params]):
                 if collector is not None:
                     collector.append((record_files, record_cwd))
                 else:
-                    record_grep_files(
-                        self._runtime.session,
-                        record_files,
-                        cwd=record_cwd,
-                    )
-                record_note = (
-                    f"Recorded {len(record_files)} matched file(s) in session "
-                    "(use `read`/`edit` on them)."
-                )
-                message = (
-                    f"{message} {record_note}" if message else record_note
-                )
-
-        # Step 4: summaries (before pagination, on full results)
-        if params.output_mode == "count_matches":
-            total_matches = 0
-            total_files = 0
-            for line in lines:
-                idx = line.rfind(":")
-                if idx > 0:
-                    try:
-                        total_matches += int(line[idx + 1:])
-                        total_files += 1
-                    except ValueError:
-                        pass
-            count_summary = (
-                f"Found {total_matches} total occurrences across {total_files} files."
-            )
-            message = f"{message} {count_summary}" if message else count_summary
-
-        if (
-            params.output_mode == "content"
-            and rtk_meta.get("total_matches") is not None
-        ):
-            # rtk header reported totals for the whole search.
-            rtk_summary = (
-                f"Found {rtk_meta['total_matches']} matches in "
-                f"{rtk_meta['total_files']} files."
-            )
-            message = f"{message} {rtk_summary}" if message else rtk_summary
-            fold_note = _rtk_fold_note(rtk_meta, original_path=rtk_original_path)
-            if fold_note:
-                message = f"{message} {fold_note}" if message else fold_note
-
-        if params.output_mode == "files_with_matches":
-            files_summary = f"Found {len(lines)} files matching {params.pattern!r}."
-            message = f"{message} {files_summary}" if message else files_summary
+                    session = self._session or getattr(self._runtime, "session", None)
+                    if session is not None:
+                        record_grep_files(
+                            session,
+                            record_files,
+                            cwd=record_cwd,
+                        )
 
         if ctx.notes:
-            skip_note = (
+            note_parts.append(
                 "Skipped archive entries (text members only): "
                 + "; ".join(ctx.notes) + "."
             )
-            message = f"{message} {skip_note}" if message else skip_note
+        if rtk_fold_note_text:
+            note_parts.append(rtk_fold_note_text)
 
-        # Step 5: local dedup fallback — only when rtk did NOT run, so
-        # repeated lines are never collapsed twice. Skipped for grouped
-        # output (headers make cross-file dedup undesirable).
-        dedup_saved = 0
+        # Optional local dedup only when explicitly opted in (default False).
         if (
             params.output_mode == "content"
             and params.deduplicate_output
             and rtk_path is None
-            and not ctx.grouped
+            and params.grouped is False
         ):
-            lines, dedup_saved = dedup_lines(lines)
-            if dedup_saved:
-                dedup_msg = f"Removed {dedup_saved} repeated line(s) via dedup."
-                message = f"{message} {dedup_msg}" if message else dedup_msg
+            lines, _ = dedup_lines(lines)
 
-        # Keep the complete filtered result set (before pagination/fold/byte
-        # caps) so huge results can be saved to a temp file for read/grep.
-        lines_before_pagination = lines
-
-        # Step 6: offset + head_limit pagination
-        if params.offset > 0:
-            lines = lines[params.offset:]
-
-        effective_limit = params.head_limit
-        if effective_limit and len(lines) > effective_limit:
-            total = len(lines) + params.offset
-            lines = lines[:effective_limit]
-            truncation_msg = (
-                f"Results truncated to {effective_limit} lines (total: {total}). "
-                f"Use offset={params.offset + effective_limit} to see more."
-            )
-            message = f"{message} {truncation_msg}" if message else truncation_msg
-        elif (
-            effective_limit
-            and params.output_mode == "files_with_matches"
-            and files_truncated_early
-            and len(lines) == effective_limit
-        ):
-            truncation_msg = (
-                f"Results truncated to {effective_limit} lines (total: {total_raw_files}). "
-                f"Use offset={params.offset + effective_limit} to see more."
-            )
-            message = f"{message} {truncation_msg}" if message else truncation_msg
-
-        # Grouped rendering (rich searches or explicit grouped=True), after
-        # pagination: `# path` headers with `*N|` / ` N|` body markers.
-        if (
-            ctx.grouped
-            and params.output_mode == "content"
-            and lines
-        ):
-            groups = group_lines_by_file(lines, parse_content_line)
-            lines = format_grouped_output(groups)
-
-        # Step 7: final display fold budget (head+tail fold with marker).
-        # 0 = unlimited → the byte cap below is the only remaining limit.
-        omitted_by_fold = 0
-        if params.max_output_lines:
-            lines, omitted_by_fold = fold_lines(lines, params.max_output_lines)
-            if omitted_by_fold:
-                fold_msg = (
-                    f"Results folded to {len(lines) - 1} lines "
-                    f"({omitted_by_fold} omitted). "
-                    "Use max_output_lines=0 or offset to see more."
-                )
-                message = f"{message} {fold_msg}" if message else fold_msg
-
-        # Step 7.5: micro-compress — lossless stages (1-3, 5) plus the
-        # annotated prefix fold (Stage 4) which collapses the repeated
-        # absolute-path prefix on every match.  Near-duplicate collapse
-        # (Stage 8) is disabled: every distinct match must stay visible.
-        if lines:
-            # Truncate each line before micro-compression so a single
-            # gigantic line (e.g. a 3MB minified/data file match) can never
-            # reach the compressor's prefix-folding stages (O(n^2) on the
-            # first line). The final per-line hygiene pass below is then a
-            # cheap no-op.
-            lines = [truncate_line(ln) for ln in lines]
-            lines, _mc_saved = _mc_compress_lines(
-                lines,
-                kind="log",
-                config=MicroCompressConfig(
-                    lossless_only=False,
-                    near_dup_collapse=False,
-                    # Stage 4 prefix fold would distort `#` headers in
-                    # grouped output — disable it there.
-                    prefix_fold=not ctx.grouped,
-                ),
-            )
-
-        # Per-line hygiene before the byte cap: no single line can hog the
-        # whole budget (mirror of the display builder's own truncation).
-        lines = [truncate_line(ln) for ln in lines]
-        output, truncated_by_bytes = _join_with_byte_limit(lines)
-
-        if not output and not buffer_truncated:
-            no_match_msg = "No matches found"
-            if message:
-                no_match_msg = f"{no_match_msg}. {message}"
-            return builder.ok(
-                message=no_match_msg, brief=_format_cmd(params, rtk_path=rtk_path)
-            )
-
-        if truncated_by_bytes:
-            byte_msg = f"Output truncated to {MAX_BYTES} bytes."
-            message = f"{message} {byte_msg}" if message else byte_msg
-
-        from kimi_cli.tools.common import _export_truncated_list_results
-
-        saved_note = await _export_truncated_list_results(
-            lines_before_pagination,
-            was_truncated=bool(omitted_by_fold or truncated_by_bytes),
-            kind="grep_results",
+        note_text = "\n".join(p for p in note_parts if p and p.strip())
+        extra_trunc = bool(
+            buffer_truncated
+            or files_truncated_early
+            or rtk_meta.get("folded_files")
+            or rtk_meta.get("skipped_files")
         )
-        if saved_note:
-            message = f"{message} {saved_note}" if message else saved_note
+        return self._render_clean_grep(
+            params=params,
+            lines=lines,
+            output_mode=params.output_mode,
+            search_base=search_base,
+            is_rich=is_rich,
+            extra_truncated=extra_trunc,
+            note_text=note_text,
+            brief=_format_cmd(params, rtk_path=rtk_path),
+        )
 
-        builder.write(output)
-        return builder.ok(message=message, brief=_format_cmd(params, rtk_path=rtk_path))
+    def _display_path_for_grep(
+        self, p: str, search_base: str, is_rich: bool, cache: dict[str, str]
+    ) -> str:
+        if p in cache:
+            return cache[p]
+        res = p.replace("\\", "/")
+        try:
+            cand = Path(p)
+            if not cand.is_absolute():
+                cand = Path(search_base) / cand
+            if cand.exists():
+                res = workspace_rel_path(cand.resolve(), self._work_dir)
+        except Exception:
+            pass
+        cache[p] = res
+        return res
+
+    def _render_clean_grep(
+        self,
+        *,
+        params: Params,
+        lines: list[str],
+        output_mode: str,
+        search_base: str,
+        is_rich: bool = False,
+        extra_truncated: bool = False,
+        note_text: str = "",
+        brief: str = "",
+    ) -> ToolReturnValue:
+        """Single clean renderer: G1 groups, head_limit, 50 KiB budget, footer."""
+        budget = MAX_BYTES
+        path_cache: dict[str, str] = {}
+        note_b = len(note_text.encode("utf-8")) if note_text else 0
+        note_extra_b = (2 + note_b) if note_text else 0
+
+        def _footer(shown: int) -> str:
+            return (
+                _G1_FOOTER_PREFIX + str(shown) + _G1_FOOTER_SUFFIX
+            )
+
+        if output_mode != "content":
+            items: list[str] = []
+            for ln in lines:
+                if not ln.strip() or ln == "--":
+                    continue
+                if output_mode == "count_matches":
+                    idx = ln.rfind(":")
+                    if idx > 0:
+                        dp = self._display_path_for_grep(
+                            ln[:idx], search_base, is_rich, path_cache
+                        )
+                        items.append(f"{dp}:{ln[idx + 1:]}")
+                    else:
+                        items.append(ln)
+                else:
+                    dp = self._display_path_for_grep(
+                        ln.strip(), search_base, is_rich, path_cache
+                    )
+                    items.append(dp)
+
+            if params.offset > 0:
+                items = items[params.offset:]
+            truncated_by_limit = False
+            if params.head_limit and len(items) > params.head_limit:
+                items = items[: params.head_limit]
+                truncated_by_limit = True
+            extra_trunc = extra_truncated or truncated_by_limit
+            # Re-pack with extra_trunc passed via closure override:
+            return self._pack_plain_with_limit(items, extra_trunc, note_text, brief, budget, _footer)
+
+        # content mode: parse into flat (disp_path, line_no, text, is_match) in order.
+        flat: list[tuple[str, int, str, bool]] = []
+        for ln in lines:
+            if ln == "--" or not ln.strip():
+                continue
+            parsed = parse_content_line(ln)
+            if parsed is None:
+                continue
+            p, line_no, text, is_match = parsed
+            clean_text = text.rstrip("\r\n")
+            if len(clean_text) > MAX_GREP_LINE_CHARS:
+                clean_text = clean_text[: MAX_GREP_LINE_CHARS - 3] + "..."
+            dp = self._display_path_for_grep(p, search_base, is_rich, path_cache)
+            flat.append((dp, line_no, clean_text, is_match))
+
+        # Hidden offset (match-based) compat; never mentioned in footer.
+        if params.offset > 0:
+            skipped = 0
+            idx = 0
+            while idx < len(flat):
+                if flat[idx][3]:
+                    if skipped >= params.offset:
+                        break
+                    skipped += 1
+                idx += 1
+            # Drop orphan leading context lines belonging to skipped matches.
+            while idx < len(flat) and not flat[idx][3]:
+                idx += 1
+            flat = flat[idx:]
+
+        truncated_by_limit = False
+        limit = params.head_limit or 0
+        if limit:
+            m_count = 0
+            cut_pos = len(flat)
+            for i, item in enumerate(flat):
+                if item[3]:
+                    m_count += 1
+                    if m_count > limit:
+                        cut_pos = i
+                        truncated_by_limit = True
+                        break
+            flat = flat[:cut_pos]
+
+        if not any(item[3] for item in flat):
+            out = "No matches found"
+            if note_text:
+                out = f"{out}\n\n{note_text}"
+            return _self_bounded_grep_ok(out, "No matches found")
+
+        extra_trunc = bool(extra_truncated or truncated_by_limit)
+
+        if params.grouped is False:
+            # Explicit flat override: `<rel_path>:<line>: <text>` lines.
+            flat_lines = [f"{dp}:{lno}: {txt}" for dp, lno, txt, _ in flat]
+            out = self._pack_plain_with_limit(
+                flat_lines, extra_trunc, note_text, brief, budget, _footer
+            )
+            return out
+
+        # G1 grouped rendering: `Found <shown> matches`, `<path>:`, `  Line N: ...`.
+        groups: dict[str, list[tuple[int, str, bool]]] = {}
+        for dp, line_no, text, is_m in flat:
+            groups.setdefault(dp, []).append((line_no, text, is_m))
+
+        def _fmt_line(item: tuple[int, str, bool]) -> str:
+            lno, txt, is_m = item
+            return f"  Line {lno}: {txt}" if is_m else f"  {lno}- {txt}"
+
+        group_keys = list(groups.keys())
+        # Precompute per-group line strings, byte lengths, prefix sums and match prefix sums.
+        g_info: list[tuple[str, list[str], list[int], list[int], list[int]]] = []
+        for dp in group_keys:
+            items = groups[dp]
+            rendered = [_fmt_line(it) for it in items]
+            lb = [len(s.encode("utf-8")) for s in rendered]
+            pb = [0] * (len(items) + 1)
+            pm = [0] * (len(items) + 1)
+            for i, it in enumerate(items):
+                pb[i + 1] = pb[i] + (1 if i > 0 else 0) + lb[i]
+                pm[i + 1] = pm[i] + (1 if it[2] else 0)
+            g_info.append((dp, rendered, pb, pm, lb))
+
+        chosen_lines: list[str] = []
+        chosen_b = 0  # byte length of "\n".join(chosen_lines)
+        chosen_matches = 0
+        stopped_early = False
+
+        for gi, (dp, rendered, pb, pm, _lb) in enumerate(g_info):
+            header_b = len(dp.encode("utf-8")) + 1  # f"{dp}:"
+
+            def _seg_joined_b(j: int, has_prev: bool) -> int:
+                body_b = (1 + pb[j]) if j > 0 else 0
+                return header_b + body_b + (1 if has_prev else 0)
+
+            best_j = 0
+            for j in range(1, len(rendered) + 1):
+                has_prev = bool(chosen_lines)
+                seg_joined_b = _seg_joined_b(j, has_prev)
+                cand_body_b = (chosen_b + 1 + seg_joined_b) if has_prev else seg_joined_b
+                shown_m = chosen_matches + pm[j]
+                header_str = f"Found {shown_m} matches"
+                header_b_total = len(header_str) + 2  # header + "\n\n"
+                more_after = (
+                    j < len(rendered)
+                    or any(g_info[k][1] for k in range(gi + 1, len(g_info)))
+                    or extra_trunc
+                )
+                total_b = header_b_total + cand_body_b + note_extra_b
+                if more_after:
+                    total_b += 2 + len(_footer(shown_m))
+                if total_b <= budget:
+                    best_j = j
+
+            if best_j == 0:
+                stopped_early = True
+                break
+
+            has_prev = bool(chosen_lines)
+            seg_joined_b = _seg_joined_b(best_j, has_prev)
+            chosen_b = (chosen_b + 1 + seg_joined_b) if has_prev else seg_joined_b
+            if has_prev:
+                chosen_lines.append("")
+            chosen_lines.append(f"{dp}:")
+            chosen_lines.extend(rendered[:best_j])
+            chosen_matches += pm[best_j]
+            if best_j < len(rendered):
+                stopped_early = True
+                break
+
+        will_trunc_final = extra_trunc or stopped_early
+
+        if chosen_matches <= 0:
+            out = "No matches found"
+            if note_text:
+                out = f"{out}\n\n{note_text}"
+            return _self_bounded_grep_ok(out, "No matches found")
+
+        header_final = f"Found {chosen_matches} matches"
+        parts = [f"{header_final}\n\n" + "\n".join(chosen_lines)]
+        if note_text:
+            parts.append(note_text)
+        if will_trunc_final:
+            parts.append(_footer(chosen_matches))
+        out = "\n\n".join(parts)
+        return _self_bounded_grep_ok(out, brief or "Grep")
+
+    @staticmethod
+    def _pack_plain_with_limit(
+        items: list[str],
+        extra_trunc: bool,
+        note_text: str,
+        brief: str,
+        budget: int,
+        footer_fn,
+    ) -> ToolReturnValue:
+        if not items:
+            out = "No matches found"
+            if note_text:
+                out = f"{out}\n\n{note_text}"
+            return _self_bounded_grep_ok(out, "No matches found")
+
+        lb = [len(s.encode("utf-8")) for s in items]
+        psum = [0] * (len(items) + 1)
+        for i, b in enumerate(lb):
+            psum[i + 1] = psum[i] + (1 if i > 0 else 0) + b
+        note_extra_b = (2 + len(note_text.encode("utf-8"))) if note_text else 0
+
+        best_k = 0
+        for k in range(1, len(items) + 1):
+            will_trunc = extra_trunc or (k < len(items))
+            total_b = psum[k] + note_extra_b + ((2 + len(footer_fn(k))) if will_trunc else 0)
+            if total_b <= budget:
+                best_k = k
+
+        shown = best_k
+        if shown <= 0:
+            reserve = note_extra_b + 2 + len(footer_fn(1))
+            allow = max(0, budget - reserve - 10)
+            body = items[0].encode("utf-8")[:allow].decode("utf-8", errors="ignore") + "..."
+            shown = 1
+        else:
+            body = "\n".join(items[:shown])
+
+        parts = [body]
+        if note_text:
+            parts.append(note_text)
+        if extra_trunc or (shown < len(items)):
+            parts.append(footer_fn(shown))
+        out = "\n\n".join(parts)
+        return _self_bounded_grep_ok(out, brief or "Grep")
 
     async def backup_grep(self, params: Params) -> ToolReturnValue:
         """Pure-Python fallback (no ripgrep/rtk, or dirty VFS).
@@ -2461,7 +2615,6 @@ class Grep(CallableTool2[Params]):
         try:
             output_mode = params.output_mode
 
-            # Execute search in parallel across files.
             loop = asyncio.get_running_loop()
             max_workers = min(32, (os.cpu_count() or 1) + 4)
 
@@ -2485,15 +2638,10 @@ class Grep(CallableTool2[Params]):
                         return [f"{file_path}:{count}"]
                     return []
 
-                # content mode
                 return self._search_content_single(
                     file_path, text, regex, params, ranges=ranges
                 )
 
-            # Explicit shutdown(wait=False, cancel_futures=True): the context
-            # manager form waits for every worker on exit, which would defeat
-            # cancellation from asyncio.wait_for(timeout) — a slow tree must be
-            # able to abort promptly. Running workers finish in the background.
             executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
             try:
                 futures = [
@@ -2505,9 +2653,9 @@ class Grep(CallableTool2[Params]):
             raw_lines = [line for r in results for line in r]
 
             # Filter sensitive files from output.
+            kept_lines: list[str] = []
             filtered_paths: list[str] = []
             sensitive_path_set: set[str] = set()
-            kept_lines: list[str] = []
             for line in raw_lines:
                 file_path = self._extract_path(line, output_mode)
                 if file_path and _is_sensitive_cached(file_path):
@@ -2517,62 +2665,20 @@ class Grep(CallableTool2[Params]):
                 else:
                     kept_lines.append(line)
 
-            message = ""
+            note_parts: list[str] = []
             if filtered_paths:
-                warning = sensitive_file_warning(filtered_paths)
-                message = warning
+                note_parts.append(sensitive_file_warning(filtered_paths))
 
             lines = kept_lines
-            total_raw = 0
             files_truncated_early = False
 
-            # Post-processing specific to output mode.
             if output_mode == "files_with_matches":
-                total_raw = len(lines)
                 lines_with_mtime = [(p, _safe_getmtime(p)) for p in lines]
+                lines_with_mtime.sort(key=lambda x: x[1], reverse=True)
+                lines = [p for p, _ in lines_with_mtime]
 
-                k = params.offset + (params.head_limit or 0)
-                if k and len(lines) > k:
-                    lines = [
-                        p
-                        for p, _ in heapq.nlargest(
-                            k, lines_with_mtime, key=lambda x: x[1]
-                        )
-                    ]
-                    files_truncated_early = True
-                else:
-                    lines_with_mtime.sort(key=lambda x: x[1], reverse=True)
-                    lines = [p for p, _ in lines_with_mtime]
-
-            elif output_mode == "count_matches":
-                total_matches = 0
-                total_files = 0
-                for line in lines:
-                    idx = line.rfind(":")
-                    if idx > 0:
-                        try:
-                            total_matches += int(line[idx + 1:])
-                            total_files += 1
-                        except ValueError:
-                            pass
-                count_summary = (
-                    f"Found {total_matches} total occurrences across {total_files} files."
-                )
-                message = f"{message} {count_summary}" if message else count_summary
-
-            # files_with_matches summary (after filtering, before pagination).
-            if output_mode == "files_with_matches":
-                files_summary = f"Found {len(lines)} files matching {params.pattern!r}."
-                message = f"{message} {files_summary}" if message else files_summary
-
-            # Local dedup fallback (backup_grep never runs rtk). Skipped for
-            # grouped output (headers make cross-file dedup undesirable).
-            dedup_saved = 0
-            if output_mode == "content" and params.deduplicate_output and not grouped:
-                lines, dedup_saved = dedup_lines(lines)
-                if dedup_saved:
-                    dedup_msg = f"Removed {dedup_saved} repeated line(s) via dedup."
-                    message = f"{message} {dedup_msg}" if message else dedup_msg
+            if output_mode == "content" and params.deduplicate_output and params.grouped is False:
+                lines, _ = dedup_lines(lines)
 
             # Strip search-base prefix for relative paths.
             if legacy_search_path is not None:
@@ -2583,42 +2689,11 @@ class Grep(CallableTool2[Params]):
                 search_base = prefix_base
             lines = _strip_path_prefix(lines, search_base)
 
-            # Rich searches: remap archive scratch paths to archive:member
-            # display form (after prefix strip, before recording/grouping).
             if display_map:
                 lines = _normalize_slashes_content(lines, output_mode)
                 lines = _remap_display(lines, display_map)
 
-            # Keep the complete filtered result set for temp-file export.
-            lines_before_pagination = lines
-
-            # Offset + head_limit pagination (the ``files_truncated_early``
-            # refinement only ever fires for ``files_with_matches``).
-            if params.offset > 0:
-                lines = lines[params.offset:]
-
-            effective_limit = params.head_limit
-            if effective_limit and len(lines) > effective_limit:
-                total = len(lines) + params.offset
-                lines = lines[:effective_limit]
-                truncation_msg = (
-                    f"Results truncated to {effective_limit} lines (total: {total}). "
-                    f"Use offset={params.offset + effective_limit} to see more."
-                )
-                message = f"{message} {truncation_msg}" if message else truncation_msg
-            elif (
-                effective_limit
-                and output_mode == "files_with_matches"
-                and files_truncated_early
-                and len(lines) == effective_limit
-            ):
-                truncation_msg = (
-                    f"Results truncated to {effective_limit} lines (total: {total_raw}). "
-                    f"Use offset={params.offset + effective_limit} to see more."
-                )
-                message = f"{message} {truncation_msg}" if message else truncation_msg
-
-            # File recorder: persist deduplicated matched files on the session.
+            # File recorder side effect only when explicitly enabled.
             if params.record and lines:
                 record_files = _collect_record_files(lines, output_mode)
                 if record_files:
@@ -2626,64 +2701,26 @@ class Grep(CallableTool2[Params]):
                     collector = _GREP_PENDING_RECORDS.get()
                     if collector is not None:
                         collector.append((record_files, record_cwd))
-                    else:
-                        record_grep_files(
-                            self._runtime.session,
-                            record_files,
-                            cwd=record_cwd,
-                        )
+                    elif self._runtime is not None and getattr(self._runtime, "session", None) is not None:
+                        record_grep_files(self._runtime.session, record_files, cwd=record_cwd)
 
             if rich_notes:
-                skip_note = (
+                note_parts.append(
                     "Skipped archive entries (text members only): "
                     + "; ".join(rich_notes) + "."
                 )
-                message = f"{message} {skip_note}" if message else skip_note
-
-            # Grouped rendering (rich searches or explicit grouped=True).
-            if grouped and output_mode == "content" and lines:
-                groups = group_lines_by_file(lines, parse_content_line)
-                lines = format_grouped_output(groups)
-
-            # Final display fold budget (head+tail fold with marker).
-            omitted_by_fold = 0
-            if params.max_output_lines:
-                lines, omitted_by_fold = fold_lines(lines, params.max_output_lines)
-                if omitted_by_fold:
-                    fold_msg = (
-                        f"Results folded to {len(lines) - 1} lines "
-                        f"({omitted_by_fold} omitted). "
-                        "Use max_output_lines=0 or offset to see more."
-                    )
-                    message = f"{message} {fold_msg}" if message else fold_msg
-
-            # Per-line hygiene before the byte cap.
-            lines = [truncate_line(ln) for ln in lines]
-            builder = ToolResultBuilder()
-            output, truncated_by_bytes = _join_with_byte_limit(lines)
-
-            if not output:
-                no_match_msg = "No matches found"
-                if message:
-                    no_match_msg = f"{no_match_msg}. {message}"
-                return builder.ok(message=no_match_msg, brief=_format_cmd(params))
-
-            if truncated_by_bytes:
-                byte_msg = f"Output truncated to {MAX_BYTES} bytes."
-                message = f"{message} {byte_msg}" if message else byte_msg
-
-            from kimi_cli.tools.common import _export_truncated_list_results
-
-            saved_note = await _export_truncated_list_results(
-                lines_before_pagination,
-                was_truncated=bool(omitted_by_fold or truncated_by_bytes),
-                kind="grep_results",
+            note_text = "\n".join(note_parts)
+            is_rich = bool(display_map) or bool(file_ranges)
+            return self._render_clean_grep(
+                params=params,
+                lines=lines,
+                output_mode=output_mode,
+                search_base=search_base,
+                is_rich=is_rich,
+                extra_truncated=files_truncated_early,
+                note_text=note_text,
+                brief=_format_cmd(params),
             )
-            if saved_note:
-                message = f"{message} {saved_note}" if message else saved_note
-
-            builder.write(output)
-            return builder.ok(message=message, brief=_format_cmd(params))
 
         except Exception as e:
             logger.warning(
@@ -2693,8 +2730,8 @@ class Grep(CallableTool2[Params]):
                 error=e,
             )
             return ToolError(
-                message=f"Failed to grep. Error: {str(e)}",
-                brief=f"Failed to grep | {_format_cmd(params)}",
+                message=f"Unable to search {params.path}: {str(e)[:300]}",
+                brief="Grep failed",
             )
 
     def _collect_files(self, search_path: Path, params: Params) -> list[Path]:
@@ -2810,15 +2847,9 @@ class Grep(CallableTool2[Params]):
                     continue
                 text = lines[ln - 1]
                 if ln in match_line_nums:
-                    if params.line_number:
-                        results.append(f"{file_path}:{ln}:{text}")
-                    else:
-                        results.append(f"{file_path}:{text}")
+                    results.append(f"{file_path}:{ln}:{text}")
                 else:
-                    if params.line_number:
-                        results.append(f"{file_path}-{ln}-{text}")
-                    else:
-                        results.append(f"{file_path}-{text}")
+                    results.append(f"{file_path}-{ln}-{text}")
 
         return results
 

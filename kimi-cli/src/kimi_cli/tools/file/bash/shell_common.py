@@ -18,12 +18,50 @@ import-safe at any point of the app boot and can be imported from anywhere
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+import os
 import shutil
 import sys
+import uuid
+from pathlib import Path
 from typing import Any
 
+import regex as re
+from kosong.tooling import ToolError, ToolOk, ToolReturnValue
+
 from kimi_cli.tools.file.bash import bash_fix, process_pwsh, pwsh_fix
-from kimi_cli.utils.environment import is_windows_apps_stub, where_exe
+from kimi_cli.utils.environment import (
+    is_windows_apps_stub,
+    resolve_effective_shell_preference,
+    where_exe,
+)
+
+__all__ = [
+    "MAX_SHELL_RESULT_BYTES",
+    "PWSH_ONESHOT_FLAGS",
+    "PWSH_WRAP_PRE",
+    "inspect_bash_command",
+    "prepare_bash_command",
+    "bash_argv",
+    "bash_file_argv",
+    "wrap_pwsh_command",
+    "wrap_kx_command",
+    "find_powershell_fallback",
+    "pwsh_executable",
+    "pwsh_argv",
+    "pwsh_file_argv",
+    "resolve_effective_shell_preference",
+    "resolve_tool_workdir",
+    "clean_shell_output",
+    "cap_shell_output_async",
+    "format_shell_foreground_completion",
+    "build_shell_timeout_background_result",
+    "read_stream_output_async",
+]
+
+#: Hard UTF-8 byte budget for a single foreground shell tool return.
+MAX_SHELL_RESULT_BYTES = 50 * 1024
 
 # Flags shared by every one-shot PowerShell invocation (pwsh 7 and the
 # Windows PowerShell 5.1 fallback alike).
@@ -145,25 +183,35 @@ def bash_file_argv(script_path: str, *, login: bool = False) -> tuple[list[str],
 
 # ── PowerShell ───────────────────────────────────────────────────────────────
 
-def wrap_pwsh_command(command: str) -> str:
-    """Wrap *command* with the UTF-8 console init and the exit-code wrapper.
+PWSH_WRAP_PRE = (
+    "$ProgressPreference='SilentlyContinue';"
+    "$OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
+    "try{[Console]::TreatControlCAsInput=$true}catch{};"
+)
+_PWSH_WRAP_CATCH = "}catch{[Console]::Error.WriteLine($_.Exception.Message);exit 1};"
+_PWSH_WRAP_POST = "if(-not $?){if($LASTEXITCODE){exit $LASTEXITCODE};exit 1};exit 0"
 
-    The wrapper sets UTF-8 output encoding, treats Ctrl+C as input, turns
-    terminating errors into a non-zero exit code, and preserves a native
-    program's real exit code via ``exit $LASTEXITCODE``.
 
-    ``$?`` is checked after the command because a *non-terminating* error
-    (``Write-Error``, a failed ``Get-Item``, ...) does not throw: the wrapper
-    used to exit ``$LASTEXITCODE`` (``$null`` -> 0) and reported success.  When
-    the last command failed without throwing, use the native code if there is
-    one, otherwise PowerShell's generic 1.
+def wrap_pwsh_command(fixed_cmd: str) -> str:
+    """Wrap an already ``fix_pwsh_command``-repaired command with ``WRAP_KX``.
+
+    Single-line wrapper:
+
+    * Sets ``$ProgressPreference='SilentlyContinue'`` and ``$OutputEncoding``
+      (UTF-8 without BOM for strings piped *into* native child stdin) — it
+      deliberately does NOT override ``[Console]::OutputEncoding`` so CP936/GBK
+      native Windows programs' bytes still pass through unmangled.
+    * Catches terminating errors and writes only ``$_.Exception.Message`` to
+      stderr via ``[Console]::Error.WriteLine`` (no multi-line ``Line |`` frame,
+      no ``Exception: `` / ``Write-Error: `` wrapper prefix).
+    * Checks ``$?`` for non-terminating failures and ends with ``exit 0`` when
+      the last command succeeded so a stale ``$LASTEXITCODE`` from an earlier
+      failed native command cannot leak into the process exit code.
     """
-    return (
-        _pwsh_tool()._PWSH_CONSOLE_INIT
-        + "try{" + command + "}catch{$_|Out-String|Write-Error;exit 1}"
-        + ";if(-not $?){if($LASTEXITCODE){exit $LASTEXITCODE};exit 1}"
-        + ";exit $LASTEXITCODE"
-    )
+    return PWSH_WRAP_PRE + "try{" + fixed_cmd + _PWSH_WRAP_CATCH + _PWSH_WRAP_POST
+
+
+wrap_kx_command = wrap_pwsh_command
 
 
 def find_powershell_fallback() -> str | None:
@@ -229,3 +277,398 @@ def pwsh_file_argv(script_path: str) -> tuple[list[str], str]:
         [executable, *PWSH_ONESHOT_FLAGS, "-File", script_path],
         f"PowerShell executable not found: {executable}",
     )
+
+
+# ── Shared workdir resolution & S-A foreground return formatting ────────────────
+
+_MSYS_DRIVE_RE = re.compile(r"^/([A-Za-z])(?:/(.*))?$")
+_EXIT_TRAILER_RE = re.compile(
+    r"^\s*\[(?:Process exited with code -?\d+(?:, error at line \d+)?|Process stopped by user)\]\s*$"
+)
+
+
+def _session_work_dir(session: Any) -> str | None:
+    if session is None:
+        return None
+    wd = getattr(session, "work_dir", None)
+    if wd is None:
+        return None
+    try:
+        text = str(wd)
+    except Exception:
+        return None
+    if not text or text.startswith("<"):
+        return None
+    return text
+
+
+def resolve_tool_workdir(
+    session: Any, raw_workdir: Any
+) -> tuple[str | None, ToolError | None]:
+    """Resolve and validate a non-persistent per-call shell ``workdir``.
+
+    * Omitted / ``""`` -> ``str(session.work_dir)`` (fallback ``os.getcwd()``).
+    * Windows ``/c/...`` MSYS drive spellings -> ``C:/...``; ``~`` expanded.
+    * Relative paths resolve against ``session.work_dir`` (never ``os.getcwd()``
+      when a session work directory exists).
+    * Missing or non-directory targets return a ``ToolError`` — never a silent
+      fallback to another directory.
+    """
+    base_dir = _session_work_dir(session) or os.getcwd()
+    if raw_workdir is None or raw_workdir == "":
+        return base_dir, None
+    text = str(raw_workdir).strip()
+    if not text:
+        return base_dir, None
+    if sys.platform == "win32":
+        match = _MSYS_DRIVE_RE.match(text)
+        if match:
+            text = f"{match.group(1).upper()}:/{match.group(2) or ''}"
+    try:
+        path = Path(os.path.expanduser(text))
+        if not path.is_absolute():
+            path = Path(base_dir) / path
+        resolved = path.resolve()
+        exists = resolved.exists()
+        is_dir = resolved.is_dir() if exists else False
+    except OSError:
+        return None, ToolError(
+            message=f"Working directory does not exist: {raw_workdir}",
+            output="",
+            brief="Invalid workdir",
+        )
+    if not exists:
+        return None, ToolError(
+            message=f"Working directory does not exist: {raw_workdir}",
+            output="",
+            brief="Invalid workdir",
+        )
+    if not is_dir:
+        return None, ToolError(
+            message=f"Working directory is not a directory: {raw_workdir}",
+            output="",
+            brief="Invalid workdir",
+        )
+    return str(resolved), None
+
+
+def clean_shell_output(raw: str) -> str:
+    """Return ANSI-free combined stdout/stderr without ``[stderr]``/exit trailers."""
+    from kimi_cli.tools.common import filter_output
+
+    text = filter_output(raw) if isinstance(raw, str) and raw else ""
+    if "[stderr] " in text:
+        text = "\n".join(
+            line[len("[stderr] ") :] if line.startswith("[stderr] ") else line
+            for line in text.split("\n")
+        )
+    lines = text.split("\n")
+    while lines and _EXIT_TRAILER_RE.match(lines[-1]):
+        lines.pop()
+    return "\n".join(lines)
+
+
+def _format_size_str(nbytes: int) -> str:
+    if nbytes < 1024:
+        return f"{nbytes} bytes"
+    return f"{nbytes / 1024:.1f} KiB"
+
+
+def _utf8_prefix(text: str, byte_budget: int) -> str:
+    if byte_budget <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= byte_budget:
+        return text
+    return raw[:byte_budget].decode("utf-8", errors="ignore")
+
+
+def _utf8_suffix(text: str, byte_budget: int) -> str:
+    if byte_budget <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= byte_budget:
+        return text
+    return raw[-byte_budget:].decode("utf-8", errors="ignore")
+
+
+def _pick_head_tail(
+    text: str, body_budget: int
+) -> tuple[str, str, str]:
+    """Return ``(head, tail, middle_desc)`` honoring line & byte budgets."""
+    lines = text.split("\n")
+    total_lines = len(lines)
+    max_lines_each = min(1000, max(1, (total_lines - 1) // 2))
+    head_budget = max(0, body_budget // 2)
+    tail_budget = max(0, body_budget - head_budget)
+
+    h_parts: list[str] = []
+    h_bytes = 0
+    head_end = 0
+    for i in range(min(total_lines, max_lines_each)):
+        lb = len(lines[i].encode("utf-8")) + (1 if h_parts else 0)
+        if h_bytes + lb > head_budget:
+            break
+        h_parts.append(lines[i])
+        h_bytes += lb
+        head_end = i + 1
+
+    t_parts: list[str] = []
+    t_bytes = 0
+    tail_start = total_lines
+    for i in range(total_lines - 1, head_end - 1, -1):
+        lb = len(lines[i].encode("utf-8")) + (1 if t_parts else 0)
+        if t_bytes + lb > tail_budget:
+            break
+        if total_lines - tail_start >= max_lines_each:
+            break
+        t_parts.append(lines[i])
+        t_bytes += lb
+        tail_start = i
+
+    n_cut = tail_start - head_end
+    if n_cut > 0:
+        cut_lines = lines[head_end:tail_start]
+        cut_bytes = sum(len(l.encode("utf-8")) for l in cut_lines) + max(0, n_cut - 1)
+        cut_start = head_end + 1
+        cut_end = tail_start
+        desc = f"lines {cut_start}-{cut_end} of {total_lines}"
+        return "\n".join(h_parts), "\n".join(reversed(t_parts)), desc + f"\x00{_format_size_str(cut_bytes)}"
+
+    # Degenerate single-giant-line case: slice inside the line on UTF-8 boundaries.
+    head = _utf8_prefix(text, head_budget)
+    tail = _utf8_suffix(text, tail_budget)
+    omitted = max(
+        0,
+        len(text.encode("utf-8"))
+        - len(head.encode("utf-8"))
+        - len(tail.encode("utf-8")),
+    )
+    desc = f"output of {total_lines} line(s)\x00{_format_size_str(omitted)}"
+    return head, tail, desc
+
+
+def _build_cut_note(desc_and_size: str, saved_path: str | None) -> str:
+    desc, _, size_str = desc_and_size.partition("\x00")
+    clause = (
+        f"full output saved to {saved_path}"
+        if saved_path
+        else "full output could not be saved"
+    )
+    return f"[{desc} cut ({size_str}); {clause}]"
+
+
+async def _save_full_shell_output(
+    text: str,
+    *,
+    session: Any,
+    runtime: Any,
+    tool_name: str,
+) -> str | None:
+    sess = session if session is not None else getattr(runtime, "session", None)
+    candidates: list[Path] = []
+    raw_dir = getattr(sess, "dir", None)
+    if raw_dir is not None:
+        sdir = str(raw_dir)
+        if sdir and not sdir.startswith("<"):
+            candidates.append(Path(sdir) / "tool_output")
+    work_dir = _session_work_dir(sess)
+    if work_dir:
+        candidates.append(Path(work_dir) / ".kimix_cache" / "tool_output")
+    candidates.append(Path(".kimix_cache") / f"tmp_{os.getpid()}")
+
+    def _write() -> str | None:
+        for directory in candidates:
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                path = directory / f"{tool_name}_{uuid.uuid4().hex[:12]}.txt"
+                path.write_text(text, encoding="utf-8")
+                if work_dir:
+                    try:
+                        rel = path.resolve().relative_to(Path(work_dir).resolve())
+                        return rel.as_posix()
+                    except (ValueError, OSError):
+                        pass
+                return path.resolve().as_posix()
+            except OSError:
+                continue
+        return None
+
+    try:
+        return await asyncio.to_thread(_write)
+    except Exception:
+        return None
+
+
+async def cap_shell_output_async(
+    text: str,
+    *,
+    session: Any,
+    runtime: Any = None,
+    tool_name: str,
+    max_bytes: int = MAX_SHELL_RESULT_BYTES,
+    reserve_bytes: int = 0,
+) -> str:
+    """Cap *text* so total UTF-8 bytes (incl. ``reserve_bytes``) stay ``<= max_bytes``."""
+    if len(text.encode("utf-8")) + reserve_bytes <= max_bytes:
+        return text
+    saved_path = await _save_full_shell_output(
+        text, session=session, runtime=runtime, tool_name=tool_name
+    )
+    budget = max(256, max_bytes - reserve_bytes)
+    result = text
+    for _ in range(10):
+        head, tail, desc0 = _pick_head_tail(text, max(64, budget // 2))
+        note_est = _build_cut_note(desc0, saved_path)
+        body_budget = max(64, budget - len(note_est.encode("utf-8")) - 4)
+        head, tail, desc = _pick_head_tail(text, body_budget)
+        note = _build_cut_note(desc, saved_path)
+        parts = [p for p in (head, note, tail) if p]
+        result = "\n\n".join(parts)
+        if len(result.encode("utf-8")) + reserve_bytes <= max_bytes:
+            return result
+        budget = int(budget * 0.8) - 64
+        if budget < 256:
+            break
+    # Last-resort strict UTF-8 slice on the assembled body.
+    allowed = max(0, max_bytes - reserve_bytes)
+    return _utf8_prefix(result, allowed)
+
+
+async def format_shell_foreground_completion(
+    *,
+    code: int,
+    raw_output: str,
+    session: Any,
+    runtime: Any = None,
+    tool_name: str,
+    fix_warning: str = "",
+    redact: bool = False,
+    max_bytes: int = MAX_SHELL_RESULT_BYTES,
+    match_expectation: str | None = None,
+) -> ToolReturnValue:
+    """Build the clean S-A completion return for a foreground ``execute`` call."""
+    combined = clean_shell_output(raw_output)
+    if redact and combined:
+        from kimi_cli.tools.file.bash.output_enhance import redact_sensitive_output
+
+        combined = redact_sensitive_output(combined)
+    prefix = ""
+    if fix_warning:
+        warn_line = " ".join(str(fix_warning).split())
+        if warn_line:
+            prefix = f"[note] {warn_line}\n"
+    body = (prefix + combined) if (prefix or combined) else ""
+
+    ok = code == 0
+    if match_expectation is not None:
+        expected_code = 0 if match_expectation == "present" else 1
+        ok = code == expected_code
+
+    exit_line = f"Exit code: {code}"
+    reserve = len(("\n" + exit_line).encode("utf-8")) if not ok else 0
+    capped = await cap_shell_output_async(
+        body,
+        session=session,
+        runtime=runtime,
+        tool_name=tool_name,
+        max_bytes=max_bytes,
+        reserve_bytes=reserve,
+    )
+
+    extras: dict[str, Any] = {"exit_code": code, "self_bounded": True}
+    if match_expectation is not None:
+        extras["match_expectation"] = match_expectation
+
+    if ok:
+        ret = ToolOk(
+            output=capped if capped else "(no output, exit code 0)",
+            message="",
+            brief="Command succeeded",
+        )
+    else:
+        msg = exit_line
+        if match_expectation is not None and code == 0:
+            msg = (
+                "Expected a match, found none"
+                if match_expectation == "present"
+                else "Expected no matches, found a match"
+            )
+        ret = ToolError(
+            message=msg,
+            output=capped.rstrip(),
+            brief=f"Exit code {code}",
+        )
+    ret.extras = extras
+    return ret
+
+
+def build_shell_timeout_background_result(
+    *,
+    task_id: str,
+    partial_output: str,
+    fix_warning: str = "",
+    max_bytes: int = MAX_SHELL_RESULT_BYTES,
+) -> ToolOk:
+    """Build the non-error S-A receipt for a foreground command moved to background."""
+    partial = clean_shell_output(partial_output).rstrip()
+    shown = partial if partial.strip() else "(no output yet)"
+    header = f"Command moved to the background (job_id: {task_id}).\nOutput so far:\n"
+    footer = (
+        f'\nUse job_output with job_id="{task_id}" to read more '
+        "(or job_output with wait=true to wait for completion)."
+    )
+    note_suffix = ""
+    if fix_warning:
+        warn_line = " ".join(str(fix_warning).split())
+        if warn_line:
+            note_suffix = f"\n[note] {warn_line}"
+    overhead = (
+        len(header.encode("utf-8"))
+        + len(footer.encode("utf-8"))
+        + len(note_suffix.encode("utf-8"))
+        + 64
+    )
+    shown_budget = max(512, max_bytes - overhead)
+    if len(shown.encode("utf-8")) > shown_budget:
+        half = shown_budget // 2
+        shown = _utf8_prefix(shown, half) + "\n...\n" + _utf8_suffix(shown, half)
+    ret = ToolOk(
+        output=header + shown + footer + note_suffix,
+        message="",
+        brief=f"Moved to background ({task_id})",
+    )
+    ret.extras = {
+        "task_id": task_id,
+        "job_id": task_id,
+        "status": "running",
+        "self_bounded": True,
+    }
+    return ret
+
+
+async def read_stream_output_async(
+    stream: Any, *, non_destructive: bool
+) -> str:
+    """Read output from a real ``BackgroundStream`` or a test mock stream."""
+    if stream is None:
+        return ""
+    method_names = (
+        ("get_output", "pop_output") if non_destructive else ("pop_output", "get_output")
+    )
+    for name in method_names:
+        method = getattr(stream, name, None)
+        if not callable(method):
+            continue
+        try:
+            value = method()
+        except Exception:
+            continue
+        if inspect.isawaitable(value):
+            try:
+                value = await value
+            except Exception:
+                continue
+        if isinstance(value, str):
+            return value
+    return ""

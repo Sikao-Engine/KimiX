@@ -87,17 +87,18 @@ def _session(config: dict | None = None) -> MagicMock:
 
 
 def _tool(session: MagicMock | None = None, *, real_bash: bool = False, **config: Any):
-    """Build a Bash tool; patched discovery unless ``real_bash`` is asked for."""
+    """Build a Bash tool (explicitly opted in on Windows where pwsh is default)."""
     session = session or _session(config or None)
-    if real_bash:
-        return Bash(session=session)
     with patch(
-        "kimi_cli.tools.file.bash.bash_tool.find_bash",
-        return_value=r"C:\Git\bin\bash.exe",
-    ), patch(
         "kimi_cli.tools.file.bash.bash_tool._should_enable_bash", return_value=True
     ):
-        return Bash(session=session)
+        if real_bash:
+            return Bash(session=session)
+        with patch(
+            "kimi_cli.tools.file.bash.bash_tool.find_bash",
+            return_value=r"C:\Git\bin\bash.exe",
+        ):
+            return Bash(session=session)
 
 
 def _process_task(
@@ -116,6 +117,7 @@ def _process_task(
     task.stop = AsyncMock()
     task.stream = MagicMock()
     task.stream.pop_output = AsyncMock(return_value=output)
+    task.stream.get_output = AsyncMock(return_value=output)
     task.stream.success = AsyncMock(return_value=success)
     task.stream.exit_code = exit_code
     task.stream.process_elapsed = None
@@ -124,11 +126,14 @@ def _process_task(
 
 
 def _task_id_of(result: ToolOk) -> str:
-    match = re.search(r"task_id: `([^`]+)`", result.output) or re.search(
-        r"task_id: `([^`]+)`", result.message
+    match = (
+        re.search(r"task_id: `([^`]+)`", result.output)
+        or re.search(r"task_id: `([^`]+)`", result.message)
+        or re.search(r"job_id: ([^)]+)\)", result.output)
+        or re.search(r"job_id: ([^`\s]+)", result.output)
     )
     assert match is not None, f"no task_id in {result.output!r} / {result.message!r}"
-    return match.group(1)
+    return match.group(1).strip().strip('"')
 
 
 def _unique_block(size: int, seed: int = 7) -> str:
@@ -191,7 +196,7 @@ async def _settle_background_tasks() -> Any:
 @needs_bash
 async def test_probe01_interactive_returns_task_id_and_continuation_returns_output() -> None:
     tool = _tool(real_bash=True)
-    started = await tool(BashParams(mode="interactive"))
+    started = await tool(BashParams(command="", mode="interactive"))
     assert isinstance(started, ToolOk), started
     assert started.brief == "Interactive Bash started"
     task_id = _task_id_of(started)
@@ -312,12 +317,12 @@ async def test_probe02d_matched_job_settles_and_stays_retrievable() -> None:
 
 
 # ---------------------------------------------------------------------------
-# probe 3 — timeout kills the process tree
+# probe 3 — timeout moves the command to the background without killing it
 # ---------------------------------------------------------------------------
 
 
 @needs_bash
-async def test_probe03_timeout_kills_the_process(tmp_path: Path) -> None:
+async def test_probe03_timeout_moves_to_background_without_killing(tmp_path: Path) -> None:
     tick_file = tmp_path / "probe03_ticks.txt"
     shell_path = str(tick_file).replace("\\", "/")
     command = (
@@ -325,20 +330,31 @@ async def test_probe03_timeout_kills_the_process(tmp_path: Path) -> None:
         "sleep 0.2; i=$((i+1)); done; echo DONE"
     )
     tool = _tool(real_bash=True)
-    result = await tool(BashParams(cmd=command, timeout=2))
+    try:
+        result = await tool(BashParams(cmd=command, timeout=2))
 
-    assert isinstance(result, ToolError), result
-    assert result.brief == "Timeout"
-    assert "timed out" in result.message
-    # The task was removed and the tree stopped making progress well before
-    # the ~80 s the loop would need to finish on its own.
-    assert get_all_tasks(tool._session) == {}
-    frozen = await _wait_until_frozen(tick_file)
-    assert frozen > 0, "the probe command never ran"
-    text = tick_file.read_text(encoding="utf-8", errors="replace")
-    assert "DONE" not in text, "the killed loop ran to completion"
-    await asyncio.sleep(1.0)
-    assert len(text.splitlines()) == frozen, "the process kept running after the timeout"
+        assert isinstance(result, ToolOk), result
+        assert result.is_error is False
+        assert result.brief.startswith("Moved to background (")
+        assert result.message == ""
+        assert "Command moved to the background (job_id:" in result.output
+        assert "Use job_output with job_id=" in result.output
+        assert result.extras["status"] == "running"
+        assert result.extras["self_bounded"] is True
+        job_id = result.extras["job_id"]
+        assert job_id == result.extras["task_id"]
+        # Task is still running and registered so job_output can inspect it.
+        tasks = get_all_tasks(tool._session)
+        assert job_id in tasks
+        assert await tasks[job_id].thread_is_alive() is True
+        assert tick_file.exists() and tick_file.read_text(encoding="utf-8")
+    finally:
+        for stream in list(get_all_tasks(tool._session).values()):
+            await stream.stop()
+        from kimi_cli.tools.background.utils import remove_task_id
+
+        for tid in list(get_all_tasks(tool._session)):
+            remove_task_id(tool._session, tid)
 
 
 # ---------------------------------------------------------------------------
@@ -407,6 +423,9 @@ async def test_probe04b_over_65536_output_is_summarized_and_truncated() -> None:
     tool = _tool()
     huge = _unique_block(65536 + 1)
     with patch(
+        "kimi_cli.tools.file.bash.bash_tool.summarize_long_output_enabled",
+        return_value=True,
+    ), patch(
         "kimi_cli.tools.file.bash.bash_tool._summarize_long_output_async",
         new=AsyncMock(return_value="[PROBE04 SUMMARY]"),
     ) as summarize:
@@ -750,19 +769,34 @@ def test_probe11c_prepare_bash_cmd_is_windows_only(monkeypatch: Any) -> None:
 
 @needs_bash
 async def test_probe12_nonzero_exit_code_is_surfaced() -> None:
+    from types import SimpleNamespace
+
+    from kimi_cli.soul.message import tool_result_to_message
+
     tool = _tool(real_bash=True)
     failed = await tool(BashParams(cmd="exit 7"))
     assert isinstance(failed, ToolError), failed
-    assert "exit_code: 7" in failed.output
+    assert failed.message == "Exit code: 7"
+    assert failed.extras["exit_code"] == 7
 
     ok = await tool(BashParams(cmd="exit 0"))
     assert isinstance(ok, ToolOk), ok
-    assert "exit_code: 0" in ok.output
+    assert ok.message == ""
+    assert ok.brief == "Command succeeded"
+    assert ok.output == "(no output, exit code 0)"
+    assert ok.extras == {"exit_code": 0, "self_bounded": True}
 
     missing = await tool(BashParams(cmd="no_such_probe12_command", timeout=15))
     assert isinstance(missing, ToolError), missing
-    assert "exit_code: 127" in missing.output
-    assert "command was not found" in missing.output.lower()
+    assert missing.message == "Exit code: 127"
+    assert missing.extras["exit_code"] == 127
+    assert "command not found" in missing.output.lower()
+    assert "Hint:" not in missing.output
+    rendered = tool_result_to_message(
+        SimpleNamespace(return_value=missing, tool_call_id="c1")
+    ).extract_text("\n")
+    assert rendered.splitlines()[-1] == "Exit code: 127"
+    assert "<system>" not in rendered
 
 
 # ---------------------------------------------------------------------------
@@ -777,7 +811,7 @@ async def test_probe13_binary_output_does_not_crash() -> None:
         result = await tool(BashParams(cmd="head -c 64 /dev/urandom", timeout=15))
         assert isinstance(result, (ToolOk, ToolError)), result
         assert isinstance(result.output, str)
-        assert "exit_code: 0" in result.output
+        assert result.extras["exit_code"] == 0
 
 
 @needs_bash
@@ -786,7 +820,8 @@ async def test_probe13b_invalid_utf8_escape_sequence_does_not_crash() -> None:
     result = await tool(BashParams(cmd="printf 'a\\377\\376b\\n'", timeout=15))
     assert isinstance(result, (ToolOk, ToolError)), result
     assert isinstance(result.output, str)
-    assert "exit_code: 0" in result.output
+    assert result.extras["exit_code"] == 0
+    assert result.brief == "Command succeeded"
 
 
 # ---------------------------------------------------------------------------
@@ -844,9 +879,13 @@ def test_probe15_shared_launcher_arguments(monkeypatch: Any) -> None:
     pwsh_args, hint = shell_common.pwsh_argv("Get-Date")  # type: ignore[misc]
     assert pwsh_args[0] == r"C:\pwsh.exe"
     assert pwsh_args[1:7] == [*PWSH_ONESHOT_FLAGS, "-Command"]
-    assert pwsh_args[7].startswith("[Console]::OutputEncoding=")
-    assert "try{Get-Date}catch{$_|Out-String|Write-Error;exit 1}" in pwsh_args[7]
-    assert pwsh_args[7].endswith(";exit $LASTEXITCODE")
+    assert pwsh_args[7].startswith(shell_common.PWSH_WRAP_PRE)
+    assert "[Console]::OutputEncoding" not in pwsh_args[7]
+    assert (
+        "try{Get-Date}catch{[Console]::Error.WriteLine($_.Exception.Message);exit 1};"
+        in pwsh_args[7]
+    )
+    assert pwsh_args[7].endswith(";exit 0")
     assert hint == r"PowerShell executable not found: C:\pwsh.exe"
 
     file_args, _hint2 = shell_common.pwsh_file_argv("run.ps1")
@@ -897,20 +936,23 @@ def test_probe16_params_fields_and_aliases() -> None:
 def test_probe16b_json_schema_round_trip() -> None:
     schema = BashParams.model_json_schema()
     props = schema["properties"]
-    # The model-facing schema advertises the alias spelling.
-    assert "command" in props
+    # S-A slim wire schema: exactly command, workdir, timeout; command required.
+    assert set(props) == {"command", "workdir", "timeout"}
+    assert schema["required"] == ["command"]
     assert props["command"]["type"] == "string"
-    for field in ("mode", "timeout", "task_id", "wait_for_pattern", "max_lines"):
-        assert field in props
-    assert schema["properties"]["mode"]["enum"] == ["execute", "send", "interactive"]
-    assert schema["properties"]["timeout"]["default"] == 30
-    assert schema["properties"]["timeout"]["minimum"] == 1
-    assert schema["properties"]["timeout"]["maximum"] == 1200
-    assert {"type": "integer", "minimum": 3} in schema["properties"]["max_lines"]["anyOf"]
-    assert {"type": "null"} in schema["properties"]["max_lines"]["anyOf"]
-    # Round-trip through the schema's own alias.
-    payload = {"command": "echo round trip", "mode": "send", "max_lines": 5}
-    assert BashParams.model_validate(payload).cmd == "echo round trip"
+    assert props["timeout"]["default"] == 120
+    assert props["timeout"]["minimum"] == 1
+    assert props["timeout"]["maximum"] == 1200
+    # Hidden compatibility fields remain declared and accepted on validate.
+    for hidden in ("mode", "task_id", "wait_for_pattern", "max_lines"):
+        assert hidden not in props
+        assert hidden in BashParams.model_fields
+    payload = {"command": "echo round trip", "mode": "send", "max_lines": 5, "cwd": "."}
+    validated = BashParams.model_validate(payload)
+    assert validated.cmd == "echo round trip"
+    assert validated.mode == "send"
+    assert validated.max_lines == 5
+    assert validated.cwd == "."
 
 
 # ---------------------------------------------------------------------------
@@ -921,7 +963,7 @@ def test_probe16b_json_schema_round_trip() -> None:
 def test_probe17_timeout_boundaries() -> None:
     assert BashParams(cmd="x", timeout=1).timeout == 1
     assert BashParams(cmd="x", timeout=1200).timeout == 1200
-    assert BashParams(cmd="x").timeout == 30
+    assert BashParams(cmd="x").timeout == 120
     for bad in (0, -1, 1201, 5000):
         with pytest.raises(ValidationError):
             BashParams(cmd="x", timeout=bad)
@@ -1000,28 +1042,33 @@ async def test_probe18c_error_brief_failed_command_and_cancellation() -> None:
     with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=failing):
         result = await tool(BashParams(cmd="false"))
     assert isinstance(result, ToolError), result
-    assert result.brief == "Command execution failed"
-    assert "exit_code: 1" in result.output
+    assert result.brief == "Exit code 1"
+    assert result.message == "Exit code: 1"
+    assert result.output == "boom"
+    assert result.extras == {"exit_code": 1, "self_bounded": True}
 
     cancelling = _process_task()
     cancelling.wait_with_monitor = AsyncMock(side_effect=asyncio.CancelledError)
     with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=cancelling):
-        cancelled = await tool(BashParams(cmd="echo hi"))
-    assert isinstance(cancelled, ToolError), cancelled
-    assert cancelled.brief == "Command cancelled"
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await tool(BashParams(cmd="echo hi"))
+    assert isinstance(exc_info.value, asyncio.CancelledError)
     assert cancelling.stop.await_count == 1
+    task_data = tool._session.custom_data.get("background_task_data")
+    assert not (task_data and task_data.tasks)
 
 
-async def test_probe18d_expected_nonzero_exit_is_a_success() -> None:
-    """grep "no matches" (exit 1) is an informative success, not a failure."""
+async def test_probe18d_nonzero_exit_is_transparently_reported() -> None:
+    """PR-E S-A: non-zero exits are transparent ToolErrors with `Exit code: N`."""
     tool = _tool()
     grep = _process_task(output="", success=False, exit_code=1)
     with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=grep):
         result = await tool(BashParams(cmd="grep missing /nonexistent"))
-    assert isinstance(result, ToolOk), result
-    assert "No matches found" in result.message
-    assert "failed" not in result.message.lower()
-    assert result.extras == {"exit_code": 1, "expected_exit_reason": "no_match"}
+    assert isinstance(result, ToolError), result
+    assert result.is_error is True
+    assert result.message == "Exit code: 1"
+    assert result.brief == "Exit code 1"
+    assert result.extras == {"exit_code": 1, "self_bounded": True}
 
 
 @needs_bash
@@ -1038,10 +1085,10 @@ async def test_probe18d_expected_nonzero_exit_is_a_success() -> None:
 )
 async def test_bash_preserves_exit_source(command: str, exit_code: int, reason: str | None) -> None:
     result = await _tool(real_bash=True)(BashParams(cmd=command))
-    assert result.is_error is (reason is None)
-    assert result.extras == {"exit_code": exit_code, "expected_exit_reason": reason}
-    assert f"exit_code: {exit_code}" in result.output
-    assert ("not an error" in result.output) is (reason is not None)
+    assert result.is_error is (exit_code != 0)
+    assert result.extras == {"exit_code": exit_code, "self_bounded": True}
+    assert result.message == f"Exit code: {exit_code}"
+    assert f"exit_code: {exit_code}" not in result.output
 
 
 @needs_bash
@@ -1054,9 +1101,8 @@ async def test_bash_explicit_match_assertion(expectation: str, pattern: str, cod
     assert result.is_error is (code != (0 if expectation == "present" else 1))
     assert result.extras["exit_code"] == code
     assert result.extras["match_expectation"] == expectation
-    assert f"exit_code: {code}" in result.output
-    if result.is_error:
-        assert "not an error" not in result.output
+    assert result.extras["self_bounded"] is True
+    assert "not an error" not in result.output
 
 
 @pytest.mark.parametrize(
@@ -1117,31 +1163,34 @@ async def test_probe19_empty_command_branch_is_unreachable() -> None:
 
 
 async def test_probe20_timeout_shapes() -> None:
+    """S-A unified timeout-to-background: never kill on timeout, always ToolOk."""
     tool = _tool()
 
-    guided = _process_task(output="", success=False, alive=True)
-    with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=guided):
-        result = await tool(BashParams(cmd="npm run dev", timeout=1))
-    assert isinstance(result, ToolError), result
-    assert result.brief == "Timeout"
-    assert "Running in background" in result.message
-    assert "Long-running command detected" in result.message
-
-    silent = _process_task(output="", success=False, alive=True)
-    with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=silent):
-        handed_off = await tool(BashParams(cmd="sleep 5", timeout=1))
-    assert isinstance(handed_off, ToolError), handed_off
-    assert "No output after" in handed_off.message
-    assert "job_output" in handed_off.message
-    assert silent.stop.await_count == 0, "a silent long-running task must not be killed"
-
-    stalled = _process_task(output="partial", success=False, alive=True)
-    with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=stalled):
-        killed = await tool(BashParams(cmd="make", timeout=1))
-    assert isinstance(killed, ToolError), killed
-    assert "timed out" in killed.message
-    assert stalled.stop.await_count == 1
-    assert get_all_tasks(tool._session) == {}
+    for cmd, out in (
+        ("npm run dev", ""),
+        ("sleep 5", ""),
+        ("make", "partial output"),
+    ):
+        task = _process_task(output=out, success=False, alive=True)
+        with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=task):
+            result = await tool(BashParams(cmd=cmd, timeout=1))
+        assert isinstance(result, ToolOk), result
+        assert result.is_error is False
+        assert result.message == ""
+        assert result.brief.startswith("Moved to background (")
+        assert "Command moved to the background (job_id: bash_probe_1)." in result.output
+        assert "job_output" in result.output
+        if out:
+            assert out in result.output
+        else:
+            assert "(no output yet)" in result.output
+        assert result.extras == {
+            "task_id": "bash_probe_1",
+            "job_id": "bash_probe_1",
+            "status": "running",
+            "self_bounded": True,
+        }
+        task.stop.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -1158,15 +1207,17 @@ async def test_probe21_timeout_is_forwarded_to_the_monitor(timeout: int) -> None
     assert task.wait_with_monitor.await_args.args[0] == timeout
 
 
-async def test_probe21b_max_lines_is_forwarded_to_the_filter() -> None:
+async def test_probe21b_max_lines_hidden_and_s_a_foreground_unfolded() -> None:
+    # max_lines is hidden from the S-A schema; foreground returns clean combined
+    # output bounded by the single 50 KiB byte cap rather than legacy line folding.
     tool = _tool()
+    assert "max_lines" not in BashParams.model_json_schema()["properties"]
     task = _process_task(output="\n".join(f"line {i}" for i in range(50)))
     with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=task):
         result = await tool(BashParams(cmd="seq 1 50", max_lines=5))
     assert isinstance(result, ToolOk), result
-    assert "lines omitted" in result.output
-    assert "output_truncated: true" in result.output
-    assert "line 49" in result.output
+    assert result.message == ""
+    assert result.output.splitlines() == [f"line {i}" for i in range(50)]
 
 
 def test_probe21c_binary_stdout_pipe_is_decoded_with_replacement() -> None:

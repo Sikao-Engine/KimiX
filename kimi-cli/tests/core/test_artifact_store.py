@@ -407,28 +407,62 @@ async def test_toolset_oversized_output_is_stored_as_artifact(tmp_path: Path) ->
     assert isinstance(tr.return_value, ToolOk)
     assert tr.return_value.is_error is False
     message = tr.return_value.message
-    assert "Tool output exceeded" in message
-    assert "head+tail preview" in message
-    match = _ARTIFACT_RE.search(message)
-    assert match is not None
-    artifact_id = match.group(0)
+    # Without a callable `recall`, the clean read/grep cut note is used and no
+    # uncallable `recall(...)` instruction is sent to the model.
+    assert message.startswith("[Output truncated; full output saved to ")
+    assert "Read that path with read (offset/limit) or grep to inspect the rest." in message
+    assert "recall(" not in message
+    assert _ARTIFACT_RE.search(message) is None
+    # The artifact is still stored internally for internal recovery.
     store = get_artifact_store(session)
     assert store is not None
-    meta = store.get_meta(artifact_id)
-    assert meta is not None
-    assert meta.kind == "tool_output"
-    assert meta.tool_name == "EchoTool"
-    # The full output is stored (more than the inline budget).
-    assert meta.byte_size > ts._get_max_output_bytes()
-    # Legacy dump path is preserved for backward compatibility.
+    tool_metas = [m for m in store.list_meta() if m.kind == "tool_output"]
+    assert len(tool_metas) == 1
+    assert tool_metas[0].tool_name == "EchoTool"
+    assert tool_metas[0].byte_size > ts._get_max_output_bytes()
+    # Legacy dump path is preserved and named in the clean cut note.
     dumps = list((Path(session.dir) / "tool_output").glob("*.txt"))
     assert len(dumps) == 1
     assert dumps[0].name in message
-    # The artifact marker sits outside the path backticks (no durable_path
-    # crammed into the same backtick span).
-    assert f"`{dumps[0]}`" not in message or "durable_path=" not in message
-    assert f"{match.group(0)} durable_path=" not in message
-    # The tool result is a successful preview, not an error.
     assert isinstance(tr.return_value.output, str)
     assert "chars /" in tr.return_value.output
     assert "lines omitted" in tr.return_value.output
+
+    # When `recall` IS callable without tool_search, the artifact marker IS shown.
+    class _FirstClassRecall(CallableTool2[_EchoParams]):
+        name: str = "recall"
+        first_class: bool = True
+        description: str = "Recall artifacts"
+        params: type[_EchoParams] = _EchoParams
+
+        async def __call__(self, params: _EchoParams) -> ToolReturnValue:
+            return ToolOk(output="")
+
+    session2 = _make_session(tmp_path, "toolset-artifacts-recall")
+    runtime2 = SimpleNamespace(
+        llm=SimpleNamespace(max_context_size=4096),
+        read_only=False,
+        session=session2,
+    )
+    ts2 = KimiToolset(runtime=runtime2)
+    ts2.add(_FirstClassRecall())
+    ts2.add(_EchoTool())
+    tc2 = ToolCall(
+        id="tc-artifact-2",
+        function=ToolCall.FunctionBody(
+            name="EchoTool",
+            arguments='{"value": "' + large_output + '"}',
+        ),
+    )
+    r2 = ts2.handle(tc2)
+    tr2 = await r2 if isinstance(r2, asyncio.Task) else r2
+    message2 = tr2.return_value.message
+    assert "[Output truncated; full output saved to" in message2
+    assert "recall(" in message2
+    match = _ARTIFACT_RE.search(message2)
+    assert match is not None
+    store2 = get_artifact_store(session2)
+    assert store2 is not None
+    meta = store2.get_meta(match.group(0))
+    assert meta is not None and meta.kind == "tool_output"
+    assert f"{match.group(0)} durable_path=" not in message2

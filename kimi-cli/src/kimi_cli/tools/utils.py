@@ -7,7 +7,7 @@ import json_repair
 import orjson
 import regex as re
 from jinja2 import Environment, Undefined
-from pydantic import BaseModel
+from pydantic import AliasChoices, BaseModel
 
 from kosong.tooling import BriefDisplayBlock, DisplayBlock, ToolError, ToolReturnValue
 from kosong.utils.typing import JsonType
@@ -58,16 +58,31 @@ def _annotation_accepts_str(annotation: Any) -> bool:
     return False
 
 
+def _argument_key_to_field_name(params_model: type[BaseModel]) -> dict[str, str]:
+    """Map Python field names, alias and validation_alias (incl. AliasChoices) to field names."""
+    mapping: dict[str, str] = {fname: fname for fname in params_model.model_fields}
+    for fname, fi in params_model.model_fields.items():
+        aliases: list[str] = []
+        if isinstance(fi.alias, str):
+            aliases.append(fi.alias)
+        va = getattr(fi, "validation_alias", None)
+        if isinstance(va, str):
+            aliases.append(va)
+        elif isinstance(va, AliasChoices):
+            aliases.extend(c for c in va.choices if isinstance(c, str))
+        for a in aliases:
+            mapping.setdefault(a, fname)
+    return mapping
+
+
 def repair_tool_arguments(
     params_model: type[BaseModel], arguments: Any
 ) -> dict[str, Any]:
     """Repair JSON-string values in tool arguments based on the params schema.
 
-    Only fields whose annotation *accepts* a plain ``str`` (``str``, optional
-    str, or another union listing str) are left untouched; fields that demand a
-    non-string shape
-    (lists, dicts) are candidates for JSON-string repair when the value looks
-    like JSON.
+    Key lookup accepts field names, alias and validation_alias (including
+    AliasChoices members); output preserves original keys, parsing only values
+    of fields whose annotation does not accept a plain string.
 
     Non-dict inputs are coerced to an empty dict so callers never see a raw
     ``dict()`` construction error.
@@ -84,10 +99,12 @@ def repair_tool_arguments(
         return {}
     repaired = dict(arguments)
     fields = params_model.model_fields
+    key_to_fname = _argument_key_to_field_name(params_model)
     for key, value in list(repaired.items()):
         if not isinstance(value, str):
             continue
-        field_info = fields.get(key)
+        fname = key_to_fname.get(key)
+        field_info = fields.get(fname) if fname is not None else None
         if field_info is None:
             continue
         if _annotation_accepts_str(field_info.annotation):

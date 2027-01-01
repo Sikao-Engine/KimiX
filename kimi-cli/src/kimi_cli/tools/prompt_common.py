@@ -148,13 +148,15 @@ def shell_cmd_required_validator(field: str = "cmd"):
     def _validate(self: Any) -> Any:
         value = getattr(self, field)
         task_id = getattr(self, "task_id", None)
+        # Always report the wire schema key ("command"), never a Python-only
+        # attribute name like "cmd" that is not in the tool's JSON schema.
         if self.mode == "execute" and not value and task_id is None:
             raise ValueError(
-                f"{field} cannot be empty when mode='execute' and no task_id"
+                "command cannot be empty when mode='execute' and no task_id"
             )
         if task_id is not None and not value:
             raise ValueError(
-                f"{field} cannot be empty when continuing a session via task_id"
+                "command cannot be empty when continuing a session via task_id"
             )
         return self
 

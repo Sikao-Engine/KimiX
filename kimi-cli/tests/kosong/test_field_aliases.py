@@ -649,6 +649,8 @@ def test_clean_error_loc_removes_union_branches() -> None:
     assert _clean_error_loc(("user", "address", "street")) == "user.address.street"
     # Falls back to raw loc when every segment is a union branch.
     assert _clean_error_loc(("Edit",)) == "Edit"
+    # Root-level model_validator errors get a readable non-empty location.
+    assert _clean_error_loc(()) == "arguments"
 
 
 def test_format_validation_error_basic() -> None:
@@ -663,18 +665,21 @@ def test_format_validation_error_basic() -> None:
     try:
         _Params.model_validate({"path": "/tmp/a", "edit": {"new": "x"}})
     except pydantic.ValidationError as e:
-        msg = _format_pydantic_validation_error(e, "EditFile")
-        assert "Invalid arguments for tool `EditFile`" in msg
-        assert "2 validation error(s):" in msg
-        assert "`edit.old` — Field required" in msg
-        assert "`edit` — Input should be a valid list" in msg
-        assert "Hint: this field is required" in msg
-        assert "Hint: this field should be an array (list)." in msg
-        assert "Received:" in msg
+        msg = _format_pydantic_validation_error(
+            e, "EditFile", arguments={"path": "/tmp/a"}
+        )
+        assert msg.startswith("Invalid arguments for tool `EditFile`:\n")
+        assert "- `edit.old`: Field required" in msg
+        assert "- `edit`: Input should be a valid list" in msg
+        assert "Hint:" not in msg
+        assert "Received:" not in msg
+        assert "Expected JSON schema:" not in msg
+        assert "Fix the arguments and call the tool again." in msg
+        assert msg.endswith('Last arguments: {"path":"/tmp/a"}')
 
 
-def test_format_validation_error_includes_schema() -> None:
-    """Schema is included for >2 errors or structural error types."""
+def test_format_validation_error_never_dumps_schema() -> None:
+    """Schema dump is never included; extra_forbidden lists visible params only."""
 
     class _Inner(BaseModel):
         value: str
@@ -694,26 +699,31 @@ def test_format_validation_error_includes_schema() -> None:
         },
     }
 
-    # With 2 errors of type "missing", schema is NOT included (not structural).
     try:
         _Params.model_validate({"inner": {}})
     except pydantic.ValidationError as e:
-        msg = _format_pydantic_validation_error(e, "TestTool", schema)
+        msg = _format_pydantic_validation_error(e, "TestTool", schema, {"inner": {}})
         assert "Expected JSON schema:" not in msg
+        assert "Accepted parameters:" not in msg
 
-    # With >2 errors, schema IS included.
     class _MultiParams(BaseModel):
         a: str
         b: int
         c: float
+        d: str
+        e: str
+        f: str
+        g: str
 
     try:
         _MultiParams.model_validate({})
     except pydantic.ValidationError as e:
-        msg = _format_pydantic_validation_error(e, "TestTool", schema)
-        assert "Expected JSON schema:" in msg
+        msg = _format_pydantic_validation_error(e, "TestTool", schema, {})
+        assert "Expected JSON schema:" not in msg
+        issue_lines = [line for line in msg.splitlines() if line.startswith("- ")]
+        assert len(issue_lines) == 6
+        assert issue_lines[-1] == "- ...and 2 more issue(s)"
 
-    # With structural error (extra_forbidden), schema IS included.
     class _StrictParams(BaseModel):
         model_config = {"extra": "forbid"}
         name: str
@@ -721,8 +731,13 @@ def test_format_validation_error_includes_schema() -> None:
     try:
         _StrictParams.model_validate({"name": "ok", "extra": 1})
     except pydantic.ValidationError as e:
-        msg = _format_pydantic_validation_error(e, "TestTool", schema)
-        assert "Expected JSON schema:" in msg
+        msg = _format_pydantic_validation_error(e, "TestTool", schema, {"extra": 1})
+        assert "Expected JSON schema:" not in msg
+        accepted_lines = [
+            line for line in msg.splitlines() if line.startswith("Accepted parameters:")
+        ]
+        assert len(accepted_lines) == 1
+        assert "`name`" in accepted_lines[0] and "`inner`" in accepted_lines[0]
 
 
 def test_format_validation_error_extra_forbidden() -> None:
@@ -733,9 +748,12 @@ def test_format_validation_error_extra_forbidden() -> None:
     try:
         _Params.model_validate({"command": "ls", "extra": 1})
     except pydantic.ValidationError as e:
-        msg = _format_pydantic_validation_error(e, "Shell")
-        assert "`extra` — Extra inputs are not permitted" in msg
-        assert "not recognized" in msg
+        schema = {"type": "object", "properties": {"command": {"type": "string"}}}
+        msg = _format_pydantic_validation_error(e, "Shell", schema)
+        assert "- `extra`: Extra inputs are not permitted" in msg
+        assert "Accepted parameters: `command`" in msg
+        assert msg.endswith("Fix the arguments and call the tool again.")
+        assert "Last arguments:" not in msg
 
 
 def test_callable_tool2_returns_formatted_validation_error() -> None:
@@ -755,10 +773,51 @@ def test_callable_tool2_returns_formatted_validation_error() -> None:
     tool = _BadTool()
     result = asyncio.run(tool.call({"cmd": "ls"}))
     assert isinstance(result, ToolValidateError)
-    assert "Invalid arguments for tool `bad`" in result.message
-    assert "`command` — Field required" in result.message
-    # Schema is NOT included for a single non-structural error.
+    assert result.message.startswith("Invalid arguments for tool `bad`:")
+    assert "Error validating JSON arguments" not in result.message
+    assert "- `command`: Field required" in result.message
     assert "Expected JSON schema:" not in result.message
+    assert "Fix the arguments and call the tool again." in result.message
+    assert 'Last arguments: {"cmd":"ls"}' in result.message
+
+
+def test_format_validation_error_argument_and_param_truncation() -> None:
+    import orjson
+    from pydantic.json_schema import SkipJsonSchema
+
+    class _StrictParams(BaseModel):
+        model_config = {"extra": "forbid"}
+        visible_a: str
+        hidden: SkipJsonSchema[str] = ""
+
+    payload = {"blob": "x" * 2000, "unknown": "y"}
+    try:
+        _StrictParams.model_validate(payload)
+    except pydantic.ValidationError as e:
+        from kosong.tooling import _parameters_schema
+
+        schema = _parameters_schema(_StrictParams)
+        msg = _format_pydantic_validation_error(e, "Strict", schema, payload)
+        last = next(line for line in msg.splitlines() if line.startswith("Last arguments: "))
+        args_json = last[len("Last arguments: "):]
+        assert len(args_json) <= 500
+        assert args_json.endswith("...")
+        assert "\n" not in args_json and ": " not in args_json
+        accepted = next(
+            line for line in msg.splitlines() if line.startswith("Accepted parameters:")
+        )
+        assert len(accepted) <= len("Accepted parameters: ") + 300
+        assert "hidden" not in accepted
+        assert "visible_a" in accepted
+        # Compact serialization of a small payload is orjson's exact bytes.
+        assert orjson.dumps({"a": 1}).decode() == '{"a":1}'
+
+
+def test_tool_validate_error_already_prefixed() -> None:
+    plain = ToolValidateError("bad field")
+    assert plain.message == "Error validating JSON arguments: bad field"
+    prefixed = ToolValidateError("Invalid arguments for tool `x`:", already_prefixed=True)
+    assert prefixed.message == "Invalid arguments for tool `x`:"
 
 
 # ---------------------------------------------------------------------------
@@ -821,7 +880,8 @@ def test_format_validation_error_enum() -> None:
         _Params.model_validate({"color": "blue"})
     except pydantic.ValidationError as e:
         msg = _format_pydantic_validation_error(e, "Test")
-        assert "not one of the allowed options" in msg
+        assert "- `color`: " in msg and "Input should be" in msg
+        assert "Hint:" not in msg
 
 
 def test_format_validation_error_literal_with_expected() -> None:
@@ -835,7 +895,7 @@ def test_format_validation_error_literal_with_expected() -> None:
         _Params.model_validate({"mode": "delete"})
     except pydantic.ValidationError as e:
         msg = _format_pydantic_validation_error(e, "Test")
-        assert "must be one of" in msg
+        assert "Input should be" in msg and "'read'" in msg and "'write'" in msg
 
 
 def test_format_validation_error_value_error() -> None:
@@ -855,7 +915,8 @@ def test_format_validation_error_value_error() -> None:
         _Params.model_validate({"name": "  "})
     except pydantic.ValidationError as e:
         msg = _format_pydantic_validation_error(e, "Test")
-        assert "check field constraints" in msg
+        assert "name must not be empty" in msg
+        assert "Hint:" not in msg
 
 
 def test_format_validation_error_model_type() -> None:
@@ -871,7 +932,7 @@ def test_format_validation_error_model_type() -> None:
         _Params.model_validate({"inner": "not_a_dict"})
     except pydantic.ValidationError as e:
         msg = _format_pydantic_validation_error(e, "Test")
-        assert "JSON object" in msg
+        assert "- `inner`: " in msg and "Input should be" in msg
 
 
 def test_format_validation_error_date_type() -> None:
@@ -911,7 +972,7 @@ def test_format_validation_error_none_required() -> None:
         _Params.model_validate({"value": "not_none"})
     except pydantic.ValidationError as e:
         msg = _format_pydantic_validation_error(e, "Test")
-        assert "null/None" in msg
+        assert "- `value`: " in msg and "None" in msg
 
 
 # ---------------------------------------------------------------------------

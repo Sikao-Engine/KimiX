@@ -34,6 +34,7 @@ from kimi_cli.tools.common import (
     _rtk_binary_path,
     _save_original_output_async,
     _summarize_long_output_async,
+    summarize_long_output_enabled,
     _token_filter_output,
 )
 from kimi_cli.tools.file.bash.output_enhance import (
@@ -485,15 +486,18 @@ class Run(CallableTool2[RunParams]):
                 )
                 # Optionally offload a very long output to a sub-agent
                 output_truncated = filter_truncated
-                if len(output) > resolve_shell_output_limit(65536, self._session, max_factor=8.0) and not params.output_path:
-                    # Preserve the full stream before replacing it with a
-                    # summary: the token filter may have left it unchanged, so
-                    # no original has been saved yet.
+                if (
+                    len(output) > resolve_shell_output_limit(65536, self._session, max_factor=8.0)
+                    and not params.output_path
+                    and summarize_long_output_enabled(self._session)
+                ):
                     original_path = await _save_original_output_async(output, original_path)
-                    output = await _summarize_long_output_async(
+                    summarized = await _summarize_long_output_async(
                         self._session, params.command, output
                     )
-                    output_truncated = True
+                    if summarized is not None:
+                        output = summarized
+                        output_truncated = True
 
                 # Handle output export if needed
                 output_path: str | None = None
@@ -512,13 +516,19 @@ class Run(CallableTool2[RunParams]):
 
                 if not success and reason is None:
                     if output and not params.output_path:
-                        if len(output) > resolve_shell_output_limit(65536, self._session, max_factor=8.0):
+                        summarized: str | None = None
+                        if (
+                            len(output) > resolve_shell_output_limit(65536, self._session, max_factor=8.0)
+                            and summarize_long_output_enabled(self._session)
+                        ):
                             original_path = await _save_original_output_async(output, original_path)
-                            output = await _summarize_long_output_async(
+                            summarized = await _summarize_long_output_async(
                                 self._session, params.command, output
                             )
-                            output_truncated = True
-                        else:
+                            if summarized is not None:
+                                output = summarized
+                                output_truncated = True
+                        if summarized is None:
                             temp_path, _ = await _export_to_temp_file_async(key=None, content=output, ext='.txt')
                             display_temp_path = temp_path.replace("\\", "/")
                             output_path = display_temp_path
@@ -737,15 +747,17 @@ class Run(CallableTool2[RunParams]):
         if original_path is None:
             original_path = rtk_original_path
         output_truncated = filter_truncated or rtk_truncated
-        if len(output) > resolve_shell_output_limit(65536, self._session, max_factor=8.0):
-            # Preserve the full stream before replacing it with a summary: the
-            # token filter may have left the output unchanged, so no original
-            # has been saved yet and the summary would otherwise destroy it.
+        if (
+            len(output) > resolve_shell_output_limit(65536, self._session, max_factor=8.0)
+            and summarize_long_output_enabled(self._session)
+        ):
             original_path = await _save_original_output_async(output, original_path)
-            output = await _summarize_long_output_async(
+            summarized = await _summarize_long_output_async(
                 self._session, params.command, output
             )
-            output_truncated = True
+            if summarized is not None:
+                output = summarized
+                output_truncated = True
         output = await _maybe_export_output_async(output, source=self._session)
         output_path = _extract_export_path(output)
         return output, output_path, output_truncated, original_path

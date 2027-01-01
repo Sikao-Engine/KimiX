@@ -1324,14 +1324,55 @@ def _fold_summarizer_failure(
     return result
 
 
+def summarize_long_output_enabled(source: Any = None) -> bool:
+    """Opt-in gate for hidden LLM tool-output summarization (default False).
+
+    Enabled ONLY via explicit env ``KIMI_SUMMARIZE_LONG_OUTPUT=1`` (or config
+    ``summarize_long_output: true`` / ``shell.summarize_long_output`` /
+    ``python.summarize_long_output``). Never on by default: oversized outputs
+    fall through to deterministic truncation and file dumps.
+    """
+    env = os.environ.get("KIMI_SUMMARIZE_LONG_OUTPUT", "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    if source is None:
+        return False
+    try:
+        custom = getattr(source, "custom_config", None)
+        if not isinstance(custom, dict):
+            sess = getattr(source, "session", None)
+            custom = getattr(sess, "custom_config", None) if sess is not None else None
+        if not isinstance(custom, dict):
+            return False
+        if custom.get("summarize_long_output") is True:
+            return True
+        cfg = custom.get("config_json")
+        if isinstance(cfg, dict):
+            if cfg.get("summarize_long_output") is True:
+                return True
+            for section in ("shell", "bash", "python", "run"):
+                sub = cfg.get(section)
+                if isinstance(sub, dict) and sub.get("summarize_long_output") is True:
+                    return True
+    except Exception:
+        return False
+    return False
+
+
 async def _summarize_long_output_async(
     session: Session,
     command: str,
     output: str,
     *,
     max_context_size: int | None = None,
-) -> str:
-    """Process a long command output through an anonymous sub-agent.
+) -> str | None:
+    """Process a long command output through an anonymous sub-agent (opt-in only).
+
+    Disabled by default: returns ``None`` immediately without creating a session
+    or issuing any LLM request unless :func:`summarize_long_output_enabled` is True.
+    Callers treat ``None`` by falling through to deterministic truncation/dump.
 
     The sub-agent is launched with ``agent_summarizer.json`` (read + grep only;
     falls back to ``agent_readonly.json`` when the summarizer manifest is
@@ -1347,7 +1388,11 @@ async def _summarize_long_output_async(
         A concise summary. When summarization is unavailable/fails, returns a
         deterministic head+tail+error-lines fold bounded to ``OUTPUT_LIMIT``
         (never the raw payload) plus a brief warning and artifact path.
+        Returns ``None`` when summarization is disabled (the default).
     """
+    if not summarize_long_output_enabled(session):
+        return None
+
     import kimix.base as base
     from kimix.ui.printing import MessageType
     from kimix.utils import _create_session_async, close_session_async, prompt_async
@@ -3084,6 +3129,8 @@ class ProcessTask:
         append_newline: bool = False,
         scrub_env: bool = True,
         redact: bool = False,
+        close_stdin: bool = False,
+        tag_stderr: bool = True,
     ) -> None:
         import shutil
         # On Windows, subprocess.Popen with shell=False does not resolve .cmd/.bat
@@ -3098,8 +3145,13 @@ class ProcessTask:
         self.env = env
         self.scrub_env = scrub_env
         self.redact = redact
+        self.close_stdin = close_stdin
+        self.tag_stderr = tag_stderr
         self._append_newline = append_newline
         self._stop_event = threading.Event()
+        self._stop_signal_lock = threading.Lock()
+        self._worker_loop: asyncio.AbstractEventLoop | None = None
+        self._async_stop_event: asyncio.Event | None = None
         self._process_ref: asyncio.subprocess.Process | None = None
         self._stream: BackgroundStream | None = None
         self._task_id: str | None = None
@@ -3131,8 +3183,17 @@ class ProcessTask:
             nonlocal output_buffer
             bounded_append(output_buffer, text, _bg_utils.BACKGROUND_MAX_OUTPUT_CHARS)
 
+        # Create the loop-bound stop event on the worker loop before doing any
+        # work so ``request_stop()`` (from any thread) can wake it via
+        # ``loop.call_soon_threadsafe`` instead of polling ``threading.Event``.
+        async_stop_event = asyncio.Event()
+        with self._stop_signal_lock:
+            self._worker_loop = asyncio.get_running_loop()
+            self._async_stop_event = async_stop_event
+
         try:
             if self._stop_event.is_set():
+                async_stop_event.set()
                 return False, None
             # Start the process.  The child inherits the parent environment;
             # when scrubbing is enabled, credential-looking variables are
@@ -3157,7 +3218,11 @@ class ProcessTask:
                     *self.args,
                     cwd=self.cwd,
                     env=process_env,
-                    stdin=asyncio.subprocess.PIPE,
+                    stdin=(
+                        asyncio.subprocess.DEVNULL
+                        if self.close_stdin
+                        else asyncio.subprocess.PIPE
+                    ),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
@@ -3173,7 +3238,11 @@ class ProcessTask:
                     *self.args,
                     cwd=self.cwd,
                     env=process_env,
-                    stdin=asyncio.subprocess.PIPE,
+                    stdin=(
+                        asyncio.subprocess.DEVNULL
+                        if self.close_stdin
+                        else asyncio.subprocess.PIPE
+                    ),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     start_new_session=True,
@@ -3238,7 +3307,7 @@ class ProcessTask:
                                 text = filter_output(text)
                                 if self.redact:
                                     text = redact_sensitive_output(text)
-                                msg = "[stderr] " + text
+                                msg = ("[stderr] " + text) if self.tag_stderr else text
                                 bounded_put(q, msg)
                                 _write_output(msg)
                         else:
@@ -3247,7 +3316,7 @@ class ProcessTask:
                                 text = filter_output(text)
                                 if self.redact:
                                     text = redact_sensitive_output(text)
-                                msg = "[stderr] " + text
+                                msg = ("[stderr] " + text) if self.tag_stderr else text
                                 bounded_put(q, msg)
                                 _write_output(msg)
                             break
@@ -3259,7 +3328,7 @@ class ProcessTask:
                         text = filter_output(text)
                         if self.redact:
                             text = redact_sensitive_output(text)
-                        msg = "[stderr] " + text
+                        msg = ("[stderr] " + text) if self.tag_stderr else text
                         bounded_put(q, msg)
                         _write_output(msg)
 
@@ -3269,7 +3338,7 @@ class ProcessTask:
                         if self._stop_event.is_set() or process.returncode is not None:
                             break
                         if process.stdin is None:
-                            raise RuntimeError("Subprocess stdin is None")
+                            return
                         try:
                             data = self._input_queue.get_nowait()
                         except queue.Empty:
@@ -3287,20 +3356,41 @@ class ProcessTask:
                 stderr_task = asyncio.create_task(read_stderr())
             stdin_task = asyncio.create_task(write_stdin())
 
-            # Wait for process completion with periodic stop checking
-            while process.returncode is None:
-                if self._stop_event.is_set():
+            # Event-driven wait: wake immediately on either process exit or a
+            # stop request — never poll with sleep(0.1) and never park an
+            # executor thread on ``threading.Event.wait``.
+            proc_wait_task = asyncio.create_task(process.wait())
+            stop_task = asyncio.create_task(async_stop_event.wait())
+            try:
+                done, _pending = await asyncio.wait(
+                    {proc_wait_task, stop_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if (
+                    stop_task in done
+                    and self._stop_event.is_set()
+                    and proc_wait_task not in done
+                ):
                     # Kill the whole process tree (grandchildren included), not
                     # just the direct child, so no orphan can keep the stdout/
                     # stderr pipe write ends open and pin this task as running.
-                    kill_child_tree(process.pid)
+                    await asyncio.to_thread(kill_child_tree, process.pid)
                     try:
-                        await asyncio.wait_for(process.wait(), timeout=2)
-                    except asyncio.TimeoutError:
-                        kill_child_tree(process.pid, force=True)
-                        await process.wait()
-                    break
-                await asyncio.sleep(0.1)
+                        await asyncio.wait_for(
+                            asyncio.shield(proc_wait_task), timeout=0.5
+                        )
+                    except TimeoutError:
+                        await asyncio.to_thread(
+                            kill_child_tree, process.pid, force=True
+                        )
+                        await asyncio.shield(proc_wait_task)
+            finally:
+                for wait_task in (proc_wait_task, stop_task):
+                    if not wait_task.done():
+                        wait_task.cancel()
+                for wait_task in (proc_wait_task, stop_task):
+                    with contextlib.suppress(BaseException):
+                        await wait_task
 
             if process.returncode is not None and not self._stop_event.is_set():
                 await process.wait()
@@ -3338,7 +3428,7 @@ class ProcessTask:
                         text = filter_output(text)
                         if self.redact:
                             text = redact_sensitive_output(text)
-                        msg = "[stderr] " + text
+                        msg = ("[stderr] " + text) if self.tag_stderr else text
                         bounded_put(q, msg)
                         _write_output(msg)
                 except (IOError, OSError, ValueError):
@@ -3346,15 +3436,17 @@ class ProcessTask:
             # Report completion status
             return_code = process.returncode
             if self._stop_event.is_set():
-                q.put_nowait("\n[Process stopped by user]")
+                if self.tag_stderr:
+                    q.put_nowait("\n[Process stopped by user]")
                 return False, return_code
             elif return_code is not None and return_code != 0:
-                full_output = output_buffer.getvalue()
-                error_line = _find_error_line_index(full_output)
-                if error_line is not None:
-                    q.put_nowait(f"\n[Process exited with code {return_code}, error at line {error_line}]")
-                else:
-                    q.put_nowait(f"\n[Process exited with code {return_code}]")
+                if self.tag_stderr:
+                    full_output = output_buffer.getvalue()
+                    error_line = _find_error_line_index(full_output)
+                    if error_line is not None:
+                        q.put_nowait(f"\n[Process exited with code {return_code}, error at line {error_line}]")
+                    else:
+                        q.put_nowait(f"\n[Process exited with code {return_code}]")
                 return False, return_code
             return True, return_code
 
@@ -3362,7 +3454,7 @@ class ProcessTask:
             q.put_nowait(f"\n[Error: {str(e)}]")
             return False, None
         finally:
-            self._stop_event.set()
+            self.request_stop()
             # Publish the sub-process lifetime before the stream is marked as
             # completed, so every caller that observes completion (foreground
             # tools, ``job_output``, finished-task history) can report it.
@@ -3374,7 +3466,7 @@ class ProcessTask:
                 _unregister_child_process(process.pid)
             if process is not None and process.returncode is None:
                 try:
-                    kill_child_tree(process.pid, force=True)
+                    await asyncio.to_thread(kill_child_tree, process.pid, force=True)
                     await process.wait()
                 except Exception:
                     pass
@@ -3385,23 +3477,36 @@ class ProcessTask:
                 # by ``loop.close()`` and later trip the GC __del__ with
                 # ``ValueError: I/O operation on closed pipe``.
                 close_pipe_transports(process)
+            with self._stop_signal_lock:
+                self._worker_loop = None
+                self._async_stop_event = None
+
+    def request_stop(self) -> None:
+        """Request stop from any thread and wake the worker loop immediately."""
+        self._stop_event.set()
+        with self._stop_signal_lock:
+            loop = self._worker_loop
+            async_stop_event = self._async_stop_event
+        if loop is not None and async_stop_event is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(async_stop_event.set)
 
     async def _stop_function(self) -> None:
         """Signal the background process to stop (kills the whole process tree)."""
-        self._stop_event.set()
+        self.request_stop()
         # Also try to terminate the whole process tree directly if it's running.
         proc = self._process_ref
         if proc is not None and proc.returncode is None:
             with contextlib.suppress(Exception):
-                kill_child_tree(proc.pid)
+                await asyncio.to_thread(kill_child_tree, proc.pid)
 
     async def _force_stop_function(self) -> None:
         """Immediately force-kill the whole subprocess tree for job_output kill."""
-        self._stop_event.set()
+        self.request_stop()
         proc = self._process_ref
         if proc is not None and proc.returncode is None:
             with contextlib.suppress(Exception):
-                kill_child_tree(proc.pid, force=True)
+                await asyncio.to_thread(kill_child_tree, proc.pid, force=True)
 
     async def _input_function(self, data: str) -> bool:
         """Push data to the process's stdin.
@@ -3490,6 +3595,7 @@ class ProcessTask:
 
     async def stop(self) -> None:
         """Stop the background process."""
+        self.request_stop()
         if self._stream is not None:
             await self._stream.stop()
 
@@ -3523,3 +3629,47 @@ class ProcessTask:
             return self._stream._completed_event
         return None
 
+
+
+async def stop_process_task_and_wait(
+    process_task: ProcessTask,
+    *,
+    timeout: float = 5.0,
+) -> None:
+    """Stop *process_task* and wait for its subprocess and worker thread to exit.
+
+    Designed for ``except asyncio.CancelledError`` blocks: the cleanup coroutine
+    is shielded and awaited to completion even if additional cancellations
+    arrive, escalating to a force kill when a child ignores the initial stop
+    signal (e.g. console children on Windows).  Callers should re-raise
+    ``CancelledError`` after this returns.
+    """
+    async def _cleanup() -> None:
+        with contextlib.suppress(BaseException):
+            await process_task.stop()
+        with contextlib.suppress(BaseException):
+            await process_task.wait(timeout=0.5)
+
+        alive = False
+        with contextlib.suppress(BaseException):
+            alive = bool(await process_task.thread_is_alive())
+        proc = getattr(process_task, "_process_ref", None)
+        child_running = (
+            proc is not None and getattr(proc, "returncode", None) is None
+        )
+        if alive or child_running:
+            with contextlib.suppress(BaseException):
+                await process_task._force_stop_function()
+            with contextlib.suppress(BaseException):
+                await process_task.wait(timeout=timeout)
+
+    cleanup_task = asyncio.ensure_future(_cleanup())
+    while not cleanup_task.done():
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            continue
+        except BaseException:
+            break
+    with contextlib.suppress(BaseException):
+        cleanup_task.result()

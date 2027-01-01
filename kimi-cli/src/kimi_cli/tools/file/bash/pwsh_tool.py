@@ -1,27 +1,31 @@
 """pwsh tool that executes commands via the system pwsh executable.
 
-PowerShell 7+ (``pwsh``) is preferred; Windows PowerShell 5.1 is the fallback,
-with PS7-only syntax downgraded automatically.
+PowerShell 7+ (``pwsh``) is required by default on Windows (Windows PowerShell 5.1
+is used only when ``allow_windows_powershell_fallback`` is explicitly enabled,
+with PS7-only syntax downgraded automatically). On POSIX, ``pwsh`` is optional
+and skipped when PowerShell 7+ is not installed.
 """
 
 import asyncio
 import contextlib
 import functools
+import inspect
+import math
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import pybase64 as base64
 import regex as re
 from kimi_cli.session import Session
 from kimi_cli.tools import SkipThisTool
-from kimi_cli.tools.display import ShellDisplayBlock
 from kimi_cli.tools.result_dedup_cache import bump_session_epoch
-from kimi_cli.tools.utils import load_desc
+from kimi_cli.tools.utils import load_desc  # noqa: F401 — kept for patch compatibility
 from pydantic import AliasChoices, BaseModel, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 from kimi_cli.tools.background.utils import BackgroundStream
@@ -40,6 +44,8 @@ from kimi_cli.tools.common import (
     _save_original_output_async,
     _subprocess_elapsed,
     _summarize_long_output_async,
+    summarize_long_output_enabled,
+    stop_process_task_and_wait,
     _token_filter_output,
     read_text_auto_encoding,
     resolve_shell_output_limit,
@@ -77,9 +83,18 @@ from kimi_cli.tools.prompt_common import (
     task_id_field,
     wait_for_pattern_field,
 )
+from kimi_cli.tools.file.bash.shell_common import (
+    MAX_SHELL_RESULT_BYTES,
+    build_shell_timeout_background_result,
+    format_shell_foreground_completion,
+    read_stream_output_async,
+    resolve_effective_shell_preference,
+    resolve_tool_workdir,
+)
 from kimi_cli.utils.environment import (
     EXECUTABLE_PROBE_TIMEOUT_SECONDS,
     is_windows_apps_stub as _is_windows_apps_stub,
+    refresh_env_from_registry_throttled,
     where_exe,
 )
 
@@ -212,6 +227,7 @@ def find_pwsh() -> str | None:
             candidates.append(resolved)
 
     seen: set[str] = set()
+    preview_fallback: str | None = None
     for candidate in candidates:
         candidate = shutil.which(candidate) or candidate
         if not os.path.exists(candidate):
@@ -221,12 +237,19 @@ def find_pwsh() -> str | None:
             continue
         seen.add(norm)
         if _is_versioned_pwsh7_install(candidate):
+            ok = True
+        else:
+            major = _pwsh_major_version(candidate)
+            ok = major is not None and major >= 7
+        if not ok:
+            continue
+        is_preview = "7-preview" in candidate.replace("/", "\\").lower()
+        if not is_preview:
             return candidate
-        major = _pwsh_major_version(candidate)
-        if major is not None and major >= 7:
-            return candidate
+        if preview_fallback is None:
+            preview_fallback = candidate
 
-    return None
+    return preview_fallback
 
 
 class PowershellParams(BaseModel):
@@ -235,32 +258,30 @@ class PowershellParams(BaseModel):
     model_config = {"populate_by_name": True}
 
     command: str = Field(
-        default="",
+        ...,
         validation_alias=AliasChoices("command", "cmd"),
-        description=(
-            "pwsh command or path to an existing `.ps1` script file "
-            "(executed via pwsh). "
-            + accepts_alias_text("command", "cmd", word=False)
-        ),
+        description="Shell command string to execute.",
+    )
+    workdir: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("workdir", "cwd", "working_directory"),
+        description="Working directory for the command. Defaults to the session working directory.",
     )
     timeout: int = Field(
-        default=30,
+        default=120,
         validation_alias=AliasChoices("timeout", "timeoutMs"),
         ge=1,
         le=MAX_TIMEOUT_SECONDS,
-        description=(
-            "Timeout in seconds; stops the command on expiry. "
-            + accepts_alias_text("timeout", "timeoutMs", word=False)
-        ),
+        description="Timeout in seconds (default 120, max 1200).",
     )
-    mode: Literal["execute", "send", "interactive"] = mode_field(
+    mode: SkipJsonSchema[Literal["execute", "send", "interactive"]] = mode_field(
         execute_desc="run now.",
         send_desc="background, return task_id.",
         interactive_desc="persistent REPL, return task_id.",
     )
-    task_id: str | None = task_id_field("cmd")
-    wait_for_pattern: str | None = wait_for_pattern_field()
-    max_lines: int | None = max_lines_field()
+    task_id: SkipJsonSchema[str | None] = task_id_field("cmd")
+    wait_for_pattern: SkipJsonSchema[str | None] = wait_for_pattern_field()
+    max_lines: SkipJsonSchema[int | None] = max_lines_field()
 
     @model_validator(mode="before")
     @classmethod
@@ -270,10 +291,19 @@ class PowershellParams(BaseModel):
         if isinstance(data, dict):
             # Legacy `timeoutMs` (milliseconds) -> canonical `timeout` (seconds).
             if "timeout" not in data and data.get("timeoutMs") is not None:
-                data = {**data, "timeout": max(1, int(data["timeoutMs"]) // 1000)}
+                try:
+                    secs = math.ceil(float(data["timeoutMs"]) / 1000.0)
+                except (TypeError, ValueError):
+                    return data
+                data = {**data, "timeout": min(MAX_TIMEOUT_SECONDS, max(1, secs))}
         return data
 
     _validate_cmd = shell_cmd_required_validator("command")
+
+
+_PWSH_SA_STRICT_DESCRIPTION = "Execute a PowerShell command and return its combined stdout and stderr. Runs on Windows in PowerShell 7+ (pwsh). Each call starts a fresh shell process; set workdir instead of Set-Location when possible. Use $env:NAME for variables and $null or Out-Null (never nul) to discard output. Quote paths with spaces. Prefer read, edit, write, and grep over shell equivalents. Commands still running after timeout move to the background; check them with job_output. Non-zero exits append Exit code: N."
+
+_PWSH_SA_FALLBACK_DESCRIPTION = "Execute a PowerShell command and return its combined stdout and stderr. Runs on Windows in PowerShell (pwsh, or Windows PowerShell 5.1 if pwsh is unavailable). Each call starts a fresh shell process; set workdir instead of Set-Location when possible. Use $env:NAME for variables and $null or Out-Null (never nul) to discard output. Quote paths with spaces. Prefer read, edit, write, and grep over shell equivalents. Commands still running after timeout move to the background; check them with job_output. Non-zero exits append Exit code: N."
 
 
 class Powershell(CallableTool2[PowershellParams]):
@@ -281,37 +311,69 @@ class Powershell(CallableTool2[PowershellParams]):
 
     name: str = "pwsh"
     brief_description: ClassVar[str] = "Execute a PowerShell command with background support."
-    description: str = ""
+    timeout_promotes_to_background: ClassVar[bool] = True
+    description: str = _PWSH_SA_STRICT_DESCRIPTION
     params: type[PowershellParams] = PowershellParams
 
+    @staticmethod
+    def _allow_fallback_enabled(runtime: Any, session: Any) -> bool:
+        lc = getattr(getattr(runtime, "config", None), "loop_control", None)
+        if getattr(lc, "allow_windows_powershell_fallback", False) is True:
+            return True
+        custom_config = getattr(session, "custom_config", None)
+        if isinstance(custom_config, dict):
+            config_json = custom_config.get("config_json")
+            if isinstance(config_json, dict):
+                shell_cfg = config_json.get("shell")
+                if (
+                    isinstance(shell_cfg, dict)
+                    and shell_cfg.get("allow_windows_powershell_fallback") is True
+                ):
+                    return True
+        return False
+
     def __init__(self, session: Session, runtime: "Runtime | None" = None):
-        desc = load_desc(Path(__file__).parent / "pwsh_tool.md")
-        super().__init__(description=desc)
-        self.description += " " + _interactive_scope_text("mode='send' or mode='interactive'")
         self._session = session
         self._runtime = runtime
 
-        # The tool is enabled whenever a PowerShell executable actually exists
-        # on this platform: PowerShell 7+ (``pwsh``) is preferred, with Windows
-        # PowerShell 5.1 (``powershell``) as the fallback.  When neither is
-        # available the tool is skipped entirely.
+        from kimi_cli.tools.file.bash import shell_common
+
+        allow_fallback = self._allow_fallback_enabled(runtime, session)
         self._pwsh_path: str | None = find_pwsh()
         self._pwsh_fallback_path: str | None = None
+        using_fallback = False
         if self._pwsh_path is None:
-            from kimi_cli.tools.file.bash import shell_common
-
-            self._pwsh_fallback_path = shell_common.find_powershell_fallback()
-            if self._pwsh_fallback_path is None:
+            if sys.platform != "win32":
+                # POSIX defaults to bash; pwsh is optional and never crashes Linux.
                 raise SkipThisTool()
-            _print_warning(
-                "PowerShell 7.x not found on this system; falling back to Windows PowerShell 5.1. "
-                "PowerShell 7 syntax will be downgraded automatically, which may change command behavior."
-            )
+            if allow_fallback:
+                self._pwsh_fallback_path = shell_common.find_powershell_fallback()
+                if self._pwsh_fallback_path is None:
+                    raise RuntimeError(
+                        "Neither PowerShell 7+ (pwsh.exe) nor Windows PowerShell 5.1 was found."
+                    )
+                using_fallback = True
+                _print_warning(
+                    "PowerShell 7+ (pwsh.exe) not found on this system; falling back to Windows PowerShell 5.1 "
+                    "(allow_windows_powershell_fallback=true). PowerShell 7 syntax will be downgraded "
+                    "automatically, which may change command behavior."
+                )
+            else:
+                if resolve_effective_shell_preference(runtime) == "bash":
+                    raise SkipThisTool()
+                raise RuntimeError(
+                    "PowerShell 7+ (pwsh.exe) is required on Windows but was not found. "
+                    "Install PowerShell 7 or set loop_control.allow_windows_powershell_fallback=true."
+                )
 
-        if sys.platform == "win32":
-            self.description += (
-                " Windows paths must use backslashes (`\\`) instead of forward slashes (`/`)."
-            )
+        # Compose the final S-A static description BEFORE super().__init__() so
+        # `self._base` snapshots it (static: never embed the process PID).
+        desc = (
+            _PWSH_SA_FALLBACK_DESCRIPTION
+            if using_fallback
+            else _PWSH_SA_STRICT_DESCRIPTION
+        )
+        super().__init__(description=desc)
 
         # Pre-normalize forbidden commands once at init time for O(1) per-call lookup.
         # PowerShell is case-insensitive; normalize to lowercase.
@@ -343,12 +405,6 @@ class Powershell(CallableTool2[PowershellParams]):
             self._dedup_output_enabled = False
             self._rtk_rewrite_enabled = False
 
-        # Proactive self-kill hint: make the agent's own PID visible up front
-        # so the model avoids targeting it; the guard below blocks attempts.
-        self.description += (
-            f" Safety: runs in the agent process (PID {os.getpid()}); never stop that PID, "
-            "its parents, or this process's image — the agent-process guard blocks it."
-        )
 
     def _is_read_only_shell(self) -> bool:
         """True when this tool instance serves a read-only / explore runtime."""
@@ -445,8 +501,12 @@ class Powershell(CallableTool2[PowershellParams]):
         if params.task_id is not None:
             return await self._continue_session(params)
 
+        workdir, workdir_error = resolve_tool_workdir(self._session, params.workdir)
+        if workdir_error is not None:
+            return workdir_error
+
         if params.mode == "send":
-            return await self._execute_background(params)
+            return await self._execute_background(params, workdir=workdir)
 
         if params.mode != "interactive" and not params.command:
             return ToolError(
@@ -476,6 +536,7 @@ class Powershell(CallableTool2[PowershellParams]):
         # Lightweight input validation before proceeding.
         # Skip validation for interactive sessions with no initial command
         # (empty cmd is valid in that case — just starts a shell).
+        fix_warning = ""
         if cmd:
             validation_error = self._validate_command_for_ps(cmd)
             # The naive parity check rejects many *valid* commands (e.g. a
@@ -491,6 +552,8 @@ class Powershell(CallableTool2[PowershellParams]):
                     message=(validation_error or "Invalid pwsh command.") + transform_warning,
                     brief="Invalid pwsh command",
                 )
+            if fix.warning:
+                fix_warning = fix.warning
             if validation_error:
                 # The naive check flagged the command; the parser verified or
                 # repaired it — proceed with a warning instead of an error.
@@ -533,8 +596,7 @@ class Powershell(CallableTool2[PowershellParams]):
         # Refresh PATH/PATHEXT from registry so that tools installed
         # since the last command (e.g. via WinGet) are discoverable.
         if sys.platform == "win32":
-            from kimix.utils.windows_env import refresh_env_from_registry
-            refresh_env_from_registry()
+            refresh_env_from_registry_throttled()
 
         if params.mode == "interactive":
             ps_args = ["-NoP", "-Exec", "Bypass", "-NoL"]
@@ -542,7 +604,7 @@ class Powershell(CallableTool2[PowershellParams]):
                 ps_args.extend(["-NoExit", "-Command", _PWSH_CONSOLE_INIT + cmd])
             else:
                 ps_args.extend(["-NoExit", "-Command", _PWSH_CONSOLE_INIT])
-            process_task = ProcessTask(executable, ps_args, None,
+            process_task = ProcessTask(executable, ps_args, workdir,
                                        _env_with_rg_bin_path(), append_newline=True)
             task_id = await process_task.start(self._session, "pwsh")
             if process_task.stream is not None:
@@ -580,18 +642,10 @@ class Powershell(CallableTool2[PowershellParams]):
                 brief="Interactive pwsh started",
             )
 
-        # Build the command line to pass to PowerShell.  Two safety measures:
-        #
-        # 1. Wrap the user command in ``try{…}catch{…;exit 1}`` so that
-        # terminating errors (e.g. script-terminating ``throw``, or cmdlet
-        # errors when ``$ErrorActionPreference = 'Stop'``) produce a non-zero
-        # exit code instead of silently succeeding.  The catch block echoes
-        # the error and exits with code 1.
-        # 2. Check ``$?`` after the command and append ``exit $LASTEXITCODE``:
-        # a non-terminating error (``Write-Error``, a failed ``Get-Item``)
-        # leaves ``$LASTEXITCODE`` null, so the old wrapper exited 0; now the
-        # last-command failure exits 1 unless a native program left a real
-        # non-zero code.  Successful native codes are still preserved.
+        # Build the command line: fix_pwsh_command already repaired *cmd*
+        # (including trailing-comment newline protection); wrap_pwsh_command
+        # applies the one-line WRAP_KX exit-code wrapper without forcing
+        # [Console]::OutputEncoding away from the system code page (CP936 safe).
         from kimi_cli.tools.file.bash import shell_common
 
         raw_command = shell_common.wrap_pwsh_command(cmd)
@@ -599,8 +653,10 @@ class Powershell(CallableTool2[PowershellParams]):
         process_task = ProcessTask(
             executable,
             [*shell_common.PWSH_ONESHOT_FLAGS, param_name, encoded_cmd],
-            None,
+            workdir,
             _env_with_rg_bin_path(),
+            close_stdin=True,
+            tag_stderr=False,
         )
         task_id = await process_task.start(self._session, "pwsh")
         if process_task.stream is not None:
@@ -664,153 +720,57 @@ class Powershell(CallableTool2[PowershellParams]):
                     await process_task.wait_with_monitor(params.timeout)
                 )
         except asyncio.CancelledError:
-            # The tool call was cancelled (e.g. by a tool-level timeout or
-            # shutdown). Stop the subprocess and return a tool error so the
-            # conversation stream can continue.
-            with contextlib.suppress(asyncio.CancelledError):
-                await process_task.stop()
-            from kimi_cli.tools.background.utils import remove_task_id
-            remove_task_id(self._session, task_id)
-            output = await process_task.stream.get_output() if process_task.stream else ""
-            output = await _maybe_export_output_async(
-                output, source=self._runtime or self._session
-            )
-            transform_warning = transform_warning or ""
-            return ToolError(
-                output=output,
-                message="Cancelled" + transform_warning,
-                brief="Command cancelled",
-            )
+            # External cancellation (turn/steer/step cancel): stop and reap the
+            # subprocess and remove its registration, then propagate
+            # CancelledError rather than swallowing it into a ToolError.
+            try:
+                await stop_process_task_and_wait(process_task)
+            finally:
+                from kimi_cli.tools.background.utils import remove_task_id
+                remove_task_id(self._session, task_id)
+            raise
 
         if await process_task.thread_is_alive():
-            output = await process_task.stream.pop_output() if process_task.stream else ""
-            guidance = foreground_background_guidance(params.command)
-            if guidance is not None:
-                # Long-running command (server/watcher/trailing `&`): keep the
-                # process running and hand the task id to the model so it can
-                # wait for it with ``job_output`` (or stop it).
-                output = await _maybe_export_output_async(
-                    output, source=self._runtime or self._session
-                )
-                return ToolError(
-                    output=output,
-                    message=(
-                        f"Running in background. task_id: `{task_id}`. "
-                        f"{guidance}" + transform_warning
-                    ),
-                    brief="Timeout",
-                )
-            if not output:
-                # Still running with no output at all: keep this quiet
-                # long-running task in the background and hand the task id over
-                # so the model can wait for it with ``job_output``.
-                waited = waited_seconds if waited_seconds is not None else params.timeout
-                return ToolError(
-                    output="",
-                    message=(
-                        f"No output after {waited:.0f}s; command still running. "
-                        f"task_id: `{task_id}`. Use `job_output` (wait=true) to "
-                        "wait for it."
-                    ) + transform_warning,
-                    brief="Timeout",
-                )
-            # The command produced output and then stalled: kill the tree and
-            # report a definitive timeout instead of leaving a zombie task.
-            return await self._stop_after_timeout(
-                process_task,
-                task_id,
-                output,
-                f"Command timed out after {params.timeout}s" + transform_warning,
+            # Unified S-A timeout-to-background: keep the process running, leave
+            # its registration and buffered output intact for job_output, and
+            # return a non-error receipt with the real job_id.
+            partial_output = await read_stream_output_async(
+                process_task.stream, non_destructive=True
+            )
+            return build_shell_timeout_background_result(
+                task_id=task_id,
+                partial_output=partial_output,
+                fix_warning=fix_warning,
+                max_bytes=MAX_SHELL_RESULT_BYTES,
             )
 
         from kimi_cli.tools.background.utils import remove_task_id
         remove_task_id(self._session, task_id)
 
-        output = await process_task.stream.pop_output() if process_task.stream else ""
+        output = await read_stream_output_async(
+            process_task.stream, non_destructive=False
+        )
         stream = process_task.stream
-        success = await stream.success() if stream else False
+        success = False
         real_exit_code = stream.exit_code if stream else None
-        # Real sub-process "spent time": the runtime recorded when the child
-        # exited, falling back to the measured wait for either monitor path.
-        spent_seconds = _subprocess_elapsed(stream, elapsed_seconds, waited_seconds)
-
-        # Exit-code semantics + failure hints run on the raw output (the
-        # redacted text is what gets displayed/exported below).
-        reason, meaning = classify_exit(params.command, real_exit_code)
-        meaning = neutralize_tool_text(meaning)
-        hint = neutralize_tool_text(shell_failure_hint("pwsh", params.command, real_exit_code, output))
-
-        # Unify success/error path: always pass the real exit code.
-        processed, output_path, output_truncated, original_path = await self._process_output(
-            cmd, params, output, rtk_rewritten=rtk_rewritten
+        if stream is not None:
+            sval = stream.success()
+            success = bool(await sval) if inspect.isawaitable(sval) else bool(sval)
+        code = (
+            real_exit_code
+            if isinstance(real_exit_code, int) and not isinstance(real_exit_code, bool)
+            else (0 if success else 1)
         )
-        block = _build_session_output_block(
-            task_id=task_id,
-            status="completed",
-            output=processed,
-            exit_code=real_exit_code,
-            exit_code_meaning=meaning,
-            failure_hint=hint,
-            wait_matched=wait_matched,
-            elapsed_seconds=spent_seconds,
-            output_path=output_path,
-            output_truncated=output_truncated,
-            original_path=original_path,
+        return await format_shell_foreground_completion(
+            code=code,
+            raw_output=output,
+            session=self._session,
+            runtime=self._runtime,
+            tool_name="pwsh",
+            fix_warning=fix_warning,
+            redact=self._redact_secrets,
+            max_bytes=MAX_SHELL_RESULT_BYTES,
         )
-        # Append the structured diagnostics footer and
-        # repeated-command delta summary (failure-isolated; normal output kept).
-        try:
-            from kimi_cli.tools.file.cmd_diff import attach_output_footer
-
-            diagnostic_output = (
-                redact_sensitive_output(output) if self._redact_secrets else output
-            )
-            block = await attach_output_footer(
-                params.command,
-                diagnostic_output,
-                real_exit_code,
-                block,
-                self._session,
-            )
-        except Exception:
-            pass
-
-        suffix = _original_saved_message(original_path)
-        if not success and reason is None:
-            msg = "failed" + (f" Hint: {hint}" if hint else "")
-            msg += transform_warning
-            # Long failing commands are preserved as a re-runnable `.ps1` script
-            # in the shared temp folder so the exact source is never lost.
-            cmd_suffix = _command_saved_message(params.command, ".ps1", "pwsh")
-            if cmd_suffix:
-                msg = f"{msg} {cmd_suffix}"
-            if suffix:
-                msg = f"{msg} {suffix}"
-            error = ToolError(
-                output=block,
-                message=_append_elapsed(msg, spent_seconds),
-                brief="Command execution failed",
-            )
-            error.extras = exit_metadata(real_exit_code, reason)
-            return error
-
-        if not success:
-            # Expected/benign non-zero exit (grep "no matches", diff "files
-            # differ"): report the meaning instead of "failed ... run it again".
-            msg = (meaning or "expected non-zero exit") + transform_warning
-        else:
-            msg = "[rtk] success" if rtk_rewritten else ""
-            msg += transform_warning
-        if suffix:
-            msg = f"{msg} {suffix}" if msg else suffix
-        result = ToolOk(
-            output=block,
-            message=_append_elapsed(msg, spent_seconds) if msg else "",
-            brief="Command executed successfully",
-            display_block=ShellDisplayBlock(language="powershell"),
-        )
-        result.extras = exit_metadata(real_exit_code, reason)
-        return result
 
     @staticmethod
     def _validate_command_for_ps(cmd: str) -> str | None:
@@ -877,7 +837,9 @@ class Powershell(CallableTool2[PowershellParams]):
             self._session, process_task, task_id, output, message
         )
 
-    async def _execute_background(self, params: PowershellParams) -> ToolReturnValue:
+    async def _execute_background(
+        self, params: PowershellParams, *, workdir: str | None = None
+    ) -> ToolReturnValue:
         """Execute a pwsh command in background and return immediately with task_id.
 
         When ``wait_for_pattern`` is set the user explicitly asked to block:
@@ -938,17 +900,22 @@ class Powershell(CallableTool2[PowershellParams]):
             return blocked
 
         if sys.platform == "win32":
-            from kimix.utils.windows_env import refresh_env_from_registry
-            refresh_env_from_registry()
+            refresh_env_from_registry_throttled()
         from kimi_cli.tools.file.bash import shell_common
 
+        if workdir is None:
+            workdir, workdir_error = resolve_tool_workdir(self._session, params.workdir)
+            if workdir_error is not None:
+                return workdir_error
         raw_command = shell_common.wrap_pwsh_command(cmd)
         encoded_cmd, param_name, was_encoded = self._maybe_encode_command(raw_command)
         process_task = ProcessTask(
             executable,
             [*shell_common.PWSH_ONESHOT_FLAGS, param_name, encoded_cmd],
-            None,
+            workdir,
             _env_with_rg_bin_path(),
+            close_stdin=True,
+            tag_stderr=False,
         )
         task_id = await process_task.start(self._session, "pwsh")
         if process_task.stream is not None:
@@ -1085,18 +1052,17 @@ class Powershell(CallableTool2[PowershellParams]):
         summarize_threshold = resolve_shell_output_limit(
             65536, self._runtime or self._session, max_factor=8.0
         )
-        if len(output) > summarize_threshold:
-            # Preserve the full stream before replacing it with a summary: the
-            # token filter may have left the output unchanged, so no original
-            # has been saved yet and the summary would otherwise destroy it.
+        if len(output) > summarize_threshold and summarize_long_output_enabled(self._session):
             original_path = await _save_original_output_async(output, original_path)
-            output = await _summarize_long_output_async(
+            summarized = await _summarize_long_output_async(
                 self._session,
                 command,
                 output,
                 max_context_size=resolve_max_context_size(self._runtime),
             )
-            output_truncated = True
+            if summarized is not None:
+                output = summarized
+                output_truncated = True
         output = await _maybe_export_output_async(
             output, source=self._runtime or self._session
         )

@@ -14,14 +14,21 @@ from kimix.utils.system_prompt import (
 )
 
 
-def _make_runtime(work_dir: Path, *, guidance: bool = False) -> SimpleNamespace:
+def _make_runtime(
+    work_dir: Path, *, guidance: bool = False, tool_guidance: bool = True
+) -> SimpleNamespace:
     builtin_args = SimpleNamespace(
         KIMI_WORK_DIR=work_dir,
         KIMI_SKILLS="",
         KIMI_OS="Windows",
     )
     session = SimpleNamespace(dir=work_dir, id="test-session", custom_data={})
-    config = SimpleNamespace(loop_control=SimpleNamespace(worker_guidance_enabled=guidance))
+    config = SimpleNamespace(
+        loop_control=SimpleNamespace(
+            worker_guidance_enabled=guidance,
+            tool_guidance_enabled=tool_guidance,
+        )
+    )
     return SimpleNamespace(builtin_args=builtin_args, session=session, config=config)
 
 
@@ -65,3 +72,35 @@ def test_no_repeat_clause_survives_role_callback(tmp_path: Path) -> None:
     prompt = prompt_func(_make_runtime(tmp_path, guidance=True))
     assert "Custom role rule." in prompt
     assert "Don't repeat yourself." in prompt
+
+
+def test_tool_guidance_flag_is_independent_and_keeps_no_repeat_pins(tmp_path: Path) -> None:
+    # Each session gets its own prompt factory (guidance is cached per factory).
+    tg_on_fn = get_system_prompt(
+        work_dir=tmp_path,
+        agent_role=SystemPromptType.Worker,
+        max_system_prompt_tokens=10_000,
+    )
+    # worker_guidance off, tool_guidance on: guidance renders without any of the
+    # worker_guidance-gated workflow/no-repeat strings, keeping tool_search hint.
+    p_tg_only = tg_on_fn(_make_runtime(tmp_path, guidance=False, tool_guidance=True))
+    assert "# Tool guidance" in p_tg_only
+    assert "tool_search(exact_name=...)" in p_tg_only
+    for forbidden in (
+        "Don't repeat yourself.",
+        "Persist until done",
+        "Verify with tests",
+        "Once a targeted test passes",
+        "never ask",
+    ):
+        assert forbidden not in p_tg_only
+
+    # Both off: legacy sp_worker_tools anchor remains, no Tool guidance header.
+    tg_off_fn = get_system_prompt(
+        work_dir=tmp_path,
+        agent_role=SystemPromptType.Worker,
+        max_system_prompt_tokens=10_000,
+    )
+    p_off = tg_off_fn(_make_runtime(tmp_path, guidance=False, tool_guidance=False))
+    assert "# Tool guidance" not in p_off
+    assert "tool_search(exact_name=...)" in p_off

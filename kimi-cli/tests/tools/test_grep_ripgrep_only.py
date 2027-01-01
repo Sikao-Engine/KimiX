@@ -126,19 +126,14 @@ async def test_single_file_search_spawns_ripgrep(
     assert calls[0][-1] == str(Path(fh.name).resolve())
 
 
-async def test_tool_always_prepares_the_ripgrep_binary(grep_tool: Grep) -> None:
-    """The tool instance always tracks rg/rtk — never the "no binaries" state
-    the native branch used to leave behind."""
+async def test_tool_always_prepares_the_ripgrep_binary(grep_tool: Grep):
+    """The tool tracks rg and never preloads rtk by default."""
     assert grep_tool._rg_path is not None or grep_tool._rg_path_task is not None
-    assert grep_tool._rtk_path is not None or grep_tool._rtk_path_task is not None
+    assert grep_tool._rtk_path is None and grep_tool._rtk_path_task is None
 
 
-async def test_backup_fallback_paginates_every_mode(grep_tool: Grep) -> None:
-    """With ripgrep unavailable the pure-Python fallback still paginates.
-
-    Guards the offset/head_limit block shared by all three output modes in
-    ``_backup_grep_search`` (it used to be duplicated per mode).
-    """
+async def test_backup_fallback_paginates_every_mode(grep_tool: Grep):
+    """With ripgrep unavailable the pure-Python fallback paginates every mode cleanly."""
     grep_tool._rg_path = None
     grep_tool._rg_path_task = None
 
@@ -148,45 +143,31 @@ async def test_backup_fallback_paginates_every_mode(grep_tool: Grep) -> None:
             (root / name).write_text("marker one\nmarker two\n")
 
         files = await grep_tool(
-            Params(
-                pattern="marker",
-                path=str(root),
-                output_mode="files_with_matches",
-                head_limit=2,
-            )
+            Params(pattern="marker", path=str(root), output_mode="files_with_matches", head_limit=2)
         )
-        assert "Results truncated to 2 lines (total: 3)." in files.message
-        assert "Use offset=2 to see more." in files.message
-        assert len([ln for ln in str(files.output).splitlines() if ln]) == 2
+        assert files.message == ""
+        assert "Results are truncated: showing first 2 results." in files.output
+        body = [ln for ln in str(files.output).splitlines() if ln and not ln.startswith("(Results")]
+        assert len(body) == 2
 
         counts = await grep_tool(
-            Params(
-                pattern="marker",
-                path=str(root),
-                output_mode="count_matches",
-                head_limit=2,
-            )
+            Params(pattern="marker", path=str(root), output_mode="count_matches", head_limit=2)
         )
-        assert "Found 6 total occurrences across 3 files." in counts.message
-        assert "Results truncated to 2 lines (total: 3)." in counts.message
+        assert counts.message == ""
+        cbody = [ln for ln in str(counts.output).splitlines() if ln and not ln.startswith("(Results")]
+        assert len(cbody) == 2
 
         content = await grep_tool(
             Params(pattern="marker", path=str(root), output_mode="content", head_limit=2)
         )
-        assert "Results truncated to 2 lines (total: 6)." in content.message
+        assert content.message == ""
+        assert "(Results are truncated: showing first 2 results." in content.output
 
         later = await grep_tool(
-            Params(
-                pattern="marker",
-                path=str(root),
-                output_mode="content",
-                head_limit=2,
-                offset=1,
-            )
+            Params(pattern="marker", path=str(root), output_mode="content", head_limit=2, offset=1)
         )
-        assert "Results truncated to 2 lines (total: 6)." in later.message
-        assert "Use offset=3 to see more." in later.message
-        assert str(later.output).splitlines()[0] == "a.py:2:marker two"
+        assert "Use offset" not in later.output
+        assert any("Line 2: marker two" in ln for ln in str(later.output).splitlines())
 
 
 # ---------------------------------------------------------------------------

@@ -103,10 +103,71 @@ async def test_tool_search_response_capped_at_4000_chars() -> None:
     data = orjson.loads(output)
     assert data["tools"], "expected at least one compact entry"
     first = data["tools"][0]
-    assert "params" in first
-    assert "param_0" in first["params"]
-    assert "(required)" in first["params"]["param_0"]
-    assert "parameters" not in first  # compact summary, not full schema
+    assert "name" in first and "brief_description" in first and "namespace" in first
+    assert "params" not in first and "parameters" not in first
+    if data.get("truncated"):
+        assert "hint" in data
+        assert "next" in data
+        for more in data.get("more_tools", []):
+            assert set(more) == {"name", "brief_description"}
+
+
+@pytest.mark.asyncio
+async def test_tool_search_overflow_uses_more_tools_and_stays_valid_json() -> None:
+    runtime = _make_runtime()
+    client = _FakeMCPClient()
+    ts = KimiToolset()
+    # Direct deterministic check of the packing helper: 25 compact entries of
+    # 160-char briefs exceed 4000 chars together, so overflow goes to more_tools.
+    from kimi_cli.tools.tool_search import _serialize_capped
+
+    compact = [
+        {
+            "name": f"mcp__srv__tool_{i:02d}",
+            "brief_description": (f"Summary {i} " + "x" * 160)[:160],
+            "namespace": "srv",
+        }
+        for i in range(25)
+    ]
+    packed = orjson.loads(
+        _serialize_capped(
+            {
+                "mode": "search",
+                "total_matches": 25,
+                "tools": compact,
+                "next": 'Run tool_search(exact_name="<name>") to unlock.',
+            }
+        )
+    )
+    assert packed["tools"]
+    assert len(packed["tools"]) < 25
+    assert packed["truncated"] is True
+    assert "hint" in packed and "next" in packed
+    assert len(packed["more_tools"]) == 25 - len(packed["tools"])
+    for item in packed["more_tools"]:
+        assert set(item) == {"name", "brief_description"}
+    assert len(orjson.dumps(packed)) <= 4000
+
+    # End-to-end through tool_search: always valid JSON within the 4000 cap.
+    specs = [
+        (
+            "srv",
+            f"overflow_tool_{i}",
+            (f"Manage cloud resource {i} " + "detail " * 40),
+            _big_schema(4, 40),
+        )
+        for i in range(25)
+    ]
+    _add_mcp_tools(ts, runtime, client, specs)
+    assert ts.apply_extension_deferral(force=True) is True
+    res = await _run(
+        ts,
+        _call("tool_search", {"query": "cloud resource", "page_size": 25}, call_id="ts-more"),
+    )
+    output = res.return_value.output
+    assert len(output) <= 4000
+    data = orjson.loads(output)  # must always be valid JSON
+    assert data["tools"]
     if data.get("truncated"):
         assert "hint" in data
 
@@ -144,7 +205,10 @@ async def test_tool_search_exact_name_still_returns_usable_schema_within_cap() -
     schema = entry.get("parameters")
     assert isinstance(schema, dict)
     assert "properties" in schema
-    assert "param_0" in schema["properties"]
+    # All property keys survive budget compaction; only descriptions shrink.
+    assert set(schema["properties"]) == {f"param_{i}" for i in range(40)}
+    assert "param_0" in (schema.get("required") or [])
+    assert entry.get("schema_truncated") is True
 
 
 def _user(text: str) -> Message:

@@ -37,8 +37,17 @@ def _path_str(path: PathLike, base: PathLike | None) -> str:
     return raw
 
 
+def _normalized_path_key(path: PathLike, base: PathLike | None) -> str:
+    raw = _path_str(path, base)
+    try:
+        canonical = os.path.realpath(raw, strict=False)
+        return os.path.normcase(canonical)
+    except (OSError, ValueError):
+        return os.path.normcase(raw)
+
+
 def canonical_file_key(path: PathLike, *, base: PathLike | None = None) -> str:
-    """Return the canonical ``file:`` lock key for *path*.
+    """Return the canonical ``file:`` transaction lock key for *path*.
 
     Resolves relative paths against *base* (when given) or the process cwd,
     resolves symlinks/junctions (including the existing prefix of a not-yet
@@ -46,13 +55,17 @@ def canonical_file_key(path: PathLike, *, base: PathLike | None = None) -> str:
     one key.  Remote/non-local paths that cannot be resolved locally fall back
     to a deterministic normalized string key.
     """
-    raw = _path_str(path, base)
-    try:
-        canonical = os.path.realpath(raw, strict=False)
-        key = os.path.normcase(canonical)
-    except (OSError, ValueError):
-        key = os.path.normcase(raw)
-    return f"file:{key}"
+    return f"file:{_normalized_path_key(path, base)}"
+
+
+def operation_file_key(path: PathLike, *, base: PathLike | None = None) -> str:
+    """Return the ``file-op:`` operation lock key for *path*.
+
+    Shares :func:`canonical_file_key`'s realpath + normcase normalization but
+    lives in a separate namespace so ``locked_atomic_write_text`` can safely run
+    inside an outer ``file:`` transaction lock (``keyed_lock`` is non-reentrant).
+    """
+    return f"file-op:{_normalized_path_key(path, base)}"
 
 
 def file_lock_keys(*paths: PathLike | None, base: PathLike | None = None) -> tuple[str, ...]:
@@ -68,9 +81,9 @@ async def locked_atomic_write_text(
     encoding: str = "utf-8",
     errors: str = "strict",
 ) -> None:
-    """Atomically write *text* to *path* while holding the shared path lock."""
+    """Atomically write *text* to *path* under the ``file-op:`` operation lock."""
     target = Path(path)
-    async with keyed_lock(canonical_file_key(target)):
+    async with keyed_lock(operation_file_key(target)):
         await atomic_write_text_async(target, text, encoding=encoding, errors=errors)
 
 

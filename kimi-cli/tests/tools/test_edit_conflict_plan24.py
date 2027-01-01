@@ -85,8 +85,8 @@ async def test_edit_introducing_markers_warns(
         )
     )
     assert not result.is_error
-    assert "introduced" in result.message
-    assert "conflict marker block" in result.message
+    assert "introduced" in result.output
+    assert "conflict marker block" in result.output
 
 
 async def test_edit_keeps_ids_stable_with_read_registration(

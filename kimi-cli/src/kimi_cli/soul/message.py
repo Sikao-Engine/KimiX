@@ -105,35 +105,70 @@ def normalize_history(history: Sequence[Message]) -> list[Message]:
 
 
 def tool_result_to_message(tool_result: ToolResult) -> Message:
-    """Convert a tool result to a message."""
-    if tool_result.return_value.is_error:
-        message = tool_result.return_value.message
-        if not message:
-            # Defensive: an error result without an explanatory message used
-            # to abort the whole turn ("Error return value should have a
-            # message").  Fall back to the brief (or a generic text) so the
-            # model still learns that the call failed.
-            message = (
-                tool_result.return_value.brief
-                or f"{type(tool_result.return_value).__name__}: tool call failed."
-            )
-        if isinstance(tool_result.return_value, ToolRuntimeError):
-            message += "\nThis is an unexpected error and the tool is probably not working."
-        content: list[ContentPart] = [system(f"ERROR: {message}")]
-        if tool_result.return_value.output:
-            content.extend(_output_to_content_parts(tool_result.return_value.output))
+    """Convert a tool result to a message (single TextPart for plain text)."""
+    rv = tool_result.return_value
+    raw_parts = _output_to_content_parts(rv.output) if rv.output else []
+    plain_only = isinstance(rv.output, str) or all(
+        isinstance(p, TextPart) for p in raw_parts
+    )
+
+    if plain_only:
+        body = "\n".join(
+            p.text.rstrip("\r\n")
+            for p in raw_parts
+            if isinstance(p, TextPart) and p.text
+        ).strip("\n")
+        if rv.is_error:
+            msg = (
+                rv.message
+                or rv.brief
+                or f"{type(rv).__name__}: tool call failed."
+            ).strip()
+            if isinstance(rv, ToolRuntimeError):
+                msg = f"{msg}\n(Unexpected internal tool error.)"
+            if msg.startswith("Exit code:"):
+                text = f"{body.rstrip()}\n{msg}" if body else f"(no output)\n{msg}"
+            else:
+                head = msg if msg[:6].upper() == "ERROR:" else f"ERROR: {msg}"
+                text = f"{head}\n\n{body}" if body else head
+        else:
+            note = (rv.message or "").strip()
+            if note and body:
+                text = f"{note}\n\n{body}"
+            elif body:
+                text = body
+            elif note:
+                text = note
+            else:
+                text = "Tool output is empty."
+        content: list[ContentPart] = [TextPart(text=text)]
     else:
-        content: list[ContentPart] = []
-        if tool_result.return_value.message:
-            content.append(system(tool_result.return_value.message))
-        if tool_result.return_value.output:
-            content.extend(_output_to_content_parts(tool_result.return_value.output))
-        if not content:
-            content.append(system("Tool output is empty."))
-        elif not any(isinstance(part, TextPart) for part in content):
-            # Ensure at least one TextPart exists so the LLM API won't reject
-            # the message with "text content is empty" (see #1663).
-            content.insert(0, system("Tool returned non-text content."))
+        # Non-text / multimedia output keeps the multi-part layout with
+        # <system> metadata and the non-text TextPart guard.
+        if rv.is_error:
+            message = rv.message
+            if not message:
+                message = (
+                    rv.brief
+                    or f"{type(rv).__name__}: tool call failed."
+                )
+            if isinstance(rv, ToolRuntimeError):
+                message += "\nThis is an unexpected error and the tool is probably not working."
+            content = [system(f"ERROR: {message}")]
+            if rv.output:
+                content.extend(_output_to_content_parts(rv.output))
+        else:
+            content = []
+            if rv.message:
+                content.append(system(rv.message))
+            if rv.output:
+                content.extend(_output_to_content_parts(rv.output))
+            if not content:
+                content.append(system("Tool output is empty."))
+            elif not any(isinstance(part, TextPart) for part in content):
+                # Ensure at least one TextPart exists so the LLM API won't reject
+                # the message with "text content is empty" (see #1663).
+                content.insert(0, system("Tool returned non-text content."))
 
     return Message(
         role="tool",

@@ -24,8 +24,7 @@ async def test_write_introduced_parse_failure_records_blackbox_and_reverts(
     # A write that leaves the file unparsable is rolled back and reported as
     # an error: the new file is removed again.
     assert result.is_error
-    assert "no longer parses" in result.message
-    assert "NOT applied" in result.message
+    assert result.message.startswith("Write not applied to written.py:")
     assert not await file_path.exists()
 
     log_path = Path(str(temp_work_dir)) / ".kimix_cache" / "edit-blackbox.jsonl"
@@ -44,8 +43,8 @@ async def test_edit_introduced_parse_failure_records_blackbox_and_warns(
 
     # The edit stays applied; the parse failure is surfaced as a warning only.
     assert not result.is_error
-    assert "no longer parses" in result.message
-    assert "Applied anyway" in result.message
+    assert "no longer parses" in result.output
+    assert "Applied anyway" in result.output
     assert await file_path.read_text() == "x =\n"
 
     log_path = Path(str(temp_work_dir)) / ".kimix_cache" / "edit-blackbox.jsonl"
@@ -72,7 +71,7 @@ async def test_edit_indentation_drift_is_auto_repaired(
     )
 
     assert not result.is_error
-    assert "automatic syntax repair" in result.message
+    assert "automatic syntax repair" in result.output
     assert "def foo():" in await file_path.read_text()
     # Ensure the repaired file parses.
     import ast
@@ -93,8 +92,8 @@ async def test_edit_parse_failure_disabled_auto_repair_warns_only(
     )
 
     assert not result.is_error
-    assert "no longer parses" in result.message
-    assert "automatic syntax repair" not in result.message
+    assert "no longer parses" in result.output
+    assert "automatic syntax repair" not in result.output
     assert await file_path.read_text() == "x =\n"
 
 

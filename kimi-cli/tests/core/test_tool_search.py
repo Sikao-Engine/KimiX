@@ -215,9 +215,16 @@ async def test_tool_search_bm25_exact_server_and_pagination() -> None:
     res = await _run(ts, _call("tool_search", {"query": "pull request branch"}))
     assert not res.return_value.is_error
     data = orjson.loads(res.return_value.output)
-    assert data["tools"][0]["name"] == "mcp__github__create_pull_request"
-    assert "head" in data["tools"][0]["params"]
-    assert data["tools"][0]["params"]["head"] == "string"
+    first = data["tools"][0]
+    assert first["name"] == "mcp__github__create_pull_request"
+    assert "brief_description" in first and first["brief_description"]
+    assert "namespace" in first
+    assert "params" not in first and "parameters" not in first
+    assert "activated" not in data and "schema_hint" not in data
+    assert data["next"] == (
+        'Run tool_search(exact_name="<name>") for the tool(s) you want to unlock '
+        "and get their full schema."
+    )
 
     # Cross-lingual CJK query
     res_cjk = await _run(ts, _call("tool_search", {"query": "发送频道消息"}, call_id="tc-2"))
@@ -238,7 +245,10 @@ async def test_tool_search_bm25_exact_server_and_pagination() -> None:
     )
     data_exact = orjson.loads(res_exact.return_value.output)
     assert data_exact["mode"] == "exact"
-    assert data_exact["tools"][0]["name"] == "mcp__github__list_issues"
+    exact_tool = data_exact["tools"][0]
+    assert exact_tool["name"] == "mcp__github__list_issues"
+    assert "state" in exact_tool["parameters"]["properties"]
+    assert exact_tool["parameters"]["properties"]["state"]["enum"] == ["open", "closed"]
 
 
 async def test_mcp_invoke_preserves_coercion_hooks_approval_and_hidden_guard() -> None:

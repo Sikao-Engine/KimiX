@@ -805,13 +805,25 @@ async def test_python_and_shell_tools_bump_workspace_epoch(session) -> None:
 
     # A read-only runtime blocks mutating commands before any process spawns;
     # the epoch hook still fires in the tool wrapper's finally block.
-    readonly_runtime = SimpleNamespace(read_only=True, subagent_type=None)
+    readonly_runtime = SimpleNamespace(
+        read_only=True,
+        subagent_type=None,
+        config=SimpleNamespace(loop_control=SimpleNamespace(default_shell="bash")),
+    )
     bash_tool = Bash(session, readonly_runtime)
     bash_result = await bash_tool(BashParams(cmd="touch should_not_exist.txt", mode="execute"))
     assert bash_result.is_error
     assert get_session_epoch(session, "workspace") == 2
 
-    pwsh_tool = Powershell(session, readonly_runtime)
+    try:
+        pwsh_tool = Powershell(session, readonly_runtime)
+    except Exception as exc:
+        # On POSIX hosts without pwsh installed, Powershell raises SkipThisTool.
+        from kimi_cli.tools import SkipThisTool
+
+        if isinstance(exc, SkipThisTool):
+            return
+        raise
     pwsh_result = await pwsh_tool(
         PowershellParams(command="New-Item should_not_exist.txt", mode="execute")
     )

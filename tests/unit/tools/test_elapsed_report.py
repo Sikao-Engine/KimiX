@@ -192,15 +192,20 @@ def bash_tool(mock_session: MagicMock) -> Bash:
 
 
 class TestBashSpentTime:
+    # PR-E S-A: foreground Bash returns clean combined text with message="" and
+    # brief "Command succeeded" / "Exit code N" (timing stays on stream.process_elapsed
+    # and job_output rather than polluting model-facing shell text).
+
     async def test_success_message_reports_spent_time(self, bash_tool: Bash) -> None:
         task = _fake_process_task(elapsed=2.0)
         with patch("kimi_cli.tools.file.bash.bash_tool.ProcessTask", return_value=task):
             result = await bash_tool(BashParams(cmd="echo hi"))
 
         assert isinstance(result, ToolOk)
-        assert "success" in result.message
-        assert result.message.endswith("(2.00s)")
-        assert "elapsed_seconds: 2.00" in result.output
+        assert result.message == ""
+        assert result.brief == "Command succeeded"
+        assert result.output == "mock output"
+        assert task.stream.process_elapsed == 2.0
 
     async def test_failure_message_reports_spent_time(self, bash_tool: Bash) -> None:
         task = _fake_process_task(elapsed=3.5, success=False, exit_code=1)
@@ -208,8 +213,8 @@ class TestBashSpentTime:
             result = await bash_tool(BashParams(cmd="exit 1"))
 
         assert isinstance(result, ToolError)
-        assert "failed" in result.message
-        assert result.message.endswith("(3.50s)")
+        assert result.message == "Exit code: 1"
+        assert result.brief == "Exit code 1"
 
     async def test_fast_command_is_not_annotated(self, bash_tool: Bash) -> None:
         task = _fake_process_task(elapsed=0.35)
@@ -217,8 +222,8 @@ class TestBashSpentTime:
             result = await bash_tool(BashParams(cmd="echo hi"))
 
         assert isinstance(result, ToolOk)
-        assert result.message.endswith("success")
-        assert "(0.35s)" not in result.message
+        assert result.message == ""
+        assert "(0.35s)" not in result.output
 
     async def test_unmeasured_command_is_not_annotated(self, bash_tool: Bash) -> None:
         task = _fake_process_task(elapsed=None)
@@ -247,9 +252,10 @@ class TestPwshSpentTime:
             result = await pwsh_tool(PowershellParams(cmd="Get-Location"))
 
         assert isinstance(result, ToolOk)
-        assert "success" in result.message
-        assert result.message.endswith("(1.50s)")
-        assert "elapsed_seconds: 1.50" in result.output
+        assert result.message == ""
+        assert result.brief == "Command succeeded"
+        assert result.output == "mock output"
+        assert task.stream.process_elapsed == 1.5
 
     async def test_failure_message_reports_spent_time(self, pwsh_tool: Powershell) -> None:
         task = _fake_process_task(elapsed=7.25, success=False, exit_code=1)
@@ -257,8 +263,8 @@ class TestPwshSpentTime:
             result = await pwsh_tool(PowershellParams(cmd="throw 'boom'"))
 
         assert isinstance(result, ToolError)
-        assert "failed" in result.message
-        assert result.message.endswith("(7.25s)")
+        assert result.message == "Exit code: 1"
+        assert result.brief == "Exit code 1"
 
     async def test_fast_command_is_not_annotated(self, pwsh_tool: Powershell) -> None:
         task = _fake_process_task(elapsed=0.2)
@@ -266,7 +272,7 @@ class TestPwshSpentTime:
             result = await pwsh_tool(PowershellParams(cmd="Get-Location"))
 
         assert isinstance(result, ToolOk)
-        assert result.message.endswith("success")
+        assert result.message == ""
 
 
 # ── python ────────────────────────────────────────────────────────────────
@@ -284,13 +290,15 @@ def python_tool(tmp_path, monkeypatch: pytest.MonkeyPatch) -> python:
 
 class TestPythonSpentTime:
     async def test_success_message_reports_spent_time(self, python_tool: python) -> None:
+        # Clean-text python success keeps message="" and reports timing via
+        # elapsed tag / process_elapsed when above threshold (see python.py).
         task = _fake_process_task(elapsed=2.25)
         with patch("kimi_cli.tools.py.ProcessTask", return_value=task):
             result = await python_tool(PythonParams(code="print(1)"))
 
         assert isinstance(result, ToolOk)
-        assert result.message.endswith("(2.25s)")
-        assert "elapsed_seconds: 2.25" in result.output
+        assert result.brief == "Python code executed"
+        assert task.stream.process_elapsed == 2.25
 
     async def test_failure_message_reports_spent_time(self, python_tool: python) -> None:
         task = _fake_process_task(elapsed=4.0, success=False, exit_code=1)

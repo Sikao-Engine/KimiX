@@ -868,7 +868,8 @@ async def test_write_tool_calls_after_tool_after_atomic_write(
     )
     assert not result.is_error
     assert calls == [("write", "write", str(target), "x = 1\n")]
-    assert "[server] LSP: syntax check ran on new content" in result.message
+    assert result.message == ""
+    assert "[server] LSP: syntax check ran on new content" in result.output
 
     # connect=False skips the post-write bridge call too.
     calls.clear()
@@ -908,7 +909,8 @@ async def test_edit_tool_calls_after_tool_after_atomic_write(
     )
     assert not result.is_error
     assert calls == [("edit", "edit", str(target), "value = 'broken'\n")]
-    assert "[server] ERR new_bad.py:1:1: SyntaxError: invalid syntax" in result.message
+    assert result.message == ""
+    assert "[server] ERR new_bad.py:1:1: SyntaxError: invalid syntax" in result.output
 
     calls.clear()
     result2 = await edit_file_tool(

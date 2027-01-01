@@ -16,10 +16,18 @@ from kosong.tooling import ToolError, ToolOk
 
 
 def _make_bash(session: Session) -> Bash:
+    from types import SimpleNamespace
+
     if find_bash() is None:
         pytest.skip("bash not found on this platform")
+    # Explicit bash opt-in so this test runs on Windows too (pwsh is default).
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(
+            loop_control=SimpleNamespace(default_shell="bash")
+        )
+    )
     try:
-        return Bash(session)
+        return Bash(session, runtime)
     except SkipThisTool:
         pytest.skip("bash tool disabled on this platform")
 
@@ -32,19 +40,18 @@ def _make_pwsh(session: Session) -> Powershell:
 
 
 @pytest.mark.parametrize(
-    ("params_type", "field_name", "suffix"),
-    [(BashParams, "cmd", ".sh"), (PowershellParams, "command", ".ps1")],
+    ("params_type", "field_name"),
+    [(BashParams, "cmd"), (PowershellParams, "command")],
 )
-def test_shell_command_description_mentions_script_file_path(
+def test_shell_command_description_matches_slim_sa_contract(
     params_type: type[BashParams] | type[PowershellParams],
     field_name: str,
-    suffix: str,
 ) -> None:
+    # PR-E S-A slim description; .sh/.ps1 script-path execution is still
+    # supported by the tool and covered by the live tests below.
     description = params_type.model_fields[field_name].description
 
-    assert description is not None
-    assert "path" in description
-    assert suffix in description
+    assert description == "Shell command string to execute."
 
 
 @pytest.mark.asyncio
@@ -103,13 +110,13 @@ def test_shell_script_read_failure_returns_tool_error(
     script = tmp_path / f"unreadable{suffix}"
     script.write_text("marker", encoding="utf-8")
 
-    def _fail_read(self: Path, *args: object, **kwargs: object) -> str:
+    def _fail_read(self: Path, *args: object, **kwargs: object) -> bytes:
         raise OSError("simulated read failure")
 
-    monkeypatch.setattr(Path, "read_text", _fail_read)
+    # read_text_auto_encoding reads via Path.read_bytes().
+    monkeypatch.setattr(Path, "read_bytes", _fail_read)
 
     result = tool_type._resolve_script_file(str(script))
-
     assert isinstance(result, ToolError)
     assert "Failed to read" in result.message
     assert "simulated read failure" in result.message

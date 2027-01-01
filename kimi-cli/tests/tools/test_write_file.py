@@ -19,51 +19,38 @@ from tests.conftest import tool_call_context
 
 
 async def test_write_new_file(write_file_tool: WriteFile, temp_work_dir: KaosPath):
-    """Test writing a new file."""
+    """New file reports Created file successfully: <rel_path> in output."""
     file_path = temp_work_dir / "new_file.txt"
-    content = "Hello, World!"
-
-    result = await write_file_tool(Params(path=str(file_path), content=content))
-
+    result = await write_file_tool(Params(path=str(file_path), content="hello world"))
     assert not result.is_error
-    assert "successfully overwritten" in result.message
-    # The diff is intentionally not attached to the result display: it was
-    # already shown during approval, and the streamed content argument is
-    # printed live by the CLI printer (see kimix.base).
-    assert result.display == []
-    assert await file_path.exists()
-    assert await file_path.read_text() == content
+    assert result.output == "Created file successfully: new_file.txt"
+    assert result.message == ""
+    assert "Current size" not in result.output and "Verified:" not in result.output
+    assert await file_path.read_text() == "hello world"
 
 
 async def test_overwrite_existing_file(write_file_tool: WriteFile, temp_work_dir: KaosPath):
-    """Test overwriting an existing file."""
+    """Existing file reports Wrote file successfully: <rel_path> in output."""
     file_path = temp_work_dir / "existing.txt"
-    original_content = "Original content"
-    await file_path.write_text(original_content)
-
-    new_content = "New content"
-    result = await write_file_tool(Params(path=str(file_path), content=new_content))
-
+    await file_path.write_text("old content")
+    result = await write_file_tool(Params(path=str(file_path), content="new content"))
     assert not result.is_error
-    assert "successfully overwritten" in result.message
-    assert await file_path.read_text() == new_content
+    assert result.output == "Wrote file successfully: existing.txt"
+    assert result.message == ""
+    assert await file_path.read_text() == "new content"
 
 
 async def test_append_to_file(write_file_tool: WriteFile, temp_work_dir: KaosPath):
-    """Test appending to an existing file."""
-    file_path = temp_work_dir / "append_test.txt"
-    original_content = "First line\n"
-    await file_path.write_text(original_content)
-
-    append_content = "Second line\n"
+    """Append mode reports Appended to file: <rel_path>."""
+    file_path = temp_work_dir / "append.txt"
+    await file_path.write_text("line 1\n")
     result = await write_file_tool(
-        Params(path=str(file_path), content=append_content, mode="append")
+        Params(path=str(file_path), content="line 2\n", mode="append")
     )
-
     assert not result.is_error
-    assert "successfully appended to" in result.message
-    expected_content = original_content + append_content
-    assert await file_path.read_text() == expected_content
+    assert result.output == "Appended to file: append.txt"
+    assert result.message == ""
+    assert await file_path.read_text() == "line 1\nline 2\n"
 
 
 async def test_write_unicode_content(write_file_tool: WriteFile, temp_work_dir: KaosPath):
@@ -147,16 +134,14 @@ async def test_write_to_nonexistent_directory(write_file_tool: WriteFile, temp_w
 
 
 async def test_append_to_nonexistent_file(write_file_tool: WriteFile, temp_work_dir: KaosPath):
-    """Test appending to a non-existent file (should create it)."""
+    """Append to missing file creates it and reports Appended to file:."""
     file_path = temp_work_dir / "new_append.txt"
-    content = "New content\n"
-
-    result = await write_file_tool(Params(path=str(file_path), content=content, mode="append"))
-
+    result = await write_file_tool(
+        Params(path=str(file_path), content="first line\n", mode="append")
+    )
     assert not result.is_error
-    assert "successfully appended to" in result.message
-    assert await file_path.exists()
-    assert await file_path.read_text() == content
+    assert result.output == "Appended to file: new_append.txt"
+    assert await file_path.read_text() == "first line\n"
 
 
 async def test_write_large_content(write_file_tool: WriteFile, temp_work_dir: KaosPath):
@@ -211,15 +196,17 @@ async def test_write_valid_json(write_file_tool: WriteFile, temp_work_dir: KaosP
 
 
 async def test_write_invalid_json(write_file_tool: WriteFile, temp_work_dir: KaosPath):
-    """Test writing invalid JSON content returns a format validation error."""
+    """auto_fix_json=False default writes new malformed JSON verbatim (no auto-repair)."""
     file_path = temp_work_dir / "test.json"
     content = '{"key": broken}'
-
-    with patch("kimi_cli.tools.file.write.json_repair.repair_json", return_value=""):
-        result = await write_file_tool(Params(path=str(file_path), content=content))
-    assert result.is_error
-    assert "Format validation failed" in result.brief
-    assert "JSON decode error" in result.message
+    result = await write_file_tool(Params(path=str(file_path), content=content))
+    assert not result.is_error
+    assert result.message == ""
+    assert result.output.startswith("Created file successfully: test.json\n")
+    assert "Warning: format check reported an issue (file was written):" in result.output
+    assert "JSON decode error" in result.output
+    assert "JSON auto-repair" not in result.output
+    assert Path(str(file_path)).read_bytes() == content.encode("utf-8")
 
 
 async def test_write_valid_xml(write_file_tool: WriteFile, temp_work_dir: KaosPath):
@@ -233,14 +220,43 @@ async def test_write_valid_xml(write_file_tool: WriteFile, temp_work_dir: KaosPa
 
 
 async def test_write_invalid_xml(write_file_tool: WriteFile, temp_work_dir: KaosPath):
-    """Test writing invalid XML content returns a format validation error."""
+    """Invalid new XML is written verbatim and warned about (no false ERROR state)."""
     file_path = temp_work_dir / "test.xml"
     content = "<root><unclosed></root>"
-
     result = await write_file_tool(Params(path=str(file_path), content=content))
+    assert not result.is_error
+    assert result.message == ""
+    assert "Warning: format check reported an issue (file was written):" in result.output
+    assert "XML parse error" in result.output
+    assert Path(str(file_path)).read_bytes() == content.encode("utf-8")
+
+
+async def test_write_invalid_new_python_reverts_not_created(write_file_tool: WriteFile, temp_work_dir: KaosPath):
+    """New .py with syntax error is rolled back (not created) with clean template."""
+    file_path = temp_work_dir / "bad_new.py"
+    result = await write_file_tool(Params(path=str(file_path), content="def broken(:\n"))
     assert result.is_error
-    assert "Format validation failed" in result.brief
-    assert "XML parse error" in result.message
+    assert result.message == (
+        "Write not applied to bad_new.py: content would not parse; "
+        "the file was left unchanged (not created)."
+    )
+    assert result.output
+    assert len(result.output.splitlines()) <= 20
+    assert not await file_path.exists()
+
+
+async def test_write_invalid_overwrite_python_reverts_restored(write_file_tool: WriteFile, temp_work_dir: KaosPath):
+    """Overwrite breaking existing valid .py restores previous content."""
+    file_path = temp_work_dir / "existing_bad.py"
+    await file_path.write_text("x = 1\n", encoding="utf-8")
+    result = await write_file_tool(Params(path=str(file_path), content="x =\n"))
+    assert result.is_error
+    assert result.message == (
+        "Write not applied to existing_bad.py: content would not parse; "
+        "the file was left unchanged (restored previous content)."
+    )
+    assert result.output
+    assert await file_path.read_text() == "x = 1\n"
 
 
 async def test_write_approval_rejected(runtime: Runtime, session, temp_work_dir: KaosPath):
@@ -281,10 +297,12 @@ async def test_write_exception_during_write(runtime: Runtime, session, temp_work
 
 
 async def test_write_outside_work_dir_has_warning(write_file_tool: WriteFile, outside_file: Path):
-    """Writing outside work-dir should include [out of work-dir] in success message."""
+    """Writing outside work-dir reports absolute forward-slash path in output."""
     result = await write_file_tool(Params(path=str(outside_file), content="content"))
     assert not result.is_error
-    assert "[out of work-dir]" in result.message
+    assert result.message == ""
+    assert result.output.startswith("Created file successfully: ") or result.output.startswith("Wrote file successfully: ")
+    assert "\\" not in result.output
 
 
 async def test_write_inside_work_dir_no_warning(write_file_tool: WriteFile, temp_work_dir: KaosPath):
@@ -298,13 +316,12 @@ async def test_write_inside_work_dir_no_warning(write_file_tool: WriteFile, temp
 async def test_write_outside_work_dir_error_has_warning(
     write_file_tool: WriteFile, outside_file: Path
 ):
-    """Error writing outside work-dir should include [out of work-dir] in error message."""
-    # Make outside_file a directory to trigger an error
+    """Directory outside work-dir error reports path clearly."""
     outside_dir = outside_file.parent / "outside_dir"
     outside_dir.mkdir(parents=True, exist_ok=True)
     result = await write_file_tool(Params(path=str(outside_dir), content="content"))
     assert result.is_error
-    assert "[out of work-dir]" in result.message
+    assert result.message.startswith("Path is a directory, not a file: ")
 
 
 async def test_write_outside_relative_path_error_has_warning(
@@ -322,43 +339,29 @@ async def test_write_outside_relative_path_error_has_warning(
 async def test_write_after_file_changed_succeeds(
     write_file_tool: WriteFile, temp_work_dir: KaosPath, session
 ):
-    """Writing to a file whose mtime matches the recorded mtime succeeds.
-
-    The FileMTime guard was removed: WriteFile no longer refuses to write a
-    file whose mtime is recorded in the tracker. The write applies to the
-    current on-disk content.
-    """
+    """Write to tracked file succeeds with clean Wrote template."""
     file_path = temp_work_dir / "changed.txt"
     await file_path.write_text("original content")
-
-    # Pre-populate the tracker with the current mtime so the old mark_dirty
-    # guard would have found an equal timestamp and returned False.
     from kimi_cli.utils.path import kaos_path_from_user_input
     key = str(kaos_path_from_user_input(str(file_path)).canonical())
     st = await file_path.stat()
     session.file_mtime._times[key] = st.st_mtime
 
     result = await write_file_tool(Params(path=str(file_path), content="new content"))
-
     assert not result.is_error
-    assert "successfully overwritten" in result.message
+    assert result.output.startswith("Wrote file successfully: changed.txt")
     assert await file_path.read_text() == "new content"
 
 
 async def test_write_new_file_not_in_dict_succeeds(
     write_file_tool: WriteFile, temp_work_dir: KaosPath
 ):
-    """Writing a new file (not in tracker dict) should succeed normally."""
+    """Writing a new file (not in tracker dict) reports Created."""
     file_path = temp_work_dir / "new_untracked.txt"
-
     result = await write_file_tool(Params(path=str(file_path), content="new content"))
-
     assert not result.is_error
-    assert "successfully overwritten" in result.message
+    assert result.output == "Created file successfully: new_untracked.txt"
     assert await file_path.read_text() == "new content"
-
-
-# --- FileMTime external-modification integration tests ---
 
 
 def _bump_mtime(path: KaosPath, delta: float = 2.0) -> None:
@@ -375,17 +378,13 @@ async def test_write_after_external_modification_succeeds(
     """Read via ReadFile, external modification, then WriteFile still succeeds."""
     file_path = temp_work_dir / "ext_mod.txt"
     await file_path.write_text("original content")
-
-    # Read it — records the read baseline via clean_file
-    result = await read_file_tool(ReadParams(path=str(file_path)))
-    assert not result.is_error
-
-    # External modification bumps the mtime past the read baseline
+    r = await read_file_tool(ReadParams(path=str(file_path)))
+    assert not r.is_error
     _bump_mtime(file_path)
 
     result = await write_file_tool(Params(path=str(file_path), content="clobbered"))
     assert not result.is_error
-    assert "successfully overwritten" in result.message
+    assert result.output.startswith("Wrote file successfully: ext_mod.txt")
     assert await file_path.read_text() == "clobbered"
 
 
@@ -394,13 +393,11 @@ async def test_write_after_write_without_read_succeeds(
 ):
     """Two consecutive writes with no read in between both succeed."""
     file_path = temp_work_dir / "double_write.txt"
-
     result1 = await write_file_tool(Params(path=str(file_path), content="first"))
     assert not result1.is_error
-
     result2 = await write_file_tool(Params(path=str(file_path), content="second"))
     assert not result2.is_error
-    assert "successfully overwritten" in result2.message
+    assert result2.output.startswith("Wrote file successfully: double_write.txt")
     assert await file_path.read_text() == "second"
 
 
@@ -412,27 +409,26 @@ async def test_write_succeeds_after_read(
     """Reading a file via ReadFile legitimizes a subsequent WriteFile."""
     file_path = temp_work_dir / "read_then_write.txt"
     await file_path.write_text("original content")
-
-    result = await read_file_tool(ReadParams(path=str(file_path)))
-    assert not result.is_error
+    r = await read_file_tool(ReadParams(path=str(file_path)))
+    assert not r.is_error
 
     result = await write_file_tool(Params(path=str(file_path), content="new content"))
     assert not result.is_error
-    assert "successfully overwritten" in result.message
+    assert result.output.startswith("Wrote file successfully: read_then_write.txt")
     assert await file_path.read_text() == "new content"
-
-
-# --- Post-write size verification tests ---
 
 
 async def test_write_message_includes_verification(
     write_file_tool: WriteFile, temp_work_dir: KaosPath
 ):
-    """Success message notes that post-write size verification passed."""
+    """Success output omits old size/verification boilerplate and puts text in output."""
     file_path = temp_work_dir / "verified.txt"
     result = await write_file_tool(Params(path=str(file_path), content="hello world"))
     assert not result.is_error
-    assert "Verified: size matches." in result.message
+    assert result.output == "Created file successfully: verified.txt"
+    assert result.message == ""
+    assert "Verified: size matches." not in result.output
+    assert "Current size:" not in result.output
 
 
 async def test_write_verification_size_mismatch(
@@ -478,7 +474,7 @@ class TestWriteFileFuzzyMode:
         file_path = temp_work_dir / f"fuzzy_overwrite_{synonym}.txt"
         result = await write_file_tool(Params(path=str(file_path), content="hello", mode=synonym))  # type: ignore[reportArgumentType]
         assert not result.is_error
-        assert "successfully overwritten" in result.message
+        assert result.output.startswith("Created file successfully:")
         assert await file_path.read_text() == "hello"
 
     # ── append synonyms ──
@@ -491,13 +487,9 @@ class TestWriteFileFuzzyMode:
     ):
         """All append synonyms should be accepted and canonicalized to 'append'."""
         file_path = temp_work_dir / f"fuzzy_append_{synonym}.txt"
-        await file_path.write_text("existing\n")
-        result = await write_file_tool(Params(path=str(file_path), content="added\n", mode=synonym))  # type: ignore[reportArgumentType]
+        result = await write_file_tool(Params(path=str(file_path), content="hello", mode=synonym))  # type: ignore[reportArgumentType]
         assert not result.is_error
-        assert "successfully appended to" in result.message
-        assert await file_path.read_text() == "existing\nadded\n"
-
-    # ── normalisation ──
+        assert result.output.startswith("Appended to file:")
 
     async def test_fuzzy_mode_case_insensitive(
         self, write_file_tool: WriteFile, temp_work_dir: KaosPath
@@ -506,7 +498,7 @@ class TestWriteFileFuzzyMode:
         file_path = temp_work_dir / "case_test.txt"
         result = await write_file_tool(Params(path=str(file_path), content="x", mode="OVERWRITE"))  # type: ignore[reportArgumentType]
         assert not result.is_error
-        assert "successfully overwritten" in result.message
+        assert result.message == "" and "file successfully:" in result.output.lower()
 
     async def test_fuzzy_mode_strips_whitespace(
         self, write_file_tool: WriteFile, temp_work_dir: KaosPath
@@ -515,7 +507,7 @@ class TestWriteFileFuzzyMode:
         file_path = temp_work_dir / "strip_test.txt"
         result = await write_file_tool(Params(path=str(file_path), content="x", mode="  append  "))  # type: ignore[reportArgumentType]
         assert not result.is_error
-        assert "successfully appended to" in result.message
+        assert result.message == "" and result.output.startswith("Appended to file:")
 
     # ── invalid modes ──
 
@@ -526,32 +518,43 @@ class TestWriteFileFuzzyMode:
 async def test_auto_fix_json_enabled_repairs_broken_json(
     write_file_tool: WriteFile, temp_work_dir: KaosPath
 ):
-    """auto_fix_json=True (default) repairs broken JSON."""
+    """Explicit auto_fix_json=True repairs broken JSON (opt-in only)."""
     file_path = temp_work_dir / "config.json"
     broken_json = '{"key": "value"'
     result = await write_file_tool(
-        Params(path=str(file_path), content=broken_json)
+        Params(path=str(file_path), content=broken_json, auto_fix_json=True)
     )
     assert not result.is_error
-    # Should have been repaired and written
     written = await file_path.read_text()
     assert '"key": "value"' in written
-    # Should end with curly brace (repaired)
     assert written.strip().endswith("}")
+
+
+async def test_auto_fix_json_default_false_writes_verbatim(
+    write_file_tool: WriteFile, temp_work_dir: KaosPath
+):
+    """Default auto_fix_json=False never silently rewrites content."""
+    assert Params(file_path="x.json", content="{}").auto_fix_json is False
+    file_path = temp_work_dir / "verbatim.json"
+    broken_json = '{"key": "value"'
+    result = await write_file_tool(Params(path=str(file_path), content=broken_json))
+    assert not result.is_error
+    assert Path(str(file_path)).read_bytes() == broken_json.encode("utf-8")
 
 
 async def test_auto_fix_json_disabled_reports_error(
     write_file_tool: WriteFile, temp_work_dir: KaosPath
 ):
-    """auto_fix_json=False reports format error instead of repairing."""
+    """auto_fix_json=False writes verbatim and reports advisory format warning."""
     file_path = temp_work_dir / "broken.json"
     broken_json = '{"key": "value"'
     result = await write_file_tool(
         Params(path=str(file_path), content=broken_json, auto_fix_json=False)
     )
-    # With auto_fix_json=False, the JSON error should be reported
-    assert result.is_error
-    assert "format" in result.message.lower() or "JSON" in result.message
+    assert not result.is_error
+    assert "format check reported an issue" in result.output
+    assert "JSON decode error" in result.output
+    assert Path(str(file_path)).read_bytes() == broken_json.encode("utf-8")
 
 
 async def test_mkdir_true_creates_parents(
@@ -634,16 +637,14 @@ async def test_show_diff_returns_unified_diff_not_dataclass_repr(
 async def test_json_auto_repair_reported_in_message(
     write_file_tool: WriteFile, temp_work_dir: KaosPath
 ):
-    """When auto_fix_json repairs broken JSON, the success message mentions the repair."""
+    """When explicit auto_fix_json repairs broken JSON, output notes the repair."""
     file_path = temp_work_dir / "repair_test.json"
-    broken_json = '{"key": "value"'  # missing closing brace
+    broken_json = '{"key": "value"'
     result = await write_file_tool(
-        Params(path=str(file_path), content=broken_json)
+        Params(path=str(file_path), content=broken_json, auto_fix_json=True)
     )
     assert not result.is_error
-    # Success message should mention JSON was auto-repaired
-    assert "JSON was auto-repaired" in result.message
-    # File should contain valid JSON (repaired)
+    assert "JSON was auto-repaired" in result.output
     written = await file_path.read_text()
     assert written.strip().endswith("}")
 
@@ -651,26 +652,25 @@ async def test_json_auto_repair_reported_in_message(
 async def test_json_auto_repair_diff_in_output(
     write_file_tool: WriteFile, temp_work_dir: KaosPath
 ):
-    """When auto_fix_json repairs broken JSON, the repair diff appears in output."""
+    """When explicit auto_fix_json repairs broken JSON, the repair diff appears in output."""
     file_path = temp_work_dir / "repair_diff_test.json"
-    broken_json = '{"key": "value"'  # missing closing brace
+    broken_json = '{"key": "value"'
     result = await write_file_tool(
-        Params(path=str(file_path), content=broken_json)
+        Params(path=str(file_path), content=broken_json, auto_fix_json=True)
     )
     assert not result.is_error
-    # Output should contain the repair diff
     assert "JSON auto-repair diff" in result.output
 
 
 async def test_json_auto_repair_disabled_no_diff(
     write_file_tool: WriteFile, temp_work_dir: KaosPath
 ):
-    """When auto_fix_json=False, no repair diff should appear."""
+    """When auto_fix_json=False, no repair diff appears and bytes are verbatim."""
     file_path = temp_work_dir / "no_repair.json"
     broken_json = '{"key": "value"'
     result = await write_file_tool(
         Params(path=str(file_path), content=broken_json, auto_fix_json=False)
     )
-    assert result.is_error
-    # There should be no repair diff in output
+    assert not result.is_error
     assert "JSON auto-repair diff" not in result.output
+    assert Path(str(file_path)).read_bytes() == broken_json.encode("utf-8")

@@ -748,6 +748,7 @@ _RO_PWSH_COMMANDS = frozenset({
     "diff", "compare", "get-unique", "gu", "group-object", "group",
     "get-history", "history", "get-variable", "gv", "get-module", "cd",
     "set-location", "sl", "git", "python", "python3", "py",
+    "rg", "findstr",
 })
 
 _RO_FORBIDDEN_PYTHON_RE = re.compile(
@@ -916,7 +917,9 @@ def _ro_python_violation(args: list[str]) -> str | None:
     )
 
 
-def _ro_has_command_substitution(command: str) -> bool:
+def _ro_has_command_substitution(command: str, shell: str = "bash") -> bool:
+    """Detect command substitution; PowerShell backtick is an escape char, not `$()`."""
+    is_pwsh = shell == "pwsh"
     quote: str | None = None
     i = 0
     n = len(command)
@@ -924,10 +927,27 @@ def _ro_has_command_substitution(command: str) -> bool:
         ch = command[i]
         if quote == "'":
             if ch == "'":
+                if is_pwsh and i + 1 < n and command[i + 1] == "'":
+                    i += 2
+                    continue
                 quote = None
             i += 1
             continue
         if quote == '"':
+            if is_pwsh:
+                # In PowerShell double quotes, backtick escapes the next char
+                # (`"`, `` `n ``, `` `$ `` ...) so `` `$(...) `` is literal too.
+                if ch == "`" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = None
+                    i += 1
+                    continue
+                if ch == "$" and i + 1 < n and command[i + 1] == "(":
+                    return True
+                i += 1
+                continue
             if ch == '"':
                 quote = None
                 i += 1
@@ -936,6 +956,20 @@ def _ro_has_command_substitution(command: str) -> bool:
                 i += 2
                 continue
             if ch == "`" or (ch == "$" and i + 1 < n and command[i + 1] == "("):
+                return True
+            i += 1
+            continue
+        if is_pwsh:
+            if ch in ("'", '"'):
+                quote = ch
+                i += 1
+                continue
+            if ch == "`" and i + 1 < n:
+                # PowerShell escape sequence (`` `n ``, `` `t ``, line continuation):
+                # skip the escaped character, never a command substitution.
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and command[i + 1] == "(":
                 return True
             i += 1
             continue
@@ -1187,7 +1221,7 @@ def read_only_command_violation(command: str, *, shell: str) -> str | None:
         return None
     if shell not in ("bash", "pwsh"):
         return f"unsupported shell for read-only guard: {shell}"
-    if _ro_has_command_substitution(command):
+    if _ro_has_command_substitution(command, shell=shell):
         return "command substitution (`$(...)` / backticks) is not allowed in read-only mode"
     redirect_violation = _ro_redirection_violation(command)
     if redirect_violation is not None:
