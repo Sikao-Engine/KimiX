@@ -477,10 +477,8 @@ class TestPowershellToolCallsRefresh:
         finally:
             loop.close()
 
-    def test_pwsh_missing_powershell_strict_error_or_skip(self, monkeypatch) -> None:
-        """PR-E: Windows without pwsh raises RuntimeError unless bash preferred; POSIX skips."""
-        from types import SimpleNamespace
-
+    def test_pwsh_missing_powershell_deferred_install_or_skip(self, monkeypatch) -> None:
+        """Windows without pwsh defers local install to first start; POSIX skips."""
         mock_session = MagicMock()
         mock_session.custom_config.get.return_value = {}
         mock_session.custom_data = {}
@@ -495,9 +493,10 @@ class TestPowershellToolCallsRefresh:
             patch("kimi_cli.tools.file.bash.bash_tool._configured_shell", return_value=None),
         ):
             monkeypatch.setattr("sys.platform", "win32")
-            with pytest.raises(RuntimeError, match="PowerShell 7"):
-                from kimi_cli.tools.file.bash.pwsh_tool import Powershell
-                Powershell(mock_session)
+            from kimi_cli.tools.file.bash.pwsh_tool import Powershell
+            tool = Powershell(mock_session)
+            assert tool._pwsh_path is None
+            assert tool._pwsh_bootstrap_done is False
 
             # POSIX: never crash when pwsh absent -> SkipThisTool.
             monkeypatch.setattr("sys.platform", "linux")

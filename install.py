@@ -2,6 +2,7 @@
 """Install script for the project using uv."""
 
 import argparse
+import contextlib
 import csv
 import json
 import os
@@ -930,6 +931,11 @@ POWERSHELL_RELEASE_DOWNLOAD_URL = (
 POWERSHELL_DOWNLOAD_TIMEOUT = 900.0
 POWERSHELL_DOWNLOAD_ATTEMPTS = 3
 WINGET_POWERSHELL_INSTALL_TIMEOUT = 900.0
+_POWERSHELL_COMPAT_LAYER_WARNING = (
+    "⚠️  WARNING: The pwsh tool will go through the PowerShell 5.1 compatibility layer "
+    "(powershell.exe with PowerShell 7 syntax downgraded via pwsh_transform), which may "
+    "change command behavior."
+)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -1196,12 +1202,19 @@ def _ensure_shared_bin_on_path(bin_dir: Path) -> bool:
     return _report_tool_bin_not_on_path(bin_dir)
 
 
-def _install_powershell_from_github() -> bool:
+def _install_powershell_from_github(
+    install_dir: Path | None = None,
+    *,
+    register_path: bool = True,
+) -> bool:
     """Download the latest PowerShell release zip and unpack it into ``bin``.
 
-    The archive is extracted into :func:`_powershell_install_dir`, i.e. the
-    shared ``bin`` directory, so ``pwsh.exe`` lands exactly at
-    ``_shared_bin_path("pwsh.exe")`` next to the runtime files it needs.
+    The archive is extracted into *install_dir* (default:
+    :func:`_powershell_install_dir`, i.e. the shared ``bin`` directory), so
+    ``pwsh.exe`` lands next to its sibling ``*.dll`` files and ``Modules`` tree.
+    ``register_path=False`` skips the persistent PATH registry edit (the caller
+    resolves ``pwsh.exe`` by absolute path or already prepends the shared bin
+    directory to child ``PATH``).
 
     Returns True when a working PowerShell 7.x was installed.
     """
@@ -1211,7 +1224,7 @@ def _install_powershell_from_github() -> bool:
         print(f"⚠️  {exc}")
         return False
 
-    install_dir = _powershell_install_dir()
+    target_dir = install_dir if install_dir is not None else _powershell_install_dir()
     versions = [_powershell_latest_version()]
     if POWERSHELL_FALLBACK_VERSION not in versions:
         versions.append(POWERSHELL_FALLBACK_VERSION)
@@ -1226,25 +1239,121 @@ def _install_powershell_from_github() -> bool:
             except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
                 print(f"   ⚠️  Could not download {url}: {exc}")
                 continue
-            print(f"▶ Unpacking PowerShell into {install_dir} ...")
+            print(f"▶ Unpacking PowerShell into {target_dir} ...")
             try:
-                install_dir.mkdir(parents=True, exist_ok=True)
-                _extract_zip(archive, install_dir)
+                target_dir.mkdir(parents=True, exist_ok=True)
+                _extract_zip(archive, target_dir)
             except (RuntimeError, OSError) as exc:
                 print(f"   ⚠️  Could not unpack the archive: {exc}")
                 continue
 
-        pwsh = _shared_bin_path("pwsh.exe")
+        pwsh = target_dir / "pwsh.exe"
         installed = _powershell_version(pwsh)
         if installed is None or installed[0] < POWERSHELL_MIN_MAJOR:
             print(f"   ⚠️  {pwsh} was not usable after unpacking.")
             continue
-        print(f"✅ PowerShell {_format_version(installed)} unpacked into {install_dir} ({pwsh}).")
-        _ensure_shared_bin_on_path(install_dir)
+        print(f"✅ PowerShell {_format_version(installed)} unpacked into {target_dir} ({pwsh}).")
+        if register_path:
+            _ensure_shared_bin_on_path(target_dir)
         return True
 
     print("⚠️  Could not install PowerShell 7 from GitHub.")
     return False
+
+
+@contextlib.contextmanager
+def _powershell_local_install_lock(timeout: float = 900.0):
+    """Serialize local PowerShell zip installs across concurrent processes.
+
+    Uses a 1-byte ``msvcrt`` lock on a lock file in the temp directory on Windows
+    (a no-op elsewhere).  Prevents two agents starting for the first time from
+    extracting the ~115 MB distribution into the same local directory at once.
+    """
+    if sys.platform != "win32" or os.name != "nt":
+        yield
+        return
+
+    import msvcrt
+
+    lock_path = Path(tempfile.gettempdir()) / "kimi-pwsh-local-install.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+b")
+    locked = False
+    try:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"\0")
+            fh.flush()
+        deadline = time.monotonic() + timeout
+        while True:
+            fh.seek(0)
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Timed out waiting for the PowerShell install lock.")
+                time.sleep(0.5)
+        yield
+    finally:
+        if locked:
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        fh.close()
+
+
+def install_powershell_local(
+    install_dir: Path | None = None,
+    *,
+    register_path: bool = False,
+) -> str | None:
+    """Download and install PowerShell 7.x into a local directory (no winget/UAC).
+
+    This is the non-interactive entry point used by both ``install.py
+    --install-powershell-local`` and the runtime ``pwsh`` tool on its first
+    process start when PowerShell 7 is missing.  The default target is the local
+    shared ``bin`` directory (``$KIMI_SHARE_DIR/bin`` or ``~/.kimi/bin``), which
+    is already first on ``PATH`` for processes spawned by the agent tools.
+
+    The caller is responsible for asking the user's consent beforehand.  The
+    function is idempotent and safe across concurrent processes (cross-process
+    file lock + re-check of an existing local ``pwsh.exe``).
+
+    Returns the path to the usable ``pwsh.exe`` on success, or ``None`` on failure.
+    """
+    if sys.platform != "win32":
+        print("⚠️  Local PowerShell zip installation is only supported on Windows.")
+        return None
+
+    target_dir = install_dir if install_dir is not None else _powershell_install_dir()
+    local_pwsh = target_dir / "pwsh.exe"
+
+    try:
+        with _powershell_local_install_lock():
+            if local_pwsh.is_file() and not _is_app_execution_alias(local_pwsh):
+                existing = _powershell_version(local_pwsh)
+                if existing is not None and existing[0] >= POWERSHELL_MIN_MAJOR:
+                    print(
+                        f"✅ PowerShell {_format_version(existing)} is already installed "
+                        f"locally at {local_pwsh}, skipping download."
+                    )
+                    return str(local_pwsh)
+
+            if not _install_powershell_from_github(
+                install_dir=target_dir, register_path=register_path
+            ):
+                return None
+    except (TimeoutError, OSError, RuntimeError) as exc:
+        print(f"⚠️  Local PowerShell installation failed: {exc}")
+        return None
+
+    if local_pwsh.is_file():
+        return str(local_pwsh)
+    return None
 
 
 def _install_powershell_with_winget() -> bool:
@@ -1306,11 +1415,12 @@ def _install_powershell() -> tuple[bool, bool]:
         return False, False
 
     print(
-        "\n⚠️  PowerShell 7.x (pwsh) was not found; Windows PowerShell 5.1 "
-        "(powershell.exe) is not a substitute."
+        "\n⚠️  PowerShell 7.x (pwsh) was not found; the pwsh tool prefers PowerShell 7.x "
+        "over Windows PowerShell 5.1 (powershell.exe)."
     )
     if not _ask_yes_no("Install PowerShell 7.x?"):
         print("⏭️  Skipping PowerShell installation.")
+        print(_POWERSHELL_COMPAT_LAYER_WARNING)
         return False, False
 
     installed = _install_powershell_with_winget()
@@ -1324,6 +1434,7 @@ def _install_powershell() -> tuple[bool, bool]:
             "⚠️  PowerShell 7 was not installed (non-fatal).\n"
             "   Install it manually: https://github.com/PowerShell/PowerShell/releases"
         )
+        print(_POWERSHELL_COMPAT_LAYER_WARNING)
         return False, False
     return True, True
 
@@ -2274,10 +2385,36 @@ def main(argv: list[str] | None = None) -> int:
             "corporate MITM proxies whose CA uv does not trust."
         ),
     )
+    parser.add_argument(
+        "--install-powershell-local",
+        dest="install_powershell_local",
+        action="store_true",
+        help=(
+            "Only download and unpack PowerShell 7.x into a local directory "
+            "(default: shared bin dir ~/.kimi/bin or KIMI_SHARE_DIR/bin) without "
+            "winget or interactive prompts, print PWSH_PATH=<exe>, and exit."
+        ),
+    )
+    parser.add_argument(
+        "--powershell-dir",
+        dest="powershell_dir",
+        metavar="DIR",
+        default=None,
+        help="Target directory for --install-powershell-local.",
+    )
     args = parser.parse_args(argv)
     if args.yes:
         _ASSUME_YES = True
         print("🟢 '-y' detected: automatically accepting all prompts.")
+    if args.install_powershell_local:
+        target_dir = (
+            Path(args.powershell_dir).expanduser() if args.powershell_dir else None
+        )
+        installed_pwsh = install_powershell_local(target_dir)
+        if installed_pwsh:
+            print(f"PWSH_PATH={installed_pwsh}")
+            return 0
+        return 1
     if args.insecure_hosts:
         _INSECURE_HOSTS.extend(args.insecure_hosts)
         print(f"🔓 TLS verification disabled for host(s): {', '.join(args.insecure_hosts)}")

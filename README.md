@@ -8,7 +8,7 @@
 python install.py
 ```
 
-`install.py` handles the whole setup: dependency sync, native runtime download, and tool registration. On Windows it also makes sure PowerShell 7.x (`pwsh`) is available — via `winget`, or by unpacking the latest GitHub release into `~/.kimi/bin`.
+`install.py` handles the whole setup: dependency sync, native runtime download, and tool registration. On Windows it also makes sure PowerShell 7.x (`pwsh`) is available — via `winget`, or by unpacking the latest GitHub release into `~/.kimi/bin` (`python install.py --install-powershell-local` runs just the local zip install without winget or prompts). If PowerShell 7 is still missing when the `pwsh` tool first starts a process, the tool offers to download and install it into that local directory using `install.py`; if you decline, it warns and runs commands through the PowerShell 5.1 compatibility layer (`powershell.exe` with PS7 syntax downgraded).
 
 If `uv sync` cannot reach a package index (a mirror answers `403 Forbidden`, or
 `pypi.org` aborts the TLS handshake), the installer probes the well-known PyPI

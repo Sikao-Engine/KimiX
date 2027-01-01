@@ -1,9 +1,15 @@
 """pwsh tool that executes commands via the system pwsh executable.
 
-PowerShell 7+ (``pwsh``) is required by default on Windows (Windows PowerShell 5.1
-is used only when ``allow_windows_powershell_fallback`` is explicitly enabled,
-with PS7-only syntax downgraded automatically). On POSIX, ``pwsh`` is optional
-and skipped when PowerShell 7+ is not installed.
+PowerShell 7+ (``pwsh``) is preferred on Windows even when the user has not
+installed it yet: when it is missing, the first pwsh process start in the process
+asks for consent and runs ``install.py --install-powershell-local`` to download
+and unpack PowerShell 7 into the local shared ``bin`` directory. If the user
+declines (or local installation fails), a warning is emitted and commands go
+through the PowerShell 5.1 compatibility layer (``powershell.exe`` with PS7-only
+syntax downgraded via ``pwsh_transform``). Setting
+``allow_windows_powershell_fallback=True`` opts into that compatible layer
+directly. On POSIX, ``pwsh`` is optional and skipped when PowerShell 7+ is not
+installed.
 """
 
 import asyncio
@@ -97,6 +103,7 @@ from kimi_cli.utils.environment import (
     refresh_env_from_registry_throttled,
     where_exe,
 )
+from kimi_cli.utils.logging import logger
 
 if TYPE_CHECKING:
     from kimi_cli.soul.agent import Runtime
@@ -166,6 +173,17 @@ def _common_fixed_pwsh_paths() -> list[str]:
     ]
 
 
+def _local_pwsh_candidate_path() -> Path:
+    """Return the ``pwsh`` path inside the local shared ``bin`` directory.
+
+    Matches ``install.py``'s ``_shared_bin_path`` (``$KIMI_SHARE_DIR/bin`` or
+    ``~/.kimi/bin``) without creating any directories on disk.
+    """
+    share = os.getenv("KIMI_SHARE_DIR")
+    root = Path(share).expanduser() if share else Path.home() / ".kimi"
+    return root / "bin" / ("pwsh.exe" if sys.platform == "win32" else "pwsh")
+
+
 def _is_versioned_pwsh7_install(path: str) -> bool:
     """Return True if *path* is a PowerShell 7 versioned install directory layout.
 
@@ -216,6 +234,11 @@ def find_pwsh() -> str | None:
         if os.path.exists(candidate) and _is_versioned_pwsh7_install(candidate)
     )
 
+    # 2b. Local shared bin directory (populated by install.py's local zip
+    #     install, so it may not be on this process's PATH yet). Version-probed
+    #     below like any non-``7``-directory candidate.
+    candidates.append(str(_local_pwsh_candidate_path()))
+
     # 3. PATH
     if sys.platform == "win32":
         names = ["pwsh.exe", "pwsh"]
@@ -250,6 +273,156 @@ def find_pwsh() -> str | None:
             preview_fallback = candidate
 
     return preview_fallback
+
+
+# ---------------------------------------------------------------------------
+# First-process-start PowerShell 7 local bootstrap (install logic lives in install.py)
+# ---------------------------------------------------------------------------
+
+_PWSH_INSTALL_APPROVAL_ACTION = "pwsh:install_powershell"
+_PWSH_INSTALL_TIMEOUT_ENV = "KIMIX_PWSH_INSTALL_TIMEOUT"
+_PWSH_INSTALL_TIMEOUT_DEFAULT = 900.0
+_PWSH_AUTO_INSTALL_ENV = "KIMIX_PWSH_AUTO_INSTALL"
+
+# Process-wide coordination so concurrent first calls (or multiple sessions /
+# subagents in one process) share a single consent prompt and a single download.
+_PWSH_BOOTSTRAP_LOCKS: dict[Any, asyncio.Lock] = {}
+_PWSH_BOOTSTRAP_RESULT: dict[str, Any] | None = None
+
+
+def _get_pwsh_bootstrap_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _PWSH_BOOTSTRAP_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _PWSH_BOOTSTRAP_LOCKS[loop] = lock
+    return lock
+
+
+def _reset_pwsh_bootstrap_state() -> None:
+    """Reset the process-wide bootstrap memo (used by tests)."""
+    global _PWSH_BOOTSTRAP_RESULT
+    _PWSH_BOOTSTRAP_RESULT = None
+    _PWSH_BOOTSTRAP_LOCKS.clear()
+
+
+def _clear_find_pwsh_cache() -> None:
+    cache_clear = getattr(find_pwsh, "cache_clear", None)
+    if callable(cache_clear):
+        cache_clear()
+
+
+def _looks_like_kimix_install_py(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+            return False
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return "def install_powershell_local(" in text and "--install-powershell-local" in text
+
+
+def _locate_install_py() -> Path | None:
+    """Locate the project ``install.py`` that owns the PowerShell install logic."""
+    override = os.getenv("KIMIX_INSTALL_PY")
+    if override:
+        candidate = Path(override).expanduser()
+        if candidate.is_file():
+            return candidate
+
+    roots: list[Path] = []
+    search_starts = (
+        Path(__file__).resolve().parent,
+        Path.cwd(),
+        Path(sys.argv[0] or "").resolve().parent,
+    )
+    for raw in search_starts:
+        for parent in (raw, *raw.parents):
+            if parent not in roots:
+                roots.append(parent)
+    for parent in roots:
+        candidate = parent / "install.py"
+        if _looks_like_kimix_install_py(candidate):
+            return candidate
+    return None
+
+
+def _install_pwsh_local_via_install_py() -> str | None:
+    """Run ``install.py --install-powershell-local`` in a child Python process.
+
+    Blocking; callers run this via ``asyncio.to_thread`` so the event loop stays
+    responsive.  Returns the installed ``pwsh.exe`` path on exit code 0, else
+    ``None``.
+    """
+    script = _locate_install_py()
+    if script is None:
+        logger.warning("PowerShell local install: project install.py could not be located.")
+        return None
+
+    timeout_s = _PWSH_INSTALL_TIMEOUT_DEFAULT
+    raw_timeout = os.getenv(_PWSH_INSTALL_TIMEOUT_ENV)
+    if raw_timeout:
+        with contextlib.suppress(ValueError):
+            timeout_s = max(30.0, float(raw_timeout))
+
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    logger.info("Running install.py to install PowerShell 7 locally: {script}", script=script)
+    try:
+        completed = subprocess.run(
+            [sys.executable, str(script), "--install-powershell-local"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            env=env,
+            cwd=str(script.parent),
+            check=False,
+            **kwargs,
+        )
+    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+        logger.warning("PowerShell local install subprocess failed: {exc}", exc=exc)
+        return None
+
+    if completed.returncode != 0:
+        tail = (completed.stderr or completed.stdout or "").strip()[-2000:]
+        logger.warning(
+            "install.py --install-powershell-local exited {code}: {tail}",
+            code=completed.returncode,
+            tail=tail,
+        )
+        return None
+
+    for line in (completed.stdout or "").splitlines():
+        if line.startswith("PWSH_PATH="):
+            candidate = line[len("PWSH_PATH="):].strip()
+            if candidate and os.path.isfile(candidate):
+                return candidate
+    logger.warning("install.py --install-powershell-local succeeded without PWSH_PATH output.")
+    return None
+
+
+def _prompt_pwsh_install_stdin() -> bool:
+    """Ask for local PowerShell 7 install consent on an interactive terminal."""
+    prompt = (
+        "PowerShell 7 (pwsh.exe) is not installed. Download and install it locally "
+        "(~/.kimi/bin, no admin rights required)? [Y/n]: "
+    )
+    try:
+        answer = input(prompt).strip().lower()
+    except (EOFError, KeyboardInterrupt, OSError):
+        return False
+    if not answer:
+        return True
+    return answer in ("y", "yes")
 
 
 class PowershellParams(BaseModel):
@@ -341,29 +514,25 @@ class Powershell(CallableTool2[PowershellParams]):
         allow_fallback = self._allow_fallback_enabled(runtime, session)
         self._pwsh_path: str | None = find_pwsh()
         self._pwsh_fallback_path: str | None = None
+        self._pwsh_bootstrap_done: bool = self._pwsh_path is not None
         using_fallback = False
         if self._pwsh_path is None:
             if sys.platform != "win32":
                 # POSIX defaults to bash; pwsh is optional and never crashes Linux.
                 raise SkipThisTool()
+            if resolve_effective_shell_preference(runtime) == "bash":
+                raise SkipThisTool()
+            # Never fail agent startup when pwsh is not installed yet: defer the
+            # consent prompt and local install to the first pwsh process start.
+            self._pwsh_fallback_path = shell_common.find_powershell_fallback()
+            using_fallback = True
             if allow_fallback:
-                self._pwsh_fallback_path = shell_common.find_powershell_fallback()
-                if self._pwsh_fallback_path is None:
-                    raise RuntimeError(
-                        "Neither PowerShell 7+ (pwsh.exe) nor Windows PowerShell 5.1 was found."
-                    )
-                using_fallback = True
+                # Explicit opt-in to the 5.1 compatible layer: skip install.
+                self._pwsh_bootstrap_done = True
                 _print_warning(
                     "PowerShell 7+ (pwsh.exe) not found on this system; falling back to Windows PowerShell 5.1 "
                     "(allow_windows_powershell_fallback=true). PowerShell 7 syntax will be downgraded "
                     "automatically, which may change command behavior."
-                )
-            else:
-                if resolve_effective_shell_preference(runtime) == "bash":
-                    raise SkipThisTool()
-                raise RuntimeError(
-                    "PowerShell 7+ (pwsh.exe) is required on Windows but was not found. "
-                    "Install PowerShell 7 or set loop_control.allow_windows_powershell_fallback=true."
                 )
 
         # Compose the final S-A static description BEFORE super().__init__() so
@@ -405,6 +574,175 @@ class Powershell(CallableTool2[PowershellParams]):
             self._dedup_output_enabled = False
             self._rtk_rewrite_enabled = False
 
+
+    def _auto_install_pwsh_enabled(self) -> bool:
+        """Return False when config/env explicitly disables pwsh auto-install."""
+        env_flag = os.getenv(_PWSH_AUTO_INSTALL_ENV)
+        if env_flag is not None:
+            normalized = env_flag.strip().lower()
+            if normalized in ("0", "false", "no", "off"):
+                return False
+            if normalized in ("1", "true", "yes", "on"):
+                return True
+        custom_config = getattr(self._session, "custom_config", None)
+        if isinstance(custom_config, dict):
+            config_json = custom_config.get("config_json")
+            if isinstance(config_json, dict):
+                shell_cfg = config_json.get("shell")
+                if isinstance(shell_cfg, dict) and shell_cfg.get("auto_install_pwsh") is False:
+                    return False
+        lc = getattr(getattr(self._runtime, "config", None), "loop_control", None)
+        return getattr(lc, "auto_install_pwsh", None) is not False
+
+    async def _request_pwsh_install_consent(self) -> bool:
+        """Ask the user whether PowerShell 7 may be installed into the local dir.
+
+        Uses the runtime ``Approval`` service when called inside an agent tool
+        call (so CLI / TUI / wire / SSE approval prompts work normally, including
+        yolo/afk auto-approve and "approve for session").  Falls back to a plain
+        stdin prompt on an interactive terminal, and to ``True`` in headless
+        non-interactive runs (matching ``install.py``'s ``_ask_yes_no`` default).
+        """
+        if not self._auto_install_pwsh_enabled():
+            return False
+
+        non_interactive = bool(
+            getattr(
+                getattr(getattr(self._runtime, "config", None), "loop_control", None),
+                "non_interactive",
+                False,
+            )
+        )
+        approval = getattr(self._runtime, "approval", None)
+        if approval is not None and callable(getattr(approval, "request", None)):
+            try:
+                from kimi_cli.soul.toolset import get_current_tool_call_or_none
+
+                in_tool_call = get_current_tool_call_or_none() is not None
+            except Exception:
+                in_tool_call = False
+            if in_tool_call:
+                is_auto = bool(
+                    approval.is_auto_approve()
+                    if callable(getattr(approval, "is_auto_approve", None))
+                    else False
+                )
+                if non_interactive and not is_auto:
+                    return True
+                description = (
+                    "PowerShell 7 (pwsh.exe) is not installed. Download and install it locally "
+                    "(into the local shared bin directory, no admin rights required)? If declined, "
+                    "pwsh will run through the Windows PowerShell 5.1 compatibility layer instead."
+                )
+                try:
+                    result = await approval.request(
+                        self.name, _PWSH_INSTALL_APPROVAL_ACTION, description
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "PowerShell install approval request failed: {exc}", exc=exc
+                    )
+                    return False
+                return bool(result)
+
+        if non_interactive:
+            return True
+        stdin = sys.stdin
+        is_tty = False
+        if stdin is not None:
+            try:
+                is_tty = bool(stdin.isatty())
+            except (OSError, ValueError):
+                is_tty = False
+        if is_tty:
+            return await asyncio.to_thread(_prompt_pwsh_install_stdin)
+        return True
+
+    async def _ensure_pwsh_ready(self) -> str:
+        """Resolve the executable before spawning a new pwsh process.
+
+        On Windows without PowerShell 7, the first process start in this Python
+        process tries to download and install it locally via ``install.py``
+        (after user consent).  If the user refuses or installation fails, warns
+        that commands will go through the PowerShell 5.1 compatibility layer
+        and uses ``powershell.exe`` with syntax downgrading.
+
+        Returns a one-shot warning note for the current tool result (or ``""``).
+        """
+        from kimi_cli.tools.file.bash import shell_common
+
+        global _PWSH_BOOTSTRAP_RESULT
+
+        if sys.platform != "win32" or self._pwsh_path is not None:
+            return ""
+        if self._pwsh_bootstrap_done:
+            return ""
+
+        async with _get_pwsh_bootstrap_lock():
+            if self._pwsh_path is not None or self._pwsh_bootstrap_done:
+                return ""
+
+            if _PWSH_BOOTSTRAP_RESULT is not None:
+                cached = _PWSH_BOOTSTRAP_RESULT
+                self._pwsh_path = cached.get("pwsh_path")
+                if self._pwsh_path is None and cached.get("fallback_path"):
+                    self._pwsh_fallback_path = cached["fallback_path"]
+                self._pwsh_bootstrap_done = True
+                return ""
+
+            # Another process may have installed pwsh since startup — re-probe.
+            _clear_find_pwsh_cache()
+            rediscovered = find_pwsh()
+            if rediscovered is not None:
+                self._pwsh_path = rediscovered
+                self._pwsh_bootstrap_done = True
+                _PWSH_BOOTSTRAP_RESULT = {
+                    "pwsh_path": rediscovered,
+                    "fallback_path": None,
+                }
+                return ""
+
+            agreed = await self._request_pwsh_install_consent()
+            if agreed:
+                installed_path = await asyncio.to_thread(_install_pwsh_local_via_install_py)
+                _clear_find_pwsh_cache()
+                path = find_pwsh()
+                if path is None and installed_path and os.path.isfile(installed_path):
+                    major = _pwsh_major_version(installed_path)
+                    if major is not None and major >= 7:
+                        path = installed_path
+                if path is not None:
+                    self._pwsh_path = path
+                    self._pwsh_bootstrap_done = True
+                    logger.info(
+                        "PowerShell 7 installed locally for pwsh tool: {path}", path=path
+                    )
+                    _PWSH_BOOTSTRAP_RESULT = {
+                        "pwsh_path": path,
+                        "fallback_path": None,
+                    }
+                    return ""
+
+            # User refused installation, or local install failed -> compatible layer.
+            self._pwsh_fallback_path = (
+                self._pwsh_fallback_path or shell_common.find_powershell_fallback()
+            )
+            reason = "was declined" if not agreed else "could not be installed locally"
+            warning = (
+                f"PowerShell 7 (pwsh.exe) installation {reason}; commands will go through "
+                "the PowerShell 5.1 compatibility layer (powershell.exe with PowerShell 7 "
+                "syntax downgraded), which may change command behavior."
+            )
+            _print_warning(warning)
+            self._pwsh_bootstrap_done = True
+            _PWSH_BOOTSTRAP_RESULT = {
+                "pwsh_path": None,
+                "fallback_path": self._pwsh_fallback_path,
+                "warning": warning,
+            }
+            return warning
 
     def _is_read_only_shell(self) -> bool:
         """True when this tool instance serves a read-only / explore runtime."""
@@ -501,12 +839,27 @@ class Powershell(CallableTool2[PowershellParams]):
         if params.task_id is not None:
             return await self._continue_session(params)
 
+        # First process start on Windows without pwsh: consent + local install
+        # via install.py, or warn and go through the PS 5.1 compatibility layer.
+        bootstrap_note = await self._ensure_pwsh_ready()
+        if self._pwsh_path is None and self._pwsh_fallback_path is None:
+            return ToolError(
+                output="",
+                message=(
+                    "PowerShell is unavailable: PowerShell 7 (pwsh.exe) is not installed "
+                    "and Windows PowerShell 5.1 (powershell.exe) was not found."
+                ),
+                brief="PowerShell unavailable",
+            )
+
         workdir, workdir_error = resolve_tool_workdir(self._session, params.workdir)
         if workdir_error is not None:
             return workdir_error
 
         if params.mode == "send":
-            return await self._execute_background(params, workdir=workdir)
+            return await self._execute_background(
+                params, workdir=workdir, extra_note=bootstrap_note
+            )
 
         if params.mode != "interactive" and not params.command:
             return ToolError(
@@ -532,6 +885,8 @@ class Powershell(CallableTool2[PowershellParams]):
                 warning_lines = "\n".join(w for w in transform_warnings)
                 transform_warning = '\n[WARNING]' + warning_lines
             executable = self._pwsh_fallback_path if self._pwsh_fallback_path else "powershell"
+        if bootstrap_note:
+            transform_warning += "\n[WARNING] " + bootstrap_note
 
         # Lightweight input validation before proceeding.
         # Skip validation for interactive sessions with no initial command
@@ -761,13 +1116,16 @@ class Powershell(CallableTool2[PowershellParams]):
             if isinstance(real_exit_code, int) and not isinstance(real_exit_code, bool)
             else (0 if success else 1)
         )
+        foreground_note = (
+            f"{bootstrap_note} {fix_warning}".strip() if bootstrap_note else fix_warning
+        )
         return await format_shell_foreground_completion(
             code=code,
             raw_output=output,
             session=self._session,
             runtime=self._runtime,
             tool_name="pwsh",
-            fix_warning=fix_warning,
+            fix_warning=foreground_note,
             redact=self._redact_secrets,
             max_bytes=MAX_SHELL_RESULT_BYTES,
         )
@@ -838,7 +1196,11 @@ class Powershell(CallableTool2[PowershellParams]):
         )
 
     async def _execute_background(
-        self, params: PowershellParams, *, workdir: str | None = None
+        self,
+        params: PowershellParams,
+        *,
+        workdir: str | None = None,
+        extra_note: str = "",
     ) -> ToolReturnValue:
         """Execute a pwsh command in background and return immediately with task_id.
 
@@ -858,14 +1220,14 @@ class Powershell(CallableTool2[PowershellParams]):
         rtk_cmd, rtk_rewritten = _maybe_rewrite_shell_command_with_rtk(
             params.command, self._rtk_rewrite_enabled, pwsh=True
         )
-        note = ""
+        note = f"\n[WARNING] {extra_note}" if extra_note else ""
         if self._pwsh_path is not None:
             cmd = rtk_cmd
             executable = self._pwsh_path
         else:
             cmd, transform_warnings = pwsh_transform(rtk_cmd)
             if transform_warnings:
-                note = "\n[WARNING]" + "\n".join(w for w in transform_warnings)
+                note += "\n[WARNING]" + "\n".join(w for w in transform_warnings)
             executable = self._pwsh_fallback_path or "powershell"
 
         if cmd:
@@ -993,7 +1355,7 @@ class Powershell(CallableTool2[PowershellParams]):
         rtk_cmd, rtk_rewritten = _maybe_rewrite_shell_command_with_rtk(
             params.command, self._rtk_rewrite_enabled, pwsh=True
         )
-        input_text = rtk_cmd
+        input_text = rtk_cmd if self._pwsh_path is not None else pwsh_transform(rtk_cmd)[0]
         if not input_text.endswith("\n"):
             input_text += "\n"
         if not await stream.input(input_text):

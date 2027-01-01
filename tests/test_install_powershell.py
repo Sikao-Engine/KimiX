@@ -546,3 +546,146 @@ class TestDownloadRequest:
         )
         assert request.get_header("User-agent") == "kimi-agent-install/1.0"
         assert request.get_header("Accept") == "application/octet-stream"
+
+
+class TestInstallPowershellLocal:
+    def test_skips_download_when_local_pwsh_already_usable(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(install.sys, "platform", "win32")
+        monkeypatch.setenv("KIMI_SHARE_DIR", str(tmp_path))
+        local_pwsh = _make_file(tmp_path / "bin" / "pwsh.exe")
+        monkeypatch.setattr(install, "_powershell_version", lambda _b: (7, 5, 4))
+        monkeypatch.setattr(
+            install,
+            "_install_powershell_from_github",
+            lambda **_k: pytest.fail("already-installed local pwsh must not be re-downloaded"),
+        )
+
+        # Repeated calls on the same target stay idempotent.
+        assert install.install_powershell_local() == str(local_pwsh)
+        assert install.install_powershell_local() == str(local_pwsh)
+
+    def test_downloads_into_local_shared_bin_without_path_registration(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setattr(install.sys, "platform", "win32")
+        monkeypatch.setenv("KIMI_SHARE_DIR", str(tmp_path))
+        monkeypatch.setattr(install, "_powershell_arch", lambda: "x64")
+        monkeypatch.setattr(install, "_powershell_latest_version", lambda: "7.7.0")
+
+        def fake_download(_url: str, dest: Path) -> None:
+            _write_fake_pwsh_zip(dest)
+
+        monkeypatch.setattr(install, "_download_powershell_archive", fake_download)
+        monkeypatch.setattr(install, "_powershell_version", lambda _b: (7, 7, 0))
+        monkeypatch.setattr(
+            install,
+            "_ensure_shared_bin_on_path",
+            lambda _d: pytest.fail("register_path=False must not touch registry PATH"),
+        )
+
+        result = install.install_powershell_local()
+        expected = tmp_path / "bin" / "pwsh.exe"
+        assert result == str(expected)
+        assert expected.is_file()
+        assert (tmp_path / "bin" / "pwsh.dll").is_file()
+
+    def test_custom_install_dir(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(install.sys, "platform", "win32")
+        custom = tmp_path / "custom-pwsh"
+        monkeypatch.setattr(install, "_powershell_arch", lambda: "x64")
+        monkeypatch.setattr(install, "_powershell_latest_version", lambda: "7.7.0")
+        monkeypatch.setattr(
+            install,
+            "_download_powershell_archive",
+            lambda _u, dest: _write_fake_pwsh_zip(dest),
+        )
+        monkeypatch.setattr(install, "_powershell_version", lambda _b: (7, 7, 0))
+
+        result = install.install_powershell_local(custom)
+        assert result == str(custom / "pwsh.exe")
+        assert (custom / "pwsh.exe").is_file()
+
+    def test_download_failure_returns_none(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(install.sys, "platform", "win32")
+        monkeypatch.setenv("KIMI_SHARE_DIR", str(tmp_path))
+        monkeypatch.setattr(install, "_powershell_arch", lambda: "x64")
+        monkeypatch.setattr(
+            install, "_powershell_latest_version", lambda: install.POWERSHELL_FALLBACK_VERSION
+        )
+        monkeypatch.setattr(install, "_download_powershell_archive", _raise_urlerror)
+
+        assert install.install_powershell_local() is None
+        assert "Could not install PowerShell 7" in capsys.readouterr().out
+
+    def test_noop_off_windows(self, monkeypatch):
+        monkeypatch.setattr(install.sys, "platform", "linux")
+        assert install.install_powershell_local() is None
+
+    def test_local_install_lock_reusable_sequentially(self, monkeypatch):
+        monkeypatch.setattr(install.sys, "platform", "win32")
+        for _ in range(2):
+            with install._powershell_local_install_lock(timeout=5.0):
+                pass
+
+
+class TestPowershellCompatLayerWarnings:
+    def test_declined_installer_prompt_warns_compatible_layer(self, monkeypatch, capsys):
+        monkeypatch.setattr(install.sys, "platform", "win32")
+        monkeypatch.setattr(install, "_find_powershell7", lambda: None)
+        monkeypatch.setattr(install, "_ask_yes_no", lambda *a, **k: False)
+
+        assert install._install_powershell() == (False, False)
+        out = capsys.readouterr().out
+        assert "compatibility layer" in out
+        assert "powershell.exe" in out
+        assert "5.1" in out
+
+    def test_failed_installer_strategies_warn_compatible_layer(self, monkeypatch, capsys):
+        monkeypatch.setattr(install.sys, "platform", "win32")
+        monkeypatch.setattr(install, "_find_powershell7", lambda: None)
+        monkeypatch.setattr(install, "_ask_yes_no", lambda *a, **k: True)
+        monkeypatch.setattr(install, "_install_powershell_with_winget", lambda: False)
+        monkeypatch.setattr(install, "_install_powershell_from_github", lambda: False)
+
+        assert install._install_powershell() == (False, False)
+        out = capsys.readouterr().out
+        assert "releases" in out
+        assert "compatibility layer" in out
+
+    def test_main_install_powershell_local_runs_only_local_install(self, monkeypatch, capsys):
+        monkeypatch.setattr(install, "install_powershell_local", lambda _d=None: r"C:\pwsh\pwsh.exe")
+        monkeypatch.setattr(
+            install, "_install_uv", lambda *a, **k: pytest.fail("must not install uv")
+        )
+        monkeypatch.setattr(
+            install,
+            "_sync_dependencies_with_uv",
+            lambda *a, **k: pytest.fail("must not run uv sync"),
+        )
+        monkeypatch.setattr(
+            install,
+            "_install_kimix_native",
+            lambda *a, **k: pytest.fail("must not install native runtime"),
+        )
+        monkeypatch.setattr(
+            install, "command_exists", lambda _cmd: False
+        )
+
+        assert install.main(["--install-powershell-local"]) == 0
+        assert r"PWSH_PATH=C:\pwsh\pwsh.exe" in capsys.readouterr().out
+
+    def test_main_install_powershell_local_custom_dir_and_failure(self, monkeypatch, tmp_path):
+        seen: list[Path | None] = []
+
+        def fake_local(install_dir=None):
+            seen.append(install_dir)
+            return None
+
+        monkeypatch.setattr(install, "install_powershell_local", fake_local)
+        assert (
+            install.main(
+                ["--install-powershell-local", "--powershell-dir", str(tmp_path / "ps7")]
+            )
+            == 1
+        )
+        assert seen == [tmp_path / "ps7"]

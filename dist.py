@@ -427,6 +427,10 @@ def install_requirements(py: Path, reqs: Path, wheelhouse: Path) -> None:
 
 def stage_native(key: str, out: Path) -> None:
     """Stage ``<out>/bin`` with the kimix_native shim + compiled runtime."""
+    # Ship install.py at bundle root (next to KIMIX_NATIVE_VERSION) so runtime
+    # tools can run `install.py --install-powershell-local` when pwsh is missing.
+    out.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "install.py", out / "install.py")
     bin_dir = out / "bin"
     if (bin_dir / TARGETS[key]["native_mod"]).is_file():
         log("native runtime already staged")

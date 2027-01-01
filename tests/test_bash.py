@@ -519,10 +519,12 @@ class TestWindowsShellExclusion:
             return_value=None,
         ):
             Bash(mock_session)  # does not raise
-            # PR-E: on Windows strict PS7+ missing raises RuntimeError (never
-            # silently leave Windows with 0 shells) unless bash is preferred.
-            with pytest.raises(RuntimeError, match="PowerShell 7"):
-                Powershell(mock_session)
+            # Missing pwsh on Windows no longer fails tool loading: the first
+            # process start tries installing pwsh locally via install.py and
+            # falls back to the compatible layer if the user declines.
+            tool = Powershell(mock_session)
+            assert tool._pwsh_path is None
+            assert tool._pwsh_bootstrap_done is False
             with patch(
                 "kimi_cli.tools.file.bash.bash_tool._configured_shell",
                 return_value="bash",

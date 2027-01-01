@@ -33,10 +33,14 @@ from kosong.tooling import ToolError, ToolOk
 
 @pytest.fixture(autouse=True)
 def _clear_find_pwsh_cache():
-    """Reset the ``find_pwsh`` lru_cache around every test."""
+    """Reset the ``find_pwsh`` lru_cache and first-start bootstrap memo per test."""
+    from kimi_cli.tools.file.bash import pwsh_tool
+
     find_pwsh.cache_clear()
+    pwsh_tool._reset_pwsh_bootstrap_state()
     yield
     find_pwsh.cache_clear()
+    pwsh_tool._reset_pwsh_bootstrap_state()
 
 
 # ── Module-level helpers ──────────────────────────────────────────────────────
@@ -437,19 +441,29 @@ def test_tool_skip_on_posix_when_no_powershell_anywhere(
         Powershell(session)
 
 
-def test_tool_strict_windows_missing_pwsh_raises_runtime_error(
+def test_tool_windows_missing_pwsh_defers_local_install_to_first_start(
     session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Windows without pwsh loads the tool and defers install to first process start."""
+    from kimi_cli.tools.file.bash import pwsh_tool
+
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(
-        "kimi_cli.tools.file.bash.pwsh_tool.find_pwsh", lambda: None
-    )
-    monkeypatch.setattr(shell_common, "find_powershell_fallback", lambda: None)
+    monkeypatch.setattr(pwsh_tool, "find_pwsh", lambda: None)
+    fallback = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+    monkeypatch.setattr(shell_common, "find_powershell_fallback", lambda: fallback)
     monkeypatch.setattr(
         "kimi_cli.tools.file.bash.bash_tool._configured_shell", lambda: None
     )
-    with pytest.raises(RuntimeError, match=r"PowerShell 7\+ \(pwsh\.exe\) is required on Windows"):
-        Powershell(session)
+    monkeypatch.setattr(
+        pwsh_tool,
+        "_install_pwsh_local_via_install_py",
+        lambda: pytest.fail("install must not run inside __init__"),
+    )
+    tool = Powershell(session)
+    assert tool._pwsh_path is None
+    assert tool._pwsh_fallback_path == fallback
+    assert tool._pwsh_bootstrap_done is False
+    assert len(tool.description) == 540
 
 
 def test_tool_skip_on_windows_when_bash_explicitly_preferred(
@@ -697,6 +711,7 @@ async def test_background_uses_ps5_transform(
     tool = _make_tool(session)
     tool._pwsh_path = None
     tool._pwsh_fallback_path = "powershell-fake"
+    tool._pwsh_bootstrap_done = True
 
     result = await tool(PowershellParams(command="Original-Command", mode="send"))
 
