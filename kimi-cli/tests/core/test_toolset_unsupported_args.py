@@ -416,7 +416,7 @@ def test_accepted_extra_arguments_hook() -> None:
 def test_suggest_argument_key() -> None:
     supported = _supported_argument_keys(BashParams)
     assert _suggest_argument_key("cmds", supported) == "cmd"
-    assert _suggest_argument_key("work_dir", supported) is None
+    assert _suggest_argument_key("work_dir", supported) == "workdir"
     assert _suggest_argument_key("zzzzzz", supported) is None
     # Legacy allowlist keys are never suggested.
     assert _suggest_argument_key("interactiv", supported) != "interactive"

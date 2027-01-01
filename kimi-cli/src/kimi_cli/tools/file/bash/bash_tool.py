@@ -21,7 +21,8 @@ from kimi_cli.session import Session
 from kimi_cli.tools import SkipThisTool
 from kimi_cli.tools.display import ShellDisplayBlock
 from kimi_cli.tools.result_dedup_cache import bump_session_epoch
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AliasChoices, BaseModel, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from kosong.tooling import CallableTool2, ToolError, ToolOk, ToolReturnValue
 from kimi_cli.tools.common import (
@@ -70,6 +71,13 @@ from kimi_cli.tools.file.bash.shell_guards import (
     read_only_blocked,
     self_kill_blocked,
     stop_after_timeout,
+)
+from kimi_cli.tools.file.bash.workspace_change import (
+    diff_workspace_snapshots,
+    is_edit_like_command,
+    should_skip_noop_warning,
+    snapshot_workspace,
+    workspace_change_note,
 )
 from kimi_cli.tools.prompt_common import (
     accepts_alias_text,
@@ -147,7 +155,9 @@ def _payload_eval_command() -> str:
     )
 
 
-def _bash_argv_env(script: str) -> tuple[list[str], dict[str, str]]:
+def _bash_argv_env(
+    script: str, *, disable_path_conversion: bool | None = None
+) -> tuple[list[str], dict[str, str]]:
     """Return ``(argv, env)`` running *script* via ``bash -c``.
 
     Short scripts are passed inline (historical behavior), but the inline
@@ -163,8 +173,14 @@ def _bash_argv_env(script: str) -> tuple[list[str], dict[str, str]]:
 
     The payload keeps the command line tiny and ASCII-only; the receiving
     shell decodes and evals the script verbatim.
+
+    ``disable_path_conversion`` defaults to the per-command decision
+    (:func:`_msys_path_conversion_disabled`); persistent sessions pass
+    ``True`` explicitly (see the ``interactive`` and background branches).
     """
-    env = _bash_subprocess_env()
+    if disable_path_conversion is None:
+        disable_path_conversion = _msys_path_conversion_disabled(script)
+    env = _bash_subprocess_env(disable_path_conversion=disable_path_conversion)
     if len(script) <= _MAX_INLINE_BASH_ARGV and _ARGV_BACKSLASH_PAIR not in script:
         return ["-c", script], env
     env[_PAYLOAD_ENV_VAR] = _encode_startup_script(script)
@@ -178,18 +194,38 @@ def _bash_argv_env(script: str) -> tuple[list[str], dict[str, str]]:
 USE_SYSTEM_PWSH_ON_WINDOWS = False
 
 
-def _bash_subprocess_env() -> dict[str, str]:
+def _msys_path_conversion_disabled(command: str | None) -> bool:
+    """True when *command* invokes a slash-flag native Windows tool.
+
+    Only those commands need MSYS argv path conversion disabled (so `/FO`
+    switches reach the tool verbatim).  Every other command keeps conversion
+    enabled so POSIX path arguments become native Windows paths before a
+    native program (e.g. Python) starts.
+    """
+    if sys.platform != "win32" or not command:
+        return False
+    try:
+        from kimi_cli.tools.file.bash.bash_fix import msys_path_conversion_disabled
+
+        return msys_path_conversion_disabled(command)
+    except Exception:  # pragma: no cover - never break the shell tool
+        return False
+
+
+def _bash_subprocess_env(*, disable_path_conversion: bool = True) -> dict[str, str]:
     """Return the environment for a bash subprocess.
 
     Starts from ``_env_with_rg_bin_path()`` (shared ``bin`` dir first on
-    PATH).  On Windows it additionally opts the Git Bash child out of MSYS
-    argv path conversion: without this, Git Bash rewrites arguments that
-    *look* like Unix paths (``/FO``, ``/TN``, ``/Create``) into
-    ``C:/.../git/FO``-style paths, breaking native Windows tools such as
-    ``tasklist``, ``schtasks``, ``wmic``, and ``cmd /c`` invocations.
-    Git for Windows bash honors ``MSYS_NO_PATHCONV`` only, while real
-    MSYS2/Cygwin bash honors ``MSYS2_ARG_CONV_EXCL``; ``*`` disables all
-    conversion.  ``setdefault`` is used so explicit user settings win.
+    PATH).  On Windows MSYS argv path conversion is disabled only for commands
+    whose ``disable_path_conversion`` is true (commands invoking a known
+    slash-flag native tool such as ``tasklist /FO``, ``schtasks /TN``,
+    ``wmic``, ``cmd /c``): Git for Windows bash honors ``MSYS_NO_PATHCONV``
+    only, while real MSYS2/Cygwin bash honors ``MSYS2_ARG_CONV_EXCL``; ``*``
+    disables all conversion.  For every other command conversion stays ON so
+    POSIX path arguments held in shell variables are rewritten to native
+    Windows paths before a native program (e.g. Python) starts; any inherited
+    opt-out variables are removed in that branch.  ``setdefault`` is used in
+    the opt-out branch so explicit user settings win.
 
     On Windows ``PYTHONIOENCODING=utf-8:replace`` is defaulted so Python child
     processes emit UTF-8.  On POSIX, when neither ``LANG`` nor ``LC_ALL`` is
@@ -198,8 +234,15 @@ def _bash_subprocess_env() -> dict[str, str]:
     """
     env = _env_with_rg_bin_path()
     if sys.platform == "win32":
-        env.setdefault("MSYS_NO_PATHCONV", "1")
-        env.setdefault("MSYS2_ARG_CONV_EXCL", "*")
+        if disable_path_conversion:
+            # Opt out only for commands invoking slash-flag native tools.
+            env.setdefault("MSYS_NO_PATHCONV", "1")
+            env.setdefault("MSYS2_ARG_CONV_EXCL", "*")
+        else:
+            # Leave conversion ON: drop any inherited opt-out so POSIX path
+            # arguments are converted to native paths.
+            env.pop("MSYS_NO_PATHCONV", None)
+            env.pop("MSYS2_ARG_CONV_EXCL", None)
         # Keep the caller-inherited Windows PATH inside MSYS2 instead of
         # letting /etc/profile discard it (Git for Windows honors
         # MSYS2_PATH_TYPE=inherit).
@@ -749,6 +792,15 @@ class BashParams(BaseModel):
     task_id: str | None = task_id_field("cmd")
     wait_for_pattern: str | None = wait_for_pattern_field()
     max_lines: int | None = max_lines_field()
+    max_output_tokens: SkipJsonSchema[int | None] = Field(
+        default=None,
+        description="Accepted for compatibility; ignored (use max_lines to bound output).",
+    )
+    cwd: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("cwd", "workdir"),
+        description="Working directory for the command (alias: workdir).",
+    )
     match_expectation: Literal["present", "absent"] | None = Field(
         default=None,
         description="Assert a standalone foreground grep/rg must match or must find no matches.",
@@ -872,6 +924,63 @@ class Bash(CallableTool2[BashParams]):
         return self_kill_blocked(command, enabled=self._self_kill_guard_enabled)
 
     @staticmethod
+    def _resolve_workdir(raw: str | None) -> tuple[str | None, ToolError | None]:
+        """Validate the optional ``cwd``/``workdir`` parameter."""
+        if raw is None:
+            return None, None
+        text = str(raw).strip()
+        if not text:
+            return None, None
+        if os.name == "nt":
+            # Accept a Git-Bash style ``/d/path`` spelling as ``D:/path``.
+            match = re.match(r"^/([A-Za-z])(?:/(.*))?$", text)
+            if match:
+                text = f"{match.group(1).upper()}:/{match.group(2) or ''}"
+        try:
+            path = Path(text).expanduser()
+            if not path.is_absolute():
+                path = Path(os.getcwd()) / path
+            if not path.exists():
+                return None, ToolError(
+                    output="",
+                    message=f"Working directory does not exist: `{raw}`.",
+                    brief="Invalid workdir",
+                )
+            if not path.is_dir():
+                return None, ToolError(
+                    output="",
+                    message=f"Working directory is not a directory: `{raw}`.",
+                    brief="Invalid workdir",
+                )
+            return str(path), None
+        except OSError as exc:
+            return None, ToolError(
+                output="",
+                message=f"Invalid working directory `{raw}`: {exc}",
+                brief="Invalid workdir",
+            )
+
+    def _effective_cwd(self, params: "BashParams") -> str:
+        workdir, _error = self._resolve_workdir(params.cwd)
+        return workdir or os.getcwd()
+
+    def _workspace_dir(self) -> str | None:
+        candidates = (
+            getattr(self._session, "work_dir", None),
+            getattr(getattr(self._runtime, "builtin_args", None), "KIMI_WORK_DIR", None),
+        )
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            try:
+                text = str(candidate)
+                if text and not text.startswith("<") and Path(text).is_dir():
+                    return text
+            except (OSError, ValueError):
+                continue
+        return None
+
+    @staticmethod
     def _resolve_script_file(command: str) -> str | ToolError:
         """Read an existing ``.sh`` path; return other input as command text.
 
@@ -957,8 +1066,12 @@ class Bash(CallableTool2[BashParams]):
         if params.task_id is not None:
             return await self._continue_session(params)
 
+        workdir, workdir_error = self._resolve_workdir(params.cwd)
+        if workdir_error is not None:
+            return workdir_error
+
         if params.mode == "send":
-            return await self._execute_background(params)
+            return await self._execute_background(params, workdir=workdir)
 
         if params.mode != "interactive" and not params.cmd:
             return ToolError(
@@ -1008,15 +1121,27 @@ class Bash(CallableTool2[BashParams]):
                 # the initial command — far beyond the MSYS2 argv length
                 # limit — so it always travels in the payload env var.
                 neutralized = _with_msystem_neutralized(startup_cmd, self._bash)
-                startup_env = _bash_subprocess_env()
+                startup_env = _bash_subprocess_env(
+                    # Persistent REPL: later input (sent via _continue_session)
+                    # can be any native slash-switch tool (tasklist /FO), so
+                    # keep the conservative MSYS path-conversion opt-out the
+                    # interactive session has always launched with.
+                    disable_path_conversion=True
+                )
                 startup_env[_PAYLOAD_ENV_VAR] = _encode_startup_script(
                     "unset " + _PAYLOAD_ENV_VAR + "\n" + neutralized
                 )
                 bash_args = ["-c", _payload_eval_command() + "; exec bash -i"]
             else:
-                startup_env = _bash_subprocess_env()
+                startup_env = _bash_subprocess_env(
+                    # Persistent REPL: later input (sent via _continue_session)
+                    # can be any native slash-switch tool (tasklist /FO), so
+                    # keep the conservative MSYS path-conversion opt-out the
+                    # interactive session has always launched with.
+                    disable_path_conversion=True
+                )
                 bash_args = ["-i"]
-            process_task = ProcessTask(self._bash, bash_args, None, startup_env, append_newline=True)
+            process_task = ProcessTask(self._bash, bash_args, workdir, startup_env, append_newline=True)
             task_id = await process_task.start(self._session, "bash")
             if process_task.stream is not None:
                 process_task.stream.format_output = functools.partial(
@@ -1059,7 +1184,8 @@ class Bash(CallableTool2[BashParams]):
         # Pre-flight: reject a literal `cd`/`cat` of a missing path with the
         # nearest existing candidate instead of spawning a doomed process
         # (kimix_defection.md K-5).  Anything ambiguous falls through to bash.
-        preflight = preflight_error(safe_cmd, os.getcwd())
+        effective_cwd = workdir or os.getcwd()
+        preflight = preflight_error(safe_cmd, effective_cwd)
         if preflight is not None:
             return ToolError(
                 output="",
@@ -1078,10 +1204,21 @@ class Bash(CallableTool2[BashParams]):
         blocked = self._self_kill_blocked(rtk_cmd)
         if blocked is not None:
             return blocked
+        # Advisory edit verification: snapshot the workspace before an
+        # edit-like command so a silent no-op replacement is caught.
+        workspace_root = self._workspace_dir()
+        workspace_before = None
+        if workspace_root is not None and is_edit_like_command(rtk_cmd):
+            try:
+                workspace_before = await asyncio.to_thread(
+                    snapshot_workspace, workspace_root
+                )
+            except Exception:
+                workspace_before = None
         one_shot_argv, one_shot_env = _bash_argv_env(
             _with_msystem_neutralized(_PIPEFAIL_PREFIX + rtk_cmd, self._bash)
         )
-        process_task = ProcessTask(self._bash, one_shot_argv, None, one_shot_env)
+        process_task = ProcessTask(self._bash, one_shot_argv, workdir, one_shot_env)
         task_id = await process_task.start(self._session, "bash")
         if process_task.stream is not None:
             process_task.stream.format_output = functools.partial(
@@ -1218,7 +1355,7 @@ class Bash(CallableTool2[BashParams]):
         reason, meaning = classify_exit(params.cmd, real_exit_code)
         meaning = neutralize_tool_text(meaning)
         hint = neutralize_tool_text(shell_failure_hint("bash", params.cmd, real_exit_code, output))
-        suggestion = neutralize_tool_text(suggest_failure_hint(output, params.cmd, os.getcwd()))
+        suggestion = neutralize_tool_text(suggest_failure_hint(output, params.cmd, effective_cwd))
         if suggestion:
             hint = f"{hint} {suggestion}" if hint else suggestion
         recovery = neutralize_tool_text(suggest_recovery_hint(output, params.cmd))
@@ -1270,6 +1407,36 @@ class Bash(CallableTool2[BashParams]):
             )
         except Exception:
             pass
+        if (
+            workspace_before is not None
+            and workspace_root is not None
+            and real_exit_code == 0
+        ):
+            try:
+                workspace_after = await asyncio.to_thread(
+                    snapshot_workspace, workspace_root
+                )
+                if workspace_after is not None:
+                    changed = diff_workspace_snapshots(
+                        workspace_before, workspace_after
+                    )
+                    if changed:
+                        workspace_note = workspace_change_note(changed)
+                    elif should_skip_noop_warning(rtk_cmd, workspace_root):
+                        # The command legitimately targets pruned dirs or paths
+                        # outside the workspace: the snapshot cannot see them.
+                        workspace_note = ""
+                    else:
+                        workspace_note = workspace_change_note([])
+                    if workspace_note:
+                        block_text = block.rstrip("\n")
+                        block = (
+                            f"{block_text}\n\n{workspace_note}"
+                            if block_text
+                            else workspace_note
+                        )
+            except Exception:
+                pass
         suffix = _original_saved_message(original_path)
         if failed:
             msg = "failed" + (f" Hint: {hint}" if hint else "")
@@ -1403,7 +1570,9 @@ class Bash(CallableTool2[BashParams]):
             self._session, process_task, task_id, output, message
         )
 
-    async def _execute_background(self, params: BashParams) -> ToolReturnValue:
+    async def _execute_background(
+        self, params: BashParams, *, workdir: str | None = None
+    ) -> ToolReturnValue:
         """Execute a bash command in background and return immediately with task_id.
 
         When ``wait_for_pattern`` is set the user explicitly asked to block:
@@ -1431,9 +1600,13 @@ class Bash(CallableTool2[BashParams]):
         if blocked is not None:
             return blocked
         background_argv, background_env = _bash_argv_env(
-            _with_msystem_neutralized(_PIPEFAIL_PREFIX + rtk_cmd, self._bash)
+            _with_msystem_neutralized(_PIPEFAIL_PREFIX + rtk_cmd, self._bash),
+            # ``mode='send'`` starts a persistent background session whose
+            # later input arrives via ``_continue_session``; keep the
+            # conservative opt-out because that input is not known here.
+            disable_path_conversion=True,
         )
-        process_task = ProcessTask(self._bash, background_argv, None, background_env)
+        process_task = ProcessTask(self._bash, background_argv, workdir, background_env)
         task_id = await process_task.start(self._session, "bash")
         if process_task.stream is not None:
             process_task.stream.format_output = functools.partial(
@@ -1674,7 +1847,7 @@ class Bash(CallableTool2[BashParams]):
         expected = is_expected_exit(params.cmd, exit_code)
         if not success and not expected:
             hint = neutralize_tool_text(shell_failure_hint("bash", params.cmd, exit_code, output))
-            suggestion = neutralize_tool_text(suggest_failure_hint(output, params.cmd, os.getcwd()))
+            suggestion = neutralize_tool_text(suggest_failure_hint(output, params.cmd, self._effective_cwd(params)))
             if suggestion:
                 hint = f"{hint} {suggestion}" if hint else suggestion
             recovery = neutralize_tool_text(suggest_recovery_hint(output, params.cmd))

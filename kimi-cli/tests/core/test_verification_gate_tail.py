@@ -180,8 +180,18 @@ def test_verification_controls_are_off_by_default() -> None:
     assert control.prefix_change_notices_enabled
     assert not control.llm_notifications_enabled
     assert control.working_state_injection_enabled
-    assert not control.worker_guidance_enabled
     assert control.subagent_min_summary_chars == 0
+
+
+def test_worker_guidance_is_on_by_default_while_gates_stay_off() -> None:
+    """Soft prompt guidance defaults on; it is text only, never a gate."""
+    control = LoopControl()
+    assert control.worker_guidance_enabled is True
+    assert control.verification_gate_enabled is False
+    assert control.convergence_gate_enabled is False
+    assert control.adaptive_retry_enabled is False
+    assert control.capability_escalation_enabled is False
+    assert control.specialist_review_enabled is False
 
 
 @pytest.mark.asyncio

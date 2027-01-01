@@ -106,3 +106,8 @@ from kimix_native.shell_compat.pwsh_transform import (  # noqa: F401
     _build_region_mask,
     pwsh_transform,
 )
+
+from kimix_native.shell_compat.msys_policy import (  # noqa: F401
+    msys_path_conversion_disabled,
+    native_slash_tool_name,
+)

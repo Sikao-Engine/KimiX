@@ -67,7 +67,7 @@ Manage long sessions proactively to keep the context window efficient:
 - **Parameter aliases**: every parameter accepts its documented aliases (e.g. `cmd`/`command`, `todos`/`items`); common misspellings are repaired automatically.
 - **`wait_for_pattern`**: after starting or sending input, the tool blocks up to `timeout` seconds until the pattern appears.
 - **`timeout`**: in seconds; the allowed range and default are shown in each tool's parameter schema.
-- **Working directory**: Only the `Run` tool accepts `cwd`/`workdir` (for direct process execution). For `bash`/`pwsh`, `cd` inside the command: `cd <dir> && <cmd>` (bash) or `cd <dir>; <cmd>` (pwsh). The `python` tool runs in the process working directory.
+- **Working directory**: The `Run` and `bash` tools accept `cwd`/`workdir` to choose the working directory; `bash` validates that it is an existing directory before spawning. For `pwsh`, `cd` inside the command: `cd <dir>; <cmd>`. The `python` tool runs in the process working directory.
 
 # General Guidelines for Coding
 

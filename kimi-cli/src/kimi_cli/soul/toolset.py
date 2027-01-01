@@ -1636,6 +1636,8 @@ class KimiToolset:
         self._turn_call_history: list[ToolCallKey] = []
         # Calls executed per tool this turn (different-args ladder).
         self._tool_call_counts: dict[str, int] = {}
+        # Whitespace-normalized shell command counts (advisory repeat nudge).
+        self._normalized_shell_counts: dict[str, int] = {}
         self._turn_id: str = ""
         self._step_no: int = 0
         # Per-step tool_call_id -> canonical call key / tool name, used by
@@ -2366,6 +2368,7 @@ class KimiToolset:
         if turn_id and turn_id != self._turn_id:
             self._turn_call_history.clear()
             self._tool_call_counts.clear()
+            self._normalized_shell_counts.clear()
             self._turn_total_calls = 0
             self._failure_signature_state = None
             self._failure_signature_count = 0
@@ -2375,6 +2378,7 @@ class KimiToolset:
             self._seen_call_keys = set()
             self._turn_call_history.clear()
             self._tool_call_counts.clear()
+            self._normalized_shell_counts.clear()
             self._failure_signature_state = None
             self._failure_signature_count = 0
             if not turn_id:
@@ -2400,6 +2404,7 @@ class KimiToolset:
         self._seen_call_keys = set()
         self._turn_call_history.clear()
         self._tool_call_counts.clear()
+        self._normalized_shell_counts.clear()
         self._turn_total_calls = 0
         self._force_stop_turn = False
         self._force_stop_reason = None
@@ -2423,6 +2428,62 @@ class KimiToolset:
         # standalone toolsets without a Runtime too.
         control = getattr(getattr(self._runtime, "config", None), "loop_control", None)
         return getattr(control, "tool_loop_guard_enabled", True) is not False
+
+    _NORMALIZED_REPEAT_ADVISORY_AT = 3
+
+    def _normalized_command_reminder(
+        self, tool_name: str, arguments: Any
+    ) -> str | None:
+        """One-line advisory when the same shell command repeats 3+ times.
+
+        Advisory only (never marks force-stop): a whitespace-normalized repeat
+        of the same shell command is usually a stuck verify/fix cycle.  Any
+        edit/write call resets the counter so legitimate edit -> test loops do
+        not trigger it.
+        """
+        if not self._tool_loop_guard_enabled():
+            return None
+        try:
+            from kimi_cli.soul.tool_taxonomy import (
+                COMMAND_PARAM_KEYS,
+                EDIT_TOOLS,
+                SHELL_TOOLS,
+            )
+        except Exception:
+            return None
+        lowered = tool_name.lower()
+        if tool_name in EDIT_TOOLS or lowered in ("write", "edit", "apply_patch"):
+            self._normalized_shell_counts.clear()
+            return None
+        if (
+            tool_name not in SHELL_TOOLS
+            and lowered not in ("bash", "pwsh", "run", "python")
+        ):
+            return None
+        if not isinstance(arguments, dict):
+            return None
+        command = ""
+        for key in COMMAND_PARAM_KEYS:
+            value = arguments.get(key)
+            if isinstance(value, str) and value.strip():
+                command = value.strip()
+                break
+        if not command:
+            return None
+        normalized = " ".join(command.split())
+        key = f"{lowered}\x00{normalized}"
+        count = self._normalized_shell_counts.get(key, 0) + 1
+        self._normalized_shell_counts[key] = count
+        if count != self._NORMALIZED_REPEAT_ADVISORY_AT:
+            return None
+        shown = normalized if len(normalized) <= 120 else normalized[:119] + "\u2026"
+        return (
+            "\n\n<system-reminder>\n"
+            f"Same command has run {count} times this turn (`{shown}`). "
+            "Reuse the previous result or change the command/approach; "
+            "do not retry it unchanged.\n"
+            "</system-reminder>"
+        )
 
     def _repeat_reminder(self, call_key: ToolCallKey) -> str | None:
         if not self._tool_loop_guard_enabled():
@@ -2898,6 +2959,11 @@ class KimiToolset:
                     self._tool_call_counts.get(tool_name, 0) + 1
                 )
                 reminder_text = self._repeat_reminder(call_key)
+                normalized_reminder = self._normalized_command_reminder(
+                    tool_name, arguments
+                )
+                if normalized_reminder:
+                    reminder_text = (reminder_text or "") + normalized_reminder
 
             # Detect argument keys the tool does not support. Never mutates
             # the arguments; the warning is appended to the tool result below.

@@ -254,6 +254,15 @@ class ReplaceModeExecutor:
 
         idx = norm_content.find(norm_old)
         if idx != -1:
+            occurrences = norm_content.count(norm_old)
+            if occurrences > 1:
+                # Ambiguous anchor: silently replacing the first occurrence hides
+                # which one was meant.  Require more context or an explicit
+                # replace_all=True.
+                return content, 0, (
+                    f"ambiguous match: the old string occurs {occurrences} times; "
+                    "include more surrounding context or pass replace_all=true"
+                )
             return norm_content.replace(norm_old, norm_new, 1), 1, None
 
         if edit.match_mode == "exact":
@@ -421,19 +430,46 @@ class ReplaceModeExecutor:
                       tool._session, str(p), content, seen_lines=None
                     )
 
-                def _work() -> tuple[str, int, str | None]:
+                def _work() -> tuple[str, int, str | None, str | None]:
+                    """Apply the edits and collect per-edit outcomes.
+
+                    Returns ``(new_content, total_replacements, fuzzy_note,
+                    ambiguous_note)``.  An ambiguous anchor is remembered
+                    even when another edit also changed text: silently
+                    dropping it would report success for a call whose
+                    anchor did not identify a unique location.
+                    """
                     text = content
                     total = 0
-                    last_suggestion = None
+                    fuzzy_note: str | None = None
+                    ambiguous_note: str | None = None
                     for edit in replace_edits:
                         text, n, suggestion = self._apply_edit(text, edit)
                         total += n
-                        if suggestion:
-                            last_suggestion = suggestion
-                    return text, total, last_suggestion
+                        if not suggestion:
+                            continue
+                        if suggestion.startswith("ambiguous match"):
+                            if ambiguous_note is None:
+                                ambiguous_note = suggestion
+                        else:
+                            fuzzy_note = suggestion
+                    return text, total, fuzzy_note, ambiguous_note
 
-                new_content, total_replacements, suggestion = await asyncio.to_thread(_work)
+                (
+                    new_content,
+                    total_replacements,
+                    suggestion,
+                    ambiguous_suggestion,
+                ) = await asyncio.to_thread(_work)
                 recovery_note = ""
+                if ambiguous_suggestion is not None:
+                    return ToolError(
+                        message=(
+                            f"{tool._out_prefix(_outside)}No replacements were made: "
+                            f"{ambiguous_suggestion}."
+                        ),
+                        brief="Ambiguous match",
+                    )
                 if new_content == original_content:
                     # Plan 25 M4: stale-anchor recovery — when the live file
                     # drifted since the model's read, try applying the edits

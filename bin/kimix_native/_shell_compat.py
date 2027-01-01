@@ -120,6 +120,11 @@ from kimix_native.shell_compat.native_flags import (  # noqa: F401
     native_flag_fix,
 )
 
+from kimix_native.shell_compat.msys_policy import (  # noqa: F401
+    msys_path_conversion_disabled,
+    native_slash_tool_name,
+)
+
 from kimix_native.shell_compat.post_passes import (  # noqa: F401
     windows_post_passes,
 )

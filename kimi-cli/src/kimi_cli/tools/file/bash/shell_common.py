@@ -106,7 +106,9 @@ def bash_argv(command: str, *, login: bool = False) -> tuple[list[str], dict[str
     """
     tool = _bash_tool()
     bash_path = tool.find_bash() or "bash"
-    env = tool._bash_subprocess_env()
+    env = tool._bash_subprocess_env(
+        disable_path_conversion=tool._msys_path_conversion_disabled(command)
+    )
     neutralized = tool._with_msystem_neutralized(command, bash_path)
     if login:
         neutralized = _prepend_inherited_path(neutralized, bash_path, env)
@@ -125,7 +127,20 @@ def bash_file_argv(script_path: str, *, login: bool = False) -> tuple[list[str],
     tool = _bash_tool()
     bash_path = tool.find_bash() or "bash"
     args = [bash_path, "-l", script_path] if login else [bash_path, script_path]
-    return args, tool._bash_subprocess_env()
+    # Decide path conversion from the script content when it is readable;
+    # an unreadable/unknown script keeps the conservative opt-out.
+    disable = True
+    try:
+        from pathlib import Path
+
+        script = Path(script_path)
+        if script.is_file():
+            disable = tool._msys_path_conversion_disabled(
+                script.read_text(encoding="utf-8", errors="replace")
+            )
+    except OSError:
+        disable = True
+    return args, tool._bash_subprocess_env(disable_path_conversion=disable)
 
 
 # ── PowerShell ───────────────────────────────────────────────────────────────

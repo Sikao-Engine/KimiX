@@ -59,9 +59,20 @@ except ImportError:  # pragma: no cover
 #: environment makes doubled-slash ``//flag`` spellings reach them verbatim,
 #: where they are rejected as invalid switches).  Only command words whose
 #: path stem matches one of these (case-insensitively, optional ``.exe``)
-#: have their ``//flag`` arguments rewritten.  Deliberately excludes POSIX
-#: userland names and tools without slash-flag syntax (``net``, ``netsh``,
-#: ``sc`` use bare subcommands; ``ping`` is ambiguous).
+#: have their ``//flag`` arguments rewritten.
+#:
+#: :mod:`kimix_native.shell_compat.msys_policy` also reads this table: MSYS
+#: argv path conversion is disabled for commands invoking these tools so their
+#: ``/flag`` switches arrive verbatim instead of being rewritten into
+#: ``C:/.../flag`` paths.  The common Windows built-ins below (``sc``, ``net``,
+#: ``netsh``, ``netstat``, ``where``, ``fc``, ``tree``, ``certutil``, ``runas``,
+#: ``tskill``, ``expand``, ``extract``, ``openfiles``, ``subst``, ``w32tm``,
+#: ``label``, ``vol``, ``findstr``, ``gpresult``, ``gpupdate``, ``route``,
+#: ``at``, ``doskey``, ``choice``, ``sqlcmd``, ``nltest``, ``query``) are
+#: listed even when they are often driven with bare subcommands, because their
+#: optional switches (``/F``, ``/FO``, ``/user:...``) are still single-slash.
+#: Deliberately excludes POSIX userland names, ``timeout`` (an MSYS command,
+#: not a native Windows tool) and ambiguous names such as ``ping``.
 _NATIVE_SLASH_TOOLS = frozenset(
     {
         "msiexec",
@@ -99,6 +110,32 @@ _NATIVE_SLASH_TOOLS = frozenset(
         "fsutil",
         "vssadmin",
         "dism",
+        "sc",
+        "net",
+        "netsh",
+        "netstat",
+        "where",
+        "fc",
+        "tree",
+        "certutil",
+        "runas",
+        "tskill",
+        "expand",
+        "extract",
+        "openfiles",
+        "subst",
+        "w32tm",
+        "label",
+        "vol",
+        "gpresult",
+        "gpupdate",
+        "route",
+        "at",
+        "doskey",
+        "choice",
+        "sqlcmd",
+        "nltest",
+        "query",
     }
 )
 
@@ -114,21 +151,51 @@ _MAX_WALK_DEPTH = 16
 Edit = Tuple[int, int, str]
 
 
+def _path_stem(candidate: str) -> Optional[str]:
+    """Reduce a command-word spelling to its lowercase tool stem."""
+    text = candidate.strip().strip("'\"")
+    if not text:
+        return None
+    component = text.replace("\\", "/").rsplit("/", 1)[-1]
+    if component.lower().endswith(".exe"):
+        component = component[:-4]
+    stem = component.lower()
+    return stem or None
+
+
+def _looks_like_windows_path(raw: str) -> bool:
+    """True for ``C:\\...`` / ``C:/...`` / UNC / Git-Bash drive spellings."""
+    text = raw.strip().strip("'\"")
+    return bool(
+        re.match(r"^(?:[A-Za-z]:[\\/]|\\\\|/[A-Za-z][\\/])", text)
+    )
+
+
 def _tool_name(raw: str, literal: Optional[str]) -> Optional[str]:
     """Normalize a command word to its lowercase tool stem.
 
     ``literal`` is the quote-removed value (``None`` when the word carries
     expansions); when unavailable the raw spelling is used.  Directory
-    components and a trailing ``.exe`` are dropped so
-    ``C:/Windows/System32/msiexec.exe`` resolves to ``msiexec``.
+    components (both ``/`` and ``\\`` separators) and a trailing ``.exe`` are
+    dropped so ``C:/Windows/System32/msiexec.exe`` and
+    ``C:\\Windows\\System32\\msiexec.exe`` both resolve to ``msiexec``.
+
+    An unquoted Windows path loses its backslash separators when the shell
+    escape-decodes it (``C:\\Windows\\System32\\tasklist.exe`` becomes the
+    literal ``C:WindowsSystem32tasklist.exe``), so for Windows path spellings
+    the raw spelling wins.  Everywhere else the decoded literal wins, which
+    keeps quote/escape tricks such as ``r""eboot`` resolving to ``reboot``.
     """
-    candidate = literal if literal is not None else raw
-    stem = candidate.replace("\\", "/").rsplit("/", 1)[-1]
-    if not stem:
-        return None
-    if stem.lower().endswith(".exe"):
-        stem = stem[:-4]
-    return stem.lower() if stem else None
+    if literal is None:
+        return _path_stem(raw)
+    literal_stem = _path_stem(literal)
+    if _looks_like_windows_path(raw):
+        raw_stem = _path_stem(raw)
+        if raw_stem is not None:
+            return raw_stem
+    if literal_stem is not None:
+        return literal_stem
+    return _path_stem(raw)
 
 
 #: Reserved words that the tolerant parser tiles as a COMMAND word wrapping

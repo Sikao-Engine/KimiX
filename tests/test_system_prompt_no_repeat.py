@@ -1,4 +1,4 @@
-"""The cached prompt includes workflow guidance only when requested."""
+"""Workflow guidance is ON by default (soft prompt text) and opt-out via flag."""
 
 from __future__ import annotations
 

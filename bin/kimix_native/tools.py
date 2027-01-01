@@ -710,11 +710,35 @@ def _compat_multiline_pattern(pattern: str) -> str:
     return p.replace("\n", r"\r?\n")
 
 
+def _compat_normalize_command_text(command: str) -> str:
+    """Collapse horizontal whitespace but keep newlines as separators.
+
+    A newline is a real command separator in shell scripts.  Collapsing it
+    to a space (the old ``" ".join(command.split())``) let tokens from a
+    later line leak into an earlier command's argument list — e.g. a
+    multi-line script containing ``rm -rf "$base"`` on one line and a
+    ``for x:`` header on a later line was blocked as
+    ``Recursive delete of protected root/home ('f:')``.  Each line is
+    whitespace-normalized independently and lines stay separated by ``\\n``.
+    Single-line input is unchanged (``" ".join(command.split())``).
+    """
+    if not command:
+        return ""
+    text = command.replace("\r\n", "\n").replace("\r", "\n")
+    if "\n" not in text:
+        return " ".join(text.split())
+    return "\n".join(" ".join(line.split()) for line in text.split("\n"))
+
 def _compat_command_detection_variants(command: str) -> list[str]:
-    """Exact mirror of safety.py::command_detection_variants (24-46)."""
+    """Produce deobfuscation variants of *command* used to defeat quoting tricks.
+
+    Newlines are preserved as command separators (see
+    :func:`_compat_normalize_command_text`) so a later line's tokens can
+    never satisfy an earlier command's rule.
+    """
     if not command or not command.strip():
         return []
-    collapsed = " ".join(command.split())
+    collapsed = _compat_normalize_command_text(command)
     deobfuscated = re.sub(r"[\\'\"]", "", collapsed).lower()
     lowered = collapsed.lower()
     variants: list[str] = []
@@ -794,11 +818,211 @@ def _compat_detect_recursive_delete(text: str) -> str | None:
     return None
 
 
-def _compat_detect_hardline_command(command: str) -> tuple[bool, str | None]:
-    """Exact mirror of safety.py::detect_hardline_command (129-179)."""
+#: System power commands blocked by the hardline safety floor.
+_POWER_COMMAND_NAMES = frozenset({"shutdown", "reboot", "poweroff", "halt"})
+
+#: Prefix commands that still execute the command that follows them.
+_POWER_COMMAND_WRAPPERS = frozenset({"sudo", "env", "exec", "nohup"})
+
+#: Characters that, after a power command word (skipping whitespace), mean the
+#: token is code or a path fragment rather than a bare command invocation
+#: (``reboot()``, ``halt = None``, ``reboot.exe.bak`` ...).
+_POWER_COMMAND_NON_BARE_FOLLOWERS = frozenset("=(.,:")
+
+#: Degraded pipeline tiling is only trusted when the span cannot hold two
+#: logical commands (same guard as ``shell_compat.native_flags``).
+_POWER_DEGRADED_PIPELINE_FORBIDDEN = frozenset("\n;&|<>()")
+
+#: Recursion bound for the power-command IR walk.
+_POWER_COMMAND_MAX_DEPTH = 16
+
+
+def _compat_power_command_word_name(word, source: str) -> str:
+    """Return the lowercase executable stem of an IR command word."""
+    raw = source[word.span.start : word.span.end]
+    literal = getattr(word, "literal_value", None)
+    candidate = literal if literal is not None else raw
+    if not candidate:
+        return ""
+    stem = candidate.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if stem.endswith(".exe"):
+        stem = stem[:-4]
+    return stem
+
+
+def _compat_power_command_is_bare(word, source: str) -> bool:
+    """True when the command word is a bare command token (not code)."""
+    end = word.span.end
+    while end < len(source) and source[end] in " \t":
+        end += 1
+    if end >= len(source):
+        return True
+    return source[end] not in _POWER_COMMAND_NON_BARE_FOLLOWERS
+
+
+def _compat_power_command_in_words(
+    word, arguments, source: str
+) -> str | None:
+    """Return the power command name invoked by ``word arguments``.
+
+    Simple executable wrappers (``sudo``/``env``/``exec``/``nohup``) are
+    unwrapped with the shared shell-IR wrapper tables (option values, ``--``
+    and ``env`` assignments are skipped), so ``sudo -u root reboot`` matches.
+    """
+    current = word
+    rest = list(arguments or ())
+    for _ in range(8):
+        name = _compat_power_command_word_name(current, source)
+        if name in _POWER_COMMAND_NAMES and _compat_power_command_is_bare(
+            current, source
+        ):
+            return name
+        if name not in _POWER_COMMAND_WRAPPERS or not rest:
+            return None
+        try:
+            from .shell_compat.nested_shells import _skip_wrapper_prefix
+
+            index = _skip_wrapper_prefix(name, rest, source)
+        except Exception:  # pragma: no cover - never break the shell tool
+            return None
+        if index is None or index < 0 or index >= len(rest):
+            return None
+        current = rest[index]
+        rest = rest[index + 1 :]
+    return None
+
+
+def _compat_is_array_literal_compound(node, source: str) -> bool:
+    """True when a subshell-shaped COMPOUND directly follows ``=`` (array data)."""
+    i = node.span.start - 1
+    while i >= 0 and source[i] in " \t":
+        i -= 1
+    return i >= 0 and source[i] == "="
+
+
+def _compat_power_command_in_node(node, source: str, depth: int) -> str | None:
+    """Return the first power command invoked by *node*'s command contexts."""
+    if depth > _POWER_COMMAND_MAX_DEPTH:
+        return None
+    from .shell_compat.models import NodeKind
+
+    kind = node.kind
+    if kind == NodeKind.COMMAND:
+        command = node
+        word = getattr(command, "command_word", None)
+        if word is not None:
+            hit = _compat_power_command_in_words(
+                word, getattr(command, "arguments", ()) or (), source
+            )
+            if hit is not None:
+                return hit
+        # Runtime-reparsed quoted scripts (``bash -c '...'``, ``eval '...'``)
+        # own a separate inner source string.
+        for embedded in getattr(command, "embedded", ()) or ():
+            inner = getattr(embedded, "inner", None)
+            if inner is not None:
+                hit = _compat_power_command_in_node(
+                    inner, getattr(inner, "source", "") or source, depth + 1
+                )
+                if hit is not None:
+                    return hit
+        for expansion in getattr(command, "expansions", ()) or ():
+            hit = _compat_power_command_in_node(expansion, source, depth + 1)
+            if hit is not None:
+                return hit
+        return None
+    if kind == NodeKind.EXPANSION:
+        child = getattr(node, "child", None)
+        if child is not None:
+            return _compat_power_command_in_node(
+                child, getattr(child, "source", "") or source, depth + 1
+            )
+        return None
+    if kind == NodeKind.PIPELINE:
+        commands = getattr(node, "commands", ()) or ()
+        if commands and all(
+            getattr(child, "kind", None) == NodeKind.WORD for child in commands
+        ):
+            span_text = source[node.span.start : node.span.end]
+            if not any(
+                ch in _POWER_DEGRADED_PIPELINE_FORBIDDEN for ch in span_text
+            ):
+                return _compat_power_command_in_words(
+                    commands[0], list(commands[1:]), source
+                )
+            return None
+        for child in commands:
+            hit = _compat_power_command_in_node(child, source, depth + 1)
+            if hit is not None:
+                return hit
+        return None
+    if kind in (
+        NodeKind.HEREDOC,
+        NodeKind.RAW,
+        NodeKind.WORD,
+        NodeKind.REDIRECTION,
+        NodeKind.OPERATOR,
+        NodeKind.NEWLINE,
+    ):
+        # Heredoc bodies, comments and raw regions are data, not commands.
+        return None
+    for attr in ("children", "commands"):
+        for child in getattr(node, attr, ()) or ():
+            hit = _compat_power_command_in_node(child, source, depth + 1)
+            if hit is not None:
+                return hit
+    if kind == NodeKind.COMPOUND:
+        if _compat_is_array_literal_compound(node, source):
+            return None
+        for _part_name, part in getattr(node, "parts", ()) or ():
+            hit = _compat_power_command_in_node(part, source, depth + 1)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _compat_detect_power_command(command: str) -> tuple[bool, str | None]:
+    """Detect ``shutdown``/``reboot``/``poweroff``/``halt`` in command position.
+
+    Command-position aware: the tolerant shell IR from
+    ``kimix_native.shell_compat`` segments commands on real operators outside
+    quotes and heredoc bodies, so harmless code/data lines (``python - <<'PY'``
+    containing ``reboot = True``, ``cat <<EOF`` bodies with ``shutdown -h now``,
+    ``echo "a\\nshutdown -h now"``) never match while a real command after
+    ``;``/``&&``/``||``/``|``/newline (also behind ``sudo``/``env``/``exec``/
+    ``nohup``) does.  The word must be a bare command token: ``reboot()`` and
+    ``halt = None`` are not invocations.
+    """
+    if not command:
+        return False, None
+    if not any(name in command.lower() for name in _POWER_COMMAND_NAMES):
+        # Deobfuscated spellings (``r"eboot``) hide the literal word from the
+        # cheap gate; check the quote/backslash-stripped text before skipping.
+        stripped = re.sub(r"[\\'\"]", "", command).lower()
+        if not any(name in stripped for name in _POWER_COMMAND_NAMES):
+            return False, None
+    try:
+        from .shell_compat.models import NodeKind  # noqa: F401
+        from .shell_compat.parser import parse
+    except Exception:  # pragma: no cover - package half-installed
+        return False, None
+    try:
+        script = parse(command)
+        hit = _compat_power_command_in_node(script, command, 0)
+    except Exception:  # pragma: no cover - never break the shell tool
+        return False, None
+    if hit is not None:
+        return True, f"System `{hit}` command is blocked"
+    return False, None
+
+
+def _compat_detect_hardline_command(
+    command: str, *, check_power: bool = True
+) -> tuple[bool, str | None]:
+    """Detect hardline patterns with newline-aware command separators."""
     if not command or not command.strip():
         return False, None
-    text = " ".join(command.split()).lower()
+    text = _compat_normalize_command_text(command).lower()
 
     # 1. Recursive delete of root / home / Windows drive root.
     desc = _compat_detect_recursive_delete(text)
@@ -816,9 +1040,14 @@ def _compat_detect_hardline_command(command: str) -> tuple[bool, str | None]:
         return True, "`dd` writing to a raw device is blocked"
 
     # 4. System power commands: shutdown / reboot / poweroff / halt.
-    first = text.split()[0] if text.split() else ""
-    if first in ("shutdown", "reboot", "poweroff", "halt"):
-        return True, f"System `{first}` command is blocked"
+    # Command-position aware (see _compat_detect_power_command).  The
+    # deobfuscated variants in _compat_check_hardline_blocked pass
+    # check_power=False: stripping quotes there would turn quoted multi-line
+    # arguments into apparent commands.
+    if check_power:
+        blocked, power_desc = _compat_detect_power_command(command)
+        if blocked:
+            return True, power_desc
 
     # 5. Fork bomb: `:(){ :|:& };:`
     if re.search(r":\(\)\{", text) and re.search(r":\|:&", text):
@@ -845,10 +1074,12 @@ def _compat_detect_hardline_command(command: str) -> tuple[bool, str | None]:
 def _compat_check_hardline_blocked(command: str) -> tuple[bool, str | None]:
     """Exact mirror of safety.py::check_hardline_blocked (182-193)."""
     for variant in _compat_command_detection_variants(command):
-        blocked, desc = _compat_detect_hardline_command(variant)
+        blocked, desc = _compat_detect_hardline_command(variant, check_power=False)
         if blocked:
             return True, desc
-    return False, None
+    # The power-command rule runs once on the quote-preserving command text so
+    # deobfuscation never turns quoted data / heredoc lines into commands.
+    return _compat_detect_power_command(command)
 
 
 def _compat_strip_quoted(text: str) -> str:
@@ -1129,7 +1360,76 @@ _PS_TERMINATING_MARKERS = (
 )
 
 
-def _bash_exit_hint(code: int, sample: str) -> str | None:
+#: Output markers that prove the program itself reported a usage/runtime error
+#: and exited with its own code (128+N must not be read as a signal death).
+_NON_SIGNAL_OUTPUT_MARKERS = (
+    "fatal:",
+    "usage:",
+    "error:",
+    "panic:",
+    "traceback (most recent call last)",
+)
+
+#: Common native programs whose exit codes are ordinary statuses, never
+#: POSIX signal deaths (``git`` exits 129 for usage errors, etc.).
+_NATIVE_SIGNAL_EXEMPT_PROGRAMS = frozenset(
+    {
+        "git",
+        "node",
+        "npm",
+        "npx",
+        "yarn",
+        "pnpm",
+        "bun",
+        "python",
+        "python3",
+        "py",
+        "pip",
+        "pip3",
+        "uv",
+        "pytest",
+        "java",
+        "javac",
+        "mvn",
+        "mvnw",
+        "gradle",
+        "gradlew",
+        "dotnet",
+        "go",
+        "cargo",
+        "rustc",
+        "tsc",
+        "jest",
+        "vitest",
+        "eslint",
+        "prettier",
+        "rg",
+        "pwsh",
+        "powershell",
+    }
+)
+
+
+def _is_known_native_program(name: str) -> bool:
+    """True when *name* is a known native CLI (not an MSYS/POSIX program)."""
+    base = name.strip().lower()
+    if not base:
+        return False
+    if base.endswith(".exe"):
+        base = base[:-4]
+    if base in _NATIVE_SIGNAL_EXEMPT_PROGRAMS:
+        return True
+    try:
+        from .shell_compat.native_flags import _NATIVE_SLASH_TOOLS
+
+        return base in _NATIVE_SLASH_TOOLS
+    except ImportError:  # pragma: no cover - package half-installed
+        return False
+
+
+def _bash_exit_hint(
+    code: int, sample: str, command: str = ""
+) -> str | None:
     if code == 126:
         return (
             "Exit 126 is bash's own code, not the program's: the command was "
@@ -1166,6 +1466,17 @@ def _bash_exit_hint(code: int, sample: str) -> str | None:
     if 129 <= code <= 255 and 1 <= code - 128 <= 31:
         name = _BASH_SIGNALS.get(code - 128)
         if name is not None:
+            # 128+N is only a signal death when the command is a POSIX/MSYS
+            # program and its output does not show the program printing its own
+            # error (``git diff -- src/`` outside a repo exits 129 and prints
+            # ``warning: Not a git repository`` + ``usage: git diff`` — not a
+            # SIGHUP death).
+            if any(marker in sample for marker in _NON_SIGNAL_OUTPUT_MARKERS):
+                return None
+            if command:
+                program, _pipeline = _exit_source(command)
+                if _is_known_native_program(program):
+                    return None
             return (
                 f"Exit {code} = 128+{code - 128}: the process was killed by "
                 f"{name}; it did not return this code itself."
@@ -1230,7 +1541,7 @@ def _compat_shell_exit_hint(
         return None
     sample = (output or "")[:4000].lower()
     if tool == "bash":
-        return _bash_exit_hint(exit_code, sample)
+        return _bash_exit_hint(exit_code, sample, command)
     if tool in ("pwsh", "powershell"):
         return _pwsh_exit_hint(exit_code, sample)
     return None
@@ -1276,31 +1587,63 @@ def bounded_append(content: str, text: str, cap: int) -> tuple[str, bool]:
 
 def command_detection_variants(command: str) -> list[str]:
     """Deobfuscation variants used to defeat quoting tricks (at most 3)."""
-    if use_native("TOOLS") and _native is not None and command.isascii():
-        shell = _get_builtin_shell()
-        if shell:
-            return shell.command_detection_variants(command)
-        return _native.tools.command_detection_variants(command)
+    # Multi-line scripts must be segmented on newlines in Python: the compiled
+    # kernel collapses them to spaces and leaks a later line's tokens into an
+    # earlier command's argument list (hardline false positives).
+    if "\n" not in command and "\r" not in command:
+        if use_native("TOOLS") and _native is not None and command.isascii():
+            shell = _get_builtin_shell()
+            if shell:
+                return shell.command_detection_variants(command)
+            return _native.tools.command_detection_variants(command)
     return _compat_command_detection_variants(command)
+
+
+def _compat_native_power_verdict(
+    command: str, blocked: bool, desc: str | None
+) -> tuple[bool, str | None]:
+    """Re-check a compiled-kernel power-command verdict in Python.
+
+    The compiled hardline kernel only looks at the leading command word, so
+    it blocks harmless code lines such as ``halt = None`` and misses real
+    power commands behind separators/wrappers (``true; reboot``, ``sudo
+    reboot``).  Every ``System `<name>` command is blocked`` verdict is
+    therefore re-decided by the command-position-aware Python rule.
+    """
+    is_power_verdict = bool(
+        blocked
+        and desc
+        and desc.startswith("System `")
+        and desc.endswith("` command is blocked")
+    )
+    if blocked and not is_power_verdict:
+        return blocked, desc
+    return _compat_detect_power_command(command)
 
 
 def detect_hardline_command(command: str) -> tuple[bool, str | None]:
     """(True, description) when *command* matches a hardline pattern."""
-    if use_native("TOOLS") and _native is not None and command.isascii():
-        shell = _get_builtin_shell()
-        if shell and hasattr(shell, "detect_hardline_command"):
-            return shell.detect_hardline_command(command)
-        return _native.tools.detect_hardline_command(command)
+    if "\n" not in command and "\r" not in command:
+        if use_native("TOOLS") and _native is not None and command.isascii():
+            shell = _get_builtin_shell()
+            if shell and hasattr(shell, "detect_hardline_command"):
+                blocked, desc = shell.detect_hardline_command(command)
+            else:
+                blocked, desc = _native.tools.detect_hardline_command(command)
+            return _compat_native_power_verdict(command, blocked, desc)
     return _compat_detect_hardline_command(command)
 
 
 def check_hardline_blocked(command: str) -> tuple[bool, str | None]:
     """Single entry point: detector over every deobfuscation variant."""
-    if use_native("TOOLS") and _native is not None and command.isascii():
-        shell = _get_builtin_shell()
-        if shell:
-            return shell.check_hardline_blocked(command)
-        return _native.tools.check_hardline_blocked(command)
+    if "\n" not in command and "\r" not in command:
+        if use_native("TOOLS") and _native is not None and command.isascii():
+            shell = _get_builtin_shell()
+            if shell:
+                blocked, desc = shell.check_hardline_blocked(command)
+            else:
+                blocked, desc = _native.tools.check_hardline_blocked(command)
+            return _compat_native_power_verdict(command, blocked, desc)
     return _compat_check_hardline_blocked(command)
 
 

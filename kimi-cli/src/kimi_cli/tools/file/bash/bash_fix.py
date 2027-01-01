@@ -166,6 +166,25 @@ _SAME_SHELL_WRAPPERS = _shell._SAME_SHELL_WRAPPERS
 _UNSUPPORTED_BODIES = _shell._UNSUPPORTED_BODIES
 
 
+def msys_path_conversion_disabled(command: str) -> bool:
+    """True when *command* invokes a known slash-flag native Windows tool.
+
+    MSYS argv path conversion must stay disabled for those commands only
+    (``tasklist /FO``, ``cmd /c ...``, ``msiexec /a`` ...); for every other
+    command conversion stays enabled so POSIX path arguments are rewritten to
+    native Windows paths before a native program starts.
+    """
+    if sys.platform != "win32" or not command:
+        return False
+    check = getattr(_shell, "msys_path_conversion_disabled", None)
+    if check is None:  # pragma: no cover - older installed shim
+        return False
+    try:
+        return bool(check(command))
+    except Exception:
+        return False
+
+
 def fix_bash_command(command: str) -> BashFix:
     """Rewrite selected native POSIX commands for Windows Git Bash.
 

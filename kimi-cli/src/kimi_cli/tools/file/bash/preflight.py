@@ -85,7 +85,7 @@ def _split_top_level(command: str) -> list[str]:
             buf = []
             i += 2
             continue
-        if ch in (";", "|", "&"):
+        if ch in (";", "|", "&", "\n"):
             segments.append("".join(buf))
             buf = []
             i += 1
@@ -310,6 +310,133 @@ def preflight_error(command: str, cwd: str | Path | None) -> str | None:
     return None
 
 
+def _normalize_command_path(path: str) -> str:
+    """Normalize a literal path operand for created/used comparisons."""
+    text = path.strip().strip("'\"").replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    while "//" in text:
+        text = text.replace("//", "/")
+    return text.casefold() if os.name == "nt" else text
+
+
+#: ``<<WORD`` / ``<<-WORD`` / ``<<'WORD'`` heredoc operator (not ``<<<``).
+_HEREDOC_OPERATOR_RE = re.compile(
+    r"(?<!<)<<(?!<)-?\s*['\"]?(?P<delim>[A-Za-z_][A-Za-z0-9_]*)['\"]?"
+)
+
+
+def _mask_heredoc_bodies(text: str) -> str:
+    """Mask heredoc body characters with spaces (string length preserved).
+
+    Heredoc bodies are data, never command syntax; masking them keeps every
+    offset into the original command valid while hiding body lines (which may
+    look like ``cd ...`` or ``mkdir ...``) from the directory analysis.
+    """
+    if "<<" not in text:
+        return text
+    chars = list(text)
+    pending: list[tuple[str, bool]] = []
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        line_start = offset
+        offset += len(line)
+        stripped = line.rstrip("\r\n")
+        if pending:
+            delimiter, strip_tabs = pending[0]
+            candidate = stripped.lstrip("\t") if strip_tabs else stripped
+            if candidate == delimiter:
+                pending.pop(0)
+            else:
+                for index in range(line_start, line_start + len(stripped)):
+                    chars[index] = " "
+            continue
+        for operator in _HEREDOC_OPERATOR_RE.finditer(stripped):
+            before = stripped[: operator.start()]
+            if before.count("'") % 2 or before.count('"') % 2:
+                continue
+            pending.append(
+                (operator.group("delim"), operator.group(0).startswith("<<-"))
+            )
+    return "".join(chars)
+
+
+def _failing_reference_offset(
+    command: str, masked: str, raw_path: str, output: str, prefix_end: int
+) -> int:
+    """Return the offset in *command* of the failing path reference.
+
+    ``bash: line N:`` prefixes on builtin failures (``cd``) locate the exact
+    line; otherwise the first occurrence of the reported path outside heredoc
+    bodies is used.  ``len(command)`` (the whole command) is returned when no
+    occurrence can be located.
+    """
+    line_match = re.search(r"\bline\s+(\d+)\b", output[:prefix_end])
+    if line_match is not None:
+        line_number = max(1, int(line_match.group(1)))
+        line_start = 0
+        current = 1
+        for line in command.splitlines(keepends=True):
+            if current == line_number:
+                break
+            line_start += len(line)
+            current += 1
+        line_end = command.find("\n", line_start)
+        if line_end == -1:
+            line_end = len(command)
+        position = masked.find(raw_path, line_start, line_end)
+        if position != -1:
+            return position
+        if line_start < len(command):
+            return line_start
+    position = masked.find(raw_path)
+    if position != -1:
+        return position
+    return len(command)
+
+
+def _command_directory_context(
+    command: str, *, limit: int | None = None
+) -> tuple[set[str], bool]:
+    """Return (directories created by ``mkdir``, whether a ``cd`` precedes *limit*).
+
+    *command* should already have heredoc bodies masked.  Only the prefix
+    before *limit* (the failing path reference) is inspected: a ``cd`` or
+    ``mkdir`` that runs after the failing command (or inside a heredoc body)
+    must not change the verdict.
+    """
+    text = command or ""
+    if limit is not None:
+        text = text[:limit]
+    created: set[str] = set()
+    changed_dir = False
+    for segment in _split_top_level(text):
+        tokens = _parse_tokens(segment)
+        if not tokens:
+            continue
+        head = tokens[0]
+        if head == "mkdir":
+            args = tokens[1:]
+            index = 0
+            while index < len(args):
+                arg = args[index]
+                index += 1
+                if arg == "--":
+                    for rest in args[index:]:
+                        if not _has_shell_syntax(rest):
+                            created.add(_normalize_command_path(rest))
+                    break
+                if arg.startswith("-"):
+                    if arg in ("-m", "--mode"):
+                        index += 1
+                    continue
+                if not _has_shell_syntax(arg):
+                    created.add(_normalize_command_path(arg))
+        elif head == "cd":
+            changed_dir = True
+    return created, changed_dir
+
+
 def suggest_failure_hint(
     output: str, command: str = "", cwd: str | Path | None = None
 ) -> str | None:
@@ -317,6 +444,12 @@ def suggest_failure_hint(
 
     Parses ``<cmd>: <path>: No such file or directory`` lines and compares the
     basename against the entries of the directory it was looked up in.
+
+    When the command itself already created that path (``mkdir -p``) or ran a
+    ``cd`` earlier, a relative "does not exist" verdict (and suggestions
+    resolved against the original workspace root) would be misleading — e.g.
+    ``mkdir -p d && cd d && ... && cd d`` fails because the second ``cd d``
+    runs *inside* ``d``.  Those cases get a qualified message instead.
     """
     if not output or cwd is None:
         return None
@@ -335,6 +468,37 @@ def suggest_failure_hint(
     resolved = _resolve(work_dir, raw_path)
     if resolved.exists():
         return None
+    normalized = _normalize_command_path(raw_path)
+    is_relative = not (
+        raw_path.startswith("/")
+        or _WINDOWS_POSIX_DRIVE_RE.match(raw_path) is not None
+        or Path(raw_path).is_absolute()
+    )
+    masked = _mask_heredoc_bodies(command)
+    limit = _failing_reference_offset(command, masked, raw_path, output, match.start())
+    created, changed_dir = _command_directory_context(masked, limit=limit)
+    exact_created = any(normalized == item for item in created)
+    inside_created = any(normalized.startswith(item + "/") for item in created)
+    if is_relative and (exact_created or inside_created or changed_dir):
+        if exact_created:
+            return (
+                f"`{raw_path}` was not found from the current directory "
+                "(the command already created it earlier with `mkdir`; a later "
+                "`cd` or relative-path context is likely the mismatch — use an "
+                "absolute path or check the directory)."
+            )
+        if inside_created:
+            return (
+                f"`{raw_path}` was not found from the current directory "
+                "(the path is inside a directory the command created earlier "
+                "with `mkdir`; a later `cd` or relative-path context is likely "
+                "the mismatch — use an absolute path or check the directory)."
+            )
+        return (
+            f"`{raw_path}` was not found from the current directory "
+            "(the command already changed directory earlier, so the path is "
+            "relative to that directory rather than the workspace root)."
+        )
     suggestions = _similar_names(
         resolved.name or raw_path, resolved.parent if resolved.parent.is_dir() else work_dir
     )

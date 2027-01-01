@@ -182,7 +182,9 @@ async def test_probe03_replace_all_max_replacements_boundary(
             edits=[{"old": "a", "new": "b", "replace_all": True, "max_replacements": -1}],
         )
 
-    # max_replacements without replace_all is ignored (documented single-shot path).
+    # max_replacements without replace_all does not make a duplicate anchor
+    # unambiguous: the edit is refused with the ambiguous-match error (the
+    # anchor must get more context or replace_all=true).
     ignored = temp_work_dir / "ignored_cap.txt"
     await ignored.write_text("x x x\n")
     res3 = await edit_file_tool(
@@ -191,9 +193,10 @@ async def test_probe03_replace_all_max_replacements_boundary(
             edits=[ReplaceEditItem(old="x", new="Y", max_replacements=1)],
         )
     )
-    assert not res3.is_error
-    assert "1 edit(s) with 1 total replacement(s)" in res3.message
-    assert await ignored.read_text() == "Y x x\n"
+    assert res3.is_error
+    assert res3.brief == "Ambiguous match"
+    assert "ambiguous" in res3.message.lower()
+    assert await ignored.read_text() == "x x x\n"
 
 
 # ---------------------------------------------------------------------------
@@ -565,17 +568,18 @@ async def test_probe10_missing_no_match_and_ambiguous_outcomes(
     }
     assert len(briefs) == 4
 
-    # DEVIATION from the gate text: there is NO "ambiguous match" ToolError.
-    # A repeated anchor with replace_all=False silently replaces the FIRST
-    # occurrence and reports success (see report §4 (a)/(i)).
+    # A repeated exact anchor with replace_all=False is an ambiguous match
+    # error: the caller must add context or pass replace_all=True.
     ambiguous = temp_work_dir / "ambiguous.txt"
     await ambiguous.write_text("x x x\n")
     res_amb = await edit_file_tool(
         EditParams(path=str(ambiguous), edits=[ReplaceEditItem(old="x", new="Y")])
     )
-    assert not res_amb.is_error
-    assert "1 total replacement(s)" in res_amb.message
-    assert await ambiguous.read_text() == "Y x x\n"
+    assert res_amb.is_error
+    assert res_amb.brief == "Ambiguous match"
+    assert "ambiguous" in res_amb.message.lower()
+    assert "replace_all" in res_amb.message
+    assert await ambiguous.read_text() == "x x x\n"
 
 
 # ---------------------------------------------------------------------------

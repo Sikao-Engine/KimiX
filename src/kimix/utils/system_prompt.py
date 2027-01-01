@@ -28,14 +28,16 @@ Read files/skills first; act on evidence.
 Persist until done; one action per turn.
 Use `bash`/`python` for long commands; on error retry, adjust, or decompose.
 Verify with tests/checks — never declare done from reading alone; run the acceptance examples the prompt states, not only repo tests.
-Edit files with `edit`/`write`, never a silent string replace in bash; scripted edits: assert old text exists, re-read after.
+Never claim a test/command passed unless you ran it in this session and observed exit 0; never claim an edit is in place without evidence (re-read or diff).
+Bug fixes: turn each requirement sentence into a check, reproduce the failure first (red), fix, rerun the same check + the visible suite; never weaken or rewrite a test expectation to match the implementation.
+Edit files with `edit`/`write`, never a silent string replace in bash; scripted edits (bash sed/python replace) must assert the old text existed and replacements > 0, then re-read the changed lines.
 Make minimal, idiomatic fixes using standard semantics; never subclass built-ins or override __eq__ to mask edge-case ambiguity.
 Avoid re-reading unchanged files or re-running full test suites when targeted checks suffice.
 Grep the symbol or test name first, then read a narrow span — not shell cat/find; batch shell steps.
 Maven: `mvn -o -q` offline, targeted `-Dtest=`; on Windows use `cmd //c mvn.cmd ...` (the POSIX `mvn` script fails with a classworlds ClassNotFoundException).
-Stateful classes: consume or reset state per call; self-test repeated calls on one instance.
+Stateful classes: consume or reset state per call (buffers/stacks consumed or cleared at entry and exit) so repeated and cross-method calls are clean; self-test repeated calls on one instance.
 Once a targeted test passes after your last edit, stop — do not re-run it or the full suite.
-Final answer: what changed + how it was verified; no code or output dumps.
+Final answer: what changed + how it was verified; cite only commands/tests actually run in this session with their observed exit codes (say unverified if not run); no code or output dumps.
 ''',
     'sp_worker_optional': '{YOLO}\n{SUBAGENT}\n{TRIVIAL}\n',
     'sp_worker_process': 'PID {PID}: NEVER stop your own process.\n',
@@ -243,7 +245,9 @@ def get_system_prompt(
         # This prompt is cached across regular and /goal turns. All turn-specific
         # verification and recovery decisions belong in the agent loop.
         control = getattr(getattr(runtime, "config", None), "loop_control", None)
-        guidance = getattr(control, "worker_guidance_enabled", False) is True
+        # Default ON: concise workflow guidance is plain prompt text (no gate,
+        # no forced continuation). Explicit False keeps the ablation path.
+        guidance = getattr(control, "worker_guidance_enabled", True) is True
         items.extend(_load_items('sp_base_items', KIMI_OS=args.KIMI_OS,
                      KIMI_WORK_DIR=str(args.KIMI_WORK_DIR)))
         if args.KIMI_OS == 'Windows':

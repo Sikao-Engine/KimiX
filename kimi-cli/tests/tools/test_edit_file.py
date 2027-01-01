@@ -251,17 +251,43 @@ async def test_replace_mixed_multiple_edits(
         Params(
             path=str(file_path),
             edit=[
-                Edit(old="apple", new="fruit", replace_all=False),  # Only first occurrence
+                Edit(old="banana", new="tasty", replace_all=False),  # unique anchor
                 Edit(
-                    old="banana", new="tasty", replace_all=True
-                ),  # All occurrences (though only one)
+                    old="apple", new="fruit", replace_all=True
+                ),  # all occurrences
             ],
         )
     )
 
     assert not result.is_error
     assert "successfully edited" in result.message
-    assert await file_path.read_text() == "fruit apple tasty apple cherry"
+    assert await file_path.read_text() == "fruit fruit tasty fruit cherry"
+
+
+async def test_replace_ambiguous_edit_fails_even_when_another_edit_succeeds(
+    edit_file_tool: EditFile, temp_work_dir: KaosPath
+) -> None:
+    """One ambiguous anchor must fail the call although another edit matches.
+
+    The per-edit results are collected: the successful replacement must not
+    swallow the ambiguous one, and nothing is written.
+    """
+    target = temp_work_dir / "mixed.txt"
+    await target.write_text("x x x z\n")
+    result = await edit_file_tool(
+        Params(
+            path=str(target),
+            edit=[
+                Edit(old="x", new="Y"),
+                Edit(old="z", new="Z"),
+            ],
+        )
+    )
+    assert result.is_error
+    assert result.brief == "Ambiguous match"
+    assert "ambiguous" in result.message.lower()
+    assert "replace_all" in result.message
+    assert await target.read_text() == "x x x z\n"
 
 
 async def test_replace_empty_strings(

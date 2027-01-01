@@ -7078,13 +7078,19 @@ class TestShellSafetyWiring:
         assert isinstance(result, ToolOk)
         mock_pt.assert_called_once()
 
-    # -- cwd / workdir removed ---------------------------------------------
+    # -- cwd / workdir accepted ---------------------------------------------
 
-    def test_cwd_and_workdir_params_removed(self) -> None:
-        """Bash no longer exposes ``cwd``/``workdir``/``deduplicate_output``."""
+    def test_workdir_and_cwd_params_supported(self) -> None:
+        """Bash accepts ``cwd``/``workdir`` and ignores ``max_output_tokens``."""
         props = BashParams.model_json_schema()["properties"]
-        for gone in ("cwd", "workdir", "deduplicate_output", "token_kill"):
+        assert "cwd" in props
+        assert "workdir" not in props  # alias of cwd, not a separate schema field
+        assert "max_output_tokens" not in props  # accepted but hidden from schema
+        for gone in ("deduplicate_output", "token_kill"):
             assert gone not in props, f"{gone} must be removed from BashParams"
+        assert BashParams(cmd="echo hi", workdir=".").cwd == "."
+        assert BashParams(command="echo hi", cwd=".").cwd == "."
+        assert BashParams(cmd="echo hi", max_output_tokens=1000).max_output_tokens == 1000
 
     async def test_process_task_runs_without_cwd(self, bash_instance: Bash) -> None:
         """No working directory is passed to the subprocess anymore."""

@@ -408,9 +408,11 @@ follow-ups. /goal requests a summary for an empty response."""
     edits is nudged to continue instead of finishing. Applies at the soul
     layer, so it covers CLI, server, subagent, and DAG/flow sessions.
     Default is false. The CLI enables this for /goal."""
-    worker_guidance_enabled: bool = Field(default=False)
-    """Include the optional workflow, retry and stopping instructions in
-    the KimiX system prompt. This setting is fixed for the session."""
+    worker_guidance_enabled: bool = Field(default=True)
+    """Include the concise workflow, retry and stopping instructions in
+    the KimiX worker system prompt. Default true: the guidance is soft prompt
+    text only (no gate, no forced continuation) and can be disabled for
+    benchmark ablations. This setting is fixed for the session."""
     verification_gate_max_nudges: int = Field(default=2, ge=0, le=10)
     """Maximum number of verification-gate nudges per turn before the gate
     lets the turn finish anyway (deadlock prevention). Default is 2."""

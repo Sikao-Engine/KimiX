@@ -117,9 +117,9 @@ def test_shared_fragments_identical() -> None:
         assert "deduplicate_output" not in model.model_json_schema()["properties"]
         assert "token_kill" not in model.model_json_schema()["properties"]
 
-    # cwd/workdir: only Run keeps it; Bash/Powershell/Python dropped it.
-    assert "cwd" not in BashParams.model_json_schema()["properties"]
-    assert "workdir" not in BashParams.model_json_schema()["properties"]
+    # cwd/workdir: Bash and Run accept it; Powershell/Python keep cd / process cwd.
+    assert "cwd" in BashParams.model_json_schema()["properties"]
+    assert "workdir" not in BashParams.model_json_schema()["properties"]  # alias
     assert "cwd" not in PowershellParams.model_json_schema()["properties"]
     assert "cwd" not in PyParams.model_json_schema()["properties"]
     assert "cwd" in RunParams.model_json_schema()["properties"]
@@ -301,7 +301,8 @@ def test_conventions_block_in_system_prompt() -> None:
         "`wait_for_pattern`",
         "`timeout`",
         "Working directory",
-        "Only the `Run` tool accepts `cwd`/`workdir`",
+        "The `Run` and `bash` tools accept `cwd`/`workdir` to choose the working directory",
+        "`bash` validates that it is an existing directory before spawning",
     ):
         assert fragment in text, f"conventions block missing: {fragment}"
     # Removed params are no longer documented as opt-outs.

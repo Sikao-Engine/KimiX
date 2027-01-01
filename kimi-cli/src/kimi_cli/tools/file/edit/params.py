@@ -27,7 +27,10 @@ class ReplaceEditItem(BaseModel):
     )
     replace_all: bool = Field(
         default=False,
-        description="Replace all occurrences.",
+        description=(
+            "Replace all occurrences. Duplicate anchors require "
+            "replace_all=true or more context."
+        ),
     )
     max_replacements: int | None = Field(
         default=None,
