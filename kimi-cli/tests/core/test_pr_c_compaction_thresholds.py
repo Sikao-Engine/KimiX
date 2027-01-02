@@ -91,8 +91,8 @@ def _provider_dict(loop_control: dict[str, Any] | None = None) -> dict[str, Any]
 def test_create_config_worker_defaults_apply_bounded_soft_thresholds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 24_000
-    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 50_000
+    assert _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 8_000
+    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 120_000
 
     # ``non_interactive=True`` from CLI/env default with NO ``loop_control`` block.
     monkeypatch.setattr(base, "_default_non_interactive", True)
@@ -101,8 +101,8 @@ def test_create_config_worker_defaults_apply_bounded_soft_thresholds(
     cfg, _ = _create_config(provider)
     lc = cfg.loop_control
     assert lc.non_interactive is True
-    assert lc.compaction_soft_token_threshold == 50_000
-    assert lc.prune_soft_token_threshold == 24_000
+    assert lc.compaction_soft_token_threshold == 120_000
+    assert lc.prune_soft_token_threshold == 8_000
     assert lc.async_compaction_enabled is False
     assert lc.task_token_budget is None
     assert lc.tool_output_max_bytes == 32_768
@@ -119,15 +119,15 @@ def test_create_config_worker_defaults_apply_bounded_soft_thresholds(
             reserved_context_size=lc.reserved_context_size,
             soft_token_threshold=lc.compaction_soft_token_threshold,
         )
-        == 50_000
+        == 120_000
     )
 
     # Also when ``non_interactive`` is pinned inside ``loop_control``.
     cfg2, _ = _create_config(_provider_dict({"non_interactive": True}))
     lc2 = cfg2.loop_control
     assert lc2.non_interactive is True
-    assert lc2.compaction_soft_token_threshold == 50_000
-    assert lc2.prune_soft_token_threshold == 24_000
+    assert lc2.compaction_soft_token_threshold == 120_000
+    assert lc2.prune_soft_token_threshold == 8_000
     assert lc2.async_compaction_enabled is False
     assert lc2.task_token_budget is None
     assert lc2.tool_output_max_bytes == 32_768
@@ -213,7 +213,7 @@ def test_apply_worker_cost_defaults_skips_none_values(
     lc = LoopControl(non_interactive=True, compaction_soft_token_threshold=12_345)
     _apply_worker_cost_defaults(lc, {})
     assert lc.compaction_soft_token_threshold == 12_345
-    assert lc.prune_soft_token_threshold == 24_000
+    assert lc.prune_soft_token_threshold == 8_000
 
     # Explicit config entries always win over defaults.
     lc2 = LoopControl(non_interactive=True, tool_output_max_bytes=65_536)
@@ -850,16 +850,17 @@ def test_long_history_prepare_boundaries_stay_balanced_under_new_threshold() -> 
     )
     assert ratio_threshold == 76_800
 
-    # With default worker soft ceilings (no explicit override) the 50K soft
-    # compaction ceiling binds on this 96K window instead of 76,800.
+    # With default worker soft ceilings (no explicit override), on a 96K window
+    # the 80% ratio threshold (76,800) stays tighter than the 120K large-window
+    # soft cap, while on a 1M window the 120K soft cap binds below 800K.
     lc_worker = LoopControl(
         non_interactive=True,
         compaction_trigger_ratio=0.80,
         reserved_context_size=16_000,
     )
     _apply_worker_cost_defaults(lc_worker, {})
-    assert lc_worker.compaction_soft_token_threshold == 50_000
-    assert lc_worker.prune_soft_token_threshold == 24_000
+    assert lc_worker.compaction_soft_token_threshold == 120_000
+    assert lc_worker.prune_soft_token_threshold == 8_000
     worker_threshold = compaction_threshold(
         window,
         trigger_ratio=lc_worker.compaction_trigger_ratio,
@@ -867,7 +868,17 @@ def test_long_history_prepare_boundaries_stay_balanced_under_new_threshold() -> 
         max_tokens=8_000,
         soft_token_threshold=lc_worker.compaction_soft_token_threshold,
     )
-    assert worker_threshold == 50_000
+    assert worker_threshold == 76_800
+    assert (
+        compaction_threshold(
+            1_000_000,
+            trigger_ratio=lc_worker.compaction_trigger_ratio,
+            reserved_context_size=lc_worker.reserved_context_size,
+            max_tokens=8_000,
+            soft_token_threshold=lc_worker.compaction_soft_token_threshold,
+        )
+        == 120_000
+    )
 
     history = _long_tool_history()
     total_tokens = count_message_tokens(history)

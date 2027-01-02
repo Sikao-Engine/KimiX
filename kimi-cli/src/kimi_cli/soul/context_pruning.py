@@ -1183,6 +1183,9 @@ class ContextPruner:
         elision_dump_dir: str | Path | None = None,
         work_dir: str | Path | None = None,
         elide_thinking: bool = True,
+        think_recent_protected: int | None = None,
+        think_min_chars: int = _MIN_THINK_ELISION_CHARS,
+        soft_oversized_token_threshold: int | None = None,
         dedupe_near_duplicates: bool = True,
     ) -> None:
         self._session = session
@@ -1193,6 +1196,11 @@ class ContextPruner:
         self._in_dry_run = False
         self._enabled = enabled
         self._soft_prune_token_threshold = max(0, int(soft_prune_token_threshold))
+        self._soft_oversized_token_threshold = (
+            max(0, int(soft_oversized_token_threshold))
+            if soft_oversized_token_threshold is not None
+            else None
+        )
         self._trigger_ratio = trigger_ratio
         self._target_ratio = target_ratio
         self._stable_prefix_messages = stable_prefix_messages
@@ -1218,6 +1226,12 @@ class ContextPruner:
         self._substantive_enabled = substantive_enabled
         self._tool_output_min_tokens = tool_output_min_tokens
         self._elide_thinking = bool(elide_thinking)
+        self._think_recent_protected = (
+            max(0, int(think_recent_protected))
+            if think_recent_protected is not None
+            else None
+        )
+        self._think_min_chars = max(64, int(think_min_chars))
         self._dedupe_near_duplicates = bool(dedupe_near_duplicates)
 
         # Tier C toggles
@@ -1356,7 +1370,19 @@ class ContextPruner:
                     soft_only = True
 
         # Policy #4: Cooldown check
-        if self._in_cooldown(
+        has_aged_thinking = (
+            soft_only
+            and self._elide_thinking
+            and self._last_prune_step >= 0
+            and (current_step - self._last_prune_step) >= self._cooldown_steps
+            and self._has_large_unprotected_thinking(
+                history,
+                current_turn_index=current_turn_index,
+                min_cache_prefix_depth=min_cache_prefix_depth,
+                protected_refs=protected_refs,
+            )
+        )
+        if not has_aged_thinking and self._in_cooldown(
             current_step,
             context_usage,
             current_tokens=soft_tokens,
@@ -1473,6 +1499,98 @@ class ContextPruner:
             model=model,
         )
 
+    def _compute_think_protected_indices(
+        self,
+        history: Sequence[Message],
+        *,
+        current_turn_index: int | None = None,
+        min_cache_prefix_depth: int | None = None,
+        protected_refs: set[str] | frozenset[str] | None = None,
+    ) -> set[int]:
+        """Compute protected indices specifically for ``ThinkPart`` elision.
+
+        When ``think_recent_protected`` is configured (e.g. ``1`` for workers),
+        only the latest ``think_recent_protected`` assistant/user turns keep
+        their reasoning verbatim while tool outputs still honor the broader
+        ``recent_messages_protected`` window.
+        """
+        keep = (
+            self._think_recent_protected
+            if self._think_recent_protected is not None
+            else self._recent_messages_protected
+        )
+        effective_turn_index = current_turn_index
+        pinned_turn_start: int | None = None
+        if current_turn_index is not None and 0 <= current_turn_index < len(history):
+            in_turn_assistants = sum(
+                1 for m in history[current_turn_index:] if m.role == "assistant"
+            )
+            if in_turn_assistants > keep:
+                effective_turn_index = None
+                pinned_turn_start = current_turn_index
+        protected = _compute_protected_indices(
+            history,
+            stable_prefix_messages=self._stable_prefix_messages,
+            recent_messages_protected=keep,
+            current_turn_index=effective_turn_index,
+            min_cache_prefix_depth=min_cache_prefix_depth,
+            protected_refs=protected_refs,
+        )
+        if pinned_turn_start is not None:
+            protected.add(pinned_turn_start)
+        # Ensure the latest ``keep`` assistant messages themselves stay
+        # protected even when a trailing ``user`` message occupies the tail
+        # slot in ``_compute_protected_indices``.
+        if keep > 0:
+            kept_asst = 0
+            for idx in range(len(history) - 1, -1, -1):
+                if history[idx].role == "assistant":
+                    protected.add(idx)
+                    kept_asst += 1
+                    if kept_asst >= keep:
+                        break
+        return protected
+
+    def _has_large_unprotected_thinking(
+        self,
+        history: Sequence[Message],
+        *,
+        current_turn_index: int | None = None,
+        min_cache_prefix_depth: int | None = None,
+        protected_refs: set[str] | frozenset[str] | None = None,
+    ) -> bool:
+        """Return True when aged unelided ThinkParts alone exceed ``min_free_tokens``."""
+        protected = self._compute_think_protected_indices(
+            history,
+            current_turn_index=current_turn_index,
+            min_cache_prefix_depth=min_cache_prefix_depth,
+            protected_refs=protected_refs,
+        )
+        min_chars = self._think_min_chars
+        eligible_chars = 0
+        min_payoff_chars = max(self._min_free_tokens * 4, min_chars)
+        for i, msg in enumerate(history):
+            if i in protected or msg.role != "assistant":
+                continue
+            for part in msg.content:
+                if (
+                    isinstance(part, ThinkPart)
+                    and part.encrypted is None
+                    and isinstance(part.think, str)
+                    and len(part.think) >= min_chars
+                    and not part.think.startswith(_THINK_ELISION_MARKER)
+                ):
+                    if self._sticky_think_stubs:
+                        think_key = xxhash.xxh64(
+                            part.think.encode("utf-8", errors="replace")
+                        ).hexdigest()
+                        if think_key in self._sticky_think_stubs:
+                            continue
+                    eligible_chars += len(part.think)
+                    if eligible_chars >= min_payoff_chars:
+                        return True
+        return False
+
     def _elide_thinking_in_history(
         self,
         history: Sequence[Message],
@@ -1492,6 +1610,7 @@ class ContextPruner:
         records: list[ElidedRecord] = []
         total_freed = 0
         changes: set[int] = set()
+        min_chars = self._think_min_chars
 
         for i, msg in enumerate(history):
             if i in protected or msg.role != "assistant":
@@ -1505,7 +1624,7 @@ class ContextPruner:
                     isinstance(part, ThinkPart)
                     and part.encrypted is None
                     and isinstance(part.think, str)
-                    and len(part.think) >= _MIN_THINK_ELISION_CHARS
+                    and len(part.think) >= min_chars
                     and not part.think.startswith(_THINK_ELISION_MARKER)
                 ):
                     orig_tokens = max(count_tokens(part.think, model=model), 1)
@@ -1662,8 +1781,20 @@ class ContextPruner:
 
         # 1. Old thinking elision (safe, preserves reasoning_content presence).
         if self._elide_thinking:
+            think_protected = (
+                self._compute_think_protected_indices(
+                    work_history,
+                    current_turn_index=current_turn_index,
+                    min_cache_prefix_depth=min_cache_prefix_depth,
+                    protected_refs=protected_refs,
+                )
+                if self._think_recent_protected is not None
+                else protected
+            )
             work_history, think_records, think_freed, think_changes = (
-                self._elide_thinking_in_history(work_history, protected, model=model)
+                self._elide_thinking_in_history(
+                    work_history, think_protected, model=model
+                )
             )
             all_elided.extend(think_records)
             all_freed += think_freed
@@ -1671,8 +1802,6 @@ class ContextPruner:
 
         # 2. Substantive Tier B elision.
         if self._substantive_enabled:
-            soft_target = int(self._soft_prune_token_threshold * 0.75)
-
             # First pass (always safe): superseded reads, superseded test outputs,
             # and near-duplicate large blobs.
             pass1: dict[int, tuple[int, str]] = {}
@@ -1701,8 +1830,21 @@ class ContextPruner:
                 all_changes |= p1_changes
 
             # Second pass: resolved errors and oversized stale outputs only if
-            # still above soft_target after thinking + pass-1 savings.
-            remaining_tokens = max(0, soft_tokens - all_freed - soft_target)
+            # still above pass2_target after thinking + pass-1 savings.
+            # When ``soft_oversized_token_threshold`` is set higher than
+            # ``soft_prune_token_threshold`` (or 0 to disable), unique file
+            # reads stay verbatim on medium contexts instead of forcing re-reads.
+            pass2_threshold = (
+                self._soft_oversized_token_threshold
+                if self._soft_oversized_token_threshold is not None
+                else self._soft_prune_token_threshold
+            )
+            soft_target = int(pass2_threshold * 0.75) if pass2_threshold > 0 else 0
+            remaining_tokens = (
+                max(0, soft_tokens - all_freed - soft_target)
+                if pass2_threshold > 0
+                else 0
+            )
             max_pass_freed = int(soft_tokens * self._max_fraction_per_pass)
             if remaining_tokens > 0 and all_freed < max_pass_freed:
                 pass2_pool: list[tuple[int, int, str]] = []
@@ -2233,7 +2375,7 @@ class ContextPruner:
                         isinstance(part, ThinkPart)
                         and part.encrypted is None
                         and isinstance(part.think, str)
-                        and len(part.think) >= _MIN_THINK_ELISION_CHARS
+                        and len(part.think) >= self._think_min_chars
                         and not part.think.startswith(_THINK_ELISION_MARKER)
                     ):
                         key = xxhash.xxh64(
@@ -2410,6 +2552,9 @@ class ContextPruner:
             elision_dump_dir=self._elision_dump_dir_override,
             work_dir=self._work_dir_override,
             elide_thinking=bool(remove_reasoning and self._elide_thinking),
+            think_recent_protected=self._think_recent_protected,
+            think_min_chars=self._think_min_chars,
+            soft_oversized_token_threshold=self._soft_oversized_token_threshold,
             dedupe_near_duplicates=self._dedupe_near_duplicates,
         )
         pruner._ref_counter = self._ref_counter

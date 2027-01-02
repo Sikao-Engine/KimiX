@@ -1356,14 +1356,23 @@ def _get_config_recognized_keys() -> set[str]:
 # compaction = 700K/800K tokens) never fire within a normal benchmark task, so
 # every old ThinkPart and tool dump is replayed verbatim on every request and
 # prompt cost grows quadratically with steps (kimix-defection.md D-1/D-2/D-4).
-# Worker defaults therefore bound replay and fixed prompt overhead:
-#   * ``prune_soft_token_threshold = 24_000``: soft pruning fires once history
-#     exceeds 24K tokens even at ~2.4% usage of a 1M window, eliding stale
-#     ThinkParts, superseded reads and near-duplicate/oversized tool outputs;
-#   * ``compaction_soft_token_threshold = 50_000``: auto-compaction triggers at
-#     50K tokens instead of 700K-800K on large windows, capping per-request
-#     replay while ``compaction_trigger_ratio`` (default 0.80), per-request
-#     output-budget clamping and overflow force-compact-and-retry stay active;
+# Worker defaults therefore bound replay and fixed prompt overhead without
+# causing premature compaction or destructive re-read thrashing:
+#   * ``prune_soft_token_threshold = 8_000`` (message tokens, ~12K wire tokens
+#     with system prompt + tool schemas): soft pruning fires early on large
+#     windows to elide aged bulky ``ThinkPart`` blocks (keeping the latest
+#     ``prune_think_recent_protected = 1`` assistant turn verbatim and ignoring
+#     tiny snippets < ``prune_think_min_chars = 1_200`` chars) plus strictly
+#     safe Pass-1 redundant tool outputs (superseded reads/tests, near-dups);
+#   * ``prune_soft_oversized_token_threshold = 64_000`` +
+#     ``prune_tool_output_min_tokens = 4_096``: Pass-2 ``oversized_output`` /
+#     ``resolved_error`` elision only runs when pruned message history still
+#     exceeds 64K tokens and only touches >=4K-token (~16KB) dumps, preventing
+#     unique 2KB–15KB source file reads from being wiped and re-read in loops;
+#   * ``compaction_soft_token_threshold = 120_000``: auto-compaction stays
+#     armed as a true safety ceiling on 1M windows without firing prematurely
+#     at 50K on single-turn coding tasks (where compaction destroys KV cache
+#     and triggers post-compaction re-work);
 #   * ``tool_output_max_bytes = 32_768``: cap a single inline tool result at
 #     32 KiB (folded head/tail preview + archive pointer, never verbatim above
 #     32 KiB, including 50 KiB ``self_bounded`` read/grep/shell outputs);
@@ -1392,10 +1401,14 @@ def _get_config_recognized_keys() -> set[str]:
 #     fire for that explicit budget.
 # Any explicit value in the config's ``loop_control`` block (including 0/False)
 # wins.
-_WORKER_PRUNE_SOFT_TOKEN_THRESHOLD = 24_000
-_WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD = 50_000
+_WORKER_PRUNE_SOFT_TOKEN_THRESHOLD = 8_000
+_WORKER_PRUNE_SOFT_OVERSIZED_TOKEN_THRESHOLD = 64_000
+_WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD = 120_000
 _WORKER_PRUNE_STABLE_PREFIX_MESSAGES = 1
 _WORKER_PRUNE_RECENT_MESSAGES_PROTECTED = 4
+_WORKER_PRUNE_THINK_RECENT_PROTECTED = 1
+_WORKER_PRUNE_THINK_MIN_CHARS = 1_200
+_WORKER_PRUNE_TOOL_OUTPUT_MIN_TOKENS = 4_096
 _WORKER_PRUNE_COOLDOWN_STEPS = 2
 #: Legacy reference value kept for documentation/tests only — it is NOT
 #: applied: auto-pinning a task budget makes the guard hard-stop a normal run.
@@ -1404,9 +1417,13 @@ _WORKER_TOOL_OUTPUT_MAX_BYTES = 32_768
 
 _WORKER_COST_DEFAULTS: dict[str, Any] = {
     "prune_soft_token_threshold": _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD,
+    "prune_soft_oversized_token_threshold": _WORKER_PRUNE_SOFT_OVERSIZED_TOKEN_THRESHOLD,
     "compaction_soft_token_threshold": _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD,
     "prune_stable_prefix_messages": _WORKER_PRUNE_STABLE_PREFIX_MESSAGES,
     "prune_recent_messages_protected": _WORKER_PRUNE_RECENT_MESSAGES_PROTECTED,
+    "prune_think_recent_protected": _WORKER_PRUNE_THINK_RECENT_PROTECTED,
+    "prune_think_min_chars": _WORKER_PRUNE_THINK_MIN_CHARS,
+    "prune_tool_output_min_tokens": _WORKER_PRUNE_TOOL_OUTPUT_MIN_TOKENS,
     "prune_cooldown_steps": _WORKER_PRUNE_COOLDOWN_STEPS,
     "tool_output_max_bytes": _WORKER_TOOL_OUTPUT_MAX_BYTES,
     "async_compaction_enabled": False,

@@ -131,8 +131,8 @@ def test_worker_task_budget_is_raised_above_the_observed_peak() -> None:
 
     # T30 hit 603,155 and T02 610,806 tokens under the old 600K hard stop.
     assert _WORKER_TASK_TOKEN_BUDGET > 610_806
-    assert _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 24_000
-    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 50_000
+    assert _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 8_000
+    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 120_000
     assert _WORKER_TOOL_OUTPUT_MAX_BYTES == 32_768
     # On a 1M window the soft compaction ceiling still binds well below the
     # 800K window-ratio threshold (which never fired in the real2 benchmark).
@@ -149,7 +149,7 @@ def test_worker_task_budget_is_raised_above_the_observed_peak() -> None:
         reserved_context_size=75_000,
         soft_token_threshold=_WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD,
     )
-    assert bounded == 50_000
+    assert bounded == 120_000
     assert bounded < ratio_only
 
 
@@ -161,8 +161,8 @@ def test_worker_cost_defaults_disable_turn_end_compaction(tmp_path: Path) -> Non
     _apply_worker_cost_defaults(lc, {})
     assert lc.async_compaction_enabled is False
     assert lc.tool_output_max_bytes == 32_768
-    assert lc.prune_soft_token_threshold == 24_000
-    assert lc.compaction_soft_token_threshold == 50_000
+    assert lc.prune_soft_token_threshold == 8_000
+    assert lc.compaction_soft_token_threshold == 120_000
     assert lc.deferred_catalog_extensions_only is True
     assert lc.skill_catalog_include_builtin is False
     assert lc.convergence_gate_enabled is True

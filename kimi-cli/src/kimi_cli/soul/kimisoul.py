@@ -1083,6 +1083,9 @@ class KimiSoul:
             cache_loss_penalty=self._loop_control.prune_cache_loss_penalty,
             session=self._runtime.session,
             elide_thinking=self._loop_control.prune_elide_thinking,
+            think_recent_protected=self._loop_control.prune_think_recent_protected,
+            think_min_chars=self._loop_control.prune_think_min_chars,
+            soft_oversized_token_threshold=self._loop_control.prune_soft_oversized_token_threshold,
             dedupe_near_duplicates=self._loop_control.prune_dedupe_near_duplicates,
         )
         with suppress(Exception):
@@ -6694,11 +6697,28 @@ class KimiSoul:
                 }
             # Blocking compaction is part of the user-visible turn: preempt any
             # background compaction and hold the provider slot for its duration.
+            # Apply previously committed Layer-1 sticky elisions before
+            # summarizing so compaction aligns with the cached LLM prefix
+            # instead of replaying hundreds of thousands of already-elided
+            # ThinkPart/tool tokens.
+            history_for_compaction = self._context.history
+            if getattr(self._loop_control, "context_pruning_enabled", False):
+                pruner = getattr(self, "_pruner", None)
+                apply_sticky = getattr(pruner, "apply_sticky_elisions", None)
+                if callable(apply_sticky):
+                    sticky_history = apply_sticky(
+                        history_for_compaction,
+                        protected_refs=getattr(self, "_recently_restored_refs", None) or None,
+                    )
+                    if isinstance(sticky_history, (list, tuple)) and len(
+                        sticky_history
+                    ) == len(history_for_compaction):
+                        history_for_compaction = sticky_history
             attempt_started = time.monotonic()
             try:
                 async with self._request_gate.foreground():
                     result = await self._compaction.compact(
-                        self._context.history,
+                        history_for_compaction,
                         self._runtime.llm,
                         custom_instruction=custom_instruction,
                         options=compaction_options,

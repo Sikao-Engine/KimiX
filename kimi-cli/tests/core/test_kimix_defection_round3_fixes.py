@@ -203,14 +203,14 @@ def _soul_for_live_prompt(
 
 
 def test_d1_worker_defaults_bound_1m_compaction_threshold() -> None:
-    assert _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 24_000
-    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 50_000
+    assert _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 8_000
+    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 120_000
     assert "task_token_budget" not in _WORKER_COST_DEFAULTS
     assert _WORKER_TASK_TOKEN_BUDGET == 1_000_000
 
     lc = _worker_loop_control()
-    assert lc.compaction_soft_token_threshold == 50_000
-    assert lc.prune_soft_token_threshold == 24_000
+    assert lc.compaction_soft_token_threshold == 120_000
+    assert lc.prune_soft_token_threshold == 8_000
     assert lc.compaction_large_window_cap == 0
 
     common = {
@@ -225,12 +225,12 @@ def test_d1_worker_defaults_bound_1m_compaction_threshold() -> None:
         soft_token_threshold=lc.compaction_soft_token_threshold,
         **common,
     )
-    assert threshold == 50_000
+    assert threshold == 120_000
     assert threshold != 800_000
 
     assert (
         should_auto_compact(
-            50_000,
+            120_000,
             1_000_000,
             soft_token_threshold=lc.compaction_soft_token_threshold,
             **common,
@@ -239,7 +239,7 @@ def test_d1_worker_defaults_bound_1m_compaction_threshold() -> None:
     )
     assert (
         should_auto_compact(
-            49_999,
+            119_999,
             1_000_000,
             soft_token_threshold=lc.compaction_soft_token_threshold,
             **common,
@@ -259,7 +259,7 @@ def test_d1_worker_defaults_bound_1m_compaction_threshold() -> None:
         ),
         config=SimpleNamespace(max_tokens=32_000),
     )
-    assert soul._compaction_threshold() == 50_000
+    assert soul._compaction_threshold() == 120_000
 
 
 def test_d1_large_window_cap_applies_only_above_128k_and_forwards() -> None:
@@ -720,7 +720,7 @@ async def test_d4_12_request_long_session_simulation_on_1m_window(
     lc = runtime.config.loop_control
     lc.non_interactive = True
     _apply_worker_cost_defaults(lc, {})
-    assert lc.prune_soft_token_threshold == 24_000
+    assert lc.prune_soft_token_threshold == 8_000
     assert lc.prune_elide_thinking is True
     # prune_cooldown_steps is NOT a worker cost default (interactive default 4):
     # with a 4-step cooldown 3 of every 4 steps skip pruning regardless of size,
@@ -742,7 +742,7 @@ async def test_d4_12_request_long_session_simulation_on_1m_window(
     context = Context(file_backend=tmp_path / "sim_history.jsonl")
     soul = KimiSoul(agent, context=context)
 
-    assert soul._pruner._soft_prune_token_threshold == 24_000
+    assert soul._pruner._soft_prune_token_threshold == 8_000
     assert soul._pruner._elide_thinking is True
 
     window = 1_000_000
@@ -801,7 +801,7 @@ async def test_d4_12_request_long_session_simulation_on_1m_window(
     assert prune_usages, "soft pruning never fired during the 12-request simulation"
     assert min(prune_usages) < 0.1
     assert min(prune_usages) < 0.05
-    assert min(prune_usages) >= 24_000 / window
+    assert min(prune_usages) >= 8_000 / window
 
     # 2) Total replayed prompt tokens drop dramatically (< 65% of unpruned replay).
     total_unpruned = sum(unpruned_per_request)
@@ -834,12 +834,12 @@ async def test_d4_12_request_long_session_simulation_on_1m_window(
         assert stub.endswith("]")
 
     # At request 12 the history holds completed assistant turns 1..11 (turn 12's
-    # assistant reply has not been generated yet). The last two completed turns
-    # (turns 10 and 11) sit inside the protected recency window -> verbatim.
+    # assistant reply has not been generated yet). With worker
+    # ``prune_think_recent_protected=1``, the latest completed turn (turn 11)
+    # keeps its reasoning verbatim while older turns are elided.
     think_values = [t for _, t in assistant_thinks]
-    for recent_think in (original_thinks[-2], original_thinks[-3]):
-        assert recent_think in think_values
-        assert len(recent_think) == 10_000
+    assert original_thinks[-2] in think_values
+    assert len(original_thinks[-2]) == 10_000
 
     # 5) Tool pairing is never broken by soft pruning.
     assert validate_tool_call_pairing(last_pruned_messages, strict=True) is True
@@ -855,7 +855,7 @@ async def test_d4_single_turn_benchmark_session_prunes_with_default_cooldown_and
     lc = runtime.config.loop_control
     lc.non_interactive = True
     _apply_worker_cost_defaults(lc, {})
-    assert lc.prune_soft_token_threshold == 24_000
+    assert lc.prune_soft_token_threshold == 8_000
     assert lc.prune_stable_prefix_messages == 1
     assert lc.prune_recent_messages_protected == 4
     assert lc.prune_cooldown_steps == 2

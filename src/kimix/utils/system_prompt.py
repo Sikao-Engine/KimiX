@@ -27,7 +27,7 @@ Read files/skills first; act on evidence.
 Persist until done; finish the turn only when the task is complete.
 Use `{shell_name}`/`python` for long commands; on error retry, adjust, or decompose.
 Verify with tests/checks — never declare done from reading alone; run the acceptance examples the prompt states, not only repo tests.
-Never claim a test/command passed unless you ran it in this session and observed exit 0; never claim an edit is in place without evidence (re-read or diff).
+Never claim a test/command passed unless you ran it in this session and observed exit 0; never claim an edit is in place without tool confirmation.
 Bug fixes: turn each requirement sentence into a check, reproduce the failure first (red), fix, rerun the same check + the visible suite; never weaken or rewrite a test expectation to match the implementation.
 Edit files with `edit`/`write`, never a silent string replace in {shell_name}; scripted edits ({shell_script} replace) must assert the old text existed and replacements > 0, then re-read the changed lines.
 Make minimal, idiomatic fixes using standard semantics; never subclass built-ins or override __eq__ to mask edge-case ambiguity.

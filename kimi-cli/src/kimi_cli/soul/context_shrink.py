@@ -21,7 +21,47 @@ from kosong.message import Message
 
 from kimi_cli.soul.tool_pairing import balanced_cut_indices
 from kimi_cli.utils.tokens import count_message_tokens, count_tokens
-from kimi_cli.wire.types import TextPart
+from kimi_cli.wire.types import ContentPart, TextPart, ThinkPart
+
+_SHRINK_THINK_ELISION_MIN_CHARS = 256
+_SHRINK_THINK_STUB = "[thinking-elided: shrink]"
+
+
+def _elide_thinking_for_shrink(messages: Sequence[Message]) -> list[Message]:
+    """Return a copy of *messages* with unencrypted large ``ThinkPart`` blocks elided.
+
+    Keeps a short non-empty ``ThinkPart`` stub so providers that require
+    ``reasoning_content`` on assistant tool-call messages still accept the
+    history, while preventing a huge reasoning block from forcing
+    :func:`shrink_messages_to_budget` to drop the original user prompt or wipe
+    tool results.
+    """
+    out: list[Message] = []
+    for msg in messages:
+        if msg.role != "assistant":
+            out.append(msg)
+            continue
+        changed = False
+        new_content: list[ContentPart] = []
+        for part in msg.content:
+            if (
+                isinstance(part, ThinkPart)
+                and part.encrypted is None
+                and isinstance(part.think, str)
+                and len(part.think) >= _SHRINK_THINK_ELISION_MIN_CHARS
+                and part.think != _SHRINK_THINK_STUB
+            ):
+                new_content.append(ThinkPart(think=_SHRINK_THINK_STUB))
+                changed = True
+            else:
+                new_content.append(part)
+        if changed:
+            cloned = msg.model_copy(deep=False)
+            cloned.content = new_content
+            out.append(cloned)
+        else:
+            out.append(msg)
+    return out
 
 
 def _clip_text_to_tokens(text: str, max_tokens: int, model: str | None) -> str:
@@ -118,6 +158,14 @@ def shrink_messages_to_budget(
     if not history:
         return []
     budget = max(0, int(token_budget))
+    if count_message_tokens(history, model=model) <= budget:
+        return history
+
+    # Elide large unencrypted ThinkPart reasoning blocks first before dropping
+    # any messages. A single huge reasoning block (e.g. 40K-60K tokens) would
+    # otherwise push the newest balanced tail over budget and force dropping
+    # history[0] (the original task prompt) and earlier tool results.
+    history = _elide_thinking_for_shrink(history)
     if count_message_tokens(history, model=model) <= budget:
         return history
 

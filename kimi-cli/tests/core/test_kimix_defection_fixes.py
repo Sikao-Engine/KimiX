@@ -208,13 +208,13 @@ def test_non_interactive_applies_worker_cost_defaults() -> None:
 
     from kimi_cli.config import LoopControl
 
-    assert _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 24_000
-    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 50_000
+    assert _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 8_000
+    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 120_000
 
     lc = LoopControl(non_interactive=True)
     _apply_worker_cost_defaults(lc, {})
-    assert lc.prune_soft_token_threshold == _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 24_000
-    assert lc.compaction_soft_token_threshold == _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 50_000
+    assert lc.prune_soft_token_threshold == _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 8_000
+    assert lc.compaction_soft_token_threshold == _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 120_000
     assert lc.async_compaction_enabled is False
     assert lc.tool_output_max_bytes == 32_768
     assert lc.deferred_catalog_extensions_only is True
@@ -300,8 +300,8 @@ def test_apply_cli_env_overrides_populates_worker_defaults(monkeypatch: pytest.M
     )
     lc = cfg.loop_control
     assert lc.non_interactive is True
-    assert lc.prune_soft_token_threshold == 24_000
-    assert lc.compaction_soft_token_threshold == 50_000
+    assert lc.prune_soft_token_threshold == 8_000
+    assert lc.compaction_soft_token_threshold == 120_000
     # Unlimited task budget: the model quits the session, not a hard stop.
     assert lc.task_token_budget is None
     assert lc.adaptive_reasoning_enabled is False

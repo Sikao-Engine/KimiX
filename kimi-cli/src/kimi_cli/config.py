@@ -702,6 +702,23 @@ follow-ups. /goal requests a summary for an empty response."""
     prune_elide_thinking: bool = Field(default=True)
     """When true, elide old reasoning (ThinkPart) content outside the
     recency window. Default is true."""
+    prune_think_recent_protected: int | None = Field(default=None, ge=0)
+    """Number of recent assistant turns whose ``ThinkPart`` reasoning stays
+    verbatim during pruning. ``None`` (default) reuses
+    ``prune_recent_messages_protected``. Workers may pin a smaller value (e.g.
+    ``1``) so bulky stale reasoning is elided promptly while recent tool
+    outputs remain protected."""
+    prune_think_min_chars: int = Field(default=256, ge=64)
+    """Minimum character length of an unencrypted ``ThinkPart`` before it is
+    eligible for elision. Default is 256; workers may raise this (e.g. 1200)
+    to avoid KV-cache churn from tiny reasoning snippets."""
+    prune_soft_oversized_token_threshold: int | None = Field(default=None, ge=0)
+    """Optional separate absolute-token threshold for Pass-2 ``oversized_output``
+    / ``resolved_error`` elision during soft pruning. ``None`` (default) uses
+    ``prune_soft_token_threshold``; ``0`` disables Pass 2 in soft mode. Setting
+    a higher value (e.g. 48_000 while ``prune_soft_token_threshold`` is 12_000)
+    lets thinking elision and superseded-read cleanup run early without
+    destructively eliding unique file reads on medium contexts."""
     prune_dedupe_near_duplicates: bool = Field(default=True)
     """When true, detect and elide near-duplicate large blobs.
     Default is true."""
