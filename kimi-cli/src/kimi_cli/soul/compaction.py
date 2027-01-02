@@ -724,12 +724,14 @@ def should_auto_compact(
     min_free_context_ratio: float = MIN_FREE_CONTEXT_RATIO,
     max_policy_free_ratio: float = MAX_POLICY_FREE_RATIO,
     soft_token_threshold: int | None = 0,
+    large_window_cap: int | None = None,
 ) -> bool:
     """Determine whether auto-compaction should be triggered.
 
     Equivalent to ``token_count >= compaction_threshold(...)``; see
     :mod:`kimi_cli.soul.context_budget` for the policy. ``soft_token_threshold``
-    of ``0`` or ``None`` disables the fixed soft ceiling.
+    of ``0`` or ``None`` disables the fixed soft ceiling. ``large_window_cap``
+    of ``0`` or ``None`` disables the large-window (> 128K) cap.
 
     The threshold is ``min(max_context_size * trigger_ratio,
     max_context_size - reserve)``, where ``reserve`` is usage-independent:
@@ -754,6 +756,7 @@ def should_auto_compact(
         min_free_context_ratio=min_free_context_ratio,
         max_policy_free_ratio=max_policy_free_ratio,
         soft_token_threshold=soft_token_threshold or 0,
+        large_window_cap=large_window_cap,
     )
 
 

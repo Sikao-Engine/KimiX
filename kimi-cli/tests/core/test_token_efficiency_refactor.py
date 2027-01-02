@@ -95,6 +95,7 @@ def test_default_prune_ratios_noop_below_trigger_and_bounded_above():
         recent_messages_protected=0,
         min_free_tokens=1,
         cooldown_steps=4,
+        soft_prune_token_threshold=0,
     )
     # ~75k tokens total (15 x 20k-char tool messages ~ 5k tokens each).
     history = [

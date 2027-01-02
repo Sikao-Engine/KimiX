@@ -1082,6 +1082,8 @@ class KimiSoul:
             min_cache_prefix_depth=self._loop_control.prune_min_cache_prefix_depth,
             cache_loss_penalty=self._loop_control.prune_cache_loss_penalty,
             session=self._runtime.session,
+            elide_thinking=self._loop_control.prune_elide_thinking,
+            dedupe_near_duplicates=self._loop_control.prune_dedupe_near_duplicates,
         )
         with suppress(Exception):
             self._pruner.seed_ref_counter(self._history_index.max_prune_ref_index())
@@ -2555,6 +2557,7 @@ class KimiSoul:
             reserved_context_size=self._loop_control.reserved_context_size,
             max_tokens=self._effective_max_output_tokens(),
             soft_token_threshold=self._loop_control.compaction_soft_token_threshold,
+            large_window_cap=getattr(self._loop_control, "compaction_large_window_cap", 0),
         )
 
     def _maybe_warn_output_budget(self) -> None:
@@ -3406,7 +3409,13 @@ class KimiSoul:
         self._refresh_skill_catalog_if_dirty()
         prompt = self._agent.get_system_prompt()
         if isinstance(self._agent.toolset, KimiToolset) and self._agent.toolset.deferred_tools:
-            if "<deferred-tools-catalog>" not in prompt:
+            ext_only = bool(getattr(self._loop_control, "deferred_catalog_extensions_only", False))
+            should_render_catalog = (
+                bool(self._agent.toolset.extension_deferred_tools)
+                if ext_only
+                else True
+            )
+            if should_render_catalog and "<deferred-tools-catalog>" not in prompt:
                 catalog = self._agent.toolset.render_deferred_catalog(
                     max_tokens=self._loop_control.tool_search_catalog_max_tokens
                 )
@@ -5228,7 +5237,9 @@ class KimiSoul:
                         current_turn_index=self._current_turn_index_for(
                             list(self._context.history)
                         ),
-                        min_cache_prefix_depth=self._cache_depth_floor(len(self._context.history)),
+                        min_cache_prefix_depth=self._cache_depth_floor(
+                            len(self._context.history), current_tokens=tokens_now
+                        ),
                         protected_refs=self._recently_restored_refs or None,
                         model=model_name,
                     )
@@ -5675,19 +5686,40 @@ class KimiSoul:
             # Consume any pending steers between steps before next iteration.
             await self._consume_pending_steers()
 
-    def _cache_depth_floor(self, history_len: int) -> int | None:
+    def _cache_depth_floor(
+        self, history_len: int, *, current_tokens: int | None = None
+    ) -> int | None:
         """Compute the pruner's cache-depth floor for a history of *history_len*.
 
         cache-03: protects the whole provider-cached head from a single prune
         pass. Uses ``loop_control.prune_min_cache_prefix_depth`` when set
-        (``0`` disables the floor); otherwise derives a dynamic floor that
-        protects everything except the recent tail band — the last
-        ``prune_recent_messages_protected`` turns plus 8 messages, which the
-        provider re-computes for the next request regardless.
+        (``0`` disables the floor); otherwise derives a dynamic floor. Once
+        context tokens exceed ``prune_soft_token_threshold`` (soft pruning is
+        active), the floor drops to ``prune_stable_prefix_messages`` so the
+        middle band between the stable prefix and the protected recent tail
+        can actually be pruned on long large-window histories. Below the soft
+        threshold it protects everything except the recent tail band — the
+        last ``prune_recent_messages_protected`` turns plus 8 messages, which
+        the provider re-computes for the next request regardless.
         """
         config_floor = self._loop_control.prune_min_cache_prefix_depth
         if config_floor is not None:
             return config_floor if config_floor > 0 else None
+        soft_thresh = getattr(self._loop_control, "prune_soft_token_threshold", 0) or 0
+        tokens = (
+            current_tokens
+            if current_tokens is not None
+            else getattr(self._context, "token_count_with_pending", 0)
+        )
+        if (
+            soft_thresh > 0
+            and isinstance(tokens, (int, float))
+            and tokens > soft_thresh
+        ):
+            return min(
+                history_len,
+                int(getattr(self._loop_control, "prune_stable_prefix_messages", 4) or 0),
+            )
         tail_band = self._loop_control.prune_recent_messages_protected + 8
         return max(0, history_len - tail_band)
 
@@ -5803,6 +5835,12 @@ class KimiSoul:
                 if llm and max_context > 0
                 else self.status.context_usage
             )
+            apply_sticky = getattr(self._pruner, "apply_sticky_elisions", None)
+            if callable(apply_sticky):
+                history_for_llm = apply_sticky(
+                    history_for_llm,
+                    protected_refs=self._recently_restored_refs or None,
+                )
             prune_result = self._pruner.prune(
                 history_for_llm,
                 current_step=self._global_step_no,
@@ -5810,7 +5848,10 @@ class KimiSoul:
                 max_context_size=max_context,
                 model=model_name,
                 current_turn_index=self._current_turn_index_for(history_for_llm),
-                min_cache_prefix_depth=self._cache_depth_floor(len(history_for_llm)),
+                min_cache_prefix_depth=self._cache_depth_floor(
+                    len(history_for_llm),
+                    current_tokens=self._context.token_count_with_pending,
+                ),
                 protected_refs=self._recently_restored_refs or None,
             )
             if prune_result.earliest_removed_index is not None:

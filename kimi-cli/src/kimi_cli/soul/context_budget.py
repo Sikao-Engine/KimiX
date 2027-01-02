@@ -46,6 +46,9 @@ MIN_FREE_CONTEXT_RATIO: float = 0.05
 MAX_POLICY_FREE_RATIO: float = 0.25
 """A configured ``reserved_context_size`` cannot claim more than this fraction."""
 
+LARGE_WINDOW_CUTOFF_TOKENS: int = 128_000
+"""Context-window size above which ``large_window_cap`` applies (tokens)."""
+
 MAX_OUTPUT_RESERVE_RATIO: float = 0.15
 """Cap on the output portion of the compaction reserve, as a fraction of the window.
 
@@ -167,14 +170,17 @@ def compaction_threshold(
     min_free_context_ratio: float = MIN_FREE_CONTEXT_RATIO,
     max_policy_free_ratio: float = MAX_POLICY_FREE_RATIO,
     soft_token_threshold: int | None = 0,
+    large_window_cap: int | None = None,
 ) -> int:
     """Return the smallest token count at which compaction must run.
 
     ``min(ratio * window, window - reserve, soft_token_threshold)`` where a
     positive ``soft_token_threshold`` is an absolute ceiling that applies even
     on a large window whose percentage threshold is far away.  ``0`` or ``None``
-    disables the absolute ceiling.  The ratio is the policy ceiling, the reserve
-    is the hard constraint, and whichever is earlier wins.
+    disables the absolute ceiling.  When ``window > LARGE_WINDOW_CUTOFF_TOKENS``
+    and ``large_window_cap`` is positive, it applies an additional absolute cap
+    for large windows only.  The ratio is the policy ceiling, the reserve is
+    the hard constraint, and whichever is earlier wins.
     """
     window = max(0, max_context_size)
     if window <= 0:
@@ -191,6 +197,8 @@ def compaction_threshold(
     soft = soft_token_threshold or 0
     if soft > 0:
         threshold = min(threshold, soft)
+    if window > LARGE_WINDOW_CUTOFF_TOKENS and (large_window_cap or 0) > 0:
+        threshold = min(threshold, int(large_window_cap))
     return threshold
 
 

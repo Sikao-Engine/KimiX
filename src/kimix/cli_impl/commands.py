@@ -1198,12 +1198,226 @@ def _goal_work_dir(session: Any) -> str | None:
         return None
 
 
+#: Fallback maximum number of ``/goal`` iterations when no session config is
+#: available (matches ``LoopControl.goal_max_iterations`` default).
+_DEFAULT_GOAL_MAX_ITERATIONS = 3
+
+#: ``loop_control`` field names accepted for the goal iteration limit.  The
+#: first is the canonical config field; the others keep hand-built test/plugin
+#: config namespaces working.
+_GOAL_MAX_ITERATION_ATTRS = (
+    'goal_max_iterations',
+    'max_goal_iterations',
+    'goal_max_rounds',
+    'max_goal_rounds',
+    'goal_iterations',
+)
+
+
+def _goal_max_iterations(session: Any) -> int:
+    """Return the configured maximum number of goal attempts (at least 1)."""
+    default = _DEFAULT_GOAL_MAX_ITERATIONS
+    try:
+        from kimi_cli.config import LoopControl
+
+        field_default = LoopControl.model_fields['goal_max_iterations'].default
+        if (
+            isinstance(field_default, int)
+            and not isinstance(field_default, bool)
+            and field_default >= 1
+        ):
+            default = field_default
+    except Exception:
+        pass
+
+    candidates: list[Any] = []
+    try:
+        candidates.append(getattr(session, '_loop_control', None))
+        candidates.append(getattr(session, 'loop_control', None))
+        cli = getattr(session, '_cli', None)
+        if cli is not None:
+            soul = getattr(cli, 'soul', None)
+            if soul is not None:
+                candidates.append(getattr(soul, '_loop_control', None))
+                candidates.append(getattr(soul, 'loop_control', None))
+                for holder in (soul, getattr(soul, 'agent', None)):
+                    if holder is None:
+                        continue
+                    runtime = getattr(holder, 'runtime', None)
+                    if runtime is None:
+                        runtime = getattr(holder, '_runtime', None)
+                    if runtime is None:
+                        continue
+                    config = getattr(runtime, 'config', None)
+                    if config is not None:
+                        candidates.append(getattr(config, 'loop_control', None))
+            runtime = getattr(cli, '_runtime', None)
+            if runtime is not None:
+                config = getattr(runtime, 'config', None)
+                if config is not None:
+                    candidates.append(getattr(config, 'loop_control', None))
+        runtime = getattr(session, 'runtime', None)
+        if runtime is None:
+            runtime = getattr(session, '_runtime', None)
+        if runtime is not None:
+            config = getattr(runtime, 'config', None)
+            if config is not None:
+                candidates.append(getattr(config, 'loop_control', None))
+        config = getattr(session, 'config', None)
+        if config is not None:
+            candidates.append(getattr(config, 'loop_control', None))
+    except Exception:
+        pass
+
+    for control in candidates:
+        if control is None:
+            continue
+        for attr in _GOAL_MAX_ITERATION_ATTRS:
+            try:
+                value = getattr(control, attr, None)
+            except Exception:
+                continue
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+                return value
+    return default
+
+
+def _goal_iteration_report(session: Any) -> dict[str, Any] | None:
+    """Return the latest goal completion report for *session*, if any."""
+    try:
+        from kimix.utils.prompting import get_last_goal_report
+
+        report = get_last_goal_report(session)
+    except Exception:
+        report = getattr(session, '_last_goal_report', None)
+    return dict(report) if isinstance(report, dict) and report else None
+
+
+def _goal_iteration_verified(report: dict[str, Any]) -> bool:
+    """Whether *report* proves the goal is verified and done."""
+    try:
+        from kimix.utils.prompting import _goal_report_verified
+
+        return bool(_goal_report_verified(report))
+    except Exception:
+        return (
+            str(report.get('status') or '').upper() == 'VERIFIED'
+            and not bool(report.get('gate_exhausted'))
+            and not bool(report.get('unfinished_todos'))
+        )
+
+
+def _goal_session_cancelled(session: Any) -> bool:
+    """Whether the session was cancelled or stopped (do not iterate further)."""
+    try:
+        event = getattr(session, '_cancel_event', None)
+        is_set = getattr(event, 'is_set', None) if event is not None else None
+        if callable(is_set) and is_set() is True:
+            return True
+    except Exception:
+        pass
+    try:
+        if getattr(session, 'loop_stopped', False) is True:
+            return True
+        if getattr(session, '_loop_stopped', False) is True:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _goal_fatal_error(exc: BaseException) -> bool:
+    """Errors that must never trigger another goal iteration."""
+    try:
+        from kimi_cli.soul.budget_guard import BudgetExceededError
+
+        if isinstance(exc, BudgetExceededError):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _goal_iteration_prompt(
+    goal: str,
+    report: dict[str, Any],
+    *,
+    iteration: int,
+    max_iterations: int,
+    goal_strict: bool,
+) -> str:
+    """Build the follow-up prompt telling the session the last goal is not done."""
+    status = str(report.get('status') or 'UNVERIFIED').upper()
+    command = '/goal:strict' if goal_strict else '/goal'
+    mode = 'strict' if goal_strict else 'light'
+    lines = [
+        f'[Goal iteration {iteration}/{max_iterations}] [Continue]',
+        'The last goal is not done; continue working on it from where you left off.',
+        f'Previous completion report status: {status}.',
+        '',
+        'Original goal:',
+        goal,
+    ]
+    todos = report.get('unfinished_todos')
+    if isinstance(todos, (list, tuple)):
+        items = [str(item).strip() for item in todos if str(item).strip()]
+        if items:
+            lines.append('')
+            lines.append('Unfinished todos:')
+            lines.extend(f'- {item}' for item in items[:8])
+    risks = report.get('unverified_risks')
+    if isinstance(risks, (list, tuple)):
+        items = [str(item).strip() for item in risks if str(item).strip()]
+        if items:
+            lines.append('')
+            lines.append('Unresolved gaps:')
+            lines.extend(f'- {item}' for item in items[:8])
+    verifier = report.get('verifier_result')
+    if isinstance(verifier, dict) and verifier:
+        verdict = str(verifier.get('verdict') or '').upper()
+        summary = str(verifier.get('summary') or '').strip()
+        if verdict and verdict != 'PASS':
+            lines.append('')
+            line = f'Verifier verdict: {verdict}'
+            if summary:
+                line += f' — {summary}'
+            lines.append(line)
+            gaps = verifier.get('gaps')
+            if isinstance(gaps, (list, tuple)):
+                for gap in list(gaps)[:5]:
+                    if isinstance(gap, dict):
+                        issue = str(gap.get('issue') or gap.get('message') or '').strip()
+                        path = str(gap.get('path') or '').strip()
+                        line_no = gap.get('line')
+                        location = (
+                            f'{path}:{line_no}'
+                            if path and line_no is not None
+                            else path
+                        )
+                        text = issue or location
+                        if location and issue:
+                            text += f' ({location})'
+                        if text:
+                            lines.append(f'- gap: {text}')
+                    elif str(gap).strip():
+                        lines.append(f'- gap: {gap}')
+    lines.extend([
+        '',
+        f'Resume the work in this same session and finish the goal; '
+        f'this is iteration {iteration} of {max_iterations} for {command} ({mode}).',
+    ])
+    return '\n'.join(lines)
+
+
 def _cmd_goal(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
     """Submit one multiline goal to the current session.
 
     ``/goal`` (or ``/g``) runs the light tier (honesty report + deterministic
     anti-hallucination/diff guards). ``/goal:strict`` (or ``/g:strict``) adds
-    the independent read-only verifier.
+    the independent read-only verifier.  When an attempt does not verify, the
+    command tells the working session that the last goal is not done and asks
+    it to continue, up to ``loop_control.goal_max_iterations`` attempts
+    (default 3) for both goal tiers.
     """
     raw_mode = ':'.join(task_split[1:]).strip().lower() if len(task_split) > 1 else ''
     if raw_mode in ('', 'light'):
@@ -1258,18 +1472,74 @@ def _cmd_goal(task_split: list[str], text_arr: list[str]) -> tuple[None, bool]:
     if server is not None:
         server.set_busy(True)
     try:
-        if goal_strict:
-            prompt(
-                prompt_str=goal,
-                session=session,
-                format_output=True,
-                goal=True,
-                goal_strict=True,
-            )
-        else:
-            prompt(prompt_str=goal, session=session, format_output=True, goal=True)
-    except Exception as exc:
-        print_error(f'Goal failed: {exc}')
+        max_iterations = _goal_max_iterations(session)
+        iteration = 1
+        last_report: dict[str, Any] | None = None
+        while True:
+            prompt_str = goal
+            if iteration > 1:
+                prompt_str = _goal_iteration_prompt(
+                    goal,
+                    last_report or {},
+                    iteration=iteration,
+                    max_iterations=max_iterations,
+                    goal_strict=goal_strict,
+                )
+                print_info(
+                    f'Goal not verified after iteration {iteration - 1}/{max_iterations}; '
+                    'telling the working session that the last goal is not done and continuing.'
+                )
+            try:
+                if goal_strict:
+                    prompt(
+                        prompt_str=prompt_str,
+                        session=session,
+                        format_output=True,
+                        goal=True,
+                        goal_strict=True,
+                    )
+                else:
+                    prompt(
+                        prompt_str=prompt_str,
+                        session=session,
+                        format_output=True,
+                        goal=True,
+                    )
+            except Exception as exc:
+                print_error(f'Goal failed: {exc}')
+                if (
+                    _goal_fatal_error(exc)
+                    or getattr(session, '_closed', False) is True
+                    or _goal_session_cancelled(session)
+                ):
+                    break
+                if iteration >= max_iterations:
+                    print_warning(
+                        f'Goal is still not done after {iteration} '
+                        f'iteration{"s" if iteration != 1 else ""}.'
+                    )
+                    break
+                iteration += 1
+                continue
+            # A report synthesized for a lightweight/mock session that never
+            # actually ran a goal turn is not a failure signal.
+            if getattr(session, '_last_goal_report_evaluated', True) is False:
+                break
+            report = _goal_iteration_report(session)
+            if report is None:
+                break
+            last_report = report
+            if _goal_iteration_verified(report):
+                break
+            if _goal_session_cancelled(session):
+                break
+            if iteration >= max_iterations:
+                print_warning(
+                    f'Goal is still not done after {iteration} '
+                    f'iteration{"s" if iteration != 1 else ""}.'
+                )
+                break
+            iteration += 1
     finally:
         if server is not None:
             server.set_busy(False)

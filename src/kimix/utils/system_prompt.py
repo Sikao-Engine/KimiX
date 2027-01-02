@@ -16,9 +16,7 @@ _TEMPLATES: dict[str, str] = {
     'sp_template': '{TOOL_CONVENTIONS}{AGENT_ROLE}:\n{NUMBERED}\n{AGENTS_MD}{SKILLS}',
     'sp_tool_conventions': '''\
 # Tools
-- Long outputs fold (first/last N lines kept), deduped and token-filtered.
-- `wait_for_pattern` blocks up to `timeout` seconds.
-- `cwd`/`workdir` sets the working directory.
+- Long outputs fold (head/tail kept); `wait_for_pattern` blocks up to `timeout`s.
 ''',
     'sp_base_items': 'OS: {KIMI_OS} WORK DIR: {KIMI_WORK_DIR}\n',
     'sp_windows_item': 'Windows paths use `\\`, never `/`.\n',
@@ -37,7 +35,7 @@ Avoid re-reading unchanged files or re-running full test suites when targeted ch
 Grep the symbol or test name first, then read a narrow span — not shell cat/find.
 Maven: `mvn -o -q` offline, targeted `-Dtest=`; on Windows use {mvn_cmd} (the POSIX `mvn` script fails with a classworlds ClassNotFoundException).
 Stateful classes: consume or reset state per call (buffers/stacks consumed or cleared at entry and exit) so repeated and cross-method calls are clean; self-test repeated calls on one instance.
-Once a targeted test passes after your last edit, stop — do not re-run it or the full suite.
+Once a targeted test passes after your last edit, stop — do not re-run it or the full suite; if context compacts or approaches its soft ceiling, wrap up and report immediately.
 Final answer: what changed + how it was verified; cite only commands/tests actually run in this session with their observed exit codes (say unverified if not run); no code or output dumps.
 ''',
     'sp_worker_optional': '{YOLO}\n{SUBAGENT}\n{TRIVIAL}\n',

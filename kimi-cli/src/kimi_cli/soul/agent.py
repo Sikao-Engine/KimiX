@@ -85,6 +85,12 @@ def render_skill_catalog_for_runtime(
 ) -> str:
     """Render ``runtime.skills`` using the configured startup catalog budget."""
     lc = runtime.config.loop_control
+    include_builtin = bool(getattr(lc, "skill_catalog_include_builtin", True))
+    skills = list(runtime.skills.values())
+    if not include_builtin:
+        skills = [s for s in skills if getattr(s, "scope", None) != "builtin"]
+        if not skills:
+            return ""
     max_ctx = runtime.llm.max_context_size if runtime.llm is not None else None
     max_budget = lc.skill_catalog_max_tokens
     if max_ctx:
@@ -100,7 +106,6 @@ def render_skill_catalog_for_runtime(
         if skill_tool_deferred is None
         else skill_tool_deferred
     )
-    skills = list(runtime.skills.values())
     try:
         return format_skills_for_prompt(
             skills,

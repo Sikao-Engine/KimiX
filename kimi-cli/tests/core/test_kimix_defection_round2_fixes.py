@@ -122,14 +122,35 @@ def _guard(tmp_path: Path, loop_control: Any | None = None) -> tuple[Any, Any]:
 def test_worker_task_budget_is_raised_above_the_observed_peak() -> None:
     from kimix.utils.config import (
         _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD,
+        _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD,
         _WORKER_TASK_TOKEN_BUDGET,
         _WORKER_TOOL_OUTPUT_MAX_BYTES,
     )
 
+    from kimi_cli.soul.context_budget import compaction_threshold
+
     # T30 hit 603,155 and T02 610,806 tokens under the old 600K hard stop.
     assert _WORKER_TASK_TOKEN_BUDGET > 610_806
-    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 0
-    assert _WORKER_TOOL_OUTPUT_MAX_BYTES == 51_200
+    assert _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 24_000
+    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 50_000
+    assert _WORKER_TOOL_OUTPUT_MAX_BYTES == 32_768
+    # On a 1M window the soft compaction ceiling still binds well below the
+    # 800K window-ratio threshold (which never fired in the real2 benchmark).
+    ratio_only = compaction_threshold(
+        1_000_000,
+        trigger_ratio=0.80,
+        reserved_context_size=75_000,
+        soft_token_threshold=0,
+    )
+    assert ratio_only == 800_000
+    bounded = compaction_threshold(
+        1_000_000,
+        trigger_ratio=0.80,
+        reserved_context_size=75_000,
+        soft_token_threshold=_WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD,
+    )
+    assert bounded == 50_000
+    assert bounded < ratio_only
 
 
 def test_worker_cost_defaults_disable_turn_end_compaction(tmp_path: Path) -> None:
@@ -139,7 +160,13 @@ def test_worker_cost_defaults_disable_turn_end_compaction(tmp_path: Path) -> Non
     lc = LoopControl(non_interactive=True)
     _apply_worker_cost_defaults(lc, {})
     assert lc.async_compaction_enabled is False
-    assert lc.tool_output_max_bytes == 51_200
+    assert lc.tool_output_max_bytes == 32_768
+    assert lc.prune_soft_token_threshold == 24_000
+    assert lc.compaction_soft_token_threshold == 50_000
+    assert lc.deferred_catalog_extensions_only is True
+    assert lc.skill_catalog_include_builtin is False
+    assert lc.convergence_gate_enabled is True
+    assert lc.task_token_budget is None
     assert not lc.adaptive_reasoning_enabled
     assert lc.adaptive_reasoning_max_effort == "high"
     assert lc.exploration_nudge_steps == 0

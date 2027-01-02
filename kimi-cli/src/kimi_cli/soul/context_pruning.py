@@ -9,6 +9,7 @@ from typing import Any
 import orjson
 import regex as re
 import xxhash
+from rapidfuzz import fuzz
 
 from kosong.message import Message
 
@@ -23,7 +24,7 @@ from kimi_cli.tools.file.micro_compress import (
     looks_like_readfile_output,
 )
 from kimi_cli.utils.tokens import count_message_tokens, count_tokens
-from kimi_cli.wire.types import ContentPart, TextPart
+from kimi_cli.wire.types import ContentPart, TextPart, ThinkPart
 
 
 # ---------------------------------------------------------------------------
@@ -65,6 +66,14 @@ _ELISION_ERROR_LINE_MAX_CHARS = 240
 _ELISION_MAX_ERROR_LINES = 6
 _MIN_ELISION_ORIGINAL_CHARS = 300
 """Below this, the mandatory stub header/footer cannot be smaller than the original."""
+_MIN_THINK_ELISION_CHARS = 256
+"""Minimum length of an unencrypted ThinkPart before it is eligible for elision."""
+_THINK_ELISION_MARKER = "[thinking-elided:"
+"""Prefix of elided ThinkPart stubs (also guarantees idempotency)."""
+_MIN_NEAR_DUP_CHARS = 1024
+"""Minimum character length for a tool blob to be considered near-duplicate."""
+_NEAR_DUP_RATIO_THRESHOLD = 85.0
+"""rapidfuzz ``fuzz.ratio`` percentage threshold for near-duplicate blobs."""
 _ELISION_ERROR_MARKERS = (
     "error",
     "exception",
@@ -824,11 +833,57 @@ def _is_resolved_error(
     return (False, "", 0)
 
 
+def _is_near_duplicate_blob(
+    history: Sequence[Message],
+    index: int,
+) -> tuple[bool, str, int]:
+    """Check if a large tool output at *index* is superseded by a near-duplicate later on.
+
+    Compares the head (first 4096 chars) with ``rapidfuzz.fuzz.ratio`` after a
+    fast length-ratio prefilter; when the blob is longer than 4096 chars, also
+    checks the last 1024 chars so distinct files sharing only an identical
+    header are not falsely flagged. Error outputs never supersede a valid one.
+    """
+    if index < 0 or index >= len(history):
+        return (False, "", 0)
+    msg = history[index]
+    if msg.role != "tool":
+        return (False, "", 0)
+    text = _join_text_parts(msg.content)
+    if len(text) < _MIN_NEAR_DUP_CHARS or "[context-elided:" in text:
+        return (False, "", 0)
+
+    head = text[:4096]
+    tail = text[-1024:] if len(text) > 4096 else ""
+    for j in range(index + 1, len(history)):
+        later_msg = history[j]
+        if later_msg.role != "tool":
+            continue
+        later_text = _join_text_parts(later_msg.content)
+        if (
+            len(later_text) < _MIN_NEAR_DUP_CHARS
+            or "<system>ERROR:" in later_text
+            or "[context-elided:" in later_text
+        ):
+            continue
+        ratio_len = len(text) / len(later_text)
+        if ratio_len < 0.7 or ratio_len > 1.43:
+            continue
+        similarity = fuzz.ratio(head, later_text[:4096])
+        if similarity < _NEAR_DUP_RATIO_THRESHOLD:
+            continue
+        if tail and fuzz.ratio(tail, later_text[-1024:]) < 80.0:
+            continue
+        return (True, "near_duplicate", max(len(text) // 4, 1))
+    return (False, "", 0)
+
+
 def _tier_b_candidates(
     history: Sequence[Message],
     protected: set[int],
     *,
     min_output_tokens: int = 512,
+    dedupe_near_duplicates: bool = True,
 ) -> list[tuple[int, int, str]]:
     """Find Tier B (substantive elision) candidates.
 
@@ -849,6 +904,13 @@ def _tier_b_candidates(
         if is_sup:
             candidates.append((i, savings, kind))
             continue
+
+        # Near-duplicate large blobs
+        if dedupe_near_duplicates:
+            is_dup, kind, savings = _is_near_duplicate_blob(history, i)
+            if is_dup:
+                candidates.append((i, savings, kind))
+                continue
 
         # Oversized outputs
         is_oversized, kind, savings = _is_oversized_output(history, i, min_tokens=min_output_tokens)
@@ -1120,6 +1182,8 @@ class ContextPruner:
         session: Any | None = None,
         elision_dump_dir: str | Path | None = None,
         work_dir: str | Path | None = None,
+        elide_thinking: bool = True,
+        dedupe_near_duplicates: bool = True,
     ) -> None:
         self._session = session
         self._elision_dump_dir_override = (
@@ -1153,6 +1217,8 @@ class ContextPruner:
         # Tier B toggles
         self._substantive_enabled = substantive_enabled
         self._tool_output_min_tokens = tool_output_min_tokens
+        self._elide_thinking = bool(elide_thinking)
+        self._dedupe_near_duplicates = bool(dedupe_near_duplicates)
 
         # Tier C toggles
         self._micro_compress_enabled = micro_compress_enabled
@@ -1161,8 +1227,15 @@ class ContextPruner:
         # Hysteresis state
         self._last_prune_step: int = -1
         self._last_prune_usage: float = 0.0
+        self._last_prune_tokens: int = 0
+        self._last_prune_post_tokens: int = 0
         self._ref_counter: int = 0
         self._content_refs: dict[tuple[str, str], str] = {}
+        # Sticky Layer-1 elision cache: maps original content xxh64 -> (ref, stub)
+        # so requests during cooldown keep the exact pruned prefix instead of
+        # reverting to unpruned history (preserving KV cache & bounding replay).
+        self._sticky_tool_stubs: dict[str, tuple[str, str]] = {}
+        self._sticky_think_stubs: dict[str, tuple[str, str]] = {}
 
     @staticmethod
     def _coerce_fs_path(obj: Any) -> str | None:
@@ -1271,8 +1344,28 @@ class ContextPruner:
                 earliest_removed_index=None,
             )
 
+        # Policy: Trigger check (+ absolute-token soft trigger for large windows).
+        # Compute soft_tokens up front so the cooldown check can compare absolute
+        # token growth instead of percentage growth on very large windows.
+        soft_tokens: int | None = None
+        soft_only = False
+        if context_usage < self._trigger_ratio:
+            if self._soft_prune_token_threshold > 0:
+                soft_tokens = count_message_tokens(history, model=model)
+                if soft_tokens > self._soft_prune_token_threshold:
+                    soft_only = True
+
         # Policy #4: Cooldown check
-        if self._in_cooldown(current_step, context_usage):
+        if self._in_cooldown(
+            current_step,
+            context_usage,
+            current_tokens=soft_tokens,
+            post_sticky=(
+                self._history_contains_committed_stubs(history)
+                if soft_tokens is not None
+                else False
+            ),
+        ):
             return PruningResult(
                 messages=list(history),
                 elided=[],
@@ -1280,35 +1373,22 @@ class ContextPruner:
                 earliest_removed_index=None,
             )
 
-        # Policy: Trigger check (+ absolute-token soft trigger for large windows)
-        soft_only = False
-        if context_usage < self._trigger_ratio:
-            if self._soft_prune_token_threshold > 0:
-                soft_tokens = count_message_tokens(history, model=model)
-                if soft_tokens > self._soft_prune_token_threshold:
-                    soft_only = True
-            if not soft_only:
-                return PruningResult(
-                    messages=list(history),
-                    elided=[],
-                    freed_tokens=0,
-                    earliest_removed_index=None,
-                )
+        if context_usage < self._trigger_ratio and not soft_only:
+            return PruningResult(
+                messages=list(history),
+                elided=[],
+                freed_tokens=0,
+                earliest_removed_index=None,
+            )
         if soft_only:
-            soft_base = self._soft_prune_superseded(
+            soft_base = self._soft_prune_pass(
                 history,
                 current_turn_index=current_turn_index,
                 min_cache_prefix_depth=min_cache_prefix_depth,
                 protected_refs=protected_refs,
                 model=model,
+                soft_tokens=soft_tokens,
             )
-            if not soft_base.elided:
-                return PruningResult(
-                    messages=list(history),
-                    elided=[],
-                    freed_tokens=0,
-                    earliest_removed_index=None,
-                )
             return self._finalize_prune_result(
                 history,
                 soft_base,
@@ -1324,7 +1404,7 @@ class ContextPruner:
         current_tokens = count_message_tokens(history, model=model)
         budget = current_tokens - target_tokens
 
-        if budget <= 0:
+        if budget <= 0 and not self._elide_thinking:
             return PruningResult(
                 messages=list(history),
                 elided=[],
@@ -1358,6 +1438,7 @@ class ContextPruner:
                         history,
                         protected,
                         min_output_tokens=self._tool_output_min_tokens,
+                        dedupe_near_duplicates=self._dedupe_near_duplicates,
                     )
                 }
             work_history, tier_c_records, tier_c_freed, tier_c_changes, next_ref = (
@@ -1390,6 +1471,299 @@ class ContextPruner:
             current_step=current_step,
             context_usage=context_usage,
             model=model,
+        )
+
+    def _elide_thinking_in_history(
+        self,
+        history: Sequence[Message],
+        protected: set[int],
+        *,
+        model: str | None = None,
+    ) -> tuple[list[Message], list[ElidedRecord], int, set[int]]:
+        """Replace old unencrypted ``ThinkPart`` blocks with compact non-empty stubs.
+
+        Only ``role="assistant"`` messages outside *protected* are considered.
+        Encrypted/signed thinking blocks (``part.encrypted is not None``) and
+        already-elided stubs are never modified. Keeping the stub as a short,
+        non-empty ``ThinkPart`` ensures Moonshot/DeepSeek/Kimi/OpenAI-legacy
+        serializers still emit a non-empty ``reasoning_content`` string.
+        """
+        new_messages: list[Message] = []
+        records: list[ElidedRecord] = []
+        total_freed = 0
+        changes: set[int] = set()
+
+        for i, msg in enumerate(history):
+            if i in protected or msg.role != "assistant":
+                new_messages.append(msg)
+                continue
+
+            new_content: list[ContentPart] = []
+            msg_changed = False
+            for part in msg.content:
+                if (
+                    isinstance(part, ThinkPart)
+                    and part.encrypted is None
+                    and isinstance(part.think, str)
+                    and len(part.think) >= _MIN_THINK_ELISION_CHARS
+                    and not part.think.startswith(_THINK_ELISION_MARKER)
+                ):
+                    orig_tokens = max(count_tokens(part.think, model=model), 1)
+                    content_key = (
+                        "assistant_think",
+                        xxhash.xxh64(part.think.encode("utf-8", errors="replace")).hexdigest(),
+                    )
+                    ref = self._content_refs.get(content_key)
+                    if ref is None:
+                        ref = f"prune_{self._ref_counter}"
+                        self._ref_counter += 1
+                        self._content_refs[content_key] = ref
+                    stub = f"{_THINK_ELISION_MARKER} {ref}, ~{orig_tokens} tokens]"
+                    if len(stub) >= len(part.think):
+                        new_content.append(part)
+                        continue
+                    stub_tokens = max(count_tokens(stub, model=model), 1)
+                    savings = max(orig_tokens - stub_tokens, 1)
+                    if not self._in_dry_run:
+                        target, _dump_disp = self._elision_dump_info(ref)
+                        if target is not None:
+                            self._write_elision_text(target, part.think)
+                    new_content.append(ThinkPart(think=stub))
+                    records.append(
+                        ElidedRecord(
+                            index=i,
+                            role="assistant",
+                            kind="elided_thinking",
+                            summary=f"elided_thinking at index {i}",
+                            original_text=part.think,
+                            ref=ref,
+                        )
+                    )
+                    changes.add(i)
+                    total_freed += savings
+                    msg_changed = True
+                else:
+                    new_content.append(part)
+
+            if msg_changed:
+                new_msg = msg.model_copy(deep=False)
+                new_msg.content = new_content
+                new_messages.append(new_msg)
+            else:
+                new_messages.append(msg)
+
+        return new_messages, records, total_freed, changes
+
+    def _elide_tool_stubs(
+        self,
+        history: Sequence[Message],
+        by_index: dict[int, tuple[int, str]],
+    ) -> tuple[list[Message], list[ElidedRecord], int, set[int]]:
+        """Replace selected tool messages with Tier B elision stubs and archive them."""
+        result_messages: list[Message] = []
+        elided_records: list[ElidedRecord] = []
+        changes: set[int] = set()
+        total_freed = 0
+        for i, msg in enumerate(history):
+            if i not in by_index or msg.role != "tool":
+                result_messages.append(msg)
+                continue
+            savings, kind = by_index[i]
+            text = _join_text_parts(msg.content)
+            content_key = (
+                msg.role,
+                xxhash.xxh64(text.encode("utf-8", errors="replace")).hexdigest(),
+            )
+            ref = self._content_refs.get(content_key)
+            if ref is None:
+                ref = f"prune_{self._ref_counter}"
+                self._ref_counter += 1
+                self._content_refs[content_key] = ref
+            target, dump_disp = self._elision_dump_info(ref)
+            stub_text = _build_elision_stub(kind, ref, savings, text, dump_path=dump_disp)
+            if len(stub_text) >= len(text):
+                result_messages.append(msg)
+                continue
+            if (
+                target is not None
+                and not self._in_dry_run
+                and not self._write_elision_text(target, text)
+            ):
+                stub_text = _build_elision_stub(kind, ref, savings, text)
+            changes.add(i)
+            total_freed += savings
+            elided_records.append(
+                ElidedRecord(
+                    index=i,
+                    role=msg.role,
+                    kind=kind,
+                    summary=f"{kind} at index {i}",
+                    original_text=text,
+                    ref=ref,
+                )
+            )
+            result_messages.append(
+                msg.model_copy(update={"content": [TextPart(text=stub_text)]})
+            )
+        return result_messages, elided_records, total_freed, changes
+
+    def _soft_prune_pass(
+        self,
+        history: Sequence[Message],
+        *,
+        current_turn_index: int | None = None,
+        min_cache_prefix_depth: int | None = None,
+        protected_refs: set[str] | frozenset[str] | None = None,
+        model: str | None = None,
+        soft_tokens: int | None = None,
+    ) -> PruningResult:
+        """Soft absolute-token ceiling pass for large context windows.
+
+        Runs (in order): old ``ThinkPart`` elision, safe Tier B pass (superseded
+        reads, superseded test outputs, near-duplicate blobs), a bounded second
+        Tier B pass (resolved errors + oversized stale outputs) if still above
+        ``soft_target``, and Tier C micro-compression. The caller merges the
+        result via :meth:`_finalize_prune_result` so min-payoff, cache-loss and
+        hysteresis policies are applied uniformly.
+        """
+        # Single-turn long agent loops (e.g. non-interactive benchmark tasks with
+        # one user prompt at index 0 followed by 10-50+ assistant/tool steps)
+        # would otherwise have ``current_turn_index=0`` blanket-protect the entire
+        # history. Once the current turn already spans more than
+        # ``recent_messages_protected`` assistant steps, pin the turn's opening
+        # user prompt while letting the recency window protect the live tail.
+        effective_turn_index = current_turn_index
+        pinned_turn_start: int | None = None
+        if current_turn_index is not None and 0 <= current_turn_index < len(history):
+            in_turn_assistants = sum(
+                1 for m in history[current_turn_index:] if m.role == "assistant"
+            )
+            if in_turn_assistants > self._recent_messages_protected:
+                effective_turn_index = None
+                pinned_turn_start = current_turn_index
+
+        protected = _compute_protected_indices(
+            history,
+            stable_prefix_messages=self._stable_prefix_messages,
+            recent_messages_protected=self._recent_messages_protected,
+            current_turn_index=effective_turn_index,
+            min_cache_prefix_depth=min_cache_prefix_depth,
+            protected_refs=protected_refs,
+        )
+        if pinned_turn_start is not None:
+            protected.add(pinned_turn_start)
+        if soft_tokens is None:
+            soft_tokens = count_message_tokens(history, model=model)
+
+        work_history: list[Message] = list(history)
+        all_elided: list[ElidedRecord] = []
+        all_freed = 0
+        all_changes: set[int] = set()
+
+        # 1. Old thinking elision (safe, preserves reasoning_content presence).
+        if self._elide_thinking:
+            work_history, think_records, think_freed, think_changes = (
+                self._elide_thinking_in_history(work_history, protected, model=model)
+            )
+            all_elided.extend(think_records)
+            all_freed += think_freed
+            all_changes |= think_changes
+
+        # 2. Substantive Tier B elision.
+        if self._substantive_enabled:
+            soft_target = int(self._soft_prune_token_threshold * 0.75)
+
+            # First pass (always safe): superseded reads, superseded test outputs,
+            # and near-duplicate large blobs.
+            pass1: dict[int, tuple[int, str]] = {}
+            for i, msg in enumerate(work_history):
+                if i in protected or msg.role != "tool":
+                    continue
+                if any(not isinstance(part, TextPart) for part in msg.content):
+                    continue
+                text = _join_text_parts(msg.content)
+                if len(text) < _MIN_ELISION_ORIGINAL_CHARS or "[context-elided:" in text:
+                    continue
+                is_hit, kind, savings = _is_superseded_read(work_history, i)
+                if not is_hit:
+                    is_hit, kind, savings = _is_superseded_test_output(work_history, i)
+                if not is_hit and self._dedupe_near_duplicates:
+                    is_hit, kind, savings = _is_near_duplicate_blob(work_history, i)
+                if is_hit:
+                    pass1[i] = (savings, kind)
+
+            if pass1:
+                work_history, p1_records, p1_freed, p1_changes = self._elide_tool_stubs(
+                    work_history, pass1
+                )
+                all_elided.extend(p1_records)
+                all_freed += p1_freed
+                all_changes |= p1_changes
+
+            # Second pass: resolved errors and oversized stale outputs only if
+            # still above soft_target after thinking + pass-1 savings.
+            remaining_tokens = max(0, soft_tokens - all_freed - soft_target)
+            max_pass_freed = int(soft_tokens * self._max_fraction_per_pass)
+            if remaining_tokens > 0 and all_freed < max_pass_freed:
+                pass2_pool: list[tuple[int, int, str]] = []
+                for i, msg in enumerate(work_history):
+                    if i in protected or i in all_changes or msg.role != "tool":
+                        continue
+                    if any(not isinstance(part, TextPart) for part in msg.content):
+                        continue
+                    text = _join_text_parts(msg.content)
+                    if len(text) < _MIN_ELISION_ORIGINAL_CHARS or "[context-elided:" in text:
+                        continue
+                    is_err, err_kind, err_sav = _is_resolved_error(work_history, i)
+                    if is_err:
+                        pass2_pool.append((i, err_sav, err_kind))
+                        continue
+                    is_over, over_kind, over_sav = _is_oversized_output(
+                        work_history, i, min_tokens=self._tool_output_min_tokens
+                    )
+                    if is_over:
+                        pass2_pool.append((i, over_sav, over_kind))
+
+                # Tail-inward: latest index first, then highest savings.
+                pass2_pool.sort(key=lambda item: (-item[0], -item[1]))
+                pass2: dict[int, tuple[int, str]] = {}
+                planned = 0
+                target_freed = soft_tokens - soft_target
+                for idx, savings, kind in pass2_pool:
+                    if all_freed + planned >= target_freed:
+                        break
+                    if all_freed + planned >= max_pass_freed:
+                        break
+                    pass2[idx] = (savings, kind)
+                    planned += savings
+
+                if pass2:
+                    work_history, p2_records, p2_freed, p2_changes = self._elide_tool_stubs(
+                        work_history, pass2
+                    )
+                    all_elided.extend(p2_records)
+                    all_freed += p2_freed
+                    all_changes |= p2_changes
+
+        # 3. Tier C micro-compression on remaining non-protected, non-elided tools.
+        if self._micro_compress_enabled:
+            excluded = set(protected) | all_changes
+            work_history, tc_records, tc_freed, tc_changes, next_ref = _apply_tier_c(
+                work_history,
+                excluded,
+                min_saved_chars=self._micro_compress_min_saved_chars,
+                ref_counter=self._ref_counter,
+            )
+            self._ref_counter = next_ref
+            all_elided.extend(tc_records)
+            all_freed += tc_freed
+            all_changes |= tc_changes
+
+        return PruningResult(
+            messages=work_history,
+            elided=all_elided,
+            freed_tokens=all_freed,
+            earliest_removed_index=min(all_changes) if all_changes else None,
         )
 
     def _soft_prune_superseded(
@@ -1445,52 +1819,10 @@ class ContextPruner:
                 freed_tokens=0,
                 earliest_removed_index=None,
             )
-        result_messages: list[Message] = []
-        elided_records: list[ElidedRecord] = []
-        changes: set[int] = set()
-        total_freed = 0
         by_index = {idx: (savings, kind) for idx, savings, kind in candidates}
-        for i, msg in enumerate(history):
-            if i not in by_index:
-                result_messages.append(msg)
-                continue
-            savings, kind = by_index[i]
-            text = _join_text_parts(msg.content)
-            content_key = (
-                msg.role,
-                xxhash.xxh64(text.encode("utf-8", errors="replace")).hexdigest(),
-            )
-            ref = self._content_refs.get(content_key)
-            if ref is None:
-                ref = f"prune_{self._ref_counter}"
-                self._ref_counter += 1
-                self._content_refs[content_key] = ref
-            target, dump_disp = self._elision_dump_info(ref)
-            stub_text = _build_elision_stub(kind, ref, savings, text, dump_path=dump_disp)
-            if len(stub_text) >= len(text):
-                result_messages.append(msg)
-                continue
-            if (
-                target is not None
-                and not self._in_dry_run
-                and not self._write_elision_text(target, text)
-            ):
-                stub_text = _build_elision_stub(kind, ref, savings, text)
-            changes.add(i)
-            total_freed += savings
-            elided_records.append(
-                ElidedRecord(
-                    index=i,
-                    role=msg.role,
-                    kind=kind,
-                    summary=f"{kind} at index {i}",
-                    original_text=text,
-                    ref=ref,
-                )
-            )
-            result_messages.append(
-                msg.model_copy(update={"content": [TextPart(text=stub_text)]})
-            )
+        result_messages, elided_records, total_freed, changes = self._elide_tool_stubs(
+            history, by_index
+        )
         return PruningResult(
             messages=result_messages,
             elided=elided_records,
@@ -1520,14 +1852,6 @@ class ContextPruner:
         current_tokens = count_message_tokens(history, model=model)
         budget = current_tokens - target_tokens
 
-        if budget <= 0:
-            return PruningResult(
-                messages=list(history),
-                elided=[],
-                freed_tokens=0,
-                earliest_removed_index=None,
-            )
-
         # Cap budget by max_fraction_per_pass
         max_prune = int(current_tokens * self._max_fraction_per_pass)
         budget = min(budget, max_prune)
@@ -1541,6 +1865,25 @@ class ContextPruner:
             min_cache_prefix_depth=min_cache_prefix_depth,
             protected_refs=protected_refs,
         )
+
+        # Elide old unencrypted ThinkPart blocks before substantive tool outputs.
+        think_records: list[ElidedRecord] = []
+        think_freed = 0
+        think_changes: set[int] = set()
+        if self._elide_thinking:
+            work_history, think_records, think_freed, think_changes = (
+                self._elide_thinking_in_history(history, protected, model=model)
+            )
+            history = work_history
+
+        budget = max(0, budget - think_freed)
+        if budget <= 0:
+            return PruningResult(
+                messages=list(history),
+                elided=think_records,
+                freed_tokens=think_freed,
+                earliest_removed_index=min(think_changes) if think_changes else None,
+            )
 
         # Collect candidates
         candidates: list[tuple[int, int, str, str]] = []  # (index, savings, tier, kind)
@@ -1568,6 +1911,7 @@ class ContextPruner:
                 history,
                 protected,
                 min_output_tokens=self._tool_output_min_tokens,
+                dedupe_near_duplicates=self._dedupe_near_duplicates,
             )
             for idx, savings, kind in tier_b:
                 # Avoid duplicates (already in Tier A)
@@ -1580,9 +1924,9 @@ class ContextPruner:
         if not candidates:
             return PruningResult(
                 messages=list(history),
-                elided=[],
-                freed_tokens=0,
-                earliest_removed_index=None,
+                elided=think_records,
+                freed_tokens=think_freed,
+                earliest_removed_index=min(think_changes) if think_changes else None,
             )
 
         # Policy #3: Tail-inward selection — prefer latest-index first
@@ -1619,8 +1963,8 @@ class ContextPruner:
 
         # Build result
         result_messages: list[Message] = []
-        elided_records: list[ElidedRecord] = []
-        changes: set[int] = set()
+        elided_records: list[ElidedRecord] = list(think_records)
+        changes: set[int] = set(think_changes)
 
         for i, msg in enumerate(history):
             if i in selected_indices:
@@ -1705,7 +2049,7 @@ class ContextPruner:
         return PruningResult(
             messages=result_messages,
             elided=elided_records,
-            freed_tokens=total_freed,
+            freed_tokens=think_freed + total_freed,
             earliest_removed_index=earliest,
         )
 
@@ -1798,6 +2142,10 @@ class ContextPruner:
         # Update hysteresis
         self._last_prune_step = current_step
         self._last_prune_usage = context_usage
+        self._last_prune_tokens = count_message_tokens(original_history, model=model)
+        self._last_prune_post_tokens = count_message_tokens(messages, model=model)
+        if not self._in_dry_run:
+            self._record_sticky_elisions(elided, messages)
 
         return PruningResult(
             messages=messages,
@@ -1805,6 +2153,126 @@ class ContextPruner:
             freed_tokens=freed,
             earliest_removed_index=min(changes),
         )
+
+    def _record_sticky_elisions(
+        self,
+        elided: Sequence[ElidedRecord],
+        messages: Sequence[Message],
+    ) -> None:
+        """Record committed Tier-B / thinking stubs for sticky Layer-1 replay."""
+        for rec in elided:
+            if not (0 <= rec.index < len(messages)):
+                continue
+            msg = messages[rec.index]
+            if rec.kind == "elided_thinking" and rec.role == "assistant":
+                stub_think: str | None = None
+                for part in msg.content:
+                    if (
+                        isinstance(part, ThinkPart)
+                        and part.encrypted is None
+                        and isinstance(part.think, str)
+                        and rec.ref in part.think
+                        and part.think.startswith(_THINK_ELISION_MARKER)
+                    ):
+                        stub_think = part.think
+                        break
+                if stub_think is not None:
+                    key = xxhash.xxh64(
+                        rec.original_text.encode("utf-8", errors="replace")
+                    ).hexdigest()
+                    self._sticky_think_stubs[key] = (rec.ref, stub_think)
+            elif rec.role == "tool" and rec.kind != "micro_compress":
+                stub_text = _join_text_parts(msg.content)
+                if "[context-elided:" in stub_text:
+                    key = xxhash.xxh64(
+                        rec.original_text.encode("utf-8", errors="replace")
+                    ).hexdigest()
+                    self._sticky_tool_stubs[key] = (rec.ref, stub_text)
+
+    def apply_sticky_elisions(
+        self,
+        history: Sequence[Message],
+        *,
+        protected_refs: set[str] | frozenset[str] | None = None,
+    ) -> list[Message]:
+        """Re-apply previously committed Layer-1 elision stubs to *history*.
+
+        Keeps the pruned prefix byte-stable across cooldown steps when the
+        underlying stored history is unmutated, preserving the provider KV
+        cache and preventing already-pruned content from bouncing back.
+        Honors ``protected_refs`` so recalled refs become visible immediately.
+        """
+        if not self._sticky_tool_stubs and not self._sticky_think_stubs:
+            return list(history)
+        result: list[Message] = []
+        for msg in history:
+            if (
+                msg.role == "tool"
+                and self._sticky_tool_stubs
+                and all(isinstance(part, TextPart) for part in msg.content)
+            ):
+                text = _join_text_parts(msg.content)
+                if (
+                    len(text) >= _MIN_ELISION_ORIGINAL_CHARS
+                    and "[context-elided:" not in text
+                ):
+                    key = xxhash.xxh64(text.encode("utf-8", errors="replace")).hexdigest()
+                    entry = self._sticky_tool_stubs.get(key)
+                    if entry is not None and (
+                        not protected_refs or entry[0] not in protected_refs
+                    ):
+                        result.append(
+                            msg.model_copy(update={"content": [TextPart(text=entry[1])]})
+                        )
+                        continue
+            elif msg.role == "assistant" and self._sticky_think_stubs:
+                new_content: list[ContentPart] = []
+                changed = False
+                for part in msg.content:
+                    if (
+                        isinstance(part, ThinkPart)
+                        and part.encrypted is None
+                        and isinstance(part.think, str)
+                        and len(part.think) >= _MIN_THINK_ELISION_CHARS
+                        and not part.think.startswith(_THINK_ELISION_MARKER)
+                    ):
+                        key = xxhash.xxh64(
+                            part.think.encode("utf-8", errors="replace")
+                        ).hexdigest()
+                        entry = self._sticky_think_stubs.get(key)
+                        if entry is not None and (
+                            not protected_refs or entry[0] not in protected_refs
+                        ):
+                            new_content.append(ThinkPart(think=entry[1]))
+                            changed = True
+                            continue
+                    new_content.append(part)
+                if changed:
+                    cloned = msg.model_copy(deep=False)
+                    cloned.content = new_content
+                    result.append(cloned)
+                    continue
+            result.append(msg)
+        return result
+
+    def _history_contains_committed_stubs(self, history: Sequence[Message]) -> bool:
+        """True when *history* already carries stubs from a prior prune pass."""
+        if not self._sticky_tool_stubs and not self._sticky_think_stubs:
+            return False
+        for msg in history:
+            if msg.role == "assistant" and self._sticky_think_stubs:
+                for part in msg.content:
+                    if (
+                        isinstance(part, ThinkPart)
+                        and isinstance(part.think, str)
+                        and part.think.startswith(_THINK_ELISION_MARKER)
+                    ):
+                        return True
+            elif msg.role == "tool" and self._sticky_tool_stubs:
+                for part in msg.content:
+                    if isinstance(part, TextPart) and "[context-elided:" in part.text:
+                        return True
+        return False
 
     def estimate_after_prune(
         self,
@@ -1830,13 +2298,20 @@ class ContextPruner:
         """
         saved_step = self._last_prune_step
         saved_usage = self._last_prune_usage
+        saved_tokens = self._last_prune_tokens
+        saved_post_tokens = self._last_prune_post_tokens
         saved_ref_counter = self._ref_counter
         saved_content_refs = dict(self._content_refs)
+        saved_sticky_tools = dict(self._sticky_tool_stubs)
+        saved_sticky_think = dict(self._sticky_think_stubs)
         saved_dry_run = self._in_dry_run
         self._in_dry_run = True
         try:
+            sticky_history = self.apply_sticky_elisions(
+                history, protected_refs=protected_refs
+            )
             result = self.prune(
-                history,
+                sticky_history,
                 current_step=current_step,
                 context_usage=context_usage,
                 max_context_size=max_context_size,
@@ -1848,11 +2323,15 @@ class ContextPruner:
         finally:
             self._last_prune_step = saved_step
             self._last_prune_usage = saved_usage
+            self._last_prune_tokens = saved_tokens
+            self._last_prune_post_tokens = saved_post_tokens
             self._ref_counter = saved_ref_counter
             self._content_refs = saved_content_refs
+            self._sticky_tool_stubs = saved_sticky_tools
+            self._sticky_think_stubs = saved_sticky_think
             self._in_dry_run = saved_dry_run
         if result.earliest_removed_index is None:
-            return count_message_tokens(history, model=model)
+            return count_message_tokens(sticky_history, model=model)
         return count_message_tokens(result.messages, model=model)
 
     def prune_with_policy(
@@ -1879,9 +2358,10 @@ class ContextPruner:
 
         Args:
             history: The full message history.
-            remove_reasoning: For ``mode="prune"`` this is a no-op because the
-                existing Tier-B detector only elides ``role="tool"`` messages;
-                reasoning removal is handled by ``strip_reasoning`` mode.
+            remove_reasoning: When ``True`` (and ``prune_elide_thinking`` is
+                enabled on this pruner), elide old unencrypted ``ThinkPart``
+                blocks outside the recency window. When ``False``, preserve
+                reasoning verbatim.
             remove_tool_results: When ``False``, disable Tier-B substantive
                 elision entirely (only ephemeral Tier-A drops are performed).
             keep_recent_turns: Number of recent user/assistant turns to protect.
@@ -1929,6 +2409,8 @@ class ContextPruner:
             session=self._session,
             elision_dump_dir=self._elision_dump_dir_override,
             work_dir=self._work_dir_override,
+            elide_thinking=bool(remove_reasoning and self._elide_thinking),
+            dedupe_near_duplicates=self._dedupe_near_duplicates,
         )
         pruner._ref_counter = self._ref_counter
         pruner._content_refs = dict(self._content_refs)
@@ -1948,27 +2430,50 @@ class ContextPruner:
         self._ref_counter = pruner._ref_counter
         self._content_refs.update(pruner._content_refs)
 
-        # Guard: even though the current Tier-B detector only elides tool
-        # messages, if remove_reasoning is False we restore any assistant
-        # message that might have been elided (e.g. future detectors).
+        # Guard: if remove_reasoning is False we restore any assistant
+        # reasoning that might have been elided (e.g. future detectors),
+        # keeping assistant TextPart/tool_calls and message structure intact.
         if not remove_reasoning and result.elided:
-            elided_indices = {rec.index for rec in result.elided if rec.role == "assistant"}
-            if elided_indices:
-                elided_by_index = {rec.index: rec for rec in result.elided}
+            thinking_by_index: dict[int, list[ElidedRecord]] = {}
+            full_restore: dict[int, ElidedRecord] = {}
+            for rec in result.elided:
+                if rec.role != "assistant":
+                    continue
+                if rec.kind == "elided_thinking":
+                    thinking_by_index.setdefault(rec.index, []).append(rec)
+                else:
+                    full_restore[rec.index] = rec
+            if thinking_by_index or full_restore:
+                restored_ids: set[int] = set()
                 restored_messages: list[Message] = []
                 for i, msg in enumerate(history):
-                    if i in elided_indices:
-                        rec = elided_by_index[i]
+                    if i in full_restore:
+                        rec = full_restore[i]
+                        restored_ids.add(id(rec))
                         restored_messages.append(
-                            Message(
-                                role=rec.role,
-                                content=[TextPart(text=rec.original_text)],
-                                tool_call_id=msg.tool_call_id,
+                            msg.model_copy(
+                                update={"content": [TextPart(text=rec.original_text)]}
                             )
+                        )
+                    elif i in thinking_by_index:
+                        recs = thinking_by_index[i]
+                        restored_ids.update(id(r) for r in recs)
+                        new_content: list[ContentPart] = []
+                        for part in msg.content:
+                            if isinstance(part, ThinkPart):
+                                matched = next(
+                                    (r for r in recs if r.ref in part.think), None
+                                )
+                                if matched is not None:
+                                    new_content.append(ThinkPart(think=matched.original_text))
+                                    continue
+                            new_content.append(part)
+                        restored_messages.append(
+                            msg.model_copy(update={"content": new_content})
                         )
                     else:
                         restored_messages.append(msg)
-                kept_elided = [rec for rec in result.elided if rec.role != "assistant"]
+                kept_elided = [rec for rec in result.elided if id(rec) not in restored_ids]
                 freed = sum(max(count_tokens(rec.original_text), 1) for rec in kept_elided)
                 earliest = min({rec.index for rec in kept_elided}) if kept_elided else None
                 return PruningResult(
@@ -1984,7 +2489,14 @@ class ContextPruner:
     # Hysteresis helpers
     # ------------------------------------------------------------------
 
-    def _in_cooldown(self, current_step: int, current_usage: float) -> bool:
+    def _in_cooldown(
+        self,
+        current_step: int,
+        current_usage: float,
+        *,
+        current_tokens: int | None = None,
+        post_sticky: bool = False,
+    ) -> bool:
         """Check whether the pruner is in a cooldown period."""
         if self._last_prune_step < 0:
             return False
@@ -1993,7 +2505,26 @@ class ContextPruner:
         if current_step - self._last_prune_step < self._cooldown_steps:
             return True
 
-        # Usage growth cooldown
+        # Token-growth cooldown for absolute-threshold soft prunes on large
+        # windows, where min_usage_growth * window would be tens of thousands
+        # of tokens (e.g. 0.05 * 1M = 50k tokens).
+        if (
+            self._soft_prune_token_threshold > 0
+            and current_usage < self._trigger_ratio
+            and current_tokens is not None
+        ):
+            min_token_growth = max(
+                self._min_free_tokens,
+                int(self._soft_prune_token_threshold * self._min_usage_growth),
+            )
+            baseline = (
+                self._last_prune_post_tokens if post_sticky else self._last_prune_tokens
+            )
+            if current_tokens - baseline < min_token_growth:
+                return True
+            return False
+
+        # Usage growth cooldown (normal percentage path)
         usage_growth = current_usage - self._last_prune_usage
         if usage_growth < self._min_usage_growth:
             return True
@@ -2004,6 +2535,10 @@ class ContextPruner:
         """Reset hysteresis state (e.g., after compaction)."""
         self._last_prune_step = -1
         self._last_prune_usage = 0.0
+        self._last_prune_tokens = 0
+        self._last_prune_post_tokens = 0
+        self._sticky_tool_stubs.clear()
+        self._sticky_think_stubs.clear()
 
 
 def is_pruned_stub(message: Message) -> bool:

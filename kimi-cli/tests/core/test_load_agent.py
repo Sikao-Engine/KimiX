@@ -430,9 +430,10 @@ async def test_load_agent_attaches_toolset_for_system_prompt(runtime: Runtime):
         assert runtime._kx_toolset is agent.toolset
         rendered = agent.get_system_prompt()
         assert len(calls) == 1
-        # ReadFile is the only loaded tool -> only read + parallel + (no shell/deferred
-        # unless registered) guidance bullets derived from that real first-class schema.
-        assert "`read`: pass `file_path`" in rendered
+        # # Tool guidance is deduplicated to rule-level lines (no per-tool
+        # schema restatements like ``read: pass file_path`` or ``bash takes command``).
+        assert "# Tool guidance" in rendered
+        assert "`read`: pass `file_path`" not in rendered
         assert "`bash` takes `command`" not in rendered  # bash not in this manifest
 
 

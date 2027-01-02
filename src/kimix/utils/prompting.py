@@ -1304,6 +1304,22 @@ def _finalize_goal_prompt(
         if not isinstance(raw_report, dict):
             return None, False
         report = dict(raw_report)
+        # Whether this report came from a goal turn that the soul actually
+        # evaluated (a live completion report / verification gate) instead of
+        # a synthesized fallback for a lightweight or mock session.  The CLI
+        # only iterates a goal when the turn was really evaluated.
+        evaluated = bool(getattr(soul, "_last_completion_report", None))
+        if not evaluated:
+            gate = getattr(soul, "_verification_gate", None)
+            evaluated = (
+                gate is not None
+                and getattr(gate, "last_completion_report", None) is not None
+            )
+        if not evaluated:
+            turn_id = getattr(soul, "_current_turn_id", None)
+            evaluated = isinstance(turn_id, str) and bool(turn_id.strip())
+        with contextlib.suppress(Exception):
+            setattr(session, "_last_goal_report_evaluated", evaluated)
         if not prompt_success:
             _mark_goal_report_failed(report)
         verified = _goal_report_verified(report)

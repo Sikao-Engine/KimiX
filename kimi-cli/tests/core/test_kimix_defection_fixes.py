@@ -200,6 +200,7 @@ def test_loop_control_exposes_worker_cost_knobs() -> None:
 def test_non_interactive_applies_worker_cost_defaults() -> None:
     from kimix.utils.config import (
         _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD,
+        _WORKER_COST_DEFAULTS,
         _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD,
         _WORKER_TASK_TOKEN_BUDGET,
         _apply_worker_cost_defaults,
@@ -207,35 +208,69 @@ def test_non_interactive_applies_worker_cost_defaults() -> None:
 
     from kimi_cli.config import LoopControl
 
-    assert _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 0
-    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 0
+    assert _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 24_000
+    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 50_000
 
     lc = LoopControl(non_interactive=True)
     _apply_worker_cost_defaults(lc, {})
-    assert lc.prune_soft_token_threshold == _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 0
-    assert lc.compaction_soft_token_threshold == _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 0
+    assert lc.prune_soft_token_threshold == _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 24_000
+    assert lc.compaction_soft_token_threshold == _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 50_000
     assert lc.async_compaction_enabled is False
-    assert lc.tool_output_max_bytes == 51_200
+    assert lc.tool_output_max_bytes == 32_768
+    assert lc.deferred_catalog_extensions_only is True
+    assert lc.skill_catalog_include_builtin is False
+    assert lc.convergence_gate_enabled is True
     # Never early stop a normal run: the worker defaults must NOT pin a task
     # budget (a budget hard-stops the turn while the provider is still fine).
+    assert "task_token_budget" not in _WORKER_COST_DEFAULTS
     assert lc.task_token_budget is None
     assert _WORKER_TASK_TOKEN_BUDGET > 610_806  # legacy reference value only
     # A pipe doesn't opt into changing the provider's reasoning effort.
     assert lc.adaptive_reasoning_enabled is False
 
-    # Explicit config values win (they are already on the model; the helper
-    # must not touch a field the config pinned).
+    # Explicit config values win (including explicit 0 and False overrides).
     pinned = LoopControl(
         non_interactive=True,
         task_token_budget=42_000,
         compaction_soft_token_threshold=12_000,
+        prune_soft_token_threshold=0,
+        tool_output_max_bytes=0,
+        convergence_gate_enabled=False,
+        deferred_catalog_extensions_only=False,
+        skill_catalog_include_builtin=True,
     )
     _apply_worker_cost_defaults(
-        pinned, {"task_token_budget": 42_000, "compaction_soft_token_threshold": 12_000}
+        pinned,
+        {
+            "task_token_budget": 42_000,
+            "compaction_soft_token_threshold": 12_000,
+            "prune_soft_token_threshold": 0,
+            "tool_output_max_bytes": 0,
+            "convergence_gate_enabled": False,
+            "deferred_catalog_extensions_only": False,
+            "skill_catalog_include_builtin": True,
+        },
     )
     assert pinned.task_token_budget == 42_000
     assert pinned.compaction_soft_token_threshold == 12_000
-    assert pinned.prune_soft_token_threshold == _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD
+    assert pinned.prune_soft_token_threshold == 0
+    assert pinned.tool_output_max_bytes == 0
+    assert pinned.convergence_gate_enabled is False
+    assert pinned.deferred_catalog_extensions_only is False
+    assert pinned.skill_catalog_include_builtin is True
+
+    # Explicit 0 soft thresholds also win on a fresh worker config.
+    zeroed = LoopControl(
+        non_interactive=True,
+        compaction_soft_token_threshold=0,
+        prune_soft_token_threshold=0,
+    )
+    _apply_worker_cost_defaults(
+        zeroed,
+        {"compaction_soft_token_threshold": 0, "prune_soft_token_threshold": 0},
+    )
+    assert zeroed.compaction_soft_token_threshold == 0
+    assert zeroed.prune_soft_token_threshold == 0
 
     # Interactive runs keep the library defaults.
     interactive = LoopControl()
@@ -243,6 +278,11 @@ def test_non_interactive_applies_worker_cost_defaults() -> None:
     assert interactive.task_token_budget is None
     assert interactive.compaction_soft_token_threshold == 0
     assert interactive.prune_soft_token_threshold == 48_000
+    assert interactive.convergence_gate_enabled is False
+    assert interactive.deferred_catalog_extensions_only is False
+    assert interactive.skill_catalog_include_builtin is True
+    assert interactive.tool_output_max_bytes == 0
+    assert interactive.async_compaction_enabled is True
     assert interactive.adaptive_reasoning_enabled is False
 
 
@@ -260,16 +300,57 @@ def test_apply_cli_env_overrides_populates_worker_defaults(monkeypatch: pytest.M
     )
     lc = cfg.loop_control
     assert lc.non_interactive is True
-    assert lc.prune_soft_token_threshold == 0
-    assert lc.compaction_soft_token_threshold == 0
+    assert lc.prune_soft_token_threshold == 24_000
+    assert lc.compaction_soft_token_threshold == 50_000
     # Unlimited task budget: the model quits the session, not a hard stop.
     assert lc.task_token_budget is None
     assert lc.adaptive_reasoning_enabled is False
     assert lc.async_compaction_enabled is False
-    assert lc.tool_output_max_bytes == 51_200
+    assert lc.tool_output_max_bytes == 32_768
+    assert lc.deferred_catalog_extensions_only is True
+    assert lc.skill_catalog_include_builtin is False
+    assert lc.convergence_gate_enabled is True
 
     assert lc.adaptive_reasoning_max_effort == "high"
     assert lc.exploration_nudge_steps == 0
+
+    # Explicit loop_control keys in the provider config win (including 0/False).
+    from kimi_cli.config import LoopControl
+
+    cfg_explicit = Config()
+    cfg_explicit.loop_control = LoopControl(
+        non_interactive=True,
+        compaction_soft_token_threshold=0,
+        prune_soft_token_threshold=0,
+        tool_output_max_bytes=65_536,
+        convergence_gate_enabled=False,
+        deferred_catalog_extensions_only=False,
+        skill_catalog_include_builtin=True,
+    )
+    _apply_cli_env_overrides(
+        cfg_explicit,
+        {
+            "model": "ds_flash",
+            "type": "openai_legacy",
+            "url": "http://127.0.0.1:1",
+            "loop_control": {
+                "compaction_soft_token_threshold": 0,
+                "prune_soft_token_threshold": 0,
+                "tool_output_max_bytes": 65_536,
+                "convergence_gate_enabled": False,
+                "deferred_catalog_extensions_only": False,
+                "skill_catalog_include_builtin": True,
+            },
+        },
+    )
+    lc_explicit = cfg_explicit.loop_control
+    assert lc_explicit.non_interactive is True
+    assert lc_explicit.compaction_soft_token_threshold == 0
+    assert lc_explicit.prune_soft_token_threshold == 0
+    assert lc_explicit.tool_output_max_bytes == 65_536
+    assert lc_explicit.convergence_gate_enabled is False
+    assert lc_explicit.deferred_catalog_extensions_only is False
+    assert lc_explicit.skill_catalog_include_builtin is True
 
     # An explicit env choice still wins over the worker default.
     monkeypatch.setattr(base, "_default_non_interactive", True)
@@ -290,6 +371,11 @@ def test_apply_cli_env_overrides_populates_worker_defaults(monkeypatch: pytest.M
     )
     assert cfg2.loop_control.non_interactive is False
     assert cfg2.loop_control.compaction_soft_token_threshold == 0
+    assert cfg2.loop_control.prune_soft_token_threshold == 48_000
+    assert cfg2.loop_control.convergence_gate_enabled is False
+    assert cfg2.loop_control.deferred_catalog_extensions_only is False
+    assert cfg2.loop_control.skill_catalog_include_builtin is True
+    assert cfg2.loop_control.tool_output_max_bytes == 0
     assert cfg2.loop_control.task_token_budget is None
 
 

@@ -1,15 +1,17 @@
 """Phase 3 (PR-C / Item 1): window-ratio compaction defaults and hardening.
 
 Covers:
-1. ``_create_config`` worker defaults disable fixed soft token thresholds while
-   preserving explicit ``loop_control`` overrides and rejecting ``None`` / ``-1``.
+1. ``_create_config`` worker defaults apply bounded soft token thresholds
+   (50K compaction / 24K prune) while preserving explicit ``loop_control``
+   overrides (including explicit 0) and rejecting ``None`` / ``-1``.
 2. Ratio/reserve threshold math (0.75 / 0.80 / 0.85), ``soft_token_threshold``
    ``None`` degradation, and ``_compaction_threshold`` invalid-window guard.
 3. Post-compaction hysteresis against bounce-back near the threshold, and the
    provider-overflow force-compact-and-retry loop (with ledger + failure
    isolation) when ``compaction_soft_token_threshold == 0``.
-4. Balanced tool-pairing cut integrity and non-empty tool contents under the new
-   ratio-only compaction path.
+4. Balanced tool-pairing cut integrity and non-empty tool contents under both
+   the ratio-only (explicit ``soft_token_threshold=0``) and worker soft-ceiling
+   compaction paths.
 """
 
 from __future__ import annotations
@@ -86,11 +88,11 @@ def _provider_dict(loop_control: dict[str, Any] | None = None) -> dict[str, Any]
     return provider
 
 
-def test_create_config_worker_defaults_disable_fixed_soft_thresholds(
+def test_create_config_worker_defaults_apply_bounded_soft_thresholds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 0
-    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 0
+    assert _WORKER_PRUNE_SOFT_TOKEN_THRESHOLD == 24_000
+    assert _WORKER_COMPACTION_SOFT_TOKEN_THRESHOLD == 50_000
 
     # ``non_interactive=True`` from CLI/env default with NO ``loop_control`` block.
     monkeypatch.setattr(base, "_default_non_interactive", True)
@@ -99,23 +101,60 @@ def test_create_config_worker_defaults_disable_fixed_soft_thresholds(
     cfg, _ = _create_config(provider)
     lc = cfg.loop_control
     assert lc.non_interactive is True
-    assert lc.compaction_soft_token_threshold == 0
-    assert lc.prune_soft_token_threshold == 0
+    assert lc.compaction_soft_token_threshold == 50_000
+    assert lc.prune_soft_token_threshold == 24_000
     assert lc.async_compaction_enabled is False
     assert lc.task_token_budget is None
-    assert lc.tool_output_max_bytes == 51_200
-    # Window-ratio thresholds govern instead of fixed token thresholds.
+    assert lc.tool_output_max_bytes == 32_768
+    assert lc.deferred_catalog_extensions_only is True
+    assert lc.skill_catalog_include_builtin is False
+    assert lc.convergence_gate_enabled is True
+    # Percentage ratios remain as backstops, bounded by the soft ceilings.
     assert lc.prune_trigger_ratio == 0.70
     assert lc.compaction_trigger_ratio == 0.80
+    assert (
+        compaction_threshold(
+            1_000_000,
+            trigger_ratio=lc.compaction_trigger_ratio,
+            reserved_context_size=lc.reserved_context_size,
+            soft_token_threshold=lc.compaction_soft_token_threshold,
+        )
+        == 50_000
+    )
 
     # Also when ``non_interactive`` is pinned inside ``loop_control``.
     cfg2, _ = _create_config(_provider_dict({"non_interactive": True}))
     lc2 = cfg2.loop_control
     assert lc2.non_interactive is True
-    assert lc2.compaction_soft_token_threshold == 0
-    assert lc2.prune_soft_token_threshold == 0
+    assert lc2.compaction_soft_token_threshold == 50_000
+    assert lc2.prune_soft_token_threshold == 24_000
     assert lc2.async_compaction_enabled is False
     assert lc2.task_token_budget is None
+    assert lc2.tool_output_max_bytes == 32_768
+
+    # Explicit 0 soft thresholds still override worker defaults to ratio-only.
+    cfg_zero, _ = _create_config(
+        _provider_dict(
+            {
+                "non_interactive": True,
+                "compaction_soft_token_threshold": 0,
+                "prune_soft_token_threshold": 0,
+            }
+        )
+    )
+    assert cfg_zero.loop_control.compaction_soft_token_threshold == 0
+    assert cfg_zero.loop_control.prune_soft_token_threshold == 0
+
+    # Interactive runs keep interactive defaults (no worker cost overrides).
+    monkeypatch.setattr(base, "_default_non_interactive", False)
+    cfg_i, _ = _create_config(_provider_dict())
+    assert cfg_i.loop_control.non_interactive is False
+    assert cfg_i.loop_control.compaction_soft_token_threshold == 0
+    assert cfg_i.loop_control.prune_soft_token_threshold == 48_000
+    assert cfg_i.loop_control.tool_output_max_bytes == 0
+    assert cfg_i.loop_control.convergence_gate_enabled is False
+    assert cfg_i.loop_control.deferred_catalog_extensions_only is False
+    assert cfg_i.loop_control.skill_catalog_include_builtin is True
 
 
 def test_create_config_explicit_loop_control_overrides_preserved(
@@ -174,7 +213,7 @@ def test_apply_worker_cost_defaults_skips_none_values(
     lc = LoopControl(non_interactive=True, compaction_soft_token_threshold=12_345)
     _apply_worker_cost_defaults(lc, {})
     assert lc.compaction_soft_token_threshold == 12_345
-    assert lc.prune_soft_token_threshold == 0
+    assert lc.prune_soft_token_threshold == 24_000
 
     # Explicit config entries always win over defaults.
     lc2 = LoopControl(non_interactive=True, tool_output_max_bytes=65_536)
@@ -556,7 +595,12 @@ async def _run_overflow_with_compaction(
     runtime.config.loop_control.context_overflow_retries = 1
     runtime.config.loop_control.context_overflow_preserve_depth = 2
     runtime.config.loop_control.non_interactive = True
-    _apply_worker_cost_defaults(runtime.config.loop_control, {})
+    # This test specifically exercises provider-confirmed overflow recovery when
+    # soft ceilings are disabled (explicit 0 overrides worker soft defaults).
+    explicit_zero = {"compaction_soft_token_threshold": 0, "prune_soft_token_threshold": 0}
+    runtime.config.loop_control.compaction_soft_token_threshold = 0
+    runtime.config.loop_control.prune_soft_token_threshold = 0
+    _apply_worker_cost_defaults(runtime.config.loop_control, explicit_zero)
     lc = runtime.config.loop_control
     assert lc.compaction_soft_token_threshold == 0
     assert lc.prune_soft_token_threshold == 0
@@ -789,23 +833,45 @@ def test_long_history_prepare_boundaries_stay_balanced_under_new_threshold() -> 
         non_interactive=True,
         compaction_trigger_ratio=0.80,
         reserved_context_size=16_000,
+        compaction_soft_token_threshold=0,
+        prune_soft_token_threshold=0,
     )
-    _apply_worker_cost_defaults(lc, {})
+    explicit_zero = {"compaction_soft_token_threshold": 0, "prune_soft_token_threshold": 0}
+    _apply_worker_cost_defaults(lc, explicit_zero)
     assert lc.compaction_soft_token_threshold == 0
     assert lc.prune_soft_token_threshold == 0
 
-    threshold = compaction_threshold(
+    ratio_threshold = compaction_threshold(
         window,
         trigger_ratio=lc.compaction_trigger_ratio,
         reserved_context_size=lc.reserved_context_size,
         max_tokens=8_000,
         soft_token_threshold=lc.compaction_soft_token_threshold,
     )
-    assert threshold == 76_800
+    assert ratio_threshold == 76_800
+
+    # With default worker soft ceilings (no explicit override) the 50K soft
+    # compaction ceiling binds on this 96K window instead of 76,800.
+    lc_worker = LoopControl(
+        non_interactive=True,
+        compaction_trigger_ratio=0.80,
+        reserved_context_size=16_000,
+    )
+    _apply_worker_cost_defaults(lc_worker, {})
+    assert lc_worker.compaction_soft_token_threshold == 50_000
+    assert lc_worker.prune_soft_token_threshold == 24_000
+    worker_threshold = compaction_threshold(
+        window,
+        trigger_ratio=lc_worker.compaction_trigger_ratio,
+        reserved_context_size=lc_worker.reserved_context_size,
+        max_tokens=8_000,
+        soft_token_threshold=lc_worker.compaction_soft_token_threshold,
+    )
+    assert worker_threshold == 50_000
 
     history = _long_tool_history()
     total_tokens = count_message_tokens(history)
-    assert total_tokens > threshold
+    assert total_tokens > ratio_threshold
     assert should_auto_compact(
         total_tokens,
         window,
@@ -813,6 +879,15 @@ def test_long_history_prepare_boundaries_stay_balanced_under_new_threshold() -> 
         reserved_context_size=lc.reserved_context_size,
         max_tokens=8_000,
         soft_token_threshold=lc.compaction_soft_token_threshold,
+    )
+    assert total_tokens > worker_threshold
+    assert should_auto_compact(
+        total_tokens,
+        window,
+        trigger_ratio=lc_worker.compaction_trigger_ratio,
+        reserved_context_size=lc_worker.reserved_context_size,
+        max_tokens=8_000,
+        soft_token_threshold=lc_worker.compaction_soft_token_threshold,
     )
 
     balanced = balanced_cut_indices(history, verify_ids=True, strict=True)
@@ -844,8 +919,13 @@ async def test_ratio_compaction_preserves_pairing_and_tool_content(tmp_path: Pat
         non_interactive=True,
         compaction_trigger_ratio=0.80,
         reserved_context_size=reserved,
+        compaction_soft_token_threshold=0,
+        prune_soft_token_threshold=0,
     )
-    _apply_worker_cost_defaults(lc, {})
+    explicit_zero = {"compaction_soft_token_threshold": 0, "prune_soft_token_threshold": 0}
+    _apply_worker_cost_defaults(lc, explicit_zero)
+    assert lc.compaction_soft_token_threshold == 0
+    assert lc.prune_soft_token_threshold == 0
 
     history = _long_tool_history()
     before_tokens = count_message_tokens(history)
@@ -856,6 +936,7 @@ async def test_ratio_compaction_preserves_pairing_and_tool_content(tmp_path: Pat
         max_tokens=max_tokens,
         soft_token_threshold=lc.compaction_soft_token_threshold,
     )
+    assert threshold == 76_800
     assert before_tokens > threshold
     assert should_auto_compact(
         before_tokens,
@@ -863,7 +944,26 @@ async def test_ratio_compaction_preserves_pairing_and_tool_content(tmp_path: Pat
         trigger_ratio=lc.compaction_trigger_ratio,
         reserved_context_size=reserved,
         max_tokens=max_tokens,
-        soft_token_threshold=0,
+        soft_token_threshold=lc.compaction_soft_token_threshold,
+    )
+    # Default worker soft ceiling (50_000) also triggers cleanly below ratio.
+    assert (
+        compaction_threshold(
+            window,
+            trigger_ratio=lc.compaction_trigger_ratio,
+            reserved_context_size=reserved,
+            max_tokens=max_tokens,
+            soft_token_threshold=50_000,
+        )
+        == 50_000
+    )
+    assert should_auto_compact(
+        before_tokens,
+        window,
+        trigger_ratio=lc.compaction_trigger_ratio,
+        reserved_context_size=reserved,
+        max_tokens=max_tokens,
+        soft_token_threshold=50_000,
     )
 
     provider = _SummaryOnlyProvider()

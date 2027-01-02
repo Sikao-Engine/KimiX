@@ -2300,6 +2300,11 @@ class KimiToolset:
         return frozenset(self._deferred_tools | self._second_class_tools)
 
     @property
+    def extension_deferred_tools(self) -> frozenset[str]:
+        """MCP/plugin extension tools deferred via threshold deferral (excludes builtin second-class)."""
+        return frozenset(self._deferred_tools)
+
+    @property
     def tools(self) -> list[Tool]:
         return [
             tool.base
@@ -3432,15 +3437,26 @@ class KimiToolset:
                                 ret.output = _micro_compress_parts(ret.output)
                         self_bounded = bool((ret.extras or {}).get("self_bounded"))
                         max_bytes = self._get_max_output_bytes()
+                        ceiling = self._tool_output_byte_ceiling()
                         if isinstance(ret.output, str):
                             output_size = len(ret.output.encode("utf-8"))
                         else:
                             parts = ret.output if isinstance(ret.output, list) else [ret.output]
                             output_size = sum(_part_byte_size(p) for p in parts)
-                        if output_size > max_bytes and not self_bounded:
+                        # ``self_bounded`` tools (read/grep/shell) cap themselves at
+                        # 50 KiB and skip secondary folding of the window-derived
+                        # budget — but an explicit ``loop_control.tool_output_max_bytes``
+                        # ceiling (e.g. 32 KiB for workers) bounds them too.
+                        if output_size > max_bytes and not (self_bounded and ceiling is None):
                             # Keep ToolOk/ToolError status and return a bounded
                             # head+tail preview (at least ~1 KiB) plus persistence pointers.
-                            preview_budget = max(max_bytes, 1024)
+                            # Under an explicit ceiling, reserve headroom for the
+                            # truncation notice so preview + notice also fit inside it.
+                            preview_budget = (
+                                max(max_bytes - 1024, 1024)
+                                if ceiling is not None
+                                else max(max_bytes, 1024)
+                            )
                             dump_info = await self._dump_oversized_output_info(
                                 ret.output, tool_name
                             )

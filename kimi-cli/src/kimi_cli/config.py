@@ -335,6 +335,14 @@ follow-ups. /goal requests a summary for an empty response."""
     first compaction, because every request re-sends the whole prompt
     (including cache reads).  Default 0 (disabled)."""
 
+    compaction_large_window_cap: int = Field(default=0, ge=0)
+    """Optional absolute token cap for large context windows (> 128K tokens).
+
+    When > 0 and ``max_context_size > 128_000``, the auto-compaction threshold
+    from ``compaction_threshold()`` is capped at this many tokens in addition
+    to ``soft_token_threshold``. On windows <= 128K (or when 0, the default) it
+    has no effect."""
+
     compaction_trigger_ratio: float = Field(default=0.8, ge=0.5, le=0.99)
     """Context usage ratio threshold for auto-compaction. Default is 0.8 (80%).
 
@@ -425,6 +433,32 @@ follow-ups. /goal requests a summary for an empty response."""
     verification_gate_max_nudges: int = Field(default=2, ge=0, le=10)
     """Maximum number of verification-gate nudges per turn before the gate
     lets the turn finish anyway (deadlock prevention). Default is 2."""
+    goal_max_iterations: int = Field(
+        default=3,
+        ge=1,
+        validation_alias=AliasChoices(
+            "goal_max_iterations",
+            "max_goal_iterations",
+            "goal_max_rounds",
+            "max_goal_rounds",
+            "goal_iterations",
+            "goal_iterations_max",
+        ),
+    )
+    """Maximum number of iterations /goal and /goal:strict run before giving
+    up on an unverified goal. When a goal attempt fails or does not verify,
+    the CLI tells the working session that the last goal is not done and asks
+    it to continue, up to this many total attempts. Default is 3."""
+
+    @property
+    def max_goal_iterations(self) -> int:
+        """Alias for :attr:`goal_max_iterations`."""
+        return self.goal_max_iterations
+
+    @max_goal_iterations.setter
+    def max_goal_iterations(self, value: int) -> None:
+        self.goal_max_iterations = value
+
     convergence_gate_enabled: bool = Field(default=False)
     """When true, a verification call that repeats an already-clean pass with
     no file edit in between is flagged as redundant: a stop directive is
@@ -693,6 +727,13 @@ follow-ups. /goal requests a summary for an empty response."""
     """Window-relative schema token ratio triggering extension deferral."""
     tool_search_catalog_max_tokens: int = Field(default=2_000, ge=200)
     """Token cap for the compact `<deferred-tools-catalog>` prompt block."""
+    deferred_catalog_extensions_only: bool = Field(default=False)
+    """When true, inject `<deferred-tools-catalog>` into the live system prompt
+    only when MCP/plugin extension tools are deferred. Builtin second-class
+    tools remain discoverable via `tool_search`'s description (their names are
+    always listed there, and full descriptions/schemas are never leaked before
+    `tool_search`). Default false (always render the catalog when any deferred
+    tools exist)."""
 
     # Feature 2: Python PTC Mode
     ptc_enabled: bool = Field(default=True)
@@ -717,6 +758,10 @@ follow-ups. /goal requests a summary for an empty response."""
     """Window-relative token ratio cap for the rendered skill catalog."""
     skill_description_max_chars: int = Field(default=120, ge=64)
     """Character cap per skill frontmatter description in the prompt catalog."""
+    skill_catalog_include_builtin: bool = Field(default=True)
+    """When false, omit builtin-scoped skills (`scope == "builtin"`) from the
+    system prompt skill catalog while keeping project/user/extra skills.
+    Default true."""
 
     # Feature 4: Asynchronous Compaction & Live Constraint Ledger
     async_compaction_enabled: bool = Field(default=True)

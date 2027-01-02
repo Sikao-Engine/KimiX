@@ -1,10 +1,11 @@
 """Dynamic ``# Tool guidance`` block built from first-class tool schemas.
 
-The text is derived strictly from real wire parameter schemas
-(``tool.base.parameters``) of first-class tools only — never second-class or
-deferred tool schemas — so guidance never advertises stale defaults or hidden
-parameters. Kept outside ``system_prompt._TEMPLATES`` so template budgets stay
-compact and dynamic strings are never passed through ``str.format``.
+The text carries rule-level shell and tool-unlock guidance derived strictly from
+real wire parameter schemas (``tool.base.parameters``) of first-class tools only
+— never second-class or deferred tool schemas — and never repeats parameter docs
+already sent in the tool JSON schemas. Kept outside ``system_prompt._TEMPLATES``
+so template budgets stay compact and dynamic strings are never passed through
+``str.format``.
 """
 
 from __future__ import annotations
@@ -19,81 +20,23 @@ def build_tool_guidance(
     shell_tool_obj: Any = None,
     has_deferred_tools: bool = True,
 ) -> str:
-    """Build the ``# Tool guidance`` block from first-class tool schemas.
+    """Build a compact, rule-level ``# Tool guidance`` block.
 
     ``first_class_schemas`` maps ``tool.name`` to ``tool.base.parameters`` for
-    currently visible first-class tools only. ``shell_tool_obj`` is the primary
-    shell tool instance (or class), used only to read its
+    currently visible first-class tools only. Per-tool parameter docs for
+    ``read``/``grep``/``edit``/``write`` are deliberately omitted because the
+    wire tool JSON schemas already carry them on every request. ``shell_tool_obj``
+    is the primary shell tool instance (or class), used only to read its
     ``timeout_promotes_to_background`` ClassVar capability flag.
     """
-    lines: list[str] = ["# Tool guidance"]
-
-    # 1. Parallel execution: one clear rule, only for independent calls.
-    lines.append(
+    lines: list[str] = [
+        "# Tool guidance",
         "- Run independent tool calls in one turn for parallel execution; "
-        "defer calls that depend on earlier results to the next turn."
-    )
+        "defer calls that depend on earlier results.",
+    ]
 
-    # 2. read
-    if "read" in first_class_schemas:
-        lines.append(
-            "- `read`: pass `file_path` (alias `path`), non-zero `offset` (1-based, negative = from end), `limit`. "
-            "Reads files only, not directories."
-        )
-
-    # 3. grep: inspect real schema default of output_mode.
-    if "grep" in first_class_schemas:
-        gschema = first_class_schemas.get("grep") or {}
-        gprops = gschema.get("properties") or {}
-        gdef = (gprops.get("output_mode") or {}).get("default")
-        if gdef == "content":
-            lines.append(
-                "- `grep`: default `content` mode gives lines grouped by file; "
-                "narrow with `path` or `include` (file glob). No matches returns `No matches found`."
-            )
-        else:
-            lines.append(
-                "- `grep`: `pattern` (ripgrep regex), `include` (file glob, alias `glob`); "
-                'default `output_mode` is `files_with_matches` — pass `"content"` for lines.'
-            )
-
-    # 4. edit: detect the canonical 4-param contract vs legacy multi-key schema.
-    if "edit" in first_class_schemas:
-        eschema = first_class_schemas.get("edit") or {}
-        eprops = set(eschema.get("properties") or {})
-        ereq = set(eschema.get("required") or [])
-        if (
-            {"file_path", "old_string", "new_string"} <= eprops
-            and {"file_path", "old_string", "new_string"} <= ereq
-            and "edits" not in eprops
-        ):
-            lines.append(
-                "- `edit`: `file_path`, `old_string` (without `read`'s `<line>: ` prefix), `new_string`; "
-                "must match once unless `replace_all=true`; miss or multiple matches never write."
-            )
-        else:
-            lines.append(
-                "- `edit`: `file_path` + `old_string`/`new_string` (or `edits`); "
-                "`match_mode` belongs in `edits` items (default `fuzzy`, not top-level). "
-                "Add context for a unique match or set `replace_all=true`."
-            )
-
-    # 5. write: only mention mode="append" when mode is visible in schema.
-    if "write" in first_class_schemas:
-        wschema = first_class_schemas.get("write") or {}
-        wprops = wschema.get("properties") or {}
-        if "mode" in wprops:
-            lines.append(
-                '- `write(file_path, content)` creates parent dirs and overwrites whole files; '
-                'use `mode="append"` to append, `edit` for targeted edits.'
-            )
-        else:
-            lines.append(
-                "- `write(file_path, content)` creates parent dirs and overwrites whole files verbatim; "
-                "use `edit` for partial changes."
-            )
-
-    # 6. Primary shell: derive workdir/cwd keys and timeout default from schema.
+    # Shell rule: only shell syntax, working-dir key and timeout/background
+    # capability derived from the real shell schema and ClassVar flag.
     sh_tool = (
         shell_name
         if shell_name in first_class_schemas
@@ -103,60 +46,41 @@ def build_tool_guidance(
         sh_schema = first_class_schemas.get(sh_tool) or {}
         sh_props = sh_schema.get("properties") or {}
         t_def = (sh_props.get("timeout") or {}).get("default", 30)
-        has_workdir_key = "workdir" in sh_props
-        has_cwd_key = "cwd" in sh_props
-        if sh_tool == "pwsh":
-            wd_part = (
-                "`workdir` (alias `cwd`)"
-                if has_workdir_key
-                else ("`cwd` (alias `workdir`)" if has_cwd_key else None)
-            )
-            if wd_part:
-                lines.append(
-                    "- `pwsh` takes `command` (PowerShell: `$env:NAME`, `$null`/`Out-Null`, `cmd /c` not `cmd //c`), "
-                    f"{wd_part} and `timeout` (seconds, default {t_def})."
-                )
-            else:
-                lines.append(
-                    "- `pwsh` takes `command` (PowerShell: `$env:NAME`, `$null`/`Out-Null`, `cmd /c` not `cmd //c`) "
-                    f"and `timeout` (seconds, default {t_def}); change dir via `Set-Location <dir>; ...`."
-                )
+        if "workdir" in sh_props:
+            wd_part = "`workdir` sets dir"
+        elif "cwd" in sh_props:
+            wd_part = "`cwd` sets dir"
+        elif sh_tool == "pwsh":
+            wd_part = "change dir via Set-Location <dir>;"
         else:
-            if has_workdir_key or has_cwd_key:
-                key = "workdir" if has_workdir_key else "cwd"
-                lines.append(
-                    f"- `bash` takes `command` (POSIX syntax) and `timeout` (seconds, default {t_def}); "
-                    f"`{key}` sets this call's directory."
-                )
-            else:
-                lines.append(
-                    f"- `bash` takes `command` (POSIX syntax) and `timeout` (seconds, default {t_def}); "
-                    "no `workdir` parameter, so use `cd <dir> && ...`."
-                )
+            wd_part = "change dir via cd <dir> &&"
 
-        # 7. Background / timeout behavior from the shell ClassVar capability flag.
+        t_part = f"`timeout` default {t_def}s"
         promotes = (
             bool(getattr(shell_tool_obj, "timeout_promotes_to_background", False))
             if shell_tool_obj is not None
             else False
         )
         if promotes:
-            lines.append(
-                "- Commands still running at `timeout` move to background; "
-                "check with `job_output(job_id=..., wait=true)` instead of rerunning."
-            )
+            t_part += ": running past timeout moves to background; poll via job_output"
         elif "mode" in sh_props:
+            t_part += ': use mode="send" for background; poll via job_output'
+
+        if sh_tool == "pwsh":
             lines.append(
-                '- Start background commands with `mode="send"` and check them '
-                "with `job_output(job_id=..., wait=true)`."
+                "- `pwsh` takes `command` (PowerShell: `$env:NAME`, `$null`/`Out-Null`, "
+                f"`cmd /c` not `cmd //c`); {wd_part}; {t_part}."
+            )
+        else:
+            lines.append(
+                f"- `{sh_tool}` takes `command` (POSIX syntax); {wd_part}; {t_part}."
             )
 
-    # 8. Deferred tools unlock rule (name + tool_search syntax only, no schemas).
+    # Deferred tools unlock rule (name + tool_search syntax only, no schemas).
     if has_deferred_tools:
         lines.append(
-            "- Deferred tools (including `skill` when deferred) must be unlocked "
-            "with `tool_search(exact_name=...)`, then called directly in a later turn "
-            "with the returned schema, never in the same batch as `tool_search`."
+            "- Deferred tools: unlock via tool_search(exact_name=...) first, "
+            "then call them in a later turn."
         )
 
     return "\n".join(lines)
